@@ -44,9 +44,11 @@
     <style>
       /* 首帧占位样式：内联在 head，确保 WebView 首次绘制时（React 尚未挂载、
          dashboard.css 尚未加载）就有可见内容。与 index.html 的透明占位不同：
-        本窗是不透明的普通窗口，占位自带亮/暗两套底色（与 dashboard.css 的
-        变量初始值一致），避免大片系统白底。React createRoot 会清空 #root
-        再挂载，此占位会被自动替换。 */
+        本窗是不透明的普通窗口，占位自带亮/暗两套底色。下面的颜色是
+        dashboard.css 中性令牌的手工快照（亮底 #ffffff / 暗底 #1b1b1e =
+        --db-bg，文字与圆点取 --db-text / --db-text-dim 的 rgba 分解值）——
+        这里拿不到 CSS 变量，dashboard.css 调整令牌时必须同步更新本段。
+        React createRoot 会清空 #root 再挂载，此占位会被自动替换。 */
       html,
       body {
         margin: 0;
@@ -54,11 +56,11 @@
         height: 100%;
       }
       body {
-        background: #f1f5f9;
+        background: #ffffff;
         color-scheme: light;
       }
       html.dark body {
-        background: #0f172a;
+        background: #1b1b1e;
         color-scheme: dark;
       }
       .zbar-boot {
@@ -74,11 +76,11 @@
           "PingFang SC", "Microsoft YaHei", sans-serif;
         font-size: 15px;
         font-weight: 600;
-        color: rgba(15, 23, 42, 0.5);
+        color: rgba(39, 39, 42, 0.5);
         letter-spacing: 0.5px;
       }
       html.dark .zbar-boot__name {
-        color: rgba(226, 232, 240, 0.6);
+        color: rgba(230, 230, 233, 0.6);
       }
       .zbar-boot__dots {
         display: flex;
@@ -88,11 +90,11 @@
         width: 5px;
         height: 5px;
         border-radius: 50%;
-        background: rgba(15, 23, 42, 0.32);
+        background: rgba(39, 39, 42, 0.32);
         animation: zbar-pulse 1.2s infinite ease-in-out both;
       }
       html.dark .zbar-boot__dots span {
-        background: rgba(226, 232, 240, 0.4);
+        background: rgba(230, 230, 233, 0.4);
       }
       .zbar-boot__dots span:nth-child(2) {
         animation-delay: 0.15s;

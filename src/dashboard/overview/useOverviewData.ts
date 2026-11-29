@@ -30,10 +30,13 @@
  *    进 DayAgg.byModel）、Cursor 的按「日 + 模型」聚合旁路
  *    （cursorByModelByDay）与本机价格表（pricing，统一折算模型成本，与远端
  *    合并共用）；时间范围切换同样是纯切片，不重新取数；
- *  - 一次性发布：本机数据、provider 额度与远端合并**全部就绪后才发布**，
- *    首屏要么骨架、要么完整数据，不再先出「仅本机」的较小数值、等远端到了
- *    再翻倍（用户可感知的数字从少到多跳变）。有上一次完整快照时先上屏旧值、
- *    后台静默刷新，完成后整份替换；请求序号守卫保证旧请求的结果不覆盖新数据；
+ *  - 发布节奏分两种：已有可显示数据（快照命中 / 手动刷新）时一次性发布——
+ *    本机数据、provider 额度与远端合并**全部就绪后才发布**，不再先出「仅
+ *    本机」的较小数值、等远端到了再翻倍（用户可感知的数字从少到多跳变）；
+ *    当天首载无任何可显示数据时，本机阶段先发布一次仅本机中间态（partial，
+ *    只上屏、不缓存、不记更新时间，remotePending 保持 true）缩短骨架时间，
+ *    完整结果到了整份替换。有上一次完整快照时先上屏旧值、后台静默刷新，
+ *    完成后整份替换；请求序号守卫保证旧请求的结果不覆盖新数据；
  *  - 同步配置与本地取数并行发起，只有远端合并等待配置（避免「先按未启用同步
  *    的本机口径取一遍、拿到设备配置后又全量重取」的双取）；读取走两页共享
  *    缓存（../syncConfig，每次取数 refresh 强制重读），失败或超时按未启用
@@ -276,6 +279,10 @@ interface OverviewPublish {
   data: OverviewRaw;
   /** 全部 Agent 失败时的错误串（随唯一一次发布给出，否则 null） */
   fatalError: string | null;
+  /** true = 仅本机口径的中间态（远端未合并、provider 额度未并入）：只在
+   *  当前没有任何可显示数据的首载时先行发布，消费方只上屏（骨架 → 内容），
+   *  不写缓存、不记更新时间；false = 完整口径（含全失败的错误态发布） */
+  partial: boolean;
 }
 
 export interface OverviewDataState {
@@ -607,19 +614,25 @@ async function loadProviderQuotas(): Promise<Map<UsageAgentId, QuotaInfo>> {
 // ===== 取数主流程 =====
 
 /**
- * 拉取全部数据并在**全部就绪后一次性发布**。
+ * 拉取全部数据并按发布节奏分两种：
  *
  * - 本机阶段：SQLite 日桶 + 额度快照 + 汇率并行取回；任一 Agent 失败只登记
  *   failures，全部失败时通过 fatalError 交给页面展示错误态；
  * - 并行补充：provider 额度通道（本地库 / 官方接口，可能慢）与远端其他设备
- *   用量合并（需要同步配置）。两者都结束后才 publish 完整口径——不发布
- *   「仅本机」中间态，避免指标卡 / 额度从少到多跳一次；
+ *   用量合并（需要同步配置）；
+ * - 已有可显示数据（快照命中 / 手动刷新）时维持一次性发布——两者都结束后
+ *   才 publish 完整口径，不发布「仅本机」中间态，避免指标卡 / 额度从少到多
+ *   跳一次；当天首载无任何可显示数据（eager = true）时，本机阶段一到就先
+ *   发布一次仅本机中间态（partial: true），骨架尽快换成内容，远端 /
+ *   provider 额度到了再发布完整口径整份替换——中间态不写缓存、不记更新
+ *   时间（消费侧见 hook 的 publish 回调）；
  * - 首屏速度由调用方的持久化快照兜底：有上次完整结果时先上屏旧值，这里只做
- *   后台刷新；没有快照时才显示骨架。
+ *   后台刷新；没有快照时靠 eager 中间态缩短骨架时间。
  */
 async function loadOverview(
   syncPromise: Promise<SyncConfig | null>,
-  publish: (payload: OverviewPublish) => void
+  publish: (payload: OverviewPublish) => void,
+  eager: boolean
 ): Promise<void> {
   const now = Date.now();
   const toMs = now;
@@ -723,8 +736,17 @@ async function loadOverview(
 
   // 全部 Agent 失败：没有任何可展示数据，直接以最终错误态发布（不再等第二阶段）
   if (fatalError) {
-    publish({ data: { ...state }, fatalError });
+    publish({ data: { ...state }, fatalError, partial: false });
     return;
+  }
+
+  // 无任何可显示数据的首载：先发布仅本机中间态（remotePerAgent 为空、quotas
+  // 只含快照体系），让骨架尽快换成内容；provider 额度与远端继续在后台合并，
+  // 结束后下面的完整发布整份替换。state 的被增补字段此后都是整体替换
+  // （quotas 换新 Map、remotePerAgent / remoteDegraded 直接赋值），这里的
+  // 浅拷贝快照不受影响。
+  if (eager) {
+    publish({ data: { ...state }, fatalError: null, partial: true });
   }
 
   // provider 额度与远端合并并行；两者都结束后才发布完整口径
@@ -783,7 +805,7 @@ async function loadOverview(
   })();
 
   await Promise.allSettled([providerTask, remoteTask]);
-  publish({ data: { ...state }, fatalError: null });
+  publish({ data: { ...state }, fatalError: null, partial: false });
 }
 
 export function useOverviewData(): OverviewDataState {
@@ -891,6 +913,13 @@ export function useOverviewData(): OverviewDataState {
           // 全失败时不要用空壳覆盖已有缓存（保留上次完整数据，只挂错误提示）
           if (payload.fatalError) {
             if (dataRef.current == null) setData(payload.data);
+          } else if (payload.partial) {
+            // 仅本机中间态（eager）：只上屏（骨架 → 内容）。不写模块缓存 /
+            // 持久化快照、不记 lastUpdatedAt（三者只属于完整结果），
+            // remotePending 保持 true——页头「远端合并中…」一直亮到完整发布
+            setData(payload.data);
+            setLoading(false);
+            return;
           } else {
             setData(payload.data);
             const at = Date.now();
@@ -900,7 +929,7 @@ export function useOverviewData(): OverviewDataState {
           }
           setRemotePending(false);
           setLoading(false);
-        });
+        }, !hasVisible);
       } catch (e) {
         if (isCurrent()) {
           setError(shortError(e));

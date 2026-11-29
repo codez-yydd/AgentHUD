@@ -1,10 +1,11 @@
 /**
  * 请求日志明细表：10 列（时间 / 来源 / 模型 / 输入 / 输出 / 缓存 / 花费 / 耗时 /
  * 首字 / 速度）。缓存读写合并为一列（"12.3万 / 4.5万"，精确值走 title），列宽按
- * 1100 默认窗口的内容区（约 810px）排布——逐列固定宽合计 ≈ 781px（172 + 72 +
+ * 1100 默认窗口的内容区（约 810px）排布——逐列声明宽合计 ≈ 799px（172 + 96 +
  * 75 + 60 + 60 + 92 + 66 + 60 + 58 + 66，逐列见 dashboard.css 的
- * .db-logs__col-*；单元格水平内边距 8px，时间列覆盖「跨月时间 + 最宽有界
- * 徽标」，模型列取 min，富余归它，上限 320）。更窄的窗口或超长
+ * .db-logs__col-*；单元格水平内边距 6px，时间列覆盖「跨月时间 + 最宽有界
+ * 徽标」，模型列取 min，富余归它，上限 320；来源列的实际渲染由 auto 布局
+ * 在 min-content 之上分配），1100 默认窗中英文均无横向滚动；更窄的窗口或超长
  * 数值（跨年时间、十亿级 token）由 .db-table-wrap 横向滚动兜底，不会把数值
  * 挤成两行。
  *
@@ -12,9 +13,10 @@
  *  - 时间：今天 "HH:mm:ss"，其余 "MM-DD HH:mm"（跨年补年份），完整时间在 title 里
  *    （详情抽屉也有）；时间后按行状态挂小徽标（error 红色显错误码 / 无码「失败」、
  *    cancelled 中性「中断」、成功但重试过的行琥珀色「重试 N」，其余不显示，悬停
- *    给完整口径，各来源读同名字段、规则相同）；来源列显示短名，title 给与下拉
- *    一致的全名；远端行（带 device 字段）在来源下加设备名小徽标（title 给设备名
- *    + 完整 id，本机行不标——默认口径下本机是主体，逐行全标只是噪音）；
+ *    给完整口径，各来源读同名字段、规则相同）；来源列显示品牌小图标 + 短名，
+ *    title 给与下拉一致的全名；远端行（带 device 字段）在来源下加设备名小徽标
+ *    （title 给设备名 + 完整 id，本机行不标——默认口径下本机是主体，逐行全标
+ *    只是噪音）；
  *  - token 用项目现成的 locale 感知紧凑格式化（中文 万/亿、英文 K/M/B），
  *    缓存列两项并列；
  *  - 花费：按展示币种取一列；有 token 但折算为 0 → 「未定价」（与总览页 Agent 表
@@ -44,9 +46,11 @@ import { Skeleton } from "../primitives";
 import { useI18n } from "../../i18n";
 import { formatCost, formatTokensLocale } from "../../format";
 import { costOf } from "../overview/derive";
-import type { Currency, RequestLogRow } from "../../types";
+import type { Currency, RequestLogRow, RequestLogSource } from "../../types";
+import { BrandIcon } from "../../BrandIcon";
 import {
   LOG_PAGE_SIZE,
+  SOURCE_AGENT,
   durationText,
   estimatedText,
   exactCount,
@@ -327,6 +331,9 @@ export function LogTable({
             const ttft = estimatedText(ttftText(row.ttft_ms), row.timing_estimated);
             const speed = speedOf(row);
             const fullTime = logTimeFull(row.started_at);
+            // 来源 → 品牌图标名（UI 侧 AgentId 即品牌名，速度页来源列同款）；
+            // 未知来源无图标，只显示短名原样回显
+            const agent = SOURCE_AGENT[row.source as RequestLogSource];
             return (
               <tr
                 // 后端下发的稳定行键（同一行刷新前后不变）：新行插到顶部时
@@ -359,13 +366,22 @@ export function LogTable({
                     <StatusBadge row={row} />
                   </span>
                 </td>
-                {/* 短名 + 全名 title：下拉叫 Z.ai / DeepSeek Harness，表里叫
-                    ZCode / DSH，hover 可对上；远端行（带 device）在来源下加
-                    设备名小徽标，title 给「设备名 + 完整 id」；本机行不标，
-                    已筛到该设备（selectedDevice）的行同样不标——整表同一
-                    设备时逐行徽标只是噪音 */}
+                {/* 品牌小图标 + 短名（速度页来源列同款写法，图标 currentColor
+                    跟随文字色）+ 全名 title：下拉叫 Z.ai / DeepSeek Harness，
+                    表里叫 ZCode / DSH，hover 可对上；远端行（带 device）在
+                    来源下加设备名小徽标，title 给「设备名 + 完整 id」；本机行
+                    不标，已筛到该设备（selectedDevice）的行同样不标——整表
+                    同一设备时逐行徽标只是噪音 */}
                 <td className="db-logs__col-source" title={sourceLabel(row.source)}>
-                  {sourceShortLabel(row.source)}
+                  <span className="db-logs__source">
+                    {agent && (
+                      <BrandIcon
+                        brand={agent}
+                        className="h-3 w-3 db-logs__source-icon"
+                      />
+                    )}
+                    {sourceShortLabel(row.source)}
+                  </span>
                   {row.device != null &&
                     row.device !== "" &&
                     row.device !== selectedDevice && (

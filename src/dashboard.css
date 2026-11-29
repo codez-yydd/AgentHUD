@@ -198,8 +198,8 @@ body,
 }
 
 /* 应用底色：中性纯色（亮白 / 暗近黑），不再画环境光渐变。首帧占位样式
-   （dashboard.html 内联）按旧底色硬编码，特异性更高，这里按同形选择器
-   覆盖回令牌（html.dark body 特异性 0,1,2）。 */
+   （dashboard.html 内联）按同一套中性底色硬编码（这里加载后按令牌接管，
+   两处数值需人工保持一致），html.dark body 特异性 0,1,2。 */
 body {
   background-color: var(--db-bg);
   color: var(--db-text);
@@ -3649,21 +3649,23 @@ html.dark .db-shell-lights--blur .db-shell-light {
 
 /* ---- 明细表：10 列按 1100 默认窗口的内容区（约 810px）排布——
    时间 + 来源 + 模型(min 75) + 输入 + 输出 + 缓存 + 花费 + 耗时 + 首字 +
-   速度 ≈ 781px（声明宽，实际按内容自适应），1100 默认窗无横向滚动。
-   单元格水平内边距 7px（十列空间紧张，通用的 12px 会重新溢出；英文档的
-   表头与有界标签更宽，7px 让 auto 布局的 min-content 总和也收在 810 内）。
-   min-width 放开靠 auto 布局按内容自适应；更窄的窗口 / 超长数值（跨年
-   时间、十亿级 token）由 .db-table-wrap 横向滚动兜底，绝不把数值挤成两行 */
+   速度 ≈ 799px（声明宽，实际由 auto 布局在各列 min-content 之上分配），
+   1100 默认窗中英文均无横向滚动。单元格水平内边距 6px（来源列加品牌图标后
+   十列空间更紧，通用的 12px 与更早的 7px 都会让英文档的 min-content 总和
+   超出 810）。min-width 放开靠 auto 布局按内容自适应；更窄的窗口 / 超长
+   数值（跨年时间、十亿级 token）由 .db-table-wrap 横向滚动兜底，绝不把
+   数值挤成两行 */
 .db-logs-table {
   min-width: 0;
 }
 
-/* 十列内边距收 7px：首尾列贴卡内边距的对齐规则（.db-card__body 内
-   first/last-child）特异性更高，仍然生效 */
+/* 十列内边距收 6px：来源列加品牌小图标后，英文档十列 min-content 总和贴着
+   1100 窗内容区，7px 会重新溢出（首尾列贴卡内边距的对齐规则（.db-card__body
+   内 first/last-child）特异性更高，仍然生效） */
 .db-logs-table th,
 .db-logs-table td {
-  padding-left: 7px;
-  padding-right: 7px;
+  padding-left: 6px;
+  padding-right: 6px;
 }
 
 /* 时间列：宽度覆盖「非今天时间（MM-DD HH:mm，79.2px）+ 最宽的有界标签
@@ -3674,9 +3676,29 @@ html.dark .db-shell-lights--blur .db-shell-light {
   white-space: nowrap;
 }
 
+/* 来源列：宽度覆盖「品牌小图标 9.75px（h-3 = 0.75rem，基准字号 13px）+
+   间距 5px + 最长短名（OpenCode ≈ 65px）+ 内边距 + 余量」，固定列宽优先于
+   按内容自适应，刷新时不随行内容跳动。来源格内容最小宽度 ≈ 91.5px（图标 +
+   间距 + nowrap 短名 + 6px×2 内边距），声明 96，实际由 auto 布局渲染
+   ≈ 92–94px：OpenCode 右侧视觉空隙 zh ≈ 8px / en ≈ 7px，十列内边距收 6px
+   后中英文 1100 窗均无横向滚动（声明合计 805 < 810）；更窄的窗口由
+   .db-table-wrap 横向滚动兜底 */
 .db-logs__col-source {
-  width: 72px;
+  width: 96px;
   white-space: nowrap;
+}
+
+/* 来源列内容：品牌小图标 + 短名（与速度页 .db-speed__source 同款数值；
+   图标 currentColor 跟随文字色，不收缩） */
+.db-logs__source {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.db-logs__source-icon {
+  flex: none;
 }
 
 /* 模型列：可变宽（吃掉富余），内容单行截断，完整名走 title */
