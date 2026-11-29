@@ -2955,6 +2955,13 @@ fn tray_update_version() -> Option<String> {
     TRAY_UPDATE_VERSION.lock().ok()?.clone()
 }
 
+// 应用图标带深色底板，放进菜单栏是黑色小方块；这里用从应用图标里抠出来的
+// 透明底标志，由 scripts/gen_tray_icon.py 生成，应用图标换了要重新生成。
+#[cfg(target_os = "macos")]
+const TRAY_ICON: tauri::image::Image<'static> = tauri::include_image!("icons/tray-icon.png");
+#[cfg(not(target_os = "macos"))]
+const TRAY_ICON: tauri::image::Image<'static> = tauri::include_image!("icons/tray-icon-32.png");
+
 fn tray_icon_with_update_dot(icon: &tauri::image::Image<'_>) -> tauri::image::Image<'static> {
     let (width, height) = (icon.width(), icon.height());
     let mut rgba = icon.rgba().to_vec();
@@ -2987,11 +2994,11 @@ fn update_tray_badge(app: &AppHandle, version: Option<String>) {
         *current = version.clone();
     }
 
-    if let (Some(tray), Some(icon)) = (app.tray_by_id("main"), app.default_window_icon()) {
+    if let Some(tray) = app.tray_by_id("main") {
         let icon = if version.is_some() {
-            tray_icon_with_update_dot(icon)
+            tray_icon_with_update_dot(&TRAY_ICON)
         } else {
-            icon.clone().to_owned()
+            TRAY_ICON.clone()
         };
         if let Err(error) = tray.set_icon(Some(icon)) {
             eprintln!("[agenthud-tray] 更新提示图标设置失败: {error}");
@@ -3019,7 +3026,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     // 常驻文字会占掉菜单栏宝贵宽度，数值明细在悬浮面板与灵动岛里看。
     // 今日用量的采集与灵动岛推送仍由 spawn_today_usage_updater 负责。
     let builder = TrayIconBuilder::with_id("main")
-        .icon(app.default_window_icon().unwrap().clone())
+        .icon(TRAY_ICON.clone())
         .tooltip("AgentHUD · 多 Agent 用量监控");
 
     // 平台分叉（行为隔离的边界线，改托盘逻辑前先读这段）：

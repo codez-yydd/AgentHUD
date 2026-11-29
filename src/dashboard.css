@@ -211,6 +211,18 @@ html.dark body {
   background-color: var(--db-bg);
 }
 
+/* macOS 圆角窗口（dashboard.html 在首帧前给 <html> 加 db-rounded）：Rust 侧窗口
+   本体透明，底色和圆角由 #root 承担。#root 本来就有 overflow: hidden，侧栏、
+   浮层都会被裁进圆角；字号缩放的 transform 不影响它。 */
+html.db-rounded body,
+html.db-rounded.dark body {
+  background-color: transparent;
+}
+html.db-rounded #root {
+  border-radius: 10px;
+  background: var(--db-bg);
+}
+
 /* 文本选中：品牌色淡底 */
 ::selection {
   background: rgba(76, 99, 245, 0.22);

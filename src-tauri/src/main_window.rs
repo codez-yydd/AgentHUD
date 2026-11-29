@@ -7,7 +7,9 @@
 //!   切换显示；
 //! - pet / session-hud：透明无边框置顶、不抢焦点的小窗；
 //! - main-window：无边框窗（decorations(false)、不置顶、不 skip_taskbar、
-//!   阴影默认），标题栏由 dashboard 前端自绘（拖拽 / 最大化 / 关闭见
+//!   阴影默认；macOS 下窗口本体透明，底色与四角圆角由 dashboard 页面画
+//!   （dashboard.html 的 db-rounded 规则），其它平台维持不透明直角窗），
+//!   标题栏由 dashboard 前端自绘（拖拽 / 最大化 / 关闭见
 //!   src/dashboard/TitleBar.tsx），边缘缩放走 tao 在不透明窗上的
 //!   WM_NCHITTEST 系统热区（前端不挂 resize 热区）；用户点标题栏"×"时
 //!   **关闭即销毁**（lib.rs 的 CloseRequested 挂点不拦截本窗口）——
@@ -197,7 +199,9 @@ pub fn prebuild_main_window(app: &AppHandle) -> Result<(), String> {
 /// 最大化 / 关闭，见 src/dashboard/TitleBar.tsx）、可自由缩放（边缘缩放
 /// 走 tao 的 WM_NCHITTEST 系统热区，前端不挂 resize 热区）、居中出生、
 /// 任务栏可见（默认，不调 skip_taskbar）、不置顶（默认）、阴影默认（不调
-/// shadow，交给系统），保证是标准桌面大窗而非悬浮工具窗。已存在时提前
+/// shadow，交给系统），保证是标准桌面大窗而非悬浮工具窗。macOS 下窗口
+/// 本体透明，底色与四角圆角由 dashboard 页面画（dashboard.html 的
+/// db-rounded 规则），其它平台维持不透明直角窗。已存在时提前
 /// 返回 Ok（幂等，避免同名重复建窗报错）。
 ///
 /// `visible` 区分两种创建路径：启动预热用 false（隐藏建窗，首次打开时
@@ -208,7 +212,8 @@ fn ensure_main_window(app: &AppHandle, visible: bool) -> Result<(), String> {
         return Ok(());
     }
 
-    WebviewWindowBuilder::new(
+    #[allow(unused_mut)] // 只有 macOS 分支再赋值用到 mut，其它平台压掉警告
+    let mut builder = WebviewWindowBuilder::new(
         app,
         MAIN_WINDOW_LABEL,
         WebviewUrl::App("dashboard.html".into()),
@@ -225,11 +230,21 @@ fn ensure_main_window(app: &AppHandle, visible: bool) -> Result<(), String> {
     .decorations(false)
     .resizable(true)
     .center()
-    .visible(visible)
+    .visible(visible);
+    // macOS：窗口本体透明，底色和四角圆角由 dashboard 页面画（dashboard.html 的
+    // db-rounded 规则）。无边框窗口系统不会加圆角，只能这样画；阴影保持系统
+    // 默认，会跟着圆角内容走。其它平台维持不透明直角窗不变。
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder
+            .transparent(true)
+            .background_color(tauri::window::Color(0, 0, 0, 0));
+    }
     // 合并 WebView2 渲染进程（内存压降专项，见 webview_args.rs 模块注释）
-    .merged_renderer()
-    .build()
-    .map_err(|e| format!("创建主窗口失败: {e}"))?;
+    builder
+        .merged_renderer()
+        .build()
+        .map_err(|e| format!("创建主窗口失败: {e}"))?;
 
     Ok(())
 }
