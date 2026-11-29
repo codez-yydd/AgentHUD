@@ -1803,7 +1803,6 @@ export function SummaryTab({
           card={{ window: "panel", page: "summary", id: "summary.models" }}
           cardSummary={modelCardSummary}
           className="p-card--frame p-sumcard"
-          list={{ total: sortedModels.length, collapsedCount: 3 }}
           action={
             <div className="flex items-center gap-1">
               <SortToggle
@@ -1841,28 +1840,21 @@ export function SummaryTab({
             </div>
           }
         >
-          {({ listExpanded, fixed }) => (
-            // 收起时只渲染前 3 行（行高 ~58px，卡内滚动会把行切一半）；
-            // 展开全部 / 手动高度时渲染全部，滚动交给页面 / 卡片外框
-            <ModelRows
-              rows={(listExpanded || fixed
-                ? sortedModels
-                : sortedModels.slice(0, 3)
-              ).map((m) => ({
-                key: m.key,
-                name: displayModelName(m.name),
-                title: m.mergedNote
-                  ? `${m.source} · ${m.name}（${m.mergedNote}）`
-                  : `${m.source} · ${m.name}`,
-                sourceDot: m.color,
-                sourceLabel: m.source,
-                warn: m.hasPrice ? undefined : t("common.noPrice"),
-                sub: `${t("common.requests")} ${formatTokens(m.requests)} · Token ${formatTokens(m.tokens)}`,
-                cost: m.hasPrice ? formatCost(m.cost, currency) : "—",
-                costMuted: !m.hasPrice,
-              }))}
-            />
-          )}
+          <ModelRows
+            rows={sortedModels.map((m) => ({
+              key: m.key,
+              name: displayModelName(m.name),
+              title: m.mergedNote
+                ? `${m.source} · ${m.name}（${m.mergedNote}）`
+                : `${m.source} · ${m.name}`,
+              sourceDot: m.color,
+              sourceLabel: m.source,
+              warn: m.hasPrice ? undefined : t("common.noPrice"),
+              sub: `${t("common.requests")} ${formatTokens(m.requests)} · Token ${formatTokens(m.tokens)}`,
+              cost: m.hasPrice ? formatCost(m.cost, currency) : "—",
+              costMuted: !m.hasPrice,
+            }))}
+          />
         </SectionCard>
       )}
       </PageLayoutEditProvider>

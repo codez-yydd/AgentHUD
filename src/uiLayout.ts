@@ -158,7 +158,7 @@ export const CARD_REGISTRY: readonly CardDefinition[] = [
     classic: true,
     simple: false,
     minHeight: 150,
-    caps: LIST_CAPS,
+    caps: ALL_CAPS,
   },
   // ---- 主窗口 / 用量总览 ----
   {
