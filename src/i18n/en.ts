@@ -157,10 +157,11 @@ export const en: typeof zh = {
     // Coding Plan 额度面板
     "quota.title": "Coding Plan quota",
     "quota.configHint": "Sign in to a Coding Plan in the ZCode client; quota is read automatically",
-    "quota.failed": "Failed to load quota: {msg}",
     "quota.refresh": "Refresh quota",
     "quota.todayDelta": "+{pct}% today",
-    "quota.allAccounts": "All accounts",
+    // Account entry title when no multi-account snapshot exists (live quota
+    // only, overall failure or loading placeholder) in the unified quota section
+    "quota.currentAccount": "Current account",
     "quota.quotaFail": "Quota query failed",
     "quota.weekShort": "Wk",
     "quota.hour5Short": "5h",
@@ -207,6 +208,9 @@ export const en: typeof zh = {
     "stats.dshPlatformBalance": "DeepSeek platform balance",
     // Bottom credential section title, distinct from the top platform-balance block
     "stats.dshOtherAccounts": "Other accounts",
+    // Z.ai tab bottom: manual API key section; manual credential quota cards
+    // render only here (renderQuotaCards), matching the kimi/dsh convention
+    "stats.zaiOtherAccounts": "Other accounts",
     "stats.kimiNotFound": "No Kimi Code detected",
     "stats.kimiNotFoundHint":
       "Install and run Kimi Code CLI to create local sessions\n(~/.kimi-code/sessions), then check back",
@@ -307,6 +311,11 @@ export const en: typeof zh = {
     "summary.sourcesShort": "sources",
     "summary.resetDate": "Resets {date}",
     "summary.noToken": "Coding Plan not signed in",
+    // Softened empty state when manual API keys exist on the Z.ai tab (same
+    // trigger as the Z.ai quota section's sign-in hint); the summary card has
+    // no "below" reference, so state the quota source directly
+    "summary.noTokenManual":
+      "Coding Plan not signed in; quota comes from manually added API keys",
     "summary.quotaFailed": "Quota unavailable",
     "summary.noData": "No data",
     "summary.loadFailed": "Failed to load",
@@ -1114,6 +1123,8 @@ export const en: typeof zh = {
     "credentials.regionNone": "Default",
     "credentials.regionCn": "China",
     "credentials.regionGlobal": "Global",
+    // Singapore site: only MiMo's Token Plan API key channel so far
+    "credentials.regionSgp": "Singapore",
     "credentials.secretRequired": "Please enter the secret",
     "credentials.labelRequired": "Label is required",
 
@@ -1185,6 +1196,7 @@ export const en: typeof zh = {
     "credentials.windowTitle.hour5": "5-hour",
     "credentials.windowTitle.weekly": "Weekly",
     "credentials.windowTitle.monthly": "Monthly",
+    "credentials.windowTitle.mcp": "MCP",
     "credentials.windowTitle.interval": "Current window",
     "credentials.windowTitle.credits": "Credits",
     "credentials.windowTitle.quota": "Token quota",
@@ -1213,6 +1225,10 @@ export const en: typeof zh = {
     // override it via CredentialsCard's dualHintKey on the MiniMax panel
     "credentials.localEmptyHintDualMinimax":
       "Install MiniMax Code and sign in to read local usage automatically. Without it, adding a Coding Plan API key (starting with sk-cp-) still works — it queries the official endpoint for plan quota.",
+    // Z.ai is dual-source as well (ZCode client login + manual API key);
+    // phrased around the ZCode sign-in instead of an official CLI
+    "credentials.localEmptyHintDualZai":
+      "Sign in to a Coding Plan in the ZCode client to read quota automatically. Without signing in it still works — add an API key (Zhipu bigmodel platform for CN, z.ai for global; the region must match the site of the key) to query plan quota straight from the official endpoint.",
 
     // ===== Per-provider guides (placeholders until each service is wired up) =====
     // guideBrief.<provider> is the first sentence shown in the empty state
@@ -1232,6 +1248,8 @@ export const en: typeof zh = {
       "Sign in to Qoder (global: qoder.com / China: qoder.com.cn).",
     "credentials.guideBrief.minimax":
       "Create a Coding Plan API key under \"API Keys\" on the MiniMax platform.",
+    "credentials.guideBrief.zai":
+      "Create an API key under \"API Keys\" on the Zhipu BigModel platform (bigmodel.cn) or the global site z.ai.",
     "credentials.guideBrief.moonshot":
       "Create an API key under \"API Key Management\" on the Moonshot platform.",
     "credentials.guideBrief.deepseek":
@@ -1239,7 +1257,7 @@ export const en: typeof zh = {
     "credentials.guideBrief.longcat":
       "Sign in to longcat.chat and open the platform/usage page.",
     "credentials.guideBrief.mimo":
-      "Sign in to the Xiaomi MiMo platform (platform.xiaomimimo.com).",
+      "Sign in to the Xiaomi MiMo platform (platform.xiaomimimo.com), or use a dedicated Token Plan API key (starting with tp-).",
     "credentials.guideBrief.alibaba":
       "Create a DashScope API key in the Alibaba Cloud Model Studio console and subscribe to a Coding Plan.",
     "credentials.guideBrief.alibabatoken":
@@ -1293,6 +1311,8 @@ export const en: typeof zh = {
       "Two ways, either is enough: (1) Install the OpenCode CLI and sign in to the Go plan — usage is estimated automatically from the local database (~/.local/share/opencode/) with no credentials; (2) Subscribe to Go / Go Plus in the OpenCode Console (opencode.ai/console) and paste the API key — this queries the official endpoint (/zen/go/v1/usage) for authoritative 5-hour / weekly / monthly percentages and reset times, and does not consume plan quota. Use (2) if you do not have the CLI installed.",
     "credentials.guide.minimax":
       "Create a Coding Plan API key (an sk-cp- token) under \"API Keys\" on the MiniMax platform (platform.minimaxi.com; global: the minimax.io console) and paste it here; current-window and weekly usage will appear automatically. The region must match the site where the key was created (for a global-site key, select Global).",
+    "credentials.guide.zai":
+      "Create an API key under \"API Keys\" on the Zhipu BigModel platform (bigmodel.cn; global: z.ai) and paste it here; 5-hour / weekly / MCP monthly usage and the plan tier will appear automatically. The region must match the site where the key was created (for a z.ai global-site key, select Global).",
     "credentials.guide.moonshot":
       "Create an API key under \"API Key Management\" on the Moonshot platform (platform.moonshot.cn; global: platform.moonshot.ai) and paste it here; your balance with granted/topped-up breakdown will appear automatically. The region must match the site where the key was created (for a global-site key, select Global).",
     "credentials.guide.deepseek":
@@ -1300,7 +1320,7 @@ export const en: typeof zh = {
     "credentials.guide.longcat":
       "Sign in to longcat.chat → open the platform/usage page → copy the Cookie request header of any request (or the whole \"Copy as cURL\") from the F12 Network panel → paste it here; token quota and fuel-package balance will appear automatically.",
     "credentials.guide.mimo":
-      "Sign in to the Xiaomi MiMo platform (platform.xiaomimimo.com) → copy the Cookie request header of any request (or the whole \"Copy as cURL\", which must include both api-platform_serviceToken and userId) from the F12 Network panel → paste it here; your account balance and current credit usage will appear automatically.",
+      "Either way works: (1) Token Plan API key — get a dedicated tp- key from the Token Plan console of the Xiaomi MiMo platform, choose \"API Key\" as the credential type, and pick the region (China / Singapore) that matches the API host shown in your console; current credit usage and the reset time will appear automatically, no browser needed. (2) Cookie — sign in to the Xiaomi MiMo platform (platform.xiaomimimo.com) → copy the Cookie request header of any request (or the whole \"Copy as cURL\", which must include both api-platform_serviceToken and userId) from the F12 Network panel → paste it here; your account balance and current credit usage will appear automatically.",
     "credentials.guide.alibaba":
       "Create a DashScope API key under \"API-KEY Management\" in the Alibaba Cloud Model Studio console (China: bailian.console.aliyun.com / Global: modelstudio.console.alibabacloud.com — pick the region matching your credential), subscribe to a Coding Plan (Tongyi Lingma), and paste it here; 5-hour/weekly/monthly usage will appear automatically.",
     "credentials.guide.alibabatoken":
@@ -1923,7 +1943,7 @@ export const en: typeof zh = {
     "dashboard.accounts.autoLogFail":
       "{time} auto-switch failed: no available account",
 
-    // ---- Section 2: other-source credential overview (read-only, no HTTP) ----
+    // ---- Section 3: other-source credential overview (read-only, no HTTP) ----
     "dashboard.accounts.overviewTitle": "Other sources",
     "dashboard.accounts.overviewSub":
       "{count}/{total} sources with local credentials",
@@ -1943,6 +1963,18 @@ export const en: typeof zh = {
     "dashboard.accounts.sourceError": "Read failed",
     "dashboard.accounts.overviewError":
       "Failed to load credential overview: {error}",
+
+    // ---- Section 2: manual credentials (saved in this app, editable) ----
+    "dashboard.accounts.manualTitle": "Manual credentials",
+    "dashboard.accounts.manualSub": "{count} credentials",
+    "dashboard.accounts.manualHint":
+      "API keys / cookies / tokens saved in this app, shown masked only. Once saved, the matching service appears in the floating panel and refreshes its quota automatically; credential files stay on this machine (~/.agenthud/credentials/).",
+    "dashboard.accounts.manualService": "Service",
+    "dashboard.accounts.manualColSecret": "Key",
+    "dashboard.accounts.manualColCheck": "Last check",
+    "dashboard.accounts.manualEmpty":
+      "No manual credentials yet. Click \"Add credential\" in the top right — subscriptions and balances can be checked even without the official CLI installed.",
+    "dashboard.accounts.manualLoadError": "Failed to load credentials: {error}",
 
     // ===== Pricing page (wide window) =====
     "dashboard.pricing.currencyLabel": "Currency",

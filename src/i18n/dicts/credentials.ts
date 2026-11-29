@@ -29,6 +29,8 @@ export const credentials = {
   "credentials.regionNone": "默认",
   "credentials.regionCn": "国内站",
   "credentials.regionGlobal": "国际站",
+  // 新加坡站：目前仅 MiMo 的 Token Plan API Key 通道使用（中国大陆 / 新加坡两站）
+  "credentials.regionSgp": "新加坡站",
   "credentials.secretRequired": "请输入凭证内容",
   "credentials.labelRequired": "备注不能为空",
 
@@ -99,6 +101,9 @@ export const credentials = {
   "credentials.windowTitle.hour5": "5 小时",
   "credentials.windowTitle.weekly": "本周",
   "credentials.windowTitle.monthly": "本月",
+  // 智谱 Coding Plan 的 MCP 月度额度：沿用产品自己的叫法「MCP」（比「本月」
+  // 更能说明是哪一档额度；ZCode 登录账号与手动 Key 两种条目共用）
+  "credentials.windowTitle.mcp": "MCP",
   "credentials.windowTitle.interval": "当前窗口",
   "credentials.windowTitle.credits": "积分",
   "credentials.windowTitle.quota": "Token 配额",
@@ -126,6 +131,9 @@ export const credentials = {
   // 不能照搬到 MiniMax 面板（经 CredentialsCard 的 dualHintKey 覆盖）
   "credentials.localEmptyHintDualMinimax":
     "可安装 MiniMax Code 并登录后自动读取本地用量；未安装也不影响使用——添加 Coding Plan 的 API Key（sk-cp- 开头）即可直连官方接口读取套餐额度。",
+  // Z.ai 同属双数据源（ZCode 客户端登录态 + 手动 API Key），口径换成 ZCode 登录
+  "credentials.localEmptyHintDualZai":
+    "在 ZCode 客户端登录 Coding Plan 后自动读取额度；未登录也不影响使用——添加 API Key（国内智谱 bigmodel 开放平台或国际站 z.ai，区域需与所填 Key 的获取站点一致）即可直连官方接口读取套餐额度。",
 
   // ===== 各服务获取凭证的引导文案（键位预留，接入时按控制台路径细化）=====
   // guideBrief.<provider> 为空态首句（去哪登录/获取）；完整 guide.<provider>
@@ -144,13 +152,15 @@ export const credentials = {
     "登录 Qoder（国际站 qoder.com / 中国站 qoder.com.cn）。",
   "credentials.guideBrief.minimax":
     "在 MiniMax 开放平台的「API Keys」页创建 Coding Plan 的 API Key。",
+  "credentials.guideBrief.zai":
+    "在智谱 BigModel 开放平台（bigmodel.cn）或国际站 z.ai 的「API Keys」页创建 API Key。",
   "credentials.guideBrief.moonshot":
     "在 Moonshot 开放平台的「API Key 管理页」创建 API Key。",
   "credentials.guideBrief.deepseek":
     "在 DeepSeek 开放平台（platform.deepseek.com）的「API Keys」页创建 API Key。",
   "credentials.guideBrief.longcat": "登录 longcat.chat，打开 platform/usage 用量页。",
   "credentials.guideBrief.mimo":
-    "登录小米 MiMo 开放平台（platform.xiaomimimo.com）。",
+    "登录小米 MiMo 开放平台（platform.xiaomimimo.com）；或使用 Token Plan 专用 API Key（tp- 开头）。",
   "credentials.guideBrief.alibaba":
     "在阿里云百炼控制台的「API-KEY 管理」页创建 DashScope API Key 并订阅 Coding Plan。",
   "credentials.guideBrief.alibabatoken":
@@ -202,6 +212,8 @@ export const credentials = {
     "两种方式任选：① 安装 OpenCode CLI 并登录 Go 计划，自动从本地库（~/.local/share/opencode/）估算用量，无需凭证；② 在 OpenCode Console（opencode.ai/console）订阅 Go / Go Plus 后复制 API Key 粘贴保存，直连官方接口（/zen/go/v1/usage）读取权威用量——5 小时窗 / 本周 / 本月三档百分比与重置时间，不消耗套餐额度。未安装 CLI 时用 ② 即可。",
   "credentials.guide.minimax":
     "在 MiniMax 开放平台的「API Keys」页（platform.minimaxi.com，国际站为 minimax.io 控制台）创建 Coding Plan 的 API Key（sk-cp- 开头 Token）后粘贴保存，将自动展示当前窗口与本周用量；区域需与所填 Key 的获取站点一致（国际站 Key 请选国际站）。",
+  "credentials.guide.zai":
+    "在智谱 BigModel 开放平台（bigmodel.cn，国际站为 z.ai）的「API Keys」页创建 API Key 后粘贴保存，将自动展示 5 小时/本周/MCP 月度用量与套餐等级；区域需与所填 Key 的获取站点一致（国际站 z.ai 的 Key 请选国际站）。",
   "credentials.guide.moonshot":
     "在 Moonshot 开放平台的「API Key 管理页」（platform.moonshot.cn，国际站为 platform.moonshot.ai）创建 API Key 后粘贴保存，将自动展示账户余额与赠送/充值拆分；区域需与所填 Key 的获取站点一致（国际站 Key 请选国际站）。",
   "credentials.guide.deepseek":
@@ -209,7 +221,7 @@ export const credentials = {
   "credentials.guide.longcat":
     "登录 longcat.chat → 打开 platform/usage 用量页 → F12 Network 面板复制任意请求的 Cookie 请求头（或整段 Copy as cURL）→ 粘贴保存，将自动展示 Token 配额与加油包剩余。",
   "credentials.guide.mimo":
-    "登录小米 MiMo 开放平台（platform.xiaomimimo.com）→ F12 Network 面板复制任意请求的 Cookie 请求头（或整段 Copy as cURL，需含 api-platform_serviceToken 与 userId 两项）→ 粘贴保存，将自动展示账户余额与当前积分用量。",
+    "两种方式任选：① Token Plan 专用 API Key——在小米 MiMo 开放平台的 Token Plan 控制台获取 tp- 开头的 Key，凭证类型选「API Key」，区域与控制台展示的接口站点一致（中国大陆 / 新加坡），将自动展示当前积分用量与重置时间，无需浏览器；② Cookie——登录小米 MiMo 开放平台（platform.xiaomimimo.com）→ F12 Network 面板复制任意请求的 Cookie 请求头（或整段 Copy as cURL，需含 api-platform_serviceToken 与 userId 两项）→ 粘贴保存，将自动展示账户余额与当前积分用量。",
   "credentials.guide.alibaba":
     "在阿里云百炼控制台的「API-KEY 管理」页（中国站 bailian.console.aliyun.com / 国际站 modelstudio.console.alibabacloud.com，区域需与所添凭证一致）创建 DashScope API Key 并订阅 Coding Plan（通义灵码）后粘贴保存，将自动展示 5 小时/本周/本月用量。",
   "credentials.guide.alibabatoken":

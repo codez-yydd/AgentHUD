@@ -6,11 +6,11 @@
  * 不变：窗口统一按「剩余」展示（条长 / 百分比 / 三档色都按剩余，
  * usedPercent 是已用口径，渲染层取补数），绝对值另起「已用 N / 总量」。
  */
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import type { MessageKey } from "./i18n";
 import { useI18n } from "./i18n";
 import { useDataCache } from "./DataCache";
-import type { ProviderQuotaEntry } from "./types";
+import type { AgentQuotaDelta, ProviderQuotaEntry } from "./types";
 import { resetProviderCredentials } from "./api";
 import { notifyCredentialsChanged } from "./agentVisibility";
 import { QuotaCard, type QuotaCardRow } from "./panelCards";
@@ -44,6 +44,7 @@ const WINDOW_TITLE_KEYS: Record<string, MessageKey> = {
   hour5: "credentials.windowTitle.hour5",
   weekly: "credentials.windowTitle.weekly",
   monthly: "credentials.windowTitle.monthly",
+  mcp: "credentials.windowTitle.mcp",
   interval: "credentials.windowTitle.interval",
   credits: "credentials.windowTitle.credits",
   quota: "credentials.windowTitle.quota",
@@ -61,17 +62,47 @@ const WINDOW_TITLE_KEYS: Record<string, MessageKey> = {
 
 /** 单条凭证的配额卡（QuotaCard）：备注名 + 套餐/状态胶囊 + 主行环 +
  *  窗口行 + 按量余额 + 错误/说明行。重置时间的展示偏好与时钟由 QuotaCard
- *  内部的 useResetContext 自取（与调用方同源的共享 context）。 */
+ *  内部的 useResetContext 自取（与调用方同源的共享 context）。
+ *
+ *  另有四个与具体 provider 无关的通用可选槽（默认不传，既有调用方观感
+ *  零变化），供「本地登录账号条目」与手动凭证条目用同一种额度卡在页面
+ *  顶部同一板块混排（Z.ai 页 QuotaPanel 等）——以后其他 agent 抓取本地
+ *  登录账号、支持切换账号时直接复用本卡，不再各家自绘专属额度卡：
+ *  - isCurrent：卡头追加强调色「当前」胶囊，标记该条目是本 provider 的
+ *    本地登录账号；
+ *  - actions：卡头右侧操作区（刷新钮 / 切换按钮等），与正常态的更新时间
+ *    并存于 meta 槽（headmeta 自带 inline-flex + gap 排布）；
+ *  - deltas：按窗口 key 挂今日增量，展示口径由 QuotaCard 统一；
+ *  - title：卡头标题行的悬浮提示（如账号邮箱）。 */
 export function QuotaEntryCard({
   entry,
   accent,
   compact = false,
+  isCurrent = false,
+  actions,
+  deltas,
+  title,
 }: {
   entry: ProviderQuotaEntry;
   accent: string;
   /** compact（任务 Q）：透传 QuotaCard——不画环，标题行 + 单行窗口行
    *  （汇总页 Kimi 凭证分组用）；不传（默认）保持带环卡不变。 */
   compact?: boolean;
+  /** 本地登录账号条目的「当前」标记：卡头追加强调色胶囊（与原多账号
+   *  分组同款 p-tag--accent），排在套餐 / 状态胶囊之后。 */
+  isCurrent?: boolean;
+  /** 卡头右侧操作区（刷新钮 / 切换按钮等），由调用方传入。正常态与更新
+   *  时间并存（更新时间在前、操作区在后）；error/expired 态错误行已是
+   *  主要信息，操作区仍照常渲染。 */
+  actions?: ReactNode;
+  /** 按窗口 key 挂今日增量（key 与 entry.windows[].key 同域，如 "weekly"），
+   *  展示口径同 QuotaCard：samples >= 2 且 pct > 0 才显示，主行 / 行列表
+   *  均生效。手动凭证条目暂无今日增量采样，仅本地登录账号条目使用。 */
+  deltas?: Record<string, AgentQuotaDelta>;
+  /** 卡头标题行的悬浮提示（如账号邮箱，账号名放不下时兜底）。经
+   *  QuotaCard.headTitle 承载；不传维持原状（error/expired 时悬浮提示
+   *  为更新时刻）。 */
+  title?: string;
 }) {
   const { t } = useI18n();
   const badge = statusBadge(entry.status);
@@ -120,6 +151,7 @@ export function QuotaEntryCard({
         resetAt: w.resetsAt,
         // 绝对值口径优先（含「已用」标注，避免被读成剩余量），无总量时回落原样数值
         resetText: absText ?? numText,
+        delta: deltas?.[w.key],
       };
     }
     const remain = Math.max(0, 100 - Math.min(Math.max(usedPct, 0), 100));
@@ -129,6 +161,7 @@ export function QuotaEntryCard({
       remaining: remain,
       resetAt: w.resetsAt,
       below: absText ?? undefined,
+      delta: deltas?.[w.key],
     };
   });
 
@@ -184,6 +217,21 @@ export function QuotaEntryCard({
     </div>
   ) : undefined;
 
+  // 卡头右侧 meta 槽：正常态显示更新时间；调用方传入 actions 时与之并存
+  // 于同一槽（headmeta 为 inline-flex + gap，间距自带）。actions 未传时维持
+  // 原 string 路径（string meta 的悬浮提示兜底行为不变，既有调用方零变化）。
+  const headMeta =
+    actions == null ? (
+      !isError ? (
+        updatedAtText
+      ) : undefined
+    ) : (
+      <>
+        {!isError && updatedAtText}
+        {actions}
+      </>
+    );
+
   return (
     <QuotaCard
       title={entry.label}
@@ -204,10 +252,15 @@ export function QuotaEntryCard({
               {t(badge.key)}
             </span>
           )}
+          {isCurrent && (
+            <span className="p-tag p-tag--accent">
+              {t("settings.accountsCurrent")}
+            </span>
+          )}
         </>
       }
-      meta={!isError ? updatedAtText : undefined}
-      headTitle={isError ? updatedAtText : undefined}
+      meta={headMeta}
+      headTitle={title ?? (isError ? updatedAtText : undefined)}
       rows={rows}
       notice={notice}
       foot={foot}

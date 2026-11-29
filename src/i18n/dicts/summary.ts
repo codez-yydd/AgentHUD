@@ -9,6 +9,9 @@ export const summary = {
   "summary.sourcesShort": "来源",
   "summary.resetDate": "重置 {date}",
   "summary.noToken": "未登录 Coding Plan",
+  // Z.ai 页已手动填过 API Key 时的弱化空态（与 Z.ai 页额度板块的引导分支
+  // 同一触发条件）：汇总卡语境没有「下方」指向，措辞直说额度来源
+  "summary.noTokenManual": "未登录 Coding Plan，额度来自手动添加的 API Key",
   "summary.quotaFailed": "额度获取失败",
   "summary.noData": "暂无数据",
   "summary.loadFailed": "数据获取失败",

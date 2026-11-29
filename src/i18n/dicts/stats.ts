@@ -46,10 +46,10 @@ export const stats = {
   // ===== Coding Plan 额度面板 =====
   "quota.title": "Coding Plan 额度监控",
   "quota.configHint": "请在 ZCode 客户端登录 Coding Plan 订阅，登录后自动读取额度",
-  "quota.failed": "额度查询失败：{msg}",
   "quota.refresh": "刷新额度",
   "quota.todayDelta": "↑今日 {pct}%",
-  "quota.allAccounts": "全部账号",
+  // 无多账号快照、仅 live 额度可用（或整体失败 / 加载中占位）时的账号条目标题
+  "quota.currentAccount": "当前账号",
   "quota.quotaFail": "额度查询失败",
   "quota.weekShort": "周剩",
   "quota.hour5Short": "5h",
@@ -98,6 +98,9 @@ export const stats = {
   // 板块（stats.dshPlatformBalance，仍在用）区分开，不再两处同名
   "stats.dshPlatformBalance": "DeepSeek 平台余额",
   "stats.dshOtherAccounts": "其他账号",
+  // Z.ai 页底部的手动 API Key 管理区：除 ZCode 登录态卡外，手动凭证额度卡
+  // 只在该区渲染（renderQuotaCards），对齐 kimi/dsh 口径
+  "stats.zaiOtherAccounts": "其他账号",
   "stats.kimiNotFound": "未检测到 Kimi Code",
   "stats.kimiNotFoundHint":
     "请安装并使用 Kimi Code CLI 产生本地会话记录\n（~/.kimi-code/sessions）后再查看",

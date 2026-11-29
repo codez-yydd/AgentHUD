@@ -1,7 +1,7 @@
 /**
  * 凭证与账号管理页（主窗口第七页）：各 Agent 源账号凭证的统一查看与管理。
  *
- * 两个区块：
+ * 三个区块：
  * ① ZCode 账号——复用 accounts.rs 的快照体系（与设置页 AccountsCard 同一批
  *    invoke 命令：list/capture/switch/rename/remove，不重复造后端）。展示
  *    快照表（账号名 / 登录 Provider / 捕获更新时间）+ 当前登录标记
@@ -13,7 +13,10 @@
  *    开关 + 卡头「智能切换」（pickAutoSwitchTarget 挑选 + 确认弹层）+ 最近
  *    一次自动切换记录；各账号额度经 account_quotas 命令自拉（主窗口无
  *    DataCache），挂载拉一次、切换/捕获成功后刷新。
- * ② 其他源凭证一览——新命令 fetch_credential_overview 聚合各源 CLI 落在
+ * ② 手动凭证——本应用保存的各服务凭证（~/.agenthud/credentials/）的增删改，
+ *    与悬浮窗的录入入口同一套服务清单、同一份表单内核；独立组件
+ *    ManualCredentialsSection，自管列表与弹层，增删改后广播 credentials-changed。
+ * ③ 其他源凭证一览——新命令 fetch_credential_overview 聚合各源 CLI 落在
  *    本机的登录/凭证文件静态信息（源 / 账号标识 / 凭证类型 / 文件路径 /
  *    修改时间 / 是否存在），纯只读：后端保证不返回任何凭证明文，本页也不
  *    做任何主动联网校验；单源失败只标红该源，不阻塞其他源。
@@ -29,6 +32,7 @@ import { listen } from "@tauri-apps/api/event";
 import { useI18n, type TFn } from "../i18n";
 import { AlertBanner } from "../layout";
 import { Card, PageTitleWithDesc, Skeleton } from "./primitives";
+import { ManualCredentialsSection } from "./ManualCredentialsSection";
 import { RefreshIcon } from "./icons";
 import { ToggleSwitch } from "./settings/controls";
 import type {
@@ -689,7 +693,11 @@ export function AccountsPage() {
             )}
           </Card>
 
-          {/* ---- 区块②：其他源凭证一览（只读静态信息）---- */}
+          {/* ---- 区块②：手动凭证（本应用保存的各服务凭证，可增删改；独立
+              组件，自管列表与弹层）---- */}
+          <ManualCredentialsSection />
+
+          {/* ---- 区块③：其他源凭证一览（只读静态信息）---- */}
           <Card
             title={t("dashboard.accounts.overviewTitle")}
             sub={overviewSub}

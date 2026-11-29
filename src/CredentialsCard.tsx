@@ -1,11 +1,9 @@
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { openUrl } from "@tauri-apps/plugin-opener";
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type { MessageKey } from "./i18n";
 import { useI18n } from "./i18n";
 import type {
   CredentialKind,
-  KimiDeviceAuthInfo,
-  KimiDevicePollResult,
   ProviderCredentialMeta,
 } from "./types";
 import {
@@ -29,25 +27,24 @@ import {
 import { formatResetStamp } from "./format";
 import { SectionCard } from "./layout";
 import { BrandIcon, type BrandIconName } from "./BrandIcon";
-import { DropdownMenu } from "./DropdownMenu";
+import {
+  CredentialFormFields,
+  KIND_BADGE,
+  PANEL_CREDENTIAL_BUTTONS,
+  credentialFormTraits,
+  regionLabel,
+  useCredentialForm,
+  type CredentialOAuthFlow,
+  type CredentialRegionOption,
+} from "./CredentialFormFields";
+import { PanelOverlayContext } from "./panelOverlay";
+import { usePanelStickyWhile } from "./usePanelStickyWhile";
 
-/** region 下拉选项（仅区分国内/国际站的 provider 传入） */
-export interface CredentialRegionOption {
-  value: "cn" | "global";
-  label: string;
-}
-
-/**
- * 可选的 OAuth 网页登录流程（目前仅 kimi 传入）：设备码登录的两个后端
- * 命令封装。凭证仍在后端落库（成功即已保存），前端只负责发起/轮询/展示，
- * onOAuthSuccess 通知父组件刷新凭证列表与广播联动。
- */
-export interface CredentialOAuthFlow {
-  /** 发起设备码登录（region 为表单当前所选区域；null/空 = 默认站） */
-  onStart: (region: string | null) => Promise<KimiDeviceAuthInfo>;
-  /** 单次轮询（弹层按 interval 定时调用，pending 外状态自动停止） */
-  onPoll: (sessionId: string) => Promise<KimiDevicePollResult>;
-}
+// 凭证体系的共享元数据（类型徽章 / 区域选项 / OAuth 流程类型）已收进表单
+// 内核模块（主窗口手动凭证区共用），这里 re-export 保持既有 import 路径不变
+// （StatsPanel / AddServiceMenu 等面板内调用方零改动）
+export { KIND_BADGE } from "./CredentialFormFields";
+export type { CredentialOAuthFlow, CredentialRegionOption } from "./CredentialFormFields";
 
 interface CredentialsCardProps {
   /** provider 标识（Rust 侧校验小写字母数字，对应 ~/.agenthud/credentials/<provider>.json） */
@@ -71,14 +68,6 @@ interface CredentialsCardProps {
   dualHintKey?: MessageKey;
 }
 
-/** 凭证类型徽章配色（sky=API Key / amber=Cookie / violet=Token）。
- *  导出供添加服务浮层（AddServiceMenu）复用同一套类型徽章视觉。 */
-export const KIND_BADGE: Record<CredentialKind, { cls: string; key: MessageKey }> = {
-  apiKey: { cls: "bg-sky-500/12 text-sky-700", key: "credentials.kindApiKey" },
-  cookie: { cls: "bg-amber-500/12 text-amber-700", key: "credentials.kindCookie" },
-  token: { cls: "bg-violet-500/12 text-violet-700", key: "credentials.kindToken" },
-};
-
 /**
  * 通用凭证管理卡片：某 provider 的凭证列表 + 添加/编辑/删除。
  * 数据走 DataCache 的 credentials 缓存（掩码元数据，无明文）；操作成功后
@@ -96,6 +85,8 @@ export function CredentialsCard({
 }: CredentialsCardProps) {
   const { t } = useI18n();
   const { credentials, refreshCredentials } = useDataCache();
+  // 面板浮层挂载点（面板根容器；null = 无 provider 的环境，表单回落原地渲染）
+  const overlayHost = useContext(PanelOverlayContext);
   const entries = credentials[provider];
   const credCount = credentials[provider]?.length ?? 0;
   // 只有本地数据源可用的形态（gemini 恒真；opencodego 仅在没配 API Key 时）：
@@ -104,6 +95,8 @@ export function CredentialsCard({
   // 能否录入凭证是静态属性（纯本地型 gemini 无凭证可录）；双数据源
   // （opencodego）即便当前走本地口径也保留入口——没装 CLI 的用户靠它拿数据
   const showAddEntry = canAddCredential(provider);
+  // 本 provider 的录入表单形态（是否可切换凭证类型 / 哪些类型区分站点）
+  const formTraits = credentialFormTraits(provider);
 
   // 首挂载加载；读取失败只提示一次（旧缓存/事件刷新静默保留旧值）
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -131,6 +124,11 @@ export function CredentialsCard({
   // 操作反馈：成功 flash / 失败保留
   const [flash, setFlash] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+
+  // 录入进行中（添加 / 编辑弹层打开，含弹层内的 Kimi OAuth 设备码视图）：
+  // 面板置粘滞不因失焦隐藏——录 Key 要切到浏览器 / 密码管理器复制，未置顶
+  // 的面板一失焦就没了；关闭弹层后对称复位，恢复默认「失焦即隐藏」
+  usePanelStickyWhile(adding || editing != null);
 
   const showFlash = useCallback((text: string) => {
     setFlash(text);
@@ -425,25 +423,36 @@ export function CredentialsCard({
       )}
 
       {/* 添加 / 编辑弹层：busy 期间保持挂载（表单内容不丢失），
-          错误信息渲染在弹层内部提交按钮上方，不被操作遮罩盖住 */}
-      {(adding || editing) && (
-        <CredentialFormDialog
-          kind={kind}
-          editing={editing}
-          regionOptions={regionOptions}
-          // kimi 添加表单内可选凭证类型（OAuth 令牌 / API Key）
-          kindSelectable={provider === "kimi"}
-          oauth={oauthFlow}
-          onOAuthSuccess={handleOAuthSuccess}
-          busy={busy}
-          error={actionError}
-          onCancel={() => {
-            setAdding(false);
-            setEditing(null);
-          }}
-          onSubmit={handleSubmit}
-        />
-      )}
+          错误信息渲染在弹层内部提交按钮上方，不被操作遮罩盖住。
+          有面板浮层挂载点时经 portal 挂到面板根（scrim 覆盖整个面板、
+          表单占满面板宽高，与「＋添加服务」流程同观感——不再挤在一张
+          凭证卡里内部滚动）；拿不到挂载点的环境回落原地渲染（挂在本卡
+          relative 边界内，行为与改造前一致）。React 合成事件沿组件树
+          冒泡，portal 不改变事件路径，本卡与上层无依赖弹层冒泡的逻辑 */}
+      {(adding || editing) &&
+        (() => {
+          const dialog = (
+            <CredentialFormDialog
+              kind={kind}
+              editing={editing}
+              regionOptions={regionOptions}
+              // 类型可选的表单（kimi：OAuth 令牌 / API Key；mimo：Cookie / API Key）
+              kindSelectable={formTraits.kindSelectable}
+              kindOptions={formTraits.kindOptions}
+              regionKinds={formTraits.regionKinds}
+              oauth={oauthFlow}
+              onOAuthSuccess={handleOAuthSuccess}
+              busy={busy}
+              error={actionError}
+              onCancel={() => {
+                setAdding(false);
+                setEditing(null);
+              }}
+              onSubmit={handleSubmit}
+            />
+          );
+          return overlayHost ? createPortal(dialog, overlayHost) : dialog;
+        })()}
 
       {/* 删除确认弹层（样式对齐 AccountsCard ConfirmDialog；busy 保持挂载，
           失败错误在浮层内可见） */}
@@ -522,11 +531,7 @@ function CredentialRow({
         {/* 类型 / 区域：中性胶囊，不再按类型着色 */}
         <span className="p-chip">{t(kindKey)}</span>
         {entry.region && (
-          <span className="p-chip">
-            {entry.region === "cn"
-              ? t("credentials.regionCn")
-              : t("credentials.regionGlobal")}
-          </span>
+          <span className="p-chip">{regionLabel(entry.region, t)}</span>
         )}
         <span className="p-credrow__acts">
           <button
@@ -560,27 +565,23 @@ function CredentialRow({
   );
 }
 
-/** 添加 / 编辑弹层（覆盖整卡，样式对齐 AccountsCard 弹层）。
+/** 添加 / 编辑弹层外壳（悬浮窗形态：.p-dialog__scrim + .p-dialog 全卡/
+ *  全面板浮层）。字段、校验、提交与 OAuth 设备码流程抽在
+ *  CredentialFormFields.useCredentialForm（主窗口手动凭证区共用同一内核，
+ *  悬浮窗继续套本外壳），本组件只负责标题、滚动容器、按钮区与收起校准。
  *  busy 期间保持挂载：按钮禁用 + 进行中文案，label/secret 等表单内部
  *  state 不因卸载丢失；失败错误渲染在提交按钮上方（弹层 z-50 在卡片
  *  操作遮罩 z-40 之上，始终可见）。
  *  导出供 StatsPanel 的「＋添加服务」入口直接复用（根元素 absolute inset-0，
  *  挂在 relative 容器内即覆盖该容器；titleText 可覆盖默认标题以显示服务名）。 */
-/** OAuth 设备码弹层内视图阶段：starting=发起中 / waiting=等待浏览器确认
- *  （按 interval 轮询）/ success=成功 / denied / expired / error 为终态 */
-type OAuthPhase =
-  | "starting"
-  | "waiting"
-  | "success"
-  | "denied"
-  | "expired"
-  | "error";
 
 export function CredentialFormDialog({
   kind,
   editing,
   regionOptions,
   kindSelectable = false,
+  kindOptions,
+  regionKinds,
   oauth,
   onOAuthSuccess,
   busy,
@@ -592,9 +593,12 @@ export function CredentialFormDialog({
   kind: CredentialKind;
   editing: ProviderCredentialMeta | null;
   regionOptions?: ReadonlyArray<CredentialRegionOption>;
-  /** 添加态提供凭证类型切换（目前仅 kimi：OAuth 令牌 token / API Key），
-   *  提交时经 form.kind 传出；false 时按 kind 常规表单，其余 provider 零影响 */
+  /** 添加态提供凭证类型切换（kimi：OAuth 令牌 / API Key；mimo：Cookie /
+   *  API Key），提交时经 form.kind 传出；false 时按 kind 常规表单 */
   kindSelectable?: boolean;
+  /** 可切换的凭证类型与「区分站点的类型」，见 credentialFormTraits */
+  kindOptions?: ReadonlyArray<CredentialKind>;
+  regionKinds?: ReadonlyArray<CredentialKind>;
   /** OAuth 网页登录流程（不传则无入口；仅添加态提供，编辑态语义不适用） */
   oauth?: CredentialOAuthFlow;
   /** OAuth 登录成功（凭证已在后端落库）：父组件刷新列表 + 广播联动 */
@@ -612,173 +616,28 @@ export function CredentialFormDialog({
   }) => void;
 }) {
   const { t } = useI18n();
-  const [label, setLabel] = useState(editing?.label ?? "");
-  const [secret, setSecret] = useState("");
-  // secret 明文显隐切换（默认掩码，小眼睛切换，防粘贴长内容时被旁观）
-  const [showSecret, setShowSecret] = useState(false);
-  // 编辑时初始 region：条目现值（null → ""）；添加时无默认
-  const [region, setRegion] = useState<string>(editing?.region ?? "");
-  const isEdit = editing != null;
-  // 凭证类型（仅 kindSelectable 的添加态可切换；默认 OAuth 令牌形态）。
-  // 弹层按 adding/editing 条件挂载，state 随挂载初始化，无需跟随 prop 同步
-  const [credKind, setCredKind] = useState<CredentialKind>(kind);
-  const showKindSwitch = !isEdit && kindSelectable;
-  const trimmedSecret = secret.trim();
-  // 添加必须填 secret；编辑留空 = 不变更，均合法
-  const secretValid = isEdit || trimmedSecret.length > 0;
-  const trimmedLabel = label.trim();
-  // 备注 32 字上限；编辑态必须非空——编辑提交走 update 的 label 全量语义
-  //（空串会被后端判「备注名称不能为空」而整体失败），前端在校验态直接拦截
-  const labelValid = trimmedLabel.length <= 32 && (!isEdit || trimmedLabel.length > 0);
-  const valid = secretValid && labelValid;
-  const secretPlaceholder = showKindSwitch
-    ? // kimi 类型可选表单：占位符跟随所选形态（token = OAuth refresh_token）
-      credKind === "apiKey"
-      ? t("credentials.secretPlaceholderApiKey")
-      : t("credentials.secretPlaceholderOauthToken")
-    : kind === "cookie"
-      ? t("credentials.secretPlaceholderCookie")
-      : kind === "token"
-        ? t("credentials.secretPlaceholderToken")
-        : t("credentials.secretPlaceholderApiKey");
-  const submit = () => {
-    if (valid && !busy) {
-      onSubmit({
-        label: trimmedLabel,
-        secret: trimmedSecret,
-        region,
-        kind: showKindSwitch ? credKind : undefined,
-      });
-    }
-  };
+  // 表单内核（字段 state / 校验 / 提交 / OAuth 轮询）抽在
+  // CredentialFormFields.useCredentialForm，原样搬迁、行为不变
+  const form = useCredentialForm({
+    kind,
+    editing,
+    regionOptions,
+    kindSelectable,
+    kindOptions,
+    regionKinds,
+    oauth,
+    onOAuthSuccess,
+    busy,
+    error,
+    onCancel,
+    onSubmit,
+  });
 
-  // ===== OAuth 网页登录（设备码流程；仅 oauth 存在且添加态时可用）=====
-  const [oauthView, setOauthView] = useState(false);
-  const [oauthInfo, setOauthInfo] = useState<KimiDeviceAuthInfo | null>(null);
-  const [oauthPhase, setOauthPhase] = useState<OAuthPhase>("starting");
-  // denied/expired/error 的服务端中文原因
-  const [oauthMessage, setOauthMessage] = useState<string | null>(null);
-  // 发起登录时表单所选区域（设备码视图展示，提醒国际站账号先选对区域）
-  const [oauthRegion, setOauthRegion] = useState<string | null>(null);
-  // 确认码复制反馈：成功/失败短暂展示后回退
-  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
-
-  const startOauth = () => {
-    if (!oauth) return;
-    setOauthView(true);
-    setOauthInfo(null);
-    setOauthPhase("starting");
-    setOauthMessage(null);
-    setCopyState("idle");
-    // 携带表单当前所选区域（无下拉 / 未选 → null = 默认站），并记录用于展示
-    const trimmedRegion = region.trim();
-    const effectiveRegion = trimmedRegion.length > 0 ? trimmedRegion : null;
-    setOauthRegion(effectiveRegion);
-    oauth
-      .onStart(effectiveRegion)
-      .then((info) => {
-        setOauthInfo(info);
-        setOauthPhase("waiting");
-      })
-      .catch((e) => {
-        setOauthPhase("error");
-        setOauthMessage(String(e));
-      });
-  };
-
-  const backToForm = () => {
-    // effect cleanup 会随 oauthInfo 清空停掉轮询定时器
-    setOauthView(false);
-    setOauthInfo(null);
-    setOauthPhase("starting");
-    setOauthMessage(null);
-  };
-
-  const openVerification = () => {
-    if (!oauthInfo) return;
-    // 优先带 user_code 的完整地址（免手输），打开失败退化为 window.open
-    const url = oauthInfo.verificationUriComplete || oauthInfo.verificationUri;
-    openUrl(url).catch(() => window.open(url, "_blank"));
-  };
-
-  const copyUserCode = () => {
-    if (!oauthInfo) return;
-    // 成功/失败均给可见反馈（失败静默会让用户误以为已复制）；定时回退
-    const done = (state: "copied" | "failed") => {
-      setCopyState(state);
-      setTimeout(() => setCopyState("idle"), 1500);
-    };
-    const clipboard = navigator.clipboard;
-    if (clipboard && clipboard.writeText) {
-      clipboard.writeText(oauthInfo.userCode).then(
-        () => done("copied"),
-        () => done("failed")
-      );
-    } else {
-      done("failed");
-    }
-  };
-
-  // 设备码轮询：waiting 态按 interval（最小 2s 防误配）定时单次轮询，
-  // pending 继续、其余状态终止（success 落凭证后由下方 effect 收尾）
-  useEffect(() => {
-    if (oauthPhase !== "waiting" || !oauthInfo || !oauth) return;
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const tick = () => {
-      oauth
-        .onPoll(oauthInfo.sessionId)
-        .then((result) => {
-          if (cancelled) return;
-          if (result.status === "pending") {
-            timer = setTimeout(tick, Math.max(oauthInfo.interval, 2) * 1000);
-            return;
-          }
-          if (result.status === "success") {
-            // 凭证已落库：立即通知父组件（刷新列表 + 广播联动），不随
-            // 900ms 关闭延迟——延迟窗口内的操作不应造成「已保存但 UI 不感知」
-            onOAuthSuccess?.();
-            setOauthPhase("success");
-            return;
-          }
-          // denied / expired 原样呈现；其余归为 error
-          setOauthPhase(
-            result.status === "denied" || result.status === "expired"
-              ? result.status
-              : "error"
-          );
-          setOauthMessage(result.message ?? null);
-        })
-        .catch((e) => {
-          if (cancelled) return;
-          setOauthPhase("error");
-          setOauthMessage(String(e));
-        });
-    };
-    timer = setTimeout(tick, Math.max(oauthInfo.interval, 2) * 1000);
-    return () => {
-      cancelled = true;
-      if (timer) clearTimeout(timer);
-    };
-    // onOAuthSuccess 有意不进依赖：StatsPanel 侧为普通函数（每次渲染变化），
-    // 列入会让定时器随渲染反复重建（H1）；回调内只用 setState 与当次值，安全
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [oauthPhase, oauthInfo, oauth]);
-
-  // 登录成功：父组件通知已在轮询回调里即时完成，这里仅短暂展示成功提示
-  // 后自动关闭弹层（success 态下操作按钮已隐藏，无需担心窗口内误操作）
-  useEffect(() => {
-    if (oauthPhase !== "success") return;
-    const timer = setTimeout(onCancel, 900);
-    return () => clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [oauthPhase]);
-
-  // 弹层标题：OAuth 视图独立标题（其余沿用添加/编辑）
+  // 弹层标题：OAuth 视图独立标题（其余沿用添加/编辑或 titleText 覆盖）
   const dialogTitle =
-    oauthView && !isEdit
+    form.oauthView && !form.isEdit
       ? t("credentials.oauthTitle")
-      : titleText ?? (isEdit ? t("credentials.edit") : t("credentials.add"));
+      : titleText ?? (form.isEdit ? t("credentials.edit") : t("credentials.add"));
 
   // 弹层收起校准：按内容自然高度分三档——
   // 1) 自然高度不足保底（280px）：去掉 min-height 按内容收起（OAuth 设备码
@@ -829,188 +688,36 @@ export function CredentialFormDialog({
       <div ref={dialogRef} className="p-dialog">
         <div className="p-dialog__title">{dialogTitle}</div>
 
-        {oauthView && !isEdit ? (
+        {form.oauthView && !form.isEdit ? (
           <div className="p-dialog__scroll">
-            <OAuthDeviceView
-              info={oauthInfo}
-              phase={oauthPhase}
-              message={oauthMessage}
-              region={oauthRegion}
-              copyState={copyState}
-              onOpen={openVerification}
-              onCopy={copyUserCode}
-              onRestart={startOauth}
-              onBack={backToForm}
+            <CredentialFormFields
+              cls="p-dialog"
+              btn={PANEL_CREDENTIAL_BUTTONS}
+              form={form}
             />
           </div>
         ) : (
         <>
         <div className="p-dialog__scroll">
-        {/* OAuth 网页登录入口（仅添加态且 provider 提供流程时显示；
-            携带下方 region 下拉的当前值发起，设备码视图可随时返回） */}
-        {!isEdit && oauth && (
-          <div className="p-dialog__oauth">
-            <div className="flex items-center justify-between gap-2">
-              <span className="p-dialog__label">
-                {t("credentials.oauthEntryTitle")}
-              </span>
-              {/* busy（手动提交进行中）期间同样禁用，避免与保存动作交叠 */}
-              <button
-                type="button"
-                onClick={startOauth}
-                disabled={busy}
-                className="btn-primary p-dialog__obtn"
-              >
-                {t("credentials.oauthEntryButton")}
-              </button>
-            </div>
-            <p className="p-dialog__hint p-dialog__hint--flush">
-              {t("credentials.oauthEntryHint")}
-            </p>
-          </div>
-        )}
-
-        {/* 凭证类型切换（仅 kindSelectable 的添加态显示；默认 OAuth 令牌）。
-            OAuth 网页登录固定落 refresh_token 形态，不受此选择影响 */}
-        {showKindSwitch && (
-          <div className="p-dialog__kinds">
-            <span className="p-dialog__label shrink-0">
-              {t("credentials.kindLabel")}
-            </span>
-            <button
-              type="button"
-              onClick={() => setCredKind("token")}
-              className={`p-dialog__kind${
-                credKind === "token" ? " is-on" : ""
-              }`}
-            >
-              {t("credentials.kindOAuthToken")}
-            </button>
-            <button
-              type="button"
-              onClick={() => setCredKind("apiKey")}
-              className={`p-dialog__kind${
-                credKind === "apiKey" ? " is-on" : ""
-              }`}
-            >
-              {t("credentials.kindApiKey")}
-            </button>
-          </div>
-        )}
-
-        <label className="p-dialog__field">
-          <span className="p-dialog__label">
-            {t("credentials.label")}
-            <span className="p-dialog__labelhint">
-              {t("credentials.labelHint")}
-            </span>
-          </span>
-          <input
-            type="text"
-            value={label}
-            maxLength={32}
-            autoFocus
-            placeholder={t("credentials.labelPlaceholder")}
-            onChange={(e) => setLabel(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") submit();
-            }}
-            className="input-box"
+          <CredentialFormFields
+            cls="p-dialog"
+            btn={PANEL_CREDENTIAL_BUTTONS}
+            form={form}
           />
-          {/* 校验态提示（非提交后才报）：编辑态清空备注时提交按钮同步禁用 */}
-          {!labelValid && (
-            <span className="p-dialog__err">
-              {t("credentials.labelRequired")}
-            </span>
-          )}
-        </label>
-
-        <label className="p-dialog__field">
-          <span className="p-dialog__label">
-            {t("credentials.secret")}
-            <span className="p-dialog__labelhint">
-              {/* 编辑时提示留空不变更；cookie 型添加时给出「请求头 / cURL
-                  均可粘贴」的引导（后端会自动归一） */}
-              {isEdit
-                ? t("credentials.secretKeepHint")
-                : kind === "cookie"
-                  ? t("credentials.secretHintCookie")
-                  : ""}
-            </span>
-          </span>
-          <span className="relative block">
-            <input
-              type={showSecret ? "text" : "password"}
-              value={secret}
-              autoComplete="off"
-              placeholder={isEdit ? t("credentials.secretKeepHint") : secretPlaceholder}
-              onChange={(e) => setSecret(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") submit();
-              }}
-              className="input-box p-dialog__secret"
-            />
-            <button
-              type="button"
-              onClick={() => setShowSecret((v) => !v)}
-              title={showSecret ? t("credentials.secretHide") : t("credentials.secretShow")}
-              className="p-dialog__eye"
-            >
-              {showSecret ? <EyeOffGlyph /> : <EyeGlyph />}
-            </button>
-          </span>
-          {!secretValid && (
-            <span className="p-dialog__err">
-              {t("credentials.secretRequired")}
-            </span>
-          )}
-        </label>
-
-        {/* region 下拉：仅提供选项的 provider 显示。改用共用 DropdownMenu
-            （原生弹层暗色下选中项是系统灰底、文字对比不足），label 结构与
-            提交校验保持原样；组件默认外观与旁边输入框同族。
-            选项头部插入「默认」（value = ""，即未选区域的提交语义）：改版前
-            初始值是空串、下拉显示一个空框，新样式下像坏了——显式给「默认」
-            选项后未选状态有可读文案，提交语义不变 */}
-        {regionOptions && regionOptions.length > 0 && (
-          <label className="p-dialog__field">
-            <span className="p-dialog__label">{t("credentials.region")}</span>
-            <DropdownMenu
-              ariaLabel={t("credentials.region")}
-              options={[
-                { value: "", label: t("credentials.regionNone") },
-                ...regionOptions.map((opt) => ({
-                  value: opt.value,
-                  label: opt.label,
-                })),
-              ]}
-              value={region}
-              onChange={setRegion}
-              className="w-full"
-            />
-          </label>
-        )}
-
-        {/* 失败错误：渲染在弹层内部（提交按钮上方），不被卡片遮罩盖住 */}
-        {error && (
-          <p className="p-dialog__err p-dialog__err--block">
-            {error}
-          </p>
-        )}
         </div>
 
         <div className="p-dialog__acts">
           <button
             onClick={onCancel}
             disabled={busy}
-            className="btn-secondary p-dialog__btn"
+            className={PANEL_CREDENTIAL_BUTTONS.secondary}
           >
             {t("common.cancel")}
           </button>
           <button
-            disabled={!valid || busy}
-            onClick={submit}
-            className="btn-primary p-dialog__btn"
+            disabled={!form.valid || busy}
+            onClick={form.submit}
+            className={PANEL_CREDENTIAL_BUTTONS.primary}
           >
             {busy ? t("common.saving") : t("common.confirm")}
           </button>
@@ -1018,153 +725,6 @@ export function CredentialFormDialog({
         </>
         )}
       </div>
-    </div>
-  );
-}
-
-/** OAuth 设备码视图：user_code 醒目展示 + 打开授权页 + 阶段状态提示。
- *  授权成功后凭证已在后端落库（父组件通知即时完成），弹层自动关闭；
- *  拒绝/过期/失败给出中文提示并可重新发起。 */
-function OAuthDeviceView({
-  info,
-  phase,
-  message,
-  region,
-  copyState,
-  onOpen,
-  onCopy,
-  onRestart,
-  onBack,
-}: {
-  info: KimiDeviceAuthInfo | null;
-  phase: OAuthPhase;
-  message: string | null;
-  /** 发起登录时表单所选区域（null = 默认站；展示提醒区域归属） */
-  region: string | null;
-  /** 确认码复制反馈：copied / failed 短暂展示后回退 idle */
-  copyState: "idle" | "copied" | "failed";
-  onOpen: () => void;
-  onCopy: () => void;
-  onRestart: () => void;
-  onBack: () => void;
-}) {
-  const { t } = useI18n();
-  const regionLabel =
-    region === "global"
-      ? t("credentials.regionGlobal")
-      : region === "cn"
-        ? t("credentials.regionCn")
-        : t("credentials.regionNone");
-  return (
-    <div>
-      <p className="p-dialog__hint">
-        {t("credentials.oauthStepHint")}
-      </p>
-      {/* 当前会话使用的区域（发起时表单所选）：国际站账号需与账号站点一致 */}
-      <p className="p-dialog__hint p-dialog__hint--flush">
-        {t("credentials.oauthRegionCurrent", { region: regionLabel })}
-      </p>
-
-      {/* user_code 醒目展示 + 复制（验证页要求输入时用）：等宽字体标识内容。
-          断行只允许在连字符之后（每段保留结尾连字符、段后插 <wbr />，连字符
-          后紧跟数字处浏览器默认不断，要显式给断点），特大字号下最多断成
-          「XXXX-」/「1234」两行而不是连字符独占一行；无连字符的长码用
-          --anywhere 修饰类保留任意断点兜底 */}
-      <div className="p-dialog__code">
-        <span
-          className={`p-dialog__codetext${
-            (info?.userCode ?? "").includes("-") ? "" : " p-dialog__codetext--anywhere"
-          }`}
-        >
-          {(info?.userCode ?? "····").split("-").map((seg, i, segs) => (
-            <Fragment key={i}>
-              {seg}
-              {i < segs.length - 1 && "-"}
-              {i < segs.length - 1 && <wbr />}
-            </Fragment>
-          ))}
-        </span>
-        <button
-          type="button"
-          onClick={onCopy}
-          disabled={!info}
-          className="p-mini-btn"
-          title={t("credentials.oauthCopy")}
-        >
-          {copyState === "copied"
-            ? t("credentials.oauthCopied")
-            : copyState === "failed"
-              ? t("credentials.oauthCopyFail")
-              : t("credentials.oauthCopy")}
-        </button>
-      </div>
-
-      {/* 阶段状态：发起中 / 等待授权（含有效期）/ 成功 / 终态原因 */}
-      {phase === "starting" && (
-        <p className="p-dialog__hint p-dialog__hint--pulse">
-          {t("credentials.oauthStarting")}
-        </p>
-      )}
-      {phase === "waiting" && (
-        <p className="p-dialog__hint p-dialog__hint--pulse p-dialog__hint--warn">
-          {t("credentials.oauthWaiting")}
-          {info && info.expiresIn > 0
-            ? ` ${t("credentials.oauthValidFor", {
-                minutes: Math.max(1, Math.round(info.expiresIn / 60)),
-              })}`
-            : ""}
-        </p>
-      )}
-      {phase === "success" && (
-        <p className="p-dialog__hint p-dialog__hint--ok">
-          {t("credentials.oauthSuccess")}
-        </p>
-      )}
-      {(phase === "denied" || phase === "expired" || phase === "error") && (
-        <p
-          className={`p-dialog__err p-dialog__err--block${
-            phase === "expired" ? " p-dialog__err--warn" : ""
-          }`}
-        >
-          {message ??
-            t(
-              phase === "denied"
-                ? "credentials.oauthDenied"
-                : "credentials.oauthExpired"
-            )}
-        </p>
-      )}
-
-      {/* 操作区：成功态已无需操作（弹层即将自动关闭），隐藏避免误点 */}
-      {phase !== "success" && (
-        <div className="p-dialog__acts">
-          <button
-            type="button"
-            onClick={onBack}
-            className="btn-secondary p-dialog__btn"
-          >
-            {t("credentials.oauthBack")}
-          </button>
-          {phase === "waiting" || phase === "starting" ? (
-            <button
-              type="button"
-              onClick={onOpen}
-              disabled={!info}
-              className="btn-primary p-dialog__btn"
-            >
-              {t("credentials.oauthOpen")}
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={onRestart}
-              className="btn-primary p-dialog__btn"
-            >
-              {t("credentials.oauthRetry")}
-            </button>
-          )}
-        </div>
-      )}
     </div>
   );
 }
@@ -1285,45 +845,6 @@ function KeyGlyph({ className = "" }: { className?: string }) {
     >
       <circle cx="7.5" cy="15.5" r="4.5" />
       <path d="m10.8 12.2 8.2-8.2M16 3l3 3M13 6l3 3" />
-    </svg>
-  );
-}
-
-/** secret 显隐切换：睁眼（当前明文，点击隐藏） */
-function EyeGlyph() {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      className="h-3 w-3"
-      aria-hidden
-    >
-      <path d="M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12Z" />
-      <circle cx="12" cy="12" r="2.5" />
-    </svg>
-  );
-}
-
-/** secret 显隐切换：闭眼（当前掩码，点击显示） */
-function EyeOffGlyph() {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      className="h-3 w-3"
-      aria-hidden
-    >
-      <path d="M10.6 5.9A10.9 10.9 0 0 1 12 5.5c6.5 0 10 6.5 10 6.5a17.6 17.6 0 0 1-2.4 3.2M6.1 6.9A16.9 16.9 0 0 0 2 12s3.5 6.5 10 6.5a10 10 0 0 0 4-.8" />
-      <path d="m3 3 18 18" />
-      <path d="M9.9 9.9a2.5 2.5 0 0 0 3.5 3.5" />
     </svg>
   );
 }

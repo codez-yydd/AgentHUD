@@ -27,14 +27,16 @@ import { MinimaxPanel } from "./MinimaxPanel";
 import { SummaryTab } from "./SummaryTab";
 import { ProjectsPanel } from "./ProjectsPanel";
 import { GenericQuotaPanel } from "./GenericQuotaPanel";
+import { ProviderAccountsSection } from "./ProviderAccountsSection";
 import { AddServiceMenu } from "./AddServiceMenu";
 import { DropdownMenu } from "./DropdownMenu";
 import { BrandTile } from "./BrandTile";
 import {
   CredentialFormDialog,
   type CredentialOAuthFlow,
-  type CredentialRegionOption,
 } from "./CredentialsCard";
+import { credentialFormTraits, regionOptionsFor } from "./CredentialFormFields";
+import { usePanelStickyWhile } from "./usePanelStickyWhile";
 import {
   addProviderCredential,
   pollKimiDeviceAuth,
@@ -59,7 +61,7 @@ import {
   type Theme,
 } from "./appearance";
 import { requestLayoutEdit } from "./layoutEditor";
-import { useI18n, type TFn } from "./i18n";
+import { useI18n } from "./i18n";
 import { dateLocale } from "./i18n/locale";
 // 软件 logo：与主窗口标题栏（dashboard/TitleBar.tsx）、dashboard.html 的窗口
 // 图标同源，Vite 打包成带哈希的资源 URL。改版后用在「更多」菜单头部
@@ -161,18 +163,6 @@ const ICON_TAG = (
   </svg>
 );
 
-/** 区分国内/国际站的 provider：录入凭证时提供 region 下拉（与后端
- *  host_for_region 的站点路由一致，Cookie/Key 归属站点必须匹配）。
- *  kimi 同为双站（区域决定 usages 与 OAuth 域名组）。 */
-const REGION_PROVIDERS: readonly string[] = [
-  "kimi",
-  "qoder",
-  "alibaba",
-  "alibabatoken",
-  "minimax",
-  "moonshot",
-];
-
 /** 速度页数据口径偏好 key（默认本机——全部设备依赖同步已启用）。状态与
  *  读写逻辑自 ModelSpeedPanel 原样搬来：口径开关在外壳第二行的 trailing
  *  槽（速度页那一档），状态必须放在外壳 */
@@ -186,19 +176,6 @@ function loadSpeedScope(): SpeedScope {
     // 存储不可用时使用默认口径（本机）。
   }
   return "local";
-}
-
-/** provider → region 下拉选项（无区域概念的服务返回 undefined，弹层不显示）。
- *  tab 面板与「＋添加服务」表单共用同一份配置。 */
-function regionOptionsFor(
-  provider: string,
-  t: TFn
-): ReadonlyArray<CredentialRegionOption> | undefined {
-  if (!REGION_PROVIDERS.includes(provider)) return undefined;
-  return [
-    { value: "cn", label: t("credentials.regionCn") },
-    { value: "global", label: t("credentials.regionGlobal") },
-  ];
 }
 
 interface Props {
@@ -295,6 +272,12 @@ export function StatsPanel({
   // 添加表单）。
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [addProvider, setAddProvider] = useState<CredentialAgentId | null>(null);
+  // 添加服务表单打开期间面板粘滞：录入时要切到浏览器 / 密码管理器复制凭证，
+  // 未置顶的面板一失焦就被隐藏（见 usePanelStickyWhile；卡片内的添加 / 编辑
+  // 表单由 CredentialsCard 自行置位）
+  usePanelStickyWhile(addProvider != null);
+  // 添加服务表单的形态（是否可切换凭证类型 / 哪些类型区分站点）
+  const addTraits = addProvider ? credentialFormTraits(addProvider) : undefined;
   const [addBusy, setAddBusy] = useState(false);
   const [addError, setAddError] = useState<string | null>(null);
   // 「＋」按钮 + 浮层的锚容器（点击外部关闭时把按钮一并豁免，
@@ -900,6 +883,25 @@ export function StatsPanel({
             currency={currency}
             trendBucket={trendBucket}
           />
+          {/* Z.ai 页底部的手动 API Key 管理区（对齐 kimi/dsh 口径）：
+              没有使用 ZCode 客户端的用户也能填智谱 BigModel / 国际站 z.ai
+              的开放平台 Key 查 Coding Plan 额度。额度卡已全部由页顶
+              QuotaPanel 统一渲染（本地登录账号 + 手动凭证混排，不再在两处
+              重复），本区只承担凭证管理，故不传 renderQuotaCards。 */}
+          <ProviderAccountsSection
+            provider="zai"
+            titleKey="stats.zaiOtherAccounts"
+            kind="apiKey"
+            guideKey="credentials.guide.zai"
+            brand="zai"
+            regionOptions={[
+              { value: "cn", label: t("credentials.regionCn") },
+              { value: "global", label: t("credentials.regionGlobal") },
+            ]}
+            optional
+            dualHintKey="credentials.localEmptyHintDualZai"
+            accent={AGENT_COLOR.zai}
+          />
         </div>
       ) : tab === "codex" ? (
         <CodexPanel
@@ -1287,8 +1289,10 @@ export function StatsPanel({
           kind={CREDENTIAL_AGENT_KIND[addProvider]}
           editing={null}
           regionOptions={regionOptionsFor(addProvider, t)}
-          // kimi 表单内可选凭证类型（OAuth 令牌 / API Key）
-          kindSelectable={addProvider === "kimi"}
+          // 类型可选的表单（kimi：OAuth 令牌 / API Key；mimo：Cookie / API Key）
+          kindSelectable={addTraits?.kindSelectable ?? false}
+          kindOptions={addTraits?.kindOptions}
+          regionKinds={addTraits?.regionKinds}
           oauth={oauthFlow}
           onOAuthSuccess={() => handleOAuthSuccess(addProvider)}
           busy={addBusy}

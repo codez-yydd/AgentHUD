@@ -5,6 +5,7 @@ import { StatsPanel } from "./StatsPanel";
 import { SettingsPanel } from "./SettingsPanel";
 import { DataProvider } from "./DataCache";
 import { ResizeHandles } from "./ResizeHandles";
+import { PanelOverlayContext } from "./panelOverlay";
 import {
   fetchPricing,
   getCurrencySetting,
@@ -52,6 +53,15 @@ type View = "stats" | "settings";
 export default function App() {
   const { locale, setLocale } = useI18n();
   const [view, setView] = useState<View>("stats");
+  // 面板浮层挂载点（.panel-shell）：凭证表单等「覆盖整个面板」的浮层经
+  // createPortal 挂到这里（见 panelOverlay.ts），不再被单张凭证卡的定位边界
+  // 限制。首帧 ref 就绪后写入 state 触发一次重渲染，context 消费方（此前拿到
+  // null 时回落原地渲染）随即拿到真实节点
+  const overlayRef = useRef<HTMLDivElement | null>(null);
+  const [overlayHost, setOverlayHost] = useState<HTMLDivElement | null>(null);
+  useEffect(() => {
+    setOverlayHost(overlayRef.current);
+  }, []);
   // 币种：默认从属语言（中文=人民币、英文=美元）。语言是显式偏好，切换
   // 语言时币种跟随（含启动对齐，菜单栏标题同步刷新）。窄窗价格页移除后
   // 本窗不再有手动切换币种的入口（临时切换口径的需求由主窗口定价页承接）。
@@ -396,7 +406,8 @@ export default function App() {
        全树每秒一次重渲染；窗口 hidden 时暂停（见 nowClock.tsx） */
     <NowProvider>
     <DataProvider pricing={pricing} credentialPresence={credentialPresence}>
-      <div className="panel-shell">
+      <PanelOverlayContext.Provider value={overlayHost}>
+      <div className="panel-shell" ref={overlayRef}>
         {view === "stats" ? (
           <StatsPanel
             currency={currency}
@@ -411,6 +422,7 @@ export default function App() {
         {/* 边缘拖拽热区：所有 view 共用，放在 panel-shell 最后一个子节点 */}
         <ResizeHandles />
       </div>
+      </PanelOverlayContext.Provider>
     </DataProvider>
     </NowProvider>
   );

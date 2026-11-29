@@ -28,8 +28,11 @@ use std::sync::{Mutex, OnceLock};
 
 /// 合法的凭证类型（后续各 provider 接入时按其认证方式选择）。
 const KINDS: [&str; 3] = ["apiKey", "cookie", "token"];
-/// 合法的区域值（部分 provider 区分国内/国际站）。
-const REGIONS: [&str; 2] = ["cn", "global"];
+/// 合法的区域值（部分 provider 区分站点：cn = 中国大陆、global = 国际站；
+/// sgp = 新加坡站——目前仅 MiMo 的 Token Plan API Key 通道使用，它的两个
+/// 站点是中国大陆 / 新加坡而非国内 / 国际）。区域与 provider 的绑定后端
+/// 不做校验，语义由各 provider 模块自行解释。
+const REGIONS: [&str; 3] = ["cn", "global", "sgp"];
 /// 备注（label）长度上限，与 accounts.rs 的 display_name 约束一致。
 const LABEL_MAX_CHARS: usize = 32;
 
@@ -524,7 +527,7 @@ pub(crate) struct CredentialQuerySnapshot {
     /// 只用 apiKey，快照保持完整供后续接入）
     pub kind: String,
     pub secret: String,
-    /// Some("cn") | Some("global") | None（区分国内/国际站的 provider 用）
+    /// Some("cn") | Some("global") | Some("sgp") | None（区分站点的 provider 用）
     pub region: Option<String>,
 }
 

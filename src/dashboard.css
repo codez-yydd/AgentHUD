@@ -3292,6 +3292,17 @@ html.dark .db-shell-lights--blur .db-shell-light {
   justify-content: center;
 }
 
+/* 表单版确认弹层（凭证与账号页「手动凭证」的添加 / 编辑）：同一遮罩与
+   卡片语言，加宽以放下字段；字段类见 .db-cred* */
+.db-confirm--form {
+  width: 480px;
+  padding: 18px 20px;
+}
+
+.db-confirm--form .db-confirm__title {
+  margin-bottom: 12px;
+}
+
 /* 危险操作键（删除确认）：与 .db-btn--primary 同构的红底白字变体，
    色相沿用行内删除按钮的 rose 系；同样带一层同色柔光，与主按钮对称 */
 .db-btn--danger {
@@ -5061,6 +5072,142 @@ html.dark .db-shell-lights--blur .db-shell-light {
 
 .db-acc-status--dim {
   color: var(--db-text-dim);
+}
+
+/* ---- 手动凭证区（区块②）：表单弹层字段 + 列表类型徽标。字段类名由表单
+   内核（CredentialFormFields，cls="db-cred"）生成，与面板的 .p-dialog__*
+   同构；配色走主窗口 --db-* 变量（主窗口不引 index.css）---- */
+.db-cred {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.db-cred__field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+/* 添加态顶部的「服务」下拉：与下方字段区留一档间距 */
+.db-cred__service {
+  margin-bottom: 12px;
+}
+
+.db-cred__label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--db-text);
+}
+
+.db-cred__labelhint {
+  margin-left: 6px;
+  font-weight: 400;
+  color: var(--db-text-dim);
+}
+
+/* 弹层内输入框：比页内筛选框（11px）大一档，录长 Key 更从容 */
+.db-cred .input-box {
+  padding: 6px 10px;
+  font-size: 12.5px;
+}
+
+.db-cred__secret {
+  padding-right: 30px;
+  text-overflow: ellipsis;
+}
+
+.db-cred__eye {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--db-text-dim);
+  transition: color 0.12s ease;
+}
+
+.db-cred__eye:hover {
+  color: var(--db-text);
+}
+
+.db-cred__err {
+  font-size: 12px;
+  line-height: 1.5;
+  color: #f43f5e;
+}
+
+.db-cred__err--block {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.db-cred__err--warn {
+  color: var(--db-accent-amber);
+}
+
+.db-cred__hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--db-text-dim);
+}
+
+/* 凭证类型切换（Kimi 添加表单）：中性胶囊，选中强调色浅底 */
+.db-cred__kinds {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.db-cred__kind {
+  padding: 3px 10px;
+  border: none;
+  border-radius: 8px;
+  background: var(--db-control-bg);
+  color: var(--db-text-dim);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.db-cred__kind:hover {
+  color: var(--db-text);
+}
+
+.db-cred__kind.is-on {
+  background: color-mix(in srgb, var(--db-accent) 14%, transparent);
+  color: var(--db-accent);
+  font-weight: 600;
+}
+
+/* 弹层标题行右侧的服务名（添加凭证 · Z.ai） */
+.db-cred__servicename {
+  margin-left: 8px;
+  font-weight: 400;
+  color: var(--db-text-dim);
+}
+
+/* 列表「凭证类型」徽标：沿用 db-acc-kind 的胶囊形态 */
+.db-credtype {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--db-seg-bg);
+  color: var(--db-text-dim);
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.db-credtype--apiKey {
+  background: var(--db-chip-bg);
+  color: var(--db-chip-text);
 }
 
 /* ---- 自动切换（无人值守）：快照表下方的开关行 + 最近记录行（智能挑选

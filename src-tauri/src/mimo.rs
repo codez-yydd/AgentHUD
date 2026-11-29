@@ -1,11 +1,14 @@
 //! 小米 MiMo 开放平台额度查询模块。
 //!
-//! 凭证型：kind=cookie 的 secret 是用户从浏览器复制的 Cookie 请求头（或整段
-//! Copy as cURL 粘贴，由 cookie_util::normalize_cookie_secret 归一）。必需
-//! cookie：`api-platform_serviceToken` + `userId`（对齐 CodexBar
-//! MiMoCookieHeader.requiredCookieNames；其余域内 cookie 一并携带）。
+//! 凭证型（两种形态，fetch_quota_entries 按凭证 kind 分流）：
+//! - kind=cookie：secret 是用户从浏览器复制的 Cookie 请求头（或整段
+//!   Copy as cURL 粘贴，由 cookie_util::normalize_cookie_secret 归一）。必需
+//!   cookie：`api-platform_serviceToken` + `userId`（对齐 CodexBar
+//!   MiMoCookieHeader.requiredCookieNames；其余域内 cookie 一并携带）。
+//! - kind=apiKey：Token Plan 专用 API Key（`tp-` 开头），见下方 B 段。
 //!
-//! 端点（对齐 CodexBar MiMoUsageFetcher，单一域名无区域之分）：
+//! A. Cookie 通道端点（对齐 CodexBar MiMoUsageFetcher，单一域名无区域之分，
+//!    该形态下 region 字段被有意忽略）：
 //! - 余额（必需成功）：GET `{BASE}/balance`
 //! - Token 套餐详情（失败静默）：GET `{BASE}/tokenPlan/detail`
 //! - Token 套餐用量（失败静默）：GET `{BASE}/tokenPlan/usage`
@@ -13,6 +16,20 @@
 //! 请求头（CodexBar fetchAuthenticated 照抄口径）：浏览器仿真头
 //! （chrome_like_headers：Cookie / Accept / Accept-Language / Chrome UA /
 //! Origin / Referer，Referer 用 #/console/balance 页）+ `x-timeZone`。
+//!
+//! B. kind=apiKey：Token Plan API Key 通道（对齐 CodexBar 的 Token Plan
+//! API key 通道，不依赖浏览器、无需任何 Cookie）：
+//! - GET `https://token-plan-{cn|sgp}.xiaomimimo.com/v1/platform/token_plan`，
+//!   `Authorization: Bearer <key>`。cn = 中国大陆站（默认），sgp = 新加坡站
+//!   ——取值要与 Token Plan 控制台展示的 base URL 站点一致（凭证的 region）；
+//! - 响应 `{object:"token_plan", quota:{total_credits, used_credits,
+//!   remaining_credits}, period:{start_at, end_at}, plan_code}`：积分计数 →
+//!   「当前积分」窗（已用 / 总量 / 已用百分比，与 Cookie 通道同名窗口），
+//!   period.end_at（UTC，无时区的 `yyyy-MM-dd HH:mm:ss`）→ 重置时间，
+//!   plan_code → 套餐名；API 通道不含现金钱包余额（balance 留空）；
+//!   total 为 0（未开通套餐）时不出窗口。
+//! - 错误映射（对齐 CodexBar）：401 → expired（Key 无效）、403 → expired
+//!   （非 Token Plan 专用 Key）、429 / 5xx / 其他非 200 → error。
 //!
 //! 响应信封 `{code: 0, message, data}`：
 //! - balance：`data{balance:"12.34"(字符串数字), currency:"CNY",
@@ -38,8 +55,14 @@ use crate::provider_quota::{
     ProviderQuotaEntry, ProviderQuotaWindow,
 };
 
-/// API 根（单一域名，无区域之分；region 字段被有意忽略）。
+/// Cookie 通道的 API 根（单一域名，无区域之分；该形态下 region 字段被有意忽略）。
 const BASE: &str = "https://platform.xiaomimimo.com/api/v1";
+
+/// Token Plan API Key 通道：两个站点（中国大陆 / 新加坡），与 Cookie 通道的
+/// platform.xiaomimimo.com 是不同域名。
+const TOKEN_PLAN_BASE_CN: &str = "https://token-plan-cn.xiaomimimo.com";
+const TOKEN_PLAN_BASE_SGP: &str = "https://token-plan-sgp.xiaomimimo.com";
+const TOKEN_PLAN_PATH: &str = "/v1/platform/token_plan";
 
 /// 必需 cookie 名（CodexBar MiMoCookieHeader.requiredCookieNames）。
 const REQUIRED_COOKIES: [&str; 2] = ["api-platform_serviceToken", "userId"];
@@ -55,30 +78,56 @@ struct QuotaBundle {
     usage: Option<(u16, Option<String>)>,
 }
 
-/// 逐凭证查询 MiMo 余额与 Token 套餐用量（串行；单凭证失败产出 error/expired
-/// 条目，不阻塞其他凭证）。只消费 kind=cookie 的凭证，由 provider_quota 骨架分发。
+/// 逐凭证查询 MiMo 额度（串行；单凭证失败产出 error/expired 条目，不阻塞
+/// 其他凭证）。按凭证 kind 分流：apiKey → Token Plan API Key
+/// 通道（中国大陆 / 新加坡站），cookie → 浏览器 Cookie 通道；其余类型不消费。
+/// 由 provider_quota 骨架分发。
 pub(crate) fn fetch_quota_entries(
     snapshots: &[CredentialQuerySnapshot],
 ) -> Vec<ProviderQuotaEntry> {
     let agent = quota_http_agent();
     snapshots
         .iter()
-        .filter(|cred| cred.kind == "cookie")
-        .map(|cred| {
-            // Cookie 内容支持裸串 / 整段 cURL 粘贴，查询时归一（保存原样）
-            let cookie = normalize_cookie_secret(&cred.secret);
-            let bundle = if !has_required_cookies(&cookie) {
-                QuotaBundle {
-                    balance: Err("缺少必需 Cookie（api-platform_serviceToken / userId）".to_string()),
-                    detail: None,
-                    usage: None,
-                }
-            } else {
-                fetch_bundle(&agent, &cookie)
-            };
-            entry_from_bundle(&cred.id, &cred.label, &bundle)
+        .filter_map(|cred| match cred.kind.as_str() {
+            "apiKey" => Some(fetch_token_plan_entry(&agent, cred)),
+            "cookie" => Some(fetch_cookie_entry(&agent, cred)),
+            _ => None,
         })
         .collect()
+}
+
+/// Token Plan API Key 通道：单凭证请求 + 解析（网络层与解析层分离，解析见
+/// entry_from_token_plan 纯函数）。
+fn fetch_token_plan_entry(
+    agent: &ureq::Agent,
+    cred: &CredentialQuerySnapshot,
+) -> ProviderQuotaEntry {
+    let url = format!("{}{}", token_plan_base(cred.region.as_deref()), TOKEN_PLAN_PATH);
+    let resp = agent
+        .get(&url)
+        .set("Authorization", &format!("Bearer {}", cred.secret.trim()))
+        .call();
+    let raw = flatten_response(resp).map_err(|e| format!("MiMo Token Plan 额度{e}"));
+    entry_from_token_plan(&cred.id, &cred.label, cred.region.as_deref(), &raw)
+}
+
+/// Cookie 通道：单凭证的三端点抓取 + 解析。
+fn fetch_cookie_entry(
+    agent: &ureq::Agent,
+    cred: &CredentialQuerySnapshot,
+) -> ProviderQuotaEntry {
+    // Cookie 内容支持裸串 / 整段 cURL 粘贴，查询时归一（保存原样）
+    let cookie = normalize_cookie_secret(&cred.secret);
+    let bundle = if !has_required_cookies(&cookie) {
+        QuotaBundle {
+            balance: Err("缺少必需 Cookie（api-platform_serviceToken / userId）".to_string()),
+            detail: None,
+            usage: None,
+        }
+    } else {
+        fetch_bundle(agent, &cookie)
+    };
+    entry_from_bundle(&cred.id, &cred.label, &bundle)
 }
 
 /// 抓取单凭证的三端点（balance 失败保留原始 Result 供状态判定；
@@ -149,6 +198,147 @@ fn used_percent_from_ratio(ratio: f64) -> Option<f64> {
         return None;
     }
     Some(((ratio * 100.0).clamp(0.0, 100.0) * 100.0).round() / 100.0)
+}
+
+/// region → Token Plan API 根（纯函数，便于单测）："sgp" 走新加坡站，其余
+/// （None / "cn" / 未知值）默认中国大陆站（与 CodexBar 的 `cn` 默认一致）。
+fn token_plan_base(region: Option<&str>) -> &'static str {
+    if region == Some("sgp") {
+        TOKEN_PLAN_BASE_SGP
+    } else {
+        TOKEN_PLAN_BASE_CN
+    }
+}
+
+/// Token Plan API Key 被拒（401）的过期文案（纯函数）：默认区域（走中国大陆
+/// 站）附新加坡站切换提示——新加坡站的 Key 误用默认区域是最常见的「假过期」；
+/// 已选新加坡站则不附加（区域无错配可能）。
+fn token_plan_rejected_message(region: Option<&str>) -> String {
+    if region == Some("sgp") {
+        "API Key 无效或已过期".to_string()
+    } else {
+        "API Key 无效或已过期（新加坡站的 Key 请在编辑中把区域切换为新加坡）".to_string()
+    }
+}
+
+/// Token Plan 响应的解析结果（纯数据）。
+struct TokenPlan {
+    total: f64,
+    used: f64,
+    resets_at: Option<i64>,
+    plan_code: Option<String>,
+}
+
+/// Token Plan 响应体 → 积分与周期（纯函数，网络无关，单测直接构造输入）。
+/// 结构对齐 CodexBar 的 mimo 插件：`object` 必须是 `token_plan`；三个积分
+/// 计数必须是非负整数，且 remaining == max(0, total - used)（不自洽视为脏
+/// 数据）；`period.end_at`（UTC，无时区的 `yyyy-MM-dd HH:mm:ss`）弹性解析，
+/// 缺失 / 不可解析时重置时间留空（不影响积分展示）。
+fn parse_token_plan(body: &str) -> Result<TokenPlan, &'static str> {
+    let v: serde_json::Value =
+        serde_json::from_str(body.trim()).map_err(|_| "响应解析失败")?;
+    if v.get("object").and_then(|o| o.as_str()) != Some("token_plan") {
+        return Err("响应格式异常（缺少 token_plan）");
+    }
+    let quota = get_any(&v, &["quota"])
+        .filter(|q| q.is_object())
+        .ok_or("响应缺少 quota 数据")?;
+    // 积分计数：非负整数（小数 / 负数 / 缺失都视为脏数据）
+    let count =
+        |key: &str| num_any(quota, &[key]).filter(|n| *n >= 0.0 && n.fract() == 0.0);
+    let total = count("total_credits").ok_or("响应缺少 total_credits")?;
+    let used = count("used_credits").ok_or("响应缺少 used_credits")?;
+    let remaining = count("remaining_credits").ok_or("响应缺少 remaining_credits")?;
+    if remaining != (total - used).max(0.0) {
+        return Err("积分数据不自洽");
+    }
+    let resets_at = get_any(&v, &["period"])
+        .and_then(|p| get_any(p, &["end_at", "endAt"]))
+        .and_then(parse_time_flexible);
+    let plan_code = get_any(&v, &["plan_code", "planCode"])
+        .and_then(|p| p.as_str())
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string);
+    Ok(TokenPlan {
+        total,
+        used,
+        resets_at,
+        plan_code,
+    })
+}
+
+/// Token Plan API 响应 → 展示条目（纯函数，网络无关）。分支优先级：网络失败
+/// (error) > 401/403(expired) > 429 / 5xx / 其他非 200(error) > 响应为空 /
+/// 解析失败 / 结构不符 / 数据不自洽(error) > 成功(ok +「当前积分」窗 + 套餐名；
+/// total 为 0 时不出窗口)。
+fn entry_from_token_plan(
+    cred_id: &str,
+    label: &str,
+    region: Option<&str>,
+    raw: &Result<(u16, Option<String>), String>,
+) -> ProviderQuotaEntry {
+    // 失败条目构造（windows 恒空；message 承载原因，不含 secret）
+    let fail = |status: &str, message: String| ProviderQuotaEntry {
+        credential_id: cred_id.to_string(),
+        label: label.to_string(),
+        status: status.to_string(),
+        windows: vec![],
+        balance: None,
+        plan_name: None,
+        message: Some(message),
+        updated_at: now_ms(),
+    };
+
+    let Ok((http_status, body)) = raw else {
+        return fail("error", raw.as_ref().unwrap_err().clone());
+    };
+    match *http_status {
+        401 => return fail("expired", token_plan_rejected_message(region)),
+        403 => return fail(
+            "expired",
+            "API Key 无权读取 Token Plan 用量（请确认使用的是 Token Plan 专用 Key，而非普通推理 API Key）"
+                .to_string(),
+        ),
+        429 => return fail("error", "MiMo 请求过于频繁，请稍后再试".to_string()),
+        s if s >= 500 => return fail("error", format!("MiMo 服务暂不可用（HTTP {s}）")),
+        s if s != 200 => {
+            return fail("error", format!("MiMo Token Plan 额度查询失败（HTTP {s}）"))
+        }
+        _ => {}
+    }
+    let Some(body) = body.as_deref().filter(|b| !b.trim().is_empty()) else {
+        return fail("error", "MiMo Token Plan 额度响应为空".to_string());
+    };
+    let plan = match parse_token_plan(body) {
+        Ok(plan) => plan,
+        Err(reason) => return fail("error", format!("MiMo Token Plan 额度{reason}")),
+    };
+    let windows = if plan.total > 0.0 {
+        vec![ProviderQuotaWindow {
+            key: "credits".to_string(),
+            title: "当前积分".to_string(),
+            // 已用百分比（保留两位小数，与 Cookie 通道的展示口径一致）
+            used_percent: Some(((plan.used / plan.total) * 100.0 * 100.0).round() / 100.0),
+            used: Some(plan.used),
+            total: Some(plan.total),
+            unit: Some("积分".to_string()),
+            resets_at: plan.resets_at,
+        }]
+    } else {
+        vec![]
+    };
+    ProviderQuotaEntry {
+        credential_id: cred_id.to_string(),
+        label: label.to_string(),
+        status: "ok".to_string(),
+        windows,
+        // API 通道不含现金钱包余额
+        balance: None,
+        plan_name: plan.plan_code,
+        message: None,
+        updated_at: now_ms(),
+    }
 }
 
 /// 解析单凭证抓取结果 → 展示条目（纯函数，网络无关，单测直接构造输入）。
@@ -548,16 +738,18 @@ mod tests {
         }
     }
 
-    /// 非非 cookie 凭证被过滤；region 不参与任何分流（单一域名，模块不读
-    /// region 字段——不同 region 值的凭证走同一 BASE，不产生分支差异）。
+    /// 其余类型（既非 apiKey 也非 cookie）的凭证被过滤；Cookie 通道不读
+    /// region（单一域名，不同 region 值走同一 BASE）。apiKey 凭证现在走
+    /// Token Plan 通道（会发起网络请求，不进本测试），其解析由下方纯函数
+    /// 测试覆盖。
     #[test]
-    fn non_cookie_credentials_are_skipped_and_region_ignored() {
+    fn other_kind_credentials_are_skipped_and_cookie_region_ignored() {
         let snapshots = [
             CredentialQuerySnapshot {
                 id: "a".into(),
-                label: "apiKey 条目".into(),
-                kind: "apiKey".into(),
-                secret: "sk-x".into(),
+                label: "token 条目".into(),
+                kind: "token".into(),
+                secret: "whatever".into(),
                 region: Some("global".into()),
             },
             CredentialQuerySnapshot {
@@ -570,7 +762,7 @@ mod tests {
             },
         ];
         let entries = fetch_quota_entries(&snapshots);
-        assert_eq!(entries.len(), 1, "apiKey 凭证不应被 cookie 型 provider 消费");
+        assert_eq!(entries.len(), 1, "token 型凭证不应被 MiMo 消费");
         assert_eq!(entries[0].credential_id, "b");
         assert_eq!(entries[0].status, "error");
         assert!(entries[0]
@@ -578,5 +770,120 @@ mod tests {
             .as_ref()
             .unwrap()
             .contains("api-platform_serviceToken"));
+    }
+
+    // ===== Token Plan API Key 通道（kind=apiKey）=====
+
+    /// region → 站点分流：sgp 走新加坡站，其余（None / cn / 未知）默认中国大陆站
+    #[test]
+    fn token_plan_base_routes_sgp_and_defaults_cn() {
+        assert_eq!(
+            token_plan_base(Some("sgp")),
+            "https://token-plan-sgp.xiaomimimo.com"
+        );
+        assert_eq!(
+            token_plan_base(Some("cn")),
+            "https://token-plan-cn.xiaomimimo.com"
+        );
+        assert_eq!(token_plan_base(None), "https://token-plan-cn.xiaomimimo.com");
+        assert_eq!(
+            token_plan_base(Some("global")),
+            "https://token-plan-cn.xiaomimimo.com"
+        );
+    }
+
+    /// Token Plan 样例（对齐 CodexBar mimo 插件的解码结构）
+    const TOKEN_PLAN_BODY: &str = r#"{"object":"token_plan","plan_code":"mimo_tp_pro",
+        "quota":{"total_credits":1000,"used_credits":450,"remaining_credits":550},
+        "period":{"start_at":"2030-10-01 00:00:00","end_at":"2030-10-27 05:06:07"}}"#;
+
+    /// 成功响应 → ok +「当前积分」窗（已用 / 总量 / 已用百分比 45% / 重置时间
+    /// 按 UTC 解析）+ plan_code 套餐名；API 通道不带钱包余额
+    #[test]
+    fn token_plan_success_maps_credits_window() {
+        let raw = ok_raw(TOKEN_PLAN_BODY);
+        let entry = entry_from_token_plan(CRED_ID, LABEL, Some("cn"), &raw);
+        assert_eq!(entry.status, "ok");
+        assert!(entry.message.is_none());
+        assert!(entry.balance.is_none(), "API 通道不含现金钱包余额");
+        assert_eq!(entry.plan_name.as_deref(), Some("mimo_tp_pro"));
+        assert_eq!(entry.windows.len(), 1);
+        let w = &entry.windows[0];
+        assert_eq!(w.key, "credits");
+        assert_eq!(w.used_percent, Some(45.0));
+        assert_eq!(w.used, Some(450.0));
+        assert_eq!(w.total, Some(1000.0));
+        assert_eq!(w.unit.as_deref(), Some("积分"));
+        assert_eq!(w.resets_at, Some(1_919_307_967_000));
+    }
+
+    /// total 为 0（未开通套餐）→ 仍是 ok 条目，但不出窗口
+    #[test]
+    fn token_plan_zero_total_has_no_window() {
+        let body = r#"{"object":"token_plan","quota":{"total_credits":0,"used_credits":0,
+            "remaining_credits":0},"period":{}}"#;
+        let raw = ok_raw(body);
+        let entry = entry_from_token_plan(CRED_ID, LABEL, None, &raw);
+        assert_eq!(entry.status, "ok");
+        assert!(entry.windows.is_empty());
+        assert!(entry.plan_name.is_none());
+    }
+
+    /// 脏数据统一按 error 处理：object 不符 / 积分不自洽 / 非整数 / 缺 quota / 非 JSON
+    #[test]
+    fn token_plan_malformed_bodies_map_to_error() {
+        let cases = [
+            r#"{"object":"other","quota":{"total_credits":1,"used_credits":0,"remaining_credits":1}}"#,
+            r#"{"object":"token_plan","quota":{"total_credits":10,"used_credits":4,"remaining_credits":9}}"#,
+            r#"{"object":"token_plan","quota":{"total_credits":10.5,"used_credits":4,"remaining_credits":6}}"#,
+            r#"{"object":"token_plan"}"#,
+            "not json",
+        ];
+        for case in cases {
+            let raw = ok_raw(case);
+            let entry = entry_from_token_plan(CRED_ID, LABEL, None, &raw);
+            assert_eq!(entry.status, "error", "{case}");
+            assert!(entry.windows.is_empty(), "{case}");
+        }
+    }
+
+    /// HTTP 状态语义：401 → expired（默认区域带新加坡站切换提示，sgp 不带）；
+    /// 403 → expired；429 / 5xx / 其他非 200 / 网络失败 → error
+    #[test]
+    fn token_plan_http_statuses_map_to_entry_status() {
+        let rejected = Ok((401, None));
+        let entry = entry_from_token_plan(CRED_ID, LABEL, None, &rejected);
+        assert_eq!(entry.status, "expired");
+        assert!(entry
+            .message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("新加坡"));
+
+        let entry = entry_from_token_plan(CRED_ID, LABEL, Some("sgp"), &rejected);
+        assert_eq!(entry.status, "expired");
+        assert!(!entry
+            .message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("新加坡"));
+
+        let forbidden = Ok((403, None));
+        assert_eq!(
+            entry_from_token_plan(CRED_ID, LABEL, None, &forbidden).status,
+            "expired"
+        );
+        for status in [429u16, 500, 404] {
+            let raw = Ok((status, None));
+            let entry = entry_from_token_plan(CRED_ID, LABEL, None, &raw);
+            assert_eq!(entry.status, "error", "HTTP {status}");
+        }
+        let network = Err("请求失败: connection timed out".to_string());
+        let entry = entry_from_token_plan(CRED_ID, LABEL, None, &network);
+        assert_eq!(entry.status, "error");
+        assert_eq!(
+            entry.message.as_deref(),
+            Some("请求失败: connection timed out")
+        );
     }
 }

@@ -276,6 +276,12 @@ pub(crate) fn query_provider_quota(
         //（主面板 get_kimi_usage 已展示，避免双查询）；无凭证时上方空快照
         // 早返回已给出空 Vec。
         "kimi" => crate::kimi::fetch_quota_entries(&snapshots),
+        // Z.ai / 智谱 Coding Plan 手动凭证（kind=apiKey，region 分国内
+        // bigmodel / 国际 z.ai 两站）：网络与解析整体复用 quota::query_quota_with
+        //（ZCode 登录态链路的同端点查询），窗口映射在 zai 模块内完成。纯凭证型：
+        // 无凭证时上方空快照早返回已给出空 Vec（Z.ai 页常驻，不依赖凭证出现
+        // /消失联动显隐，故不进混合型白名单）。
+        "zai" => crate::zai::fetch_quota_entries(&snapshots),
         _ => return Ok(vec![]),
     };
     // 3. 回写最近校验状态（record_check 内部短暂持锁做文件 IO；失败只记

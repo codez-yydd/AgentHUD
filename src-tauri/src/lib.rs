@@ -73,6 +73,7 @@ mod tray_menu;
 // WebView2 建窗参数统一辅助：所有窗口共用 --process-per-site 合并渲染
 // 进程（内存压降专项，见模块注释）
 mod webview_args;
+mod zai;
 mod zcode_crypto;
 mod zcode_sessions;
 mod zcode_speed_evidence;
@@ -2046,6 +2047,158 @@ fn set_panel_sticky(sticky: bool) -> Result<(), String> {
     Ok(())
 }
 
+// ===== 面板失焦延迟确认（Windows 模态移动/缩放循环防误隐藏）=====
+
+/// 失焦后是否隐藏面板的判定结果（纯数据，无副作用，便于单测穷举）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+enum PanelHideDecision {
+    /// 面板仍处于系统移动/缩放模态循环（GUI_INMOVESIZE）：继续等待，不判定
+    Wait,
+    /// 确认隐藏：模态循环已结束、pin/sticky 未置位、面板也不再是前台
+    Hide,
+    /// 不隐藏：pin/sticky 期间被置位，或面板仍是前台窗口（模态循环的"假失焦"），
+    /// 或等待模态循环超时（用户一直在拖拽，本就不该隐藏）
+    Skip,
+}
+
+/// 失焦隐藏的纯判定函数（Win32 查询与文件 IO 全部留在调用方，这里只做决策）。
+///
+/// 优先级从高到低：
+/// 1. pin / sticky：置顶常驻或粘滞期间永不隐藏（与失焦挂点的即时拦截语义一致，
+///    后台线程判定时必须复核，因为等待期间状态可能被前端置位）；
+/// 2. in_size_move：用户仍在拖拽 → Wait，继续轮询等循环结束；
+/// 3. is_foreground：循环结束后面板仍是前台 → Skip。之所以用前台窗口判定而
+///    不再信任 Focused 事件，是因为模态循环期间 tao 上报的 Focused(false) 是
+///    平台假失焦，事件本身不携带"用户切走"的信息，前台归属才是真实状态；
+/// 4. 其余情况（确实切到了别的应用/窗口）→ Hide。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn decide_panel_hide(
+    in_size_move: bool,
+    is_foreground: bool,
+    pinned: bool,
+    sticky: bool,
+) -> PanelHideDecision {
+    if pinned || sticky {
+        return PanelHideDecision::Skip;
+    }
+    if in_size_move {
+        return PanelHideDecision::Wait;
+    }
+    if is_foreground {
+        return PanelHideDecision::Skip;
+    }
+    PanelHideDecision::Hide
+}
+
+/// Windows 专属：失焦后的延迟确认实现。模态循环期间主线程被 DefWindowProc
+/// 占用，tauri 的窗口调用都会阻塞到循环结束，所以等待与判定全部走纯 Win32
+/// 查询（GetGUIThreadInfo / GetForegroundWindow 不经主线程），只在确定要
+/// 隐藏后才回调 tauri 的 hide()。
+#[cfg(target_os = "windows")]
+mod panel_focus_guard {
+    // get_webview_window 来自 Manager trait，子模块不继承父模块的 use
+    use tauri::Manager;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, GUI_INMOVESIZE,
+        GUITHREADINFO,
+    };
+
+    /// 初始延迟与轮询间隔共用 100ms：初始延迟给模态循环留出建立时间（太小会
+    /// 在循环建立前查询导致漏判），轮询间隔决定循环结束感知的粒度；同时它是
+    /// "点击外部 → 面板消失"的新增延迟，100ms 量级用户不可感知。
+    const CONFIRM_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+    /// 模态循环等待总超时：设 60s 是兜底——用户若持续拖拽超过此时长，直接
+    /// 结束且不隐藏（一直在拖拽说明面板始终是用户焦点，隐藏没有意义），
+    /// 防止线程在异常场景（循环标志卡死）常驻。
+    const CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// 防抖标志：同一时刻只允许一个确认线程在跑。失焦 → 聚焦 → 再失焦的
+    /// 快速抖动会连续触发本入口，多线程并存虽然因 hide 幂等而基本无害，
+    /// 但白白叠耗时与 Win32 轮询，去重更稳。已有线程在跑时本次失焦不重复
+    /// 起线程是安全的：在跑线程终判时读的是全局前台归属，覆盖了后续切换。
+    static CONFIRM_RUNNING: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    /// 查询 hwnd 所属 GUI 线程当前是否处于系统移动/缩放模态循环
+    /// （DefWindowProc 的 WM_NCLBUTTONDOWN modal loop 会置 GUI_INMOVESIZE）。
+    /// 线程 id 取不到或查询失败时按"不在循环中"处理，走正常失焦判定。
+    fn thread_in_size_move(hwnd: HWND) -> bool {
+        unsafe {
+            let thread_id = GetWindowThreadProcessId(hwnd, None);
+            if thread_id == 0 {
+                return false;
+            }
+            let mut info = GUITHREADINFO::default();
+            info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+            if GetGUIThreadInfo(thread_id, &mut info).is_err() {
+                return false;
+            }
+            info.flags.contains(GUI_INMOVESIZE)
+        }
+    }
+
+    /// 面板是否仍是系统前台窗口（模态循环结束后的真实焦点归属）
+    fn is_foreground(hwnd: HWND) -> bool {
+        unsafe { GetForegroundWindow() == hwnd }
+    }
+
+    /// 失焦入口：起后台线程延迟确认是否真的要隐藏。调用方（窗口事件挂点，
+    /// 主线程）只负责取 HWND 并转交，不做任何等待。
+    pub(crate) fn schedule_delayed_hide_check(app: tauri::AppHandle, hwnd_isize: isize) {
+        if CONFIRM_RUNNING
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            return;
+        }
+        std::thread::spawn(move || {
+            let hwnd = HWND(hwnd_isize as *mut core::ffi::c_void);
+            let deadline = std::time::Instant::now() + CONFIRM_TIMEOUT;
+            // 先睡一个短延迟：Focused(false) 到达时模态循环可能尚未建立
+            //（标志还没置位），立即查询会漏判；100ms 足够循环建立
+            std::thread::sleep(CONFIRM_POLL);
+            // 是否走到了"循环结束、进入终判"这一步；超时路径保持 false
+            let mut reached_final_check = false;
+            loop {
+                if !thread_in_size_move(hwnd) {
+                    // 模态循环已退出（或从未进入）：进入终判
+                    reached_final_check = true;
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    // 超时兜底：用户一直在拖拽，不隐藏
+                    break;
+                }
+                std::thread::sleep(CONFIRM_POLL);
+            }
+            if reached_final_check {
+                // 终判：等待期间 pin/sticky 可能被前端置位，必须复核；
+                // 前台归属用纯 Win32 查询（主线程此刻可能仍被占用）
+                let pinned = super::load_pin().unwrap_or(false);
+                let sticky = super::PANEL_STICKY.load(std::sync::atomic::Ordering::Relaxed);
+                let foreground = is_foreground(hwnd);
+                if super::decide_panel_hide(false, foreground, pinned, sticky)
+                    == super::PanelHideDecision::Hide
+                {
+                    // 确定要隐藏才走 tauri：此刻模态循环已结束，主线程空闲，
+                    // hide 不会被循环阻塞
+                    if let Some(panel) = app.get_webview_window("panel") {
+                        let _ = panel.hide();
+                    }
+                }
+            }
+            CONFIRM_RUNNING.store(false, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+}
+
 // ===== 多设备同步命令 =====
 
 use sync::{
@@ -3447,7 +3600,30 @@ pub fn run() {
                     {
                         return;
                     }
-                    let _ = window.hide();
+                    // Windows：失焦不能立即隐藏。顶/左边缘缩放（前端
+                    // ResizeHandles 的 startResizeDragging）在 tao/Windows 上
+                    // 走 DefWindowProc 的系统模态缩放循环，进入循环时窗口会
+                    // 收到一次"假失焦"（WM_KILLFOCUS → Focused(false)），
+                    // 立即 hide 会把正在拖拽缩放的面板直接收掉（未置顶时
+                    // 顶部/左右上角一拖就消失的根因）。改为交给后台线程延迟
+                    // 确认：等模态循环结束后看前台归属，用户真切走了才隐藏
+                    //（判定与等待见下方 panel_focus_guard 模块）。
+                    // macOS/Linux 没有该模态循环失焦问题，维持原即时隐藏。
+                    #[cfg(target_os = "windows")]
+                    {
+                        // HWND 含裸指针不能跨线程，按 island::passthrough 的
+                        // 先例转 isize 传递，线程内再还原
+                        if let Ok(hwnd) = window.hwnd() {
+                            panel_focus_guard::schedule_delayed_hide_check(
+                                window.app_handle().clone(),
+                                hwnd.0 as isize,
+                            );
+                        }
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        let _ = window.hide();
+                    }
                 }
             }
         })
@@ -4342,5 +4518,88 @@ mod tests {
         assert_eq!(local.input_tokens, 40);
         assert_eq!(local.output_tokens, 10);
         assert_eq!(local.cache_tokens, 50);
+    }
+
+    /// 失焦隐藏判定：pin / sticky 在任意组合下都优先放行（永不隐藏）。
+    /// 对应面板失焦挂点的既有拦截语义——后台延迟线程的终判必须与之一致。
+    #[test]
+    fn panel_hide_decision_pin_and_sticky_always_skip() {
+        for in_size_move in [false, true] {
+            for foreground in [false, true] {
+                assert_eq!(
+                    decide_panel_hide(in_size_move, foreground, true, false),
+                    PanelHideDecision::Skip,
+                    "pin 置顶时任何情况都不得隐藏"
+                );
+                assert_eq!(
+                    decide_panel_hide(in_size_move, foreground, false, true),
+                    PanelHideDecision::Skip,
+                    "sticky 粘滞时任何情况都不得隐藏"
+                );
+                assert_eq!(
+                    decide_panel_hide(in_size_move, foreground, true, true),
+                    PanelHideDecision::Skip,
+                    "pin + sticky 同时置位时不得隐藏"
+                );
+            }
+        }
+    }
+
+    /// 失焦隐藏判定：模态循环期间一律 Wait（本 bug 的核心场景）——
+    /// 未置顶 + 顶/左边缘系统缩放循环产生的假失焦，绝不能走向隐藏。
+    #[test]
+    fn panel_hide_decision_in_size_move_waits() {
+        for foreground in [false, true] {
+            assert_eq!(
+                decide_panel_hide(true, foreground, false, false),
+                PanelHideDecision::Wait,
+                "用户仍在系统移动/缩放循环中，必须继续等待"
+            );
+        }
+    }
+
+    /// 失焦隐藏判定：模态循环结束后的两种终局——
+    /// 仍是前台（假失焦收场）→ Skip；确已切走 → Hide。
+    #[test]
+    fn panel_hide_decision_after_loop_by_foreground() {
+        assert_eq!(
+            decide_panel_hide(false, true, false, false),
+            PanelHideDecision::Skip,
+            "拖拽结束后面板仍是前台（正常收场），不得隐藏"
+        );
+        assert_eq!(
+            decide_panel_hide(false, false, false, false),
+            PanelHideDecision::Hide,
+            "拖拽结束且用户已切到别的窗口，按原失焦语义隐藏"
+        );
+    }
+
+    /// 失焦隐藏判定：穷举全部 2^4 组合，保证无遗漏分支且互斥
+    ///（Wait/Hide/Skip 恰好覆盖 16 组合中的 2/1/13 种）。
+    #[test]
+    fn panel_hide_decision_exhaustive_table() {
+        let mut wait = 0;
+        let mut hide = 0;
+        let mut skip = 0;
+        for in_size_move in [false, true] {
+            for foreground in [false, true] {
+                for pinned in [false, true] {
+                    for sticky in [false, true] {
+                        match decide_panel_hide(in_size_move, foreground, pinned, sticky) {
+                            PanelHideDecision::Wait => {
+                                wait += 1;
+                                assert!(in_size_move && !pinned && !sticky);
+                            }
+                            PanelHideDecision::Hide => {
+                                hide += 1;
+                                assert!(!in_size_move && !pinned && !sticky && !foreground);
+                            }
+                            PanelHideDecision::Skip => skip += 1,
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!((wait, hide, skip), (2, 1, 13));
     }
 }

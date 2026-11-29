@@ -593,7 +593,7 @@ export const dashboard = {
   "dashboard.accounts.autoLogOk": "{time} 已自动切换到「{name}」",
   "dashboard.accounts.autoLogFail": "{time} 尝试自动切换失败：无可用账号",
 
-  // ---- 区块②：其他源凭证一览（只读静态信息，不发 HTTP）----
+  // ---- 区块③：其他源凭证一览（只读静态信息，不发 HTTP）----
   "dashboard.accounts.overviewTitle": "其他源凭证一览",
   "dashboard.accounts.overviewSub": "{count}/{total} 个源检测到本地凭证",
   // 安全说明：只读元信息 + 不展示凭证内容 + 不做主动联网校验
@@ -613,6 +613,19 @@ export const dashboard = {
   // 单源读取/解析失败（该行标红，不阻塞其他源；title 放具体原因）
   "dashboard.accounts.sourceError": "读取失败",
   "dashboard.accounts.overviewError": "凭证概览获取失败：{error}",
+
+  // ---- 区块②：手动凭证（本应用保存的各服务凭证，可增删改）----
+  "dashboard.accounts.manualTitle": "手动凭证",
+  "dashboard.accounts.manualSub": "{count} 条凭证",
+  "dashboard.accounts.manualHint":
+    "在本应用里保存的各服务 API Key / Cookie / Token，只显示掩码。保存后悬浮窗对应服务会自动出现并刷新额度；凭证文件只存在本机（~/.agenthud/credentials/）。",
+  "dashboard.accounts.manualService": "服务",
+  "dashboard.accounts.manualColSecret": "Key",
+  "dashboard.accounts.manualColCheck": "最近校验",
+  "dashboard.accounts.manualEmpty":
+    "还没有手动凭证。点右上角「添加凭证」录入——没装对应官方 CLI 也能查看订阅额度或余额。",
+  // 单服务读取失败只标红提示，不阻塞其他服务的列表
+  "dashboard.accounts.manualLoadError": "凭证列表读取失败：{error}",
 
   // ===== 价格设置页（大窗）=====
   "dashboard.pricing.currencyLabel": "币种",
