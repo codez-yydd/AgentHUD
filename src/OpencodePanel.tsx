@@ -5,13 +5,11 @@ import type {
   TrendBucket,
 } from "./types";
 import { AgentUsagePanel, type AgentUsageSnapshot } from "./AgentUsagePanel";
-import { BrandIcon } from "./BrandIcon";
 import { ProviderQuotaErrorBanner, QuotaEntryCard } from "./QuotaEntryCard";
 import { useDataCache } from "./DataCache";
 import { AGENT_COLOR } from "./agentVisibility";
-import { useNow } from "./nowClock";
 import { ProviderAccountsSection } from "./ProviderAccountsSection";
-import { useResetDisplay } from "./resetDisplay";
+import { PageHead } from "./panelCards";
 import { useI18n } from "./i18n";
 
 interface Props {
@@ -58,7 +56,6 @@ function toUsageSnapshot(
  */
 export function OpencodePanel(props: Props) {
   const { t } = useI18n();
-  const resetDisplay = useResetDisplay();
   const { providerQuota, providerQuotaErrors, refreshProviderQuota } =
     useDataCache();
   const cacheEntry = providerQuota["opencodego"];
@@ -71,9 +68,6 @@ export function OpencodePanel(props: Props) {
   //（照 GenericQuotaPanel；本地无数据库、也没配 API Key 时首轮返回空数组，
   // 不能一片空白——空态另有底部凭证区的引导）
   const firstRoundDone = (cacheEntry?.ts ?? 0) > 0;
-
-  // 倒计时显示用时钟：收敛为共享 context（内存压降专项 6，见 nowClock.tsx）。
-  const now = useNow();
 
   // 查询中 / 首轮未回 / 已有条目 / 整体查询失败才渲染额度板块：首轮已回且
   // 确认无数据时整块不渲染（不留一块空标题），此时用量区的空态已
@@ -94,32 +88,45 @@ export function OpencodePanel(props: Props) {
       cacheRateMode="included"
       before={
         showQuota ? (
-          /* 板块头：品牌 + 名称 + 额度手动刷新。全局 ↻ 走 DataCache.refresh()
-              只刷范围用量、不刷 providerQuota，故保留 GenericQuotaPanel 原有的
-              额度刷新入口（否则套餐额度只能等 120s 轮询）。内部样式任务 5 做 */
-          <div>
-            <div className="flex items-center justify-between gap-2 mb-1.5">
-              <div className="flex items-center gap-1.5 min-w-0">
-                <BrandIcon brand="opencodego" className="h-3.5 w-3.5 shrink-0" />
-                <span className="section-title truncate">
-                  {t("stats.opencodeQuota")}
-                </span>
-              </div>
-              <button
-                onClick={() => void refreshProviderQuota("opencodego")}
-                disabled={refreshing}
-                className={`toolbar-btn shrink-0 ${refreshing ? "opacity-40" : ""}`}
-                title={t("common.refresh")}
-              >
-                ↻
-              </button>
-            </div>
+          /* 板块：PageHead（16px 品牌块 + 名称 + 额度手动刷新）→ 失败提示 →
+              查询中占位 → 每条凭证一张配额卡。全局 ↻ 走 DataCache.refresh()
+              只刷范围用量、不刷 providerQuota，故保留 GenericQuotaPanel 原有
+              的额度刷新入口（否则套餐额度只能等 120s 轮询）。内部块间统一吃
+              容器的 10px 间距（改版任务 6） */
+          <div className="flex flex-col gap-2.5">
+            <PageHead
+              title={t("stats.opencodeQuota")}
+              tile={{ brand: "opencodego", color: AGENT_COLOR.opencodego }}
+              end={
+                <button
+                  onClick={() => void refreshProviderQuota("opencodego")}
+                  disabled={refreshing}
+                  className={`toolbar-btn ${refreshing ? "opacity-40" : ""}`}
+                  title={t("common.refresh")}
+                  aria-label={t("common.refresh")}
+                >
+                  <svg
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.9"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    className="h-[15px] w-[15px]"
+                    aria-hidden
+                  >
+                    <path d="M20.5 11.5a8.5 8.5 0 1 0-2.6 6.1" />
+                    <path d="M20.5 4.5v6.2h-6.2" />
+                  </svg>
+                </button>
+              }
+            />
 
             {/* 整体查询失败提示（command 级 Err）：无错误时渲染 null。无旧值时
                 替代下方「查询中」占位，有旧值时叠加在配额卡上方（保旧不丢数据，
                 但用户必须知道数据已不再新鲜）。凭证文件损坏时卡内嵌
-                「重置凭证文件」自愈入口；mb-1.5 与下方卡片对齐间距 */}
-            <ProviderQuotaErrorBanner provider="opencodego" className="mb-1.5" />
+                「重置凭证文件」自愈入口 */}
+            <ProviderQuotaErrorBanner provider="opencodego" />
 
             {quotaEntries.length === 0 ? (
               // 空态一档：查询中或首轮未回（照 GenericQuotaPanel 的档位与文案；
@@ -127,26 +134,20 @@ export function OpencodePanel(props: Props) {
               // 整体查询失败且未在刷新（错误静置态）时改由上方错误卡表达，
               // 不能再显示「查询中」误导用户以为查询仍在进行。
               quotaError && !refreshing ? null : (
-                <div className="card-base rounded-2xl px-3 py-3">
-                  <p className="text-[10px] text-slate-500 leading-relaxed">
-                    {t("credentials.quotaRefreshing")}
-                  </p>
+                <div className="p-card--frame p-crednote">
+                  <p>{t("credentials.quotaRefreshing")}</p>
                 </div>
               )
             ) : (
-              // 每条凭证一张配额卡（与 GenericQuotaPanel / KimiOtherAccounts
-              // 共用渲染，品牌色取 AGENT_COLOR.opencodego）
-              <div className="space-y-1.5">
-                {quotaEntries.map((entry) => (
-                  <QuotaEntryCard
-                    key={entry.credentialId}
-                    entry={entry}
-                    accent={AGENT_COLOR.opencodego}
-                    resetDisplay={resetDisplay}
-                    now={now}
-                  />
-                ))}
-              </div>
+              // 每条凭证一张配额卡（与 GenericQuotaPanel / 底部凭证区共用渲染，
+              // 品牌色取 AGENT_COLOR.opencodego）
+              quotaEntries.map((entry) => (
+                <QuotaEntryCard
+                  key={entry.credentialId}
+                  entry={entry}
+                  accent={AGENT_COLOR.opencodego}
+                />
+              ))
             )}
           </div>
         ) : undefined

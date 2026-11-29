@@ -1,12 +1,10 @@
 import type { Currency, DshSnapshot, PricingConfig, TrendBucket } from "./types";
 import { AgentUsagePanel, type AgentUsageSnapshot } from "./AgentUsagePanel";
-import { BrandIcon } from "./BrandIcon";
 import { ProviderQuotaErrorBanner, QuotaEntryCard } from "./QuotaEntryCard";
 import { useDataCache } from "./DataCache";
 import { AGENT_COLOR } from "./agentVisibility";
-import { useNow } from "./nowClock";
 import { ProviderAccountsSection } from "./ProviderAccountsSection";
-import { useResetDisplay } from "./resetDisplay";
+import { PageHead } from "./panelCards";
 import { useI18n } from "./i18n";
 
 interface Props {
@@ -58,7 +56,6 @@ function toUsageSnapshot(
  *  本组件不介入）；缓存率沿用 included 口径（input 含 cache_read，与 Codex 同）。 */
 export function DshPanel(props: Props) {
   const { t } = useI18n();
-  const resetDisplay = useResetDisplay();
   const { providerQuota, providerQuotaErrors, refreshProviderQuota } =
     useDataCache();
   const cacheEntry = providerQuota["deepseek"];
@@ -71,9 +68,6 @@ export function DshPanel(props: Props) {
   //（照 GenericQuotaPanel；本地无数据库、也没配 API Key 时首轮返回空数组，
   // 不能一片空白——空态另有底部凭证区的引导）
   const firstRoundDone = (cacheEntry?.ts ?? 0) > 0;
-
-  // 倒计时显示用时钟：收敛为共享 context（内存压降专项 6，见 nowClock.tsx）。
-  const now = useNow();
 
   // 查询中 / 首轮未回 / 已有条目 / 整体查询失败才渲染额度板块：首轮已回且
   // 确认无数据时整块不渲染（不留一块空标题），此时用量区的空态已
@@ -94,58 +88,64 @@ export function DshPanel(props: Props) {
       cacheRateMode="included"
       before={
         showQuota ? (
-          /* 板块头：品牌 + 名称 + 额度手动刷新。全局 ↻ 走 DataCache.refresh()
+          /* 板块：PageHead（16px 品牌块 + 名称 + 额度手动刷新）→ 失败提示 →
+              查询中占位 → 每条凭证一张配额卡。全局 ↻ 走 DataCache.refresh()
               只刷范围用量、不刷 providerQuota，故保留额度刷新入口（否则余额
-              只能等 120s 轮询）。内部样式任务 5 做 */
-          <div>
-            <div className="flex items-center justify-between gap-2 mb-1.5">
-              <div className="flex items-center gap-1.5 min-w-0">
-                <BrandIcon brand="deepseek" className="h-3.5 w-3.5 shrink-0" />
-                <span className="section-title truncate">
-                  {t("stats.dshPlatformBalance")}
-                </span>
-              </div>
-              <button
-                onClick={() => void refreshProviderQuota("deepseek")}
-                disabled={refreshing}
-                className={`toolbar-btn shrink-0 ${refreshing ? "opacity-40" : ""}`}
-                title={t("common.refresh")}
-              >
-                ↻
-              </button>
-            </div>
+              只能等 120s 轮询）。内部块间统一吃容器的 10px 间距（改版任务 6） */
+          <div className="flex flex-col gap-2.5">
+            <PageHead
+              title={t("stats.dshPlatformBalance")}
+              tile={{ brand: "deepseek", color: AGENT_COLOR.deepseek }}
+              end={
+                <button
+                  onClick={() => void refreshProviderQuota("deepseek")}
+                  disabled={refreshing}
+                  className={`toolbar-btn ${refreshing ? "opacity-40" : ""}`}
+                  title={t("common.refresh")}
+                  aria-label={t("common.refresh")}
+                >
+                  <svg
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.9"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    className="h-[15px] w-[15px]"
+                    aria-hidden
+                  >
+                    <path d="M20.5 11.5a8.5 8.5 0 1 0-2.6 6.1" />
+                    <path d="M20.5 4.5v6.2h-6.2" />
+                  </svg>
+                </button>
+              }
+            />
 
             {/* 整体查询失败提示（command 级 Err，如凭证文件损坏）：无错误时渲染
                 null。无旧值时替代下方「查询中」占位，有旧值时叠加在配额卡上方
                 （保旧不丢数据，但用户必须知道数据已不再新鲜）。凭证文件损坏时
-                卡内嵌「重置凭证文件」自愈入口；mb-1.5 与下方卡片对齐间距 */}
-            <ProviderQuotaErrorBanner provider="deepseek" className="mb-1.5" />
+                卡内嵌「重置凭证文件」自愈入口 */}
+            <ProviderQuotaErrorBanner provider="deepseek" />
 
             {quotaEntries.length === 0 ? (
               // 空态一档：查询中或首轮未回（照 GenericQuotaPanel 的档位与文案）。
               // 整体查询失败且未在刷新（错误静置态）时改由上方错误卡表达，
               // 不能再显示「查询中」误导用户以为查询仍在进行。
               quotaError && !refreshing ? null : (
-                <div className="card-base rounded-2xl px-3 py-3">
-                  <p className="text-[10px] text-slate-500 leading-relaxed">
-                    {t("credentials.quotaRefreshing")}
-                  </p>
+                <div className="p-card--frame p-crednote">
+                  <p>{t("credentials.quotaRefreshing")}</p>
                 </div>
               )
             ) : (
               // 每条凭证一张配额卡（与 GenericQuotaPanel / 顶部额度块共用渲染，
               // 品牌色取 AGENT_COLOR.deepseek）
-              <div className="space-y-1.5">
-                {quotaEntries.map((entry) => (
-                  <QuotaEntryCard
-                    key={entry.credentialId}
-                    entry={entry}
-                    accent={AGENT_COLOR.deepseek}
-                    resetDisplay={resetDisplay}
-                    now={now}
-                  />
-                ))}
-              </div>
+              quotaEntries.map((entry) => (
+                <QuotaEntryCard
+                  key={entry.credentialId}
+                  entry={entry}
+                  accent={AGENT_COLOR.deepseek}
+                />
+              ))
             )}
           </div>
         ) : undefined
@@ -153,10 +153,12 @@ export function DshPanel(props: Props) {
       after={
         /* 手动 API Key 录入区：DeepSeek 平台余额的额度卡由上方额度板块统一
             渲染（含 DSH 本地登录回退条目与手动凭证），本区只承担凭证管理，
-            故不重复渲染额度卡——与 opencodego / minimax 面板底部用法一致。 */
+            故不重复渲染额度卡——与 opencodego / minimax 面板底部用法一致。
+            标题与页顶板块区分开：板块是「平台余额」，这里是「其他账号」
+            （改版任务 6 新键 stats.dshOtherAccounts）。 */
         <ProviderAccountsSection
           provider="deepseek"
-          titleKey="stats.dshPlatformBalance"
+          titleKey="stats.dshOtherAccounts"
           kind="apiKey"
           guideKey="credentials.guide.deepseek"
           brand="deepseek"

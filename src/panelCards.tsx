@@ -1,7 +1,8 @@
 import type { ReactNode } from "react";
 import type { JSX } from "react";
-import type { AgentQuotaDelta } from "./types";
+import type { AgentQuotaDelta, OverallStat } from "./types";
 import {
+  dateStr,
   formatCountdownCore,
   formatResetStamp,
   formatTokens,
@@ -9,7 +10,7 @@ import {
 import { quotaFillColor, quotaTextColor } from "./widgets";
 import { BrandTile } from "./BrandTile";
 import type { BrandIconName } from "./BrandIcon";
-import { useI18n } from "./i18n";
+import { useI18n, type TFn } from "./i18n";
 import { useDataCache } from "./DataCache";
 import { useResetDisplay, type ResetDisplay } from "./resetDisplay";
 import { useNow } from "./nowClock";
@@ -300,8 +301,14 @@ export interface QuotaCardRow {
   resetText?: string | null;
   /** 今日增量（↑今日 N%），只在该有的行上传 */
   delta?: AgentQuotaDelta;
+  /** 窗口名后面的灰色小字（如 MCP 的「12/1000」），透传给 QuotaLine */
+  note?: ReactNode;
   /** 条下面再补的一行小字（如「已用 N / 总量」） */
   below?: ReactNode;
+  /** 本行做主行时卡头显示的文案（如「Auto 剩余」）；不传仍用
+   *  quota.windowRemaining 拼出的「{label}剩余」。只在卡头生效，
+   *  非主行时行列表仍显示 label。 */
+  headLabel?: string;
 }
 
 export interface QuotaCardProps {
@@ -320,8 +327,17 @@ export interface QuotaCardProps {
   };
   /** 所有窗口行下面的补充内容（上方一条分隔线） */
   foot?: ReactNode;
+  /** foot 的附加类名（默认不变；如 Z.ai 多账号分组传 --flush 去掉 foot 自带
+   *  左右内边距——分组里的窗口行自带 16px 缩进） */
+  footClassName?: string;
   /** 卡头标题最前面的状态点（值是 CSS 颜色，不传不画） */
   dot?: string;
+  /** 标题行的附加胶囊组（渲染在 tag 之后、meta 之前，不再包中性胶囊外壳；
+   *  供一条凭证卡传「套餐 + 状态」两枚胶囊，tag 仍是单枚胶囊的快捷位） */
+  chips?: ReactNode;
+  /** 覆盖卡头标题行的悬浮提示（缺省用 title 本身；如单条凭证出错时把
+   *  更新时间降级到这里，右侧不再显示时刻） */
+  headTitle?: string;
 }
 
 /** 额度卡（设计稿 quota_card）：有百分比的行里剩余最少的一行做主行画在卡头
@@ -336,7 +352,10 @@ export function QuotaCard({
   meta,
   notice,
   foot,
+  footClassName,
   dot,
+  chips,
+  headTitle,
 }: QuotaCardProps): JSX.Element {
   const { t } = useI18n();
   const { build } = useResetContext();
@@ -363,6 +382,7 @@ export function QuotaCard({
         {title}
       </span>
       {tag != null && <span className="p-chip">{tag}</span>}
+      {chips}
       {meta != null && <span className="p-qcard__headmeta">{meta}</span>}
     </>
   );
@@ -404,10 +424,10 @@ export function QuotaCard({
             </b>
           </div>
           <div className="p-qcard__main">
-            <div className="p-qcard__titlerow">{titleRow}</div>
+            <div className="p-qcard__titlerow" title={headTitle}>{titleRow}</div>
             <div className="p-qcard__left">
               <span className="p-qcard__leftname">
-                {t("quota.windowRemaining", { name: primary.label })}
+                {primary.headLabel ?? t("quota.windowRemaining", { name: primary.label })}
               </span>
               {deltaText(primary.delta) && (
                 <span className="p-chip" title={deltaText(primary.delta) ?? undefined}>
@@ -425,7 +445,7 @@ export function QuotaCard({
         </div>
       ) : (
         <div className="p-qcard__head p-qcard__head--plain">
-          <div className="p-qcard__titlerow">{titleRow}</div>
+          <div className="p-qcard__titlerow" title={headTitle}>{titleRow}</div>
         </div>
       )}
       {notice && (
@@ -447,13 +467,18 @@ export function QuotaCard({
               reset={build(r.resetAt)}
               resetText={r.resetText}
               delta={deltaText(r.delta)}
+              note={r.note}
               below={r.below}
               last={i === others.length - 1}
             />
           ))}
         </div>
       )}
-      {foot && <div className="p-qcard__foot">{foot}</div>}
+      {foot && (
+        <div className={`p-qcard__foot${footClassName ? ` ${footClassName}` : ""}`}>
+          {foot}
+        </div>
+      )}
     </section>
   );
 }
@@ -737,6 +762,65 @@ export function TokenStackCard({
       </div>
     </section>
   );
+}
+
+// ============================================================
+// Token 构成四段 / 当前模型相对时间（共用纯函数，任务 5 抽出）
+// ============================================================
+
+/** Token 构成四段（TokenStackCard 的 segments 输入）。口径与旧「输入 / 缓存 /
+ *  输出」三行占比不同：这里是真正的构成（四段合计 = total）——输入 = input
+ *  （included 口径 input 已含缓存读，扣除 cache_read 才是真实新输入）；
+ *  缓存 = cache_read + cache_write；输出 = output − reasoning；推理 =
+ *  reasoning（为 0 不出段）。宽度由 TokenStackCard 按四段合计归一化。
+ *  AgentUsagePanel（Codex / Claude 等六来源）与 Z.ai 页共用，t 由调用方传
+ *  （useI18n().t），保持本函数为纯函数。 */
+export function tokenStackSegments(
+  overall: OverallStat,
+  cacheRateMode: "included" | "separate",
+  t: TFn
+): TokenStackSegment[] {
+  const inputTokens =
+    cacheRateMode === "included"
+      ? Math.max(0, overall.input_tokens - overall.cache_read_tokens)
+      : overall.input_tokens;
+  const cacheTokens = overall.cache_read_tokens + overall.cache_write_tokens;
+  const outputTokens = Math.max(0, overall.output_tokens - overall.reasoning_tokens);
+  return [
+    { key: "input", label: t("common.input"), tokens: inputTokens, tone: 0 },
+    { key: "cache", label: t("common.cache"), tokens: cacheTokens, tone: 1 },
+    { key: "output", label: t("common.output"), tokens: outputTokens, tone: 2 },
+    ...(overall.reasoning_tokens > 0
+      ? [
+          {
+            key: "reasoning",
+            label: t("common.reasoning"),
+            tokens: overall.reasoning_tokens,
+            tone: 3 as const,
+          },
+        ]
+      : []),
+  ];
+}
+
+/** 当前模型的相对时间文案（与改版前 CurrentModelBar / AgentUsagePanel 同口径：
+ *  刚刚 / N 分钟前 / N 小时前 / N 天前，更久回落到日期）。AgentUsagePanel
+ *  维持自己的内联实现不动，Z.ai 页与 Cursor 页共用本函数。 */
+export function modelWhenText(
+  model: { last_used_ms: number },
+  t: TFn,
+  now: number
+): string {
+  const min = Math.floor(Math.max(0, now - model.last_used_ms) / 60_000);
+  return min < 1
+    ? t("common.justNow")
+    : min < 60
+      ? t("common.minutesAgo", { n: min })
+      : min < 1440
+        ? t("common.hoursAgo", { n: Math.floor(min / 60) })
+        : min < 43200
+          ? t("common.daysAgo", { n: Math.floor(min / 1440) })
+          : dateStr(model.last_used_ms);
 }
 
 // ============================================================

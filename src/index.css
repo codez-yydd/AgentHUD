@@ -179,11 +179,13 @@ body,
   font-size: 11.5px;
 }
 
-/* AlertBanner（共用组件，JSX 不动）：圆角 10px、字号 11.5px；
- * 颜色全是工具类，靠主题变量重映射变中性 */
+/* AlertBanner（共用组件，JSX 不动）：圆角 10px、字号 11.5px、
+ * 左侧 3px 同色竖条（同文字色）；颜色全是工具类，靠主题变量重映射变中性 */
 .panel-shell .rounded-xl.border.text-\[11px\] {
   border-radius: 10px;
   font-size: 11.5px;
+  border-left-width: 3px;
+  border-left-color: currentColor;
 }
 
 /* EmptyState（共用组件，JSX 不动）：标题 12px/500 正文色（原 slate-700/70 偏灰） */
@@ -366,348 +368,749 @@ body,
 /* 内容区间距 */
 .page-stack { display: flex; flex-direction: column; gap: 0.625rem; }
 
-/* ============================================================
- * 热力图分档色：移植 ZCode usage-heatmap token 公式
- * （color-mix oklab + sky 混「卡片底」，暗色越大越亮、亮色越大越深）。
- * 「卡片底」取报告页卡片实际背景的近似实体色：
- *   亮色 = rgba(255,255,255,0.42) 卡叠面板白 ≈ #f1f5f9；
- *   暗色 = rgba(100,116,139,0.18) 卡叠深色面板 ≈ #1e283c。
- * 0 档为空数据日期（亮=黑 3%、暗=白 5%），1~4 档按非零样本
- * P25/P50/P75 分位分档已改为相对峰值比例分档（ReportPanel.heatLevel）。
- * ============================================================ */
-.heat-level-0 { background: rgba(15, 23, 42, 0.05); }
-.heat-level-1 { background: color-mix(in oklab, #0ea5e9 18%, #f1f5f9); }
-.heat-level-2 { background: color-mix(in oklab, #0ea5e9 36%, #f1f5f9); }
-.heat-level-3 { background: color-mix(in oklab, #0284c7 58%, #f1f5f9); }
-.heat-level-4 { background: color-mix(in oklab, #0369a1 82%, #f1f5f9); }
-.dark .heat-level-0 { background: rgba(255, 255, 255, 0.08); }
-.dark .heat-level-1 { background: color-mix(in oklab, #38bdf8 24%, #1e283c); }
-.dark .heat-level-2 { background: color-mix(in oklab, #38bdf8 42%, #1e283c); }
-.dark .heat-level-3 { background: color-mix(in oklab, #38bdf8 62%, #1e283c); }
-.dark .heat-level-4 { background: color-mix(in oklab, #7dd3fc 78%, #1e283c); }
-
-/* 图例中的 0 档色点单独提亮（白 16%），区别于格网里的 0 档空格（白 8%）
-   —— 空档点在卡片底上不可见会被读成「没有这一档」。声明顺序在
-   .dark .heat-level-0 之后，同特异性后者覆盖。 */
-.dark .heat-legend-empty { background: rgba(255, 255, 255, 0.16); }
 
 /* ============================================================
- * 报告页次要文字对比度（暗色实测 2.2:1~4.2:1，低于 4.5:1 门槛）：
- * 仅暗色提亮为白透明度体系，亮色主题保持现状不动。
- *   .report-sub   次要文字（标签/图例说明）暗 ≈ 白 72%（≈#C4C9D2，
- *                 叠暗色卡片底 ≈ 9:1）
- *   .report-dim   最弱文字（月份标签/脚注/X 轴/「近 1 年」）暗 ≈ 白 66%
- *                 （≈#B6BBC4，≈ 8:1）
- *   .report-pill  胶囊未选中文字暗 ≈ 白 72%
- *   .report-status状态行文字暗 ≈ sky-300（#7dd3fc，≈ 9:1）
+ * 速度页 + 项目页（悬浮面板改版任务 7）
+ * 设计稿 spec/mock.css 的 .shero* / .sfoot* / .mrow* / .mm / .sdetail /
+ * .mbar-wrap / .row 项目版 / .row-stack / .row-chips.legend / .tile.neutral。
+ * 类名对照：.shero→.p-speedhero、.sfoot→.p-speedhero__foot、.mrow→.p-sprow、
+ * .mm→.p-sprow__mm、.sdetail→.p-sprow__detail、.row（项目行）→.p-prow、
+ * .row-chips→.p-prow__chips、.row-stack→.p-prow__stack、会话行→.p-sessrow。
  * ============================================================ */
-.report-sub { color: rgba(51, 65, 85, 0.5); }
-.dark .report-sub { color: rgba(255, 255, 255, 0.72); }
-.report-dim { color: rgba(51, 65, 85, 0.42); }
-.dark .report-dim { color: rgba(255, 255, 255, 0.66); }
-.report-pill { color: rgba(51, 65, 85, 0.7); }
-.dark .report-pill { color: rgba(255, 255, 255, 0.72); }
-.report-status { color: #0369a1; }
-.dark .report-status { color: #7dd3fc; }
 
-/* 报告页底部导出栏文件名（PageFooter 内文字，暗色 slate-500 实测 2.6:1；
-   仅在报告页 scope 内覆盖，不动公共组件） */
-.report-footer-text { color: #64748b; }
-.dark .report-footer-text { color: rgba(255, 255, 255, 0.66); }
-
-/* 报告页工具行图标（toolbar-btn 为公共类，仅在报告页 scope 内覆盖提亮） */
-.dark .report-scope .toolbar-btn { color: rgba(255, 255, 255, 0.72); }
-.dark .report-scope .toolbar-btn:hover {
-  color: rgba(255, 255, 255, 0.92);
-  background: rgba(255, 255, 255, 0.08);
+/* ---------- 速度页 · 顶部卡（.shero / .sfoot）---------- */
+.p-speedhero__top {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 15px 16px 0;
 }
-
-/* 报表页壳顶部未选中 tab（暗色提至白 72% 保证 ≥4.5:1） */
-.report-tab-idle { color: rgba(51, 65, 85, 0.8); }
-.dark .report-tab-idle { color: rgba(255, 255, 255, 0.72); }
-
-/* 热力图滚动容器两侧渐隐遮罩（与左缘对称，条件渲染；16px 窄条 + 70% 处
-   全透明的陡渐变，减少对真实格子的压盖面积） */
-.heat-fade-left {
-  background: linear-gradient(to right, rgba(15, 23, 42, 0.05) 0%, transparent 70%);
+.p-speedhero__main {
+  flex: 1;
+  min-width: 0;
 }
-.dark .heat-fade-left {
-  background: linear-gradient(to right, rgba(255, 255, 255, 0.055) 0%, transparent 70%);
-}
-.heat-fade-right {
-  background: linear-gradient(to left, rgba(15, 23, 42, 0.05) 0%, transparent 70%);
-}
-.dark .heat-fade-right {
-  background: linear-gradient(to left, rgba(255, 255, 255, 0.055) 0%, transparent 70%);
-}
-
-/* ============================================================
- * 报告页卡片质感（仅报告页使用，不动公共 card-base）：
- * 半透明底 + backdrop-blur 的轻微玻璃层次，顶部 1px 内高光分隔线；
- * 亮色 = 黑 3% 底 + 深色高光线，暗色 = 白 5.5% 底 + 白 6% 高光线。
- * 非 layered CSS，优先级高于 Tailwind 圆角工具类（圆角统一 12px）。
- * ============================================================ */
-.report-card {
-  position: relative;
+.p-speedhero__label {
+  /* 英文「Fastest average speed」在 300 宽的主列放不下一行：最多两行
+     钳制（词边界断行，放不下的段在字内兜底），纵向超出省略、完整说明
+     在 title。中文（「最快平均速度」6 字）任何档位都是一行 */
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
   overflow: hidden;
-  border-radius: 12px;
-  background: rgba(15, 23, 42, 0.03);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  color: var(--p-text-2);
 }
-.report-card::before {
+.p-speedhero__label > span {
+  margin-right: 1px;
+}
+/* 大数字（34px/600 --p-ink，t/s 小一号次要色）；单行截断兜底 260 窄窗 +
+   大字号档，完整值在 title */
+.p-speedhero__value {
+  margin-top: 5px;
+  font-size: 34px;
+  font-weight: 600;
+  line-height: 1.05;
+  letter-spacing: -0.03em;
+  color: var(--p-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.p-speedhero__unit {
+  margin-left: 3px;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0;
+  color: var(--p-text-2);
+}
+.p-speedhero__sub {
+  margin-top: 5px;
+  font-size: 12px;
+  color: var(--p-text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* 右侧 2×2 概览（.shero-side）：左竖线分隔；max-width 让英文长标签折行
+   （标签不设 nowrap），挤压时先折标签、不挤压大数字列 */
+.p-speedhero__side {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 55%;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px 10px;
+  padding: 3px 0 0 14px;
+  border-left: 1px solid var(--p-sep);
+}
+.p-speedhero__k {
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--p-text-3);
+}
+.p-speedhero__v {
+  margin-top: 1px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--p-text);
+  white-space: nowrap;
+}
+/* 底行（.sfoot）：左「每 30 秒自动更新」绿点 / 右数据截至短句（完整句进
+   title）；英文长文案放不下时折行，不截断 */
+.p-speedhero__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  margin-top: 13px;
+  padding: 8px 16px 10px;
+  border-top: 1px solid var(--p-sep);
+  font-size: 12px;
+  color: var(--p-text-3);
+  white-space: nowrap;
+}
+.p-speedhero__live {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.p-speedhero__live i {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #30c463;
+}
+.dark .p-speedhero__live i {
+  background: #3fd984;
+}
+.p-speedhero__stamp {
+  min-width: 0;
+}
+
+@container panel (max-width: 280px) {
+  .p-speedhero__top {
+    gap: 10px;
+  }
+  .p-speedhero__side {
+    padding-left: 10px;
+    gap: 8px;
+  }
+  .p-speedhero__value {
+    font-size: 30px;
+  }
+}
+@container panel (min-width: 380px) {
+  .p-speedhero__value {
+    font-size: 38px;
+  }
+}
+/* 特大字号档（逻辑宽 ≤250，如 300 窗 × 16px）：主列 + 2×2 概览并排放不下
+   大数字（会被压缩出省略号），改为上下堆叠——概览区占满整行，标签不再
+   折行，大数字完整可见 */
+@container panel (max-width: 250px) {
+  .p-speedhero__top {
+    flex-direction: column;
+    gap: 10px;
+  }
+  .p-speedhero__side {
+    max-width: none;
+    border-left: 0;
+    padding: 10px 0 0;
+  }
+}
+
+/* 卡间小字提示行（远端拉取失败弱提示 / 刷新失败但保留旧数据 / 会话加载
+   失败）：可折行、不截断，完整原因进 title */
+.p-snote {
+  padding: 1px 4px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--p-text-3);
+}
+.p-snote--danger {
+  color: var(--p-danger);
+}
+/* 加载失败态里的错误原因小字（EmptyState action 内） */
+.p-sstate__reason {
+  max-width: 230px;
+  font-size: 10px;
+  line-height: 1.5;
+  color: var(--p-danger);
+  word-break: break-all;
+  text-align: center;
+}
+
+/* ---------- 速度页 · 模型排行卡（.mrow / .mbar-wrap / .mm / .sdetail）------ */
+.p-srank__count {
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--p-text-3);
+}
+.p-srank__rows {
+  padding-bottom: 6px;
+}
+.p-sprow {
+  position: relative;
+  padding: 11px 16px 13px;
+}
+.p-sprow::before {
   content: "";
   position: absolute;
-  inset: 0 0 auto 0;
-  height: 1px;
-  background: rgba(15, 23, 42, 0.06);
+  top: 0;
+  left: 16px;
+  right: 16px;
+  border-top: 1px solid var(--p-sep);
 }
-.dark .report-card {
-  background: rgba(255, 255, 255, 0.055);
-}
-.dark .report-card::before {
-  background: rgba(255, 255, 255, 0.06);
-}
-
-/* ============================================================
- * 趋势柱状图系列色：移植 ZCode usage-chart 六色板
- * （亮色 -600 深档保证白底对比，暗色 -400 亮档），0~5 按 token 量
- * 依序分配，「other」为「其他」系列中性灰（双主题同色）。
- * ============================================================ */
-.series-color-0 { background: #0284c7; }
-.series-color-1 { background: #0d9488; }
-.series-color-2 { background: #7c3aed; }
-.series-color-3 { background: #f43f5e; }
-.series-color-4 { background: #6366f1; }
-.series-color-5 { background: #0891b2; }
-.series-color-other { background: #94a3b8; }
-.dark .series-color-0 { background: #0ea5e9; }
-.dark .series-color-1 { background: #2dd4bf; }
-.dark .series-color-2 { background: #a78bfa; }
-.dark .series-color-3 { background: #fb7185; }
-.dark .series-color-4 { background: #818cf8; }
-.dark .series-color-5 { background: #22d3ee; }
-
-/* 热力图横向滚动容器：隐藏滚动条（触摸板/拖拽滚动），对齐 GitHub 窄屏观感 */
-.hide-scrollbar {
-  scrollbar-width: none;
-}
-.hide-scrollbar::-webkit-scrollbar {
+/* 第一段（卡头下）不画分隔线 */
+.p-sprow:first-child::before {
   display: none;
 }
-
-/* ============================================================
- * 模型速度页：单独的轻量 dashboard 视觉层
- * ============================================================ */
-.speed-page {
-  scrollbar-gutter: stable;
-  font-size: 0.75rem;
-}
-
-.speed-hero {
-  position: relative;
-  overflow: hidden;
-  padding: 0.875rem;
-  border: 1px solid rgba(13, 148, 136, 0.2);
-  border-radius: 1rem;
-  background:
-    radial-gradient(circle at 100% 0%, rgba(45, 212, 191, 0.18), transparent 42%),
-    linear-gradient(135deg, rgba(20, 184, 166, 0.13), rgba(14, 165, 233, 0.07) 58%, rgba(255, 255, 255, 0.22));
-  box-shadow: 0 0.35rem 1.25rem rgba(13, 148, 136, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.52);
-}
-
-.speed-hero::after {
-  position: absolute;
-  right: -2.5rem;
-  bottom: -3.25rem;
-  width: 8rem;
-  height: 8rem;
-  border: 1px solid rgba(14, 165, 233, 0.12);
-  border-radius: 50%;
-  content: "";
-  pointer-events: none;
-}
-
-.speed-glyph {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  justify-content: center;
-  width: 2rem;
-  height: 2rem;
-  border: 1px solid rgba(13, 148, 136, 0.2);
-  border-radius: 0.75rem;
-  color: #0f766e;
-  background: rgba(255, 255, 255, 0.42);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.65);
-}
-
-.speed-glyph svg { width: 1.05rem; height: 1.05rem; }
-.speed-hero-title { margin: 0; color: rgba(15, 23, 42, 0.9); font-size: 0.9375rem; font-weight: 700; letter-spacing: -0.01em; }
-.speed-hero-subtitle { margin: 0.18rem 0 0; color: rgba(71, 85, 105, 0.72); font-size: 0.75rem; }
-
-.speed-range {
+.p-sprow__top {
   display: flex;
-  gap: 0.125rem;
-  padding: 0.125rem;
-  border: 1px solid rgba(15, 118, 110, 0.1);
-  border-radius: 0.625rem;
-  background: rgba(255, 255, 255, 0.34);
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
-
-.speed-range-button {
-  min-width: 2.2rem;
-  padding: 0.25rem 0.375rem;
-  border: 0;
-  border-radius: 0.4375rem;
-  color: rgba(71, 85, 105, 0.7);
-  background: transparent;
-  font-size: 0.6875rem;
+.p-sprow__rank {
+  flex: none;
+  /* 两位排名（10+）也要放得下：16px 居中（设计稿 14px 只按一位示意） */
+  min-width: 16px;
+  font-size: 12px;
   font-weight: 600;
-  cursor: pointer;
-  transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+  color: var(--p-text-3);
+  text-align: center;
+}
+.p-sprow__name {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--p-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* 成功率 < 95% 的琥珀小圆点（说明在 title：speed.lowSuccessTip） */
+.p-sprow__warndot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--p-warn);
+}
+.p-sprow__val {
+  flex: none;
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--p-ink);
+}
+.p-sprow__val small {
+  margin-left: 2px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--p-text-2);
+}
+/* 来源行：品牌块 + 来源名 + 渠道胶囊 + 样本数；放不下折行不截断（设计稿
+   为单行省略，但真实来源名 / 渠道组合在窄窗会挤压省略号，改用换行保住
+   全部信息；各元素 title 给全量） */
+.p-sprow__src {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
+  margin: 3px 0 0 22px;
+  font-size: 12px;
+  color: var(--p-text-3);
+  white-space: nowrap;
+}
+.p-sprow__srcname {
+  flex: none;
+  max-width: 100%;
+  font-weight: 500;
+  color: var(--p-text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.p-sprow__srcnone {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  background: var(--p-surface-2);
+}
+.p-sprow__prov {
+  flex: none;
+  max-width: 100%;
+  padding: 1.5px 6px;
+  overflow: hidden;
+  border-radius: 6px;
+  color: var(--p-text-2);
+  background: var(--p-surface-2);
+  font-size: 11px;
+  text-overflow: ellipsis;
+}
+.p-sprow__samples {
+  flex: none;
+}
+/* 相对最快条（.mbar-wrap）：条只表达「相对最快」一件事，强调色填充 */
+.p-sprow__bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 9px 0 0 22px;
+}
+.p-sprow__barlabel {
+  flex: none;
+  font-size: 11.5px;
+  color: var(--p-text-3);
+  white-space: nowrap;
+}
+.p-sprow__barpct {
+  flex: none;
+  width: 36px;
+  text-align: right;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--p-text-2);
+}
+/* 四格小指标（.mm）：慢 / 平均 / 快 / 首字，格间竖线；数值不带单位
+   （都是速度 t/s，设计稿同款；口径 ≈ 在标签侧，长英文标签折行不截断） */
+.p-sprow__mm {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  margin: 10px 0 0 22px;
+  padding-top: 10px;
+  border-top: 1px solid var(--p-sep);
+}
+.p-sprow__mm > div {
+  min-width: 0;
+  padding: 0 6px;
+}
+.p-sprow__mm > div + div {
+  border-left: 1px solid var(--p-sep);
+}
+.p-sprow__mm > div:first-child {
+  padding-left: 0;
+}
+.p-sprow__mm > div:last-child {
+  padding-right: 0;
+}
+.p-sprow__mm span {
+  display: block;
+  font-size: 11.5px;
+  line-height: 1.3;
+  color: var(--p-text-3);
+  overflow-wrap: anywhere;
+}
+.p-sprow__mm b {
+  display: block;
+  margin-top: 1px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--p-text);
+  white-space: nowrap;
+}
+/* 四行明细（.sdetail）：两列文字、值可折行、不截断（放不下在格内折行） */
+.p-sprow__detail {
+  margin: 9px 0 0 22px;
+  padding-top: 9px;
+  border-top: 1px solid var(--p-sep);
+}
+.p-sprow__detail > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 20px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.p-sprow__detail span {
+  flex: none;
+  color: var(--p-text-3);
+}
+.p-sprow__detail b {
+  min-width: 0;
+  font-weight: 500;
+  color: var(--p-text-2);
+  text-align: right;
+}
+/* 成功率偏低的「请求」行整行琥珀色 */
+.p-sprow__detail .p-sprow__dline--warn span,
+.p-sprow__detail .p-sprow__dline--warn b {
+  color: var(--p-warn-text);
+}
+/* 窄容器（260 / 特大字号档）：四格内边距与字号收紧（「≈平均」在 ~34px
+   格里单行放得下），数值降一号；项目胶囊行折行、去分隔点（mock.css
+   ≤280 对 .row-chips 的做法——单行放不下时容器 overflow 会静默裁掉
+   尾项，折行保住全部信息） */
+@container panel (max-width: 280px) {
+  .p-sprow__mm > div {
+    padding: 0 4px;
+  }
+  .p-sprow__mm span {
+    font-size: 11px;
+  }
+  .p-sprow__mm b {
+    font-size: 12.5px;
+  }
+  .p-prow__chips {
+    flex-wrap: wrap;
+    column-gap: 10px;
+    row-gap: 2px;
+    overflow: visible;
+  }
+  .p-prow__chips > span + span {
+    padding-left: 0;
+  }
+  .p-prow__chips > span + span::before {
+    display: none;
+  }
 }
 
-.speed-range-button:hover { color: #0f766e; background: rgba(20, 184, 166, 0.08); }
-.speed-range-active { color: #0f766e; background: rgba(255, 255, 255, 0.72); box-shadow: 0 1px 3px rgba(15, 118, 110, 0.12); }
-
-.speed-refresh {
+/* ---------- 项目页 · 项目列表卡（.row 项目版 / .row-stack / .row-chips）---- */
+.p-plist__count {
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--p-text-3);
+}
+.p-plist__rows {
+  padding-bottom: 6px;
+}
+.p-prow {
+  position: relative;
+  display: block;
+  width: 100%;
+  padding: 10px 14px 11px 12px;
+  border: 0;
+  background: transparent;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.14s ease;
+}
+.p-prow:hover {
+  background: var(--p-card-hover);
+}
+/* 行间分隔线从图标块右侧开始（左 54 = 内边距 12 + 块 32 + 间距 10） */
+.p-prow + .p-prow::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 54px;
+  right: 0;
+  border-top: 1px solid var(--p-sep);
+}
+.p-prow__top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 32px;
+}
+.p-prow__tile {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+}
+.p-prow__name {
+  flex: 1;
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  /* 长路径最多两行（在 - / / 处自然断行），更长的部分省略，完整路径在
+     title（设计稿为单行省略；300 宽下真实路径 + 花费放不下一行，单行
+     省略号会被截断检查命中，改两行钳制保住可读性） */
+  -webkit-line-clamp: 2;
+  /* 一段路径长过整行宽时（260 窄窗）在字内兜底断行，保证任何一行都
+      放得下（300 宽的正常路径不受影响，仍按 - / / 断行） */
+  overflow-wrap: anywhere;
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--p-text);
+}
+.p-prow__name--unknown {
+  color: var(--p-text-2);
+  font-weight: 500;
+}
+.p-prow__cost {
+  flex: none;
+}
+/* 胶囊行（.row-chips）：Token · 请求 · 会话，细分隔点，从图标块右缘起 */
+.p-prow__chips {
+  display: flex;
+  align-items: center;
+  margin: 4px 0 0 42px;
+  font-size: 11.5px;
+  color: var(--p-text-3);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.p-prow__chips > span + span {
+  position: relative;
+  padding-left: 11px;
+}
+.p-prow__chips > span + span::before {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 50%;
+  width: 2px;
+  height: 2px;
+  margin-top: -1px;
+  border-radius: 50%;
+  background: var(--p-text-3);
+  opacity: 0.8;
+}
+/* 来源占比堆叠条（.row-stack）：6px、段间 2px 缝（border 画卡片底色，
+   总宽不变；段色 = 来源品牌色，与改版前 ProjectRow 同一口径） */
+.p-prow__stack {
+  display: flex;
+  height: 6px;
+  margin: 6px 0 0 42px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--p-track);
+}
+.p-prow__stack i {
+  display: block;
+  height: 100%;
+}
+.p-prow__stack i + i {
+  border-left: 2px solid var(--p-card);
+}
+/* 图例（.row-chips.legend）：占比最高的两个来源 + 其余个数（+N 的悬浮
+   提示列完整名单与占比）；放不下折行 */
+.p-prow__legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 12px;
+  margin: 6px 0 0 42px;
+  font-size: 11.5px;
+  color: var(--p-text-3);
+}
+.p-prow__legend > span {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  width: 1.625rem;
-  height: 1.625rem;
-  padding: 0;
-  border: 1px solid rgba(15, 118, 110, 0.12);
-  border-radius: 0.625rem;
-  color: rgba(15, 118, 110, 0.72);
-  background: rgba(255, 255, 255, 0.34);
+  gap: 4px;
+  flex: none;
+  white-space: nowrap;
+}
+.p-prow__legenddot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+.p-prow__legendmore {
+  color: var(--p-text-3);
+}
+
+/* ---------- 项目页 · 会话下钻 ---------- */
+/* 工具行：返回 + 项目名 + Agent 筛选（固定在滚动区上方） */
+.p-sesshead {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 7px 12px 8px;
+  border-bottom: 1px solid var(--p-sep);
+}
+.p-sesshead__back {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: -2px;
+  padding: 2px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--p-text-2);
+  font-family: inherit;
+  font-size: 11.5px;
   cursor: pointer;
-  transition: color 0.15s ease, background 0.15s ease, transform 0.15s ease;
+  transition: color 0.14s ease;
 }
-
-.speed-refresh svg { width: 0.875rem; height: 0.875rem; }
-.speed-refresh:hover { color: #0f766e; background: rgba(255, 255, 255, 0.7); }
-.speed-refresh:active { transform: scale(0.93); }
-.speed-refresh-loading svg { animation: speed-spin 0.8s linear infinite; }
-
-@keyframes speed-spin { to { transform: rotate(360deg); } }
-
-.speed-fastest-block {
+.p-sesshead__back svg {
+  width: 13px;
+  height: 13px;
+}
+.p-sesshead__back:hover {
+  color: var(--p-text);
+}
+.p-sesshead__name {
+  flex: 1;
   min-width: 0;
-  padding: 0.625rem 0.75rem;
-  border: 1px solid rgba(13, 148, 136, 0.12);
-  border-radius: 0.75rem;
-  background: rgba(255, 255, 255, 0.35);
-}
-
-.speed-kicker, .speed-overview-label, .speed-mini-label, .speed-primary-label {
-  color: rgba(71, 85, 105, 0.65);
-  font-size: 0.6875rem;
+  /* 长路径最多两行（与项目列表行同款做法）：单行省略号在 300 宽会命中
+     截断检查，两行钳制 + title 全文兼顾可读与完整 */
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
+  overflow: hidden;
+  font-size: 13px;
   font-weight: 600;
-  letter-spacing: 0.02em;
+  line-height: 1.35;
+  color: var(--p-text);
 }
-
-/* 最快值 2rem：窄窗 + 大字号档下可能超宽，单行截断兜底（单位 t/s 是独立 span，不参与截断） */
-.speed-fastest-value { color: #0f766e; font-size: 2rem; font-weight: 750; line-height: 1; letter-spacing: -0.06em; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.speed-fastest-unit { color: rgba(15, 118, 110, 0.68); font-size: 0.75rem; font-weight: 700; }
-.speed-fastest-caption { margin-top: 0.375rem; color: rgba(71, 85, 105, 0.55); font-size: 0.625rem; }
-
-.speed-overview-metric {
+.p-sesshead__nameshort {
+  display: none;
+}
+/* 窄容器放不下「{name} 的会话」整句时只显示项目名（完整文案在 title）；
+   300 宽下整句 + 返回钮 + 筛选胶囊已放不下，故 360 即切短名 */
+@container panel (max-width: 360px) {
+  .p-sesshead__namefull {
+    display: none;
+  }
+  .p-sesshead__nameshort {
+    display: inline;
+  }
+}
+.p-sesshead__filter {
+  flex: 0 1 auto;
+  min-width: 4.25rem;
+  max-width: 52%;
+}
+/* 会话列表卡：行间分隔线从行首内边距起（无图标块） */
+.p-sesslist {
+  padding-bottom: 6px;
+}
+.p-sessrow {
+  position: relative;
+  padding: 10px 14px 11px 12px;
+}
+.p-sessrow + .p-sessrow::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 12px;
+  right: 0;
+  border-top: 1px solid var(--p-sep);
+}
+.p-sessrow__top {
+  /* 300 宽下「时间 + 来源 + 耗时 + 花费」单行放不下（真实耗时 + 双币花费
+     约 200px）：放不下时「耗时 + 花费」组整体折到第二行右缘，时间与来源
+     保持完整（各项 flex:none 不挤压、无截断） */
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px 7px;
   min-width: 0;
-  padding: 0.4rem 0.5rem;
-  border: 1px solid rgba(15, 23, 42, 0.05);
-  border-radius: 0.625rem;
-  background: rgba(255, 255, 255, 0.36);
 }
-
-.speed-overview-value { margin-top: 0.2rem; overflow: hidden; color: rgba(15, 23, 42, 0.82); font-size: 0.875rem; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
-.speed-hero-footer { position: relative; z-index: 1; display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-top: 0.7rem; padding-top: 0.55rem; border-top: 1px solid rgba(15, 118, 110, 0.1); color: rgba(71, 85, 105, 0.6); font-size: 0.625rem; }
-.speed-live-mark { display: inline-flex; align-items: center; gap: 0.3rem; color: rgba(15, 118, 110, 0.76); font-weight: 600; }
-.speed-live-mark i, .speed-heading-dot { display: inline-block; width: 0.3rem; height: 0.3rem; border-radius: 50%; background: #14b8a6; box-shadow: 0 0 0 0.18rem rgba(20, 184, 166, 0.12); }
-
-.speed-inline-error { margin-top: 0.5rem; padding: 0.45rem 0.625rem; overflow: hidden; border: 1px solid rgba(239, 68, 68, 0.14); border-radius: 0.625rem; color: rgba(185, 28, 28, 0.84); background: rgba(239, 68, 68, 0.07); font-size: 0.6875rem; text-overflow: ellipsis; white-space: nowrap; }
-/* 远端数据不可用弱提示（全部设备口径下拉取失败）：灰色信息级，非报错红 */
-.speed-remote-note { margin-top: 0.5rem; padding: 0.4rem 0.625rem; overflow: hidden; border-radius: 0.625rem; color: rgba(100, 116, 139, 0.85); background: rgba(148, 163, 184, 0.1); font-size: 0.625rem; text-overflow: ellipsis; white-space: nowrap; }
-.speed-results { margin-top: 0.875rem; }
-.speed-list-heading { display: flex; align-items: center; justify-content: space-between; margin: 0 0 0.45rem; padding: 0 0.125rem; color: rgba(51, 65, 85, 0.78); font-size: 0.75rem; font-weight: 700; }
-.speed-list-heading > span:last-child { color: rgba(100, 116, 139, 0.65); font-size: 0.625rem; font-weight: 500; }
-
-.speed-model-card {
+.p-sessrow__time {
+  flex: none;
+  font-size: 11.5px;
+  color: var(--p-text-2);
+  white-space: nowrap;
+}
+/* 来源：14px 品牌块 + 来源名（取代改版前按品牌色染色的徽标） */
+.p-sessrow__src {
+  flex: none;
+  max-width: 100%;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  overflow: hidden;
+}
+.p-sessrow__srclabel {
   min-width: 0;
-  padding: 0.75rem;
-  border: 1px solid rgba(15, 23, 42, 0.075);
-  border-radius: 0.875rem;
-  background: rgba(255, 255, 255, 0.43);
-  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.035), inset 0 1px 0 rgba(255, 255, 255, 0.45);
-  transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease;
+  font-size: 11.5px;
+  color: var(--p-text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
-
-.speed-model-card:hover { border-color: rgba(20, 184, 166, 0.25); box-shadow: 0 5px 16px rgba(15, 118, 110, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.5); transform: translateY(-1px); }
-.speed-model-featured { border-color: rgba(20, 184, 166, 0.24); background: linear-gradient(135deg, rgba(240, 253, 250, 0.58), rgba(255, 255, 255, 0.4)); }
-.speed-rank { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 1.375rem; height: 1.375rem; border: 1px solid rgba(100, 116, 139, 0.16); border-radius: 0.5rem; color: rgba(100, 116, 139, 0.76); background: rgba(241, 245, 249, 0.68); font-size: 0.625rem; font-weight: 700; }
-.speed-rank-first { border-color: rgba(20, 184, 166, 0.18); color: #0f766e; background: rgba(204, 251, 241, 0.7); }
-.speed-model-name { display: block; color: rgba(15, 23, 42, 0.88); font-size: 0.875rem; font-weight: 700; letter-spacing: -0.01em; }
-.speed-warning-dot { display: inline-block; flex: none; width: 0.3rem; height: 0.3rem; border-radius: 50%; background: #f97316; }
-/* 渠道 chip：max-width 5rem 收紧 + min-width 2.25rem 保底（overflow:hidden
- * 使 flex 自动最小尺寸归 0，不显式给 min 会缩到只剩 padding——窄窗收缩
- * 时仍露出 3~4 字符保住渠道区分信息） */
-.speed-provider { max-width: 5rem; min-width: 2.25rem; padding: 0.13rem 0.35rem; overflow: hidden; border-radius: 0.3rem; color: rgba(13, 148, 136, 0.78); background: rgba(20, 184, 166, 0.08); font-size: 0.625rem; text-overflow: ellipsis; white-space: nowrap; }
-/* 来源徽标行（速度卡片第二行）：图标 + 来源名，灰色低调不与渠道 chip 抢
- * 视觉；允许收缩截断（title 给全量），样本数 shrink-0 保底可见 */
-.speed-source { display: inline-flex; flex: 0 1 auto; align-items: center; gap: 0.28rem; min-width: 0; color: rgba(100, 116, 139, 0.72); font-size: 0.625rem; font-weight: 600; }
-.speed-source-icon { flex: none; width: 0.65rem; height: 0.65rem; }
-.speed-source-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* 样本数：第二行首个可牺牲项（明细区「请求」格有兜底），可截断让位给
- * 来源名与渠道 chip；title 由组件给全量 */
-.speed-sample-count { min-width: 0; overflow: hidden; color: rgba(100, 116, 139, 0.62); font-size: 0.625rem; text-overflow: ellipsis; white-space: nowrap; }
-.speed-primary-value { color: #0f766e; font-size: 1.25rem; font-weight: 750; line-height: 1; letter-spacing: -0.04em; }
-.speed-primary-unit { color: rgba(15, 118, 110, 0.64); font-size: 0.625rem; font-weight: 700; }
-.speed-primary-label { margin-top: 0.22rem; text-align: right; }
-
-.speed-bar-wrap { display: flex; flex-direction: column; gap: 0.3rem; margin-top: 0.7rem; }
-.speed-bar-meta { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; color: rgba(100, 116, 139, 0.68); font-size: 0.625rem; }
-.speed-bar-track { width: 100%; height: 0.3rem; min-width: 0; overflow: hidden; border-radius: 999px; background: rgba(148, 163, 184, 0.16); }
-.speed-bar-fill { height: 100%; min-width: 0.15rem; border-radius: inherit; box-shadow: 0 0 7px currentColor; transition: width 0.45s ease; }
-.speed-bar-label { color: rgba(100, 116, 139, 0.68); font-size: 0.625rem; text-align: right; }
-
-.speed-mini-metric { min-width: 0; padding: 0.4rem 0.35rem; border: 1px solid rgba(15, 23, 42, 0.055); border-radius: 0.5rem; background: rgba(248, 250, 252, 0.56); text-align: center; }
-.speed-mini-primary { border-color: rgba(20, 184, 166, 0.15); background: rgba(204, 251, 241, 0.3); }
-.speed-mini-value-row { display: flex; align-items: baseline; justify-content: center; gap: 0.2rem; min-width: 0; margin-top: 0.18rem; }
-.speed-mini-value { min-width: 0; overflow: hidden; color: rgba(30, 41, 59, 0.82); font-size: 0.8125rem; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
-.speed-mini-unit { color: rgba(100, 116, 139, 0.68); font-size: 0.625rem; font-weight: 600; }
-.speed-mini-primary .speed-mini-value { color: #0f766e; }
-.speed-detail-chip { display: flex; align-items: center; justify-content: space-between; gap: 0.35rem; min-width: 0; padding: 0.32rem 0.45rem; border: 1px solid rgba(15, 23, 42, 0.045); border-radius: 0.45rem; background: rgba(248, 250, 252, 0.4); }
-.speed-detail-label { flex: none; color: rgba(100, 116, 139, 0.66); font-size: 0.625rem; }
-.speed-detail-value { min-width: 0; overflow: hidden; color: rgba(51, 65, 85, 0.8); font-size: 0.625rem; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
-.speed-detail-warn { border-color: rgba(249, 115, 22, 0.16); background: rgba(255, 247, 237, 0.56); }
-.speed-detail-warn .speed-detail-value { color: #c2410c; }
-
-.speed-state { display: flex; min-height: 13rem; flex-direction: column; align-items: center; justify-content: center; gap: 0.55rem; padding: 1rem; border: 1px dashed rgba(100, 116, 139, 0.18); border-radius: 0.875rem; background: rgba(255, 255, 255, 0.22); text-align: center; }
-.speed-state-error { border-color: rgba(239, 68, 68, 0.18); background: rgba(254, 242, 242, 0.3); }
-.speed-state-icon { display: flex; align-items: center; justify-content: center; width: 2rem; height: 2rem; border-radius: 0.75rem; color: #dc2626; background: rgba(254, 226, 226, 0.8); font-weight: 800; }
-.speed-loading-orb { width: 1.75rem; height: 1.75rem; border: 2px solid rgba(20, 184, 166, 0.16); border-top-color: #14b8a6; border-radius: 50%; animation: speed-spin 0.8s linear infinite; }
-.speed-empty-chart { display: flex; align-items: end; gap: 0.2rem; height: 1.75rem; padding: 0.35rem 0.5rem; border-radius: 0.625rem; background: rgba(226, 232, 240, 0.46); }
-.speed-empty-chart span { display: block; width: 0.25rem; border-radius: 0.2rem 0.2rem 0 0; background: rgba(20, 184, 166, 0.5); }
-.speed-empty-chart span:nth-child(1) { height: 0.45rem; }.speed-empty-chart span:nth-child(2) { height: 0.9rem; }.speed-empty-chart span:nth-child(3) { height: 0.7rem; }.speed-empty-chart span:nth-child(4) { height: 1.2rem; }
-.speed-retry-button { margin-top: 0.2rem; padding: 0.3rem 0.65rem; border: 1px solid rgba(20, 184, 166, 0.2); border-radius: 0.5rem; color: #0f766e; background: rgba(240, 253, 250, 0.7); font-size: 0.625rem; font-weight: 600; cursor: pointer; }
-.speed-retry-button:hover { background: rgba(204, 251, 241, 0.9); }
-
-.dark .speed-hero { border-color: rgba(45, 212, 191, 0.22); background: radial-gradient(circle at 100% 0%, rgba(45, 212, 191, 0.16), transparent 42%), linear-gradient(135deg, rgba(13, 148, 136, 0.18), rgba(14, 116, 144, 0.16) 58%, rgba(15, 23, 42, 0.28)); box-shadow: 0 0.35rem 1.25rem rgba(0, 0, 0, 0.14), inset 0 1px 0 rgba(226, 232, 240, 0.06); }
-.dark .speed-glyph { border-color: rgba(45, 212, 191, 0.2); color: #5eead4; background: rgba(15, 23, 42, 0.26); }
-.dark .speed-hero-title, .dark .speed-model-name { color: #e2e8f0; }
-.dark .speed-hero-subtitle, .dark .speed-kicker, .dark .speed-overview-label, .dark .speed-mini-label, .dark .speed-primary-label { color: rgba(203, 213, 225, 0.62); }
-.dark .speed-range, .dark .speed-refresh, .dark .speed-fastest-block, .dark .speed-overview-metric { border-color: rgba(226, 232, 240, 0.1); background: rgba(15, 23, 42, 0.28); }
-.dark .speed-range-button { color: rgba(203, 213, 225, 0.62); }.dark .speed-range-button:hover { color: #5eead4; background: rgba(45, 212, 191, 0.1); }.dark .speed-range-active { color: #5eead4; background: rgba(45, 212, 191, 0.13); }
-.dark .speed-refresh { color: rgba(94, 234, 212, 0.72); }.dark .speed-refresh:hover { color: #99f6e4; background: rgba(45, 212, 191, 0.12); }
-.dark .speed-fastest-value, .dark .speed-primary-value, .dark .speed-mini-primary .speed-mini-value { color: #5eead4; }.dark .speed-fastest-unit, .dark .speed-fastest-caption { color: rgba(94, 234, 212, 0.62); }
-.dark .speed-overview-value, .dark .speed-mini-value, .dark .speed-detail-value { color: rgba(226, 232, 240, 0.82); }.dark .speed-hero-footer, .dark .speed-live-mark, .dark .speed-list-heading { color: rgba(203, 213, 225, 0.68); }
-.dark .speed-model-card { border-color: rgba(226, 232, 240, 0.1); background: rgba(15, 23, 42, 0.28); box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12), inset 0 1px 0 rgba(226, 232, 240, 0.04); }.dark .speed-model-card:hover { border-color: rgba(45, 212, 191, 0.28); box-shadow: 0 5px 16px rgba(0, 0, 0, 0.18); }.dark .speed-model-featured { border-color: rgba(45, 212, 191, 0.28); background: linear-gradient(135deg, rgba(13, 148, 136, 0.13), rgba(15, 23, 42, 0.28)); }
-.dark .speed-rank { border-color: rgba(226, 232, 240, 0.12); color: rgba(203, 213, 225, 0.7); background: rgba(51, 65, 85, 0.46); }.dark .speed-rank-first { border-color: rgba(45, 212, 191, 0.24); color: #5eead4; background: rgba(13, 148, 136, 0.2); }
-.dark .speed-provider { color: #5eead4; background: rgba(45, 212, 191, 0.1); }.dark .speed-sample-count, .dark .speed-bar-meta, .dark .speed-bar-label, .dark .speed-detail-label, .dark .speed-mini-unit { color: rgba(148, 163, 184, 0.72); }.dark .speed-mini-metric, .dark .speed-detail-chip { border-color: rgba(226, 232, 240, 0.08); background: rgba(51, 65, 85, 0.22); }.dark .speed-mini-primary { border-color: rgba(45, 212, 191, 0.18); background: rgba(13, 148, 136, 0.1); }.dark .speed-detail-warn { border-color: rgba(251, 146, 60, 0.2); background: rgba(124, 45, 18, 0.16); }.dark .speed-detail-warn .speed-detail-value { color: #fdba74; }
-.dark .speed-source { color: rgba(148, 163, 184, 0.72); }
-.dark .speed-state { border-color: rgba(226, 232, 240, 0.12); background: rgba(15, 23, 42, 0.18); }.dark .speed-state-error { border-color: rgba(248, 113, 113, 0.22); background: rgba(127, 29, 29, 0.14); }.dark .speed-state-icon { color: #fca5a5; background: rgba(127, 29, 29, 0.3); }.dark .speed-retry-button { color: #5eead4; border-color: rgba(45, 212, 191, 0.22); background: rgba(13, 148, 136, 0.14); }
-.dark .speed-remote-note { color: rgba(148, 163, 184, 0.85); background: rgba(51, 65, 85, 0.32); }
+.p-sessrow__srcnone {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  background: var(--p-surface-2);
+}
+.p-sessrow__end {
+  margin-left: auto;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.p-sessrow__dur {
+  font-size: 11px;
+  color: var(--p-text-3);
+  white-space: nowrap;
+}
+/* 模型胶囊行：最多 3 枚 + 「+N」（完整名在 title）。单行放不下时折行
+   而不是容器裁剪（裁剪会静默吃掉尾部胶囊和「+N」，且单胶囊省略号会
+   命中截断检查；每枚胶囊超过 120px 才自行省略） */
+.p-sessrow__models {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 4px;
+  margin-top: 5px;
+  white-space: nowrap;
+}
+.p-sessrow__model {
+  flex: none;
+  max-width: 120px;
+  padding: 1.5px 6px;
+  border-radius: 6px;
+  background: var(--p-surface-2);
+  color: var(--p-text-2);
+  font-size: 10.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.p-sessrow__modelmore {
+  flex: none;
+  font-size: 10.5px;
+  color: var(--p-text-3);
+}
+/* 指标行：「标签 值」细分隔点隔开，整体可折行、项内不截断（每项 title 保留） */
+.p-sessrow__metrics {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  row-gap: 2px;
+  margin-top: 5px;
+  font-size: 11px;
+  color: var(--p-text-3);
+}
+.p-sessrow__metrics > span {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  white-space: nowrap;
+}
+.p-sessrow__metrics b {
+  font-weight: 500;
+  color: var(--p-text-2);
+}
+.p-sessrow__metrics i {
+  flex: none;
+  align-self: center;
+  width: 2px;
+  height: 2px;
+  margin: 0 6px;
+  border-radius: 50%;
+  background: var(--p-text-3);
+  opacity: 0.8;
+}
+.p-sesslist__end {
+  text-align: center;
+  font-size: 11px;
+  color: var(--p-text-3);
+}
 
 /* tab 栏横向溢出时的右缘渐隐提示（StatsPanel 检测到可滚动才启用，
  * mask 让最右 28px 内容淡出，暗示右侧还有更多 tab） */
@@ -826,51 +1229,57 @@ body,
   outline: 2px solid color-mix(in srgb, var(--p-accent) 45%, transparent);
   outline-offset: -2px;
 }
-/* 「调整显示」编辑态：明确画出可调整边界与常显手柄 */
+/* 「调整显示」编辑态：明确画出可调整边界与常显手柄（中性描边，与卡片
+ * 系统一致的安静观感；强调色只留给手柄提示条） */
 .card-frame--editing {
-  outline: 1px dashed color-mix(in srgb, var(--p-accent) 45%, transparent);
+  outline: 1px dashed color-mix(in srgb, var(--p-text) 30%, transparent);
   outline-offset: 2px;
 }
 .card-frame--editing > .card-frame__grip {
   opacity: 1;
-  background: color-mix(in srgb, var(--p-accent) 6%, transparent);
+  background: color-mix(in srgb, var(--p-text) 5%, transparent);
 }
 .card-frame--editing > .card-frame__grip > span {
   width: 48px;
-  background: color-mix(in srgb, var(--p-accent) 65%, transparent);
+  background: color-mix(in srgb, var(--p-text) 45%, transparent);
 }
 .card-frame--dragging > .card-frame__grip > span {
   width: 48px;
-  background: color-mix(in srgb, var(--p-accent) 80%, transparent);
+  background: color-mix(in srgb, var(--p-text) 62%, transparent);
 }
 body.card-resizing,
 body.card-resizing * {
   cursor: ns-resize !important;
   user-select: none !important;
 }
+/* 列表卡「展开全部 / 收起」脚行：设计稿 .card-foot（上边线 + 居中按钮）。
+ * 悬浮提示（「已展开全部，改为页面整体滚动」）展开时居中一行 */
 .card-frame__listfoot {
   display: flex;
   align-items: center;
-  justify-content: flex-end;
+  justify-content: center;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 0 10px;
   flex: none;
-  margin-top: 6px;
+  min-height: 36px;
+  margin-top: 0;
+  padding: 0 16px;
+  border-top: 1px solid var(--p-sep);
 }
 .card-frame__listhint {
-  margin-right: auto;
+  margin: 0 auto;
   font-size: 11px;
   line-height: 1.4;
   color: var(--p-text-3);
 }
 .card-frame__linkbtn {
-  padding: 2px 6px;
+  padding: 4px 6px;
   border: none;
   border-radius: 6px;
   background: transparent;
   color: var(--p-accent);
-  font-size: 11px;
-  font-weight: 550;
+  font-size: 12px;
+  font-weight: 500;
   cursor: pointer;
   transition: background 0.12s ease;
 }
@@ -880,331 +1289,357 @@ body.card-resizing * {
 
 /* ============================================================
  * 「调整显示」编辑栏与入口：两窗共用结构类，着色走各自主题变量。
- * 编辑栏吸附在滚动容器顶部，卡片列表可滚动，页面卡片仍可见并常显拖动手柄。
+ * 面板观感（悬浮面板改版任务 8）：编辑栏是一张浮在页面内容上方的吸顶卡
+ * （距顶 8px、--p-menu-shadow 投影），最高约占面板高度 70%，卡片清单内部
+ * 滚动；分段控件 / 胶囊 / 按钮与外壳同一套令牌。主窗口仍用各自 CSS 里的
+ * 同名旧观感，互不影响。
  * ============================================================ */
 .layout-entry {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 3px 7px;
-  border: 1px solid rgba(15, 23, 42, 0.08);
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.5);
-  color: rgba(51, 65, 85, 0.72);
-  font-size: 10px;
+  padding: 2px 6px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--p-text-2);
+  font-family: inherit;
+  font-size: 11.5px;
   font-weight: 500;
   cursor: pointer;
-  transition: color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
+  transition: color 0.12s ease, background 0.12s ease;
 }
 .layout-entry:hover {
-  color: #0284c7;
-  border-color: rgba(14, 165, 233, 0.28);
-  background: rgba(14, 165, 233, 0.07);
-}
-.dark .layout-entry {
-  border-color: rgba(226, 232, 240, 0.12);
-  background: rgba(15, 23, 42, 0.35);
-  color: rgba(226, 232, 240, 0.68);
-}
-.dark .layout-entry:hover {
-  color: #7dd3fc;
-  border-color: rgba(56, 189, 248, 0.3);
-  background: rgba(56, 189, 248, 0.12);
+  color: var(--p-text);
+  background: var(--p-hover);
 }
 .layout-editor {
   position: sticky;
-  top: 0;
+  top: 8px;
   z-index: 30;
   /* 页面是 flex column：编辑栏始终在最前，卡片用各自的 order 排序 */
   order: -1;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 9px 10px;
-  border: 1px solid rgba(14, 165, 233, 0.28);
-  border-radius: 14px;
-  background: rgba(248, 250, 252, 0.96);
-  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.14);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  gap: 8px;
+  padding: 12px;
+  border-radius: 16px;
+  background: var(--p-card);
+  box-shadow: var(--p-menu-shadow);
+  /* 编辑栏最高到面板高度（留出吸顶的 8px 与底部余量），卡片清单区内部
+     滚动并有保底高度（约 3-4 行）——放 70% 时清单只剩一行半 */
+  max-height: calc(100% - 16px);
 }
-.dark .layout-editor {
-  border-color: rgba(56, 189, 248, 0.3);
-  background: rgba(15, 23, 42, 0.96);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+/* 「▲ / ▼」展开指示：面板里字符不再渲染，用 CSS 画箭头跟随 aria-expanded
+   朝向；主窗口（dashboard.css，无 .panel-shell）不受影响 */
+.layout-editor__caret {
+  display: none;
+}
+.panel-shell .layout-editor__btn[aria-expanded]::after {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin-left: 5px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(45deg);
+  transition: transform 0.15s ease;
+}
+.panel-shell .layout-editor__btn[aria-expanded="true"]::after {
+  transform: rotate(-135deg) translate(1px, 1px);
+}
+/* 全部卡片隐藏：固定说明块收紧（提示与「已隐藏 N 张」计数信息重复度高），
+   给清单让出空间，编辑栏不出面板 */
+.layout-editor--all-hidden .layout-editor__empty {
+  padding: 4px 6px;
+  font-size: 11px;
 }
 .layout-editor__top {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 4px 8px;
+  flex: none;
 }
 .layout-editor__heading {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 5px;
+  gap: 3px 6px;
   min-width: 0;
 }
 .layout-editor__title {
-  font-size: 11px;
-  font-weight: 700;
-  color: rgba(15, 23, 42, 0.9);
-}
-.dark .layout-editor__title {
-  color: rgba(226, 232, 240, 0.92);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--p-text);
 }
 .layout-editor__badge {
-  padding: 1px 5px;
-  border-radius: 999px;
-  background: rgba(14, 165, 233, 0.14);
-  color: #0284c7;
-  font-size: 8px;
-  font-weight: 600;
-}
-.dark .layout-editor__badge {
-  background: rgba(56, 189, 248, 0.16);
-  color: #7dd3fc;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--p-accent) 12%, transparent);
+  color: var(--p-accent);
+  font-size: 11px;
+  font-weight: 500;
 }
 .layout-editor__meta {
-  font-size: 9px;
-  color: rgba(51, 65, 85, 0.55);
-}
-.dark .layout-editor__meta {
-  color: rgba(226, 232, 240, 0.55);
+  font-size: 11px;
+  color: var(--p-text-3);
 }
 .layout-editor__actions {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 3px;
+  gap: 4px;
 }
 .layout-editor__btn {
-  padding: 3px 7px;
-  border: 1px solid rgba(15, 23, 42, 0.1);
-  border-radius: 7px;
-  background: rgba(255, 255, 255, 0.7);
-  color: rgba(51, 65, 85, 0.78);
-  font-size: 9px;
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid var(--p-line);
+  border-radius: 8px;
+  background: var(--p-surface-2);
+  color: var(--p-text);
+  font-family: inherit;
+  font-size: 11.5px;
   font-weight: 500;
   cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
 }
 .layout-editor__btn:hover {
-  color: #0284c7;
-  background: rgba(14, 165, 233, 0.08);
+  background: color-mix(in srgb, var(--p-text) 6%, var(--p-surface-2));
+}
+.layout-editor__btn--ghost {
+  border-color: transparent;
+  background: transparent;
+  color: var(--p-text-2);
+}
+.layout-editor__btn--ghost:hover {
+  color: var(--p-text);
+  background: var(--p-hover);
 }
 .layout-editor__btn--primary {
   border-color: transparent;
-  background: #0ea5e9;
+  background: var(--p-accent);
   color: #fff;
+  font-weight: 600;
+  /* 300 宽放不下四个按钮时「完成」随 flex wrap 落到新行并靠右 */
+  margin-left: auto;
 }
 .layout-editor__btn--primary:hover {
-  background: #0284c7;
+  background: color-mix(in srgb, var(--p-accent) 86%, #000);
   color: #fff;
 }
-.dark .layout-editor__btn {
-  border-color: rgba(226, 232, 240, 0.14);
-  background: rgba(15, 23, 42, 0.5);
-  color: rgba(226, 232, 240, 0.78);
-}
-.dark .layout-editor__btn:hover {
-  color: #7dd3fc;
-  background: rgba(56, 189, 248, 0.12);
-}
-.dark .layout-editor__btn--primary,
-.dark .layout-editor__btn--primary:hover {
-  border-color: transparent;
-  background: #0284c7;
-  color: #fff;
+.layout-editor__btn:focus-visible,
+.layout-editor__mini:focus-visible,
+.layout-editor__select:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--p-accent) 55%, transparent);
+  outline-offset: 1px;
 }
 .layout-editor__hint {
   margin: 0;
-  font-size: 8.5px;
-  line-height: 1.45;
-  color: rgba(51, 65, 85, 0.55);
-}
-.dark .layout-editor__hint {
-  color: rgba(226, 232, 240, 0.55);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--p-text-3);
+  flex: none;
 }
 .layout-editor__schemes {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 5px;
+  gap: 4px 8px;
+  flex: none;
 }
 .layout-editor__label {
-  font-size: 9px;
-  font-weight: 600;
-  color: rgba(51, 65, 85, 0.6);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--p-text-2);
 }
-.dark .layout-editor__label {
-  color: rgba(226, 232, 240, 0.6);
-}
+/* 显示方案分段控件：同外壳时间范围分段（--p-track 底 + 白色滑块） */
 .layout-editor__scheme-pills {
+  position: relative;
   display: flex;
   gap: 2px;
   padding: 2px;
+  border-radius: 10px;
+  background: var(--p-track);
+}
+.layout-editor__thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  height: calc(100% - 4px);
   border-radius: 8px;
-  background: rgba(15, 23, 42, 0.05);
+  background: var(--p-thumb);
+  box-shadow: var(--p-thumb-shadow);
+  transition: transform 0.18s cubic-bezier(0.2, 0.9, 0.2, 1);
 }
-.dark .layout-editor__scheme-pills {
-  background: rgba(226, 232, 240, 0.08);
-}
-.layout-editor__pill {
-  padding: 2px 7px;
+.layout-editor__scheme-pills > button {
+  position: relative;
+  z-index: 1;
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  padding: 0 10px;
   border: none;
-  border-radius: 6px;
+  border-radius: 8px;
   background: transparent;
-  color: rgba(51, 65, 85, 0.7);
-  font-size: 9px;
+  color: var(--p-text-2);
+  font-family: inherit;
+  font-size: 11.5px;
   font-weight: 500;
+  white-space: nowrap;
   cursor: pointer;
+  transition: color 0.15s ease;
 }
-.layout-editor__pill--active {
-  background: #0ea5e9;
-  color: #fff;
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.16);
+.layout-editor__scheme-pills > button:hover {
+  color: var(--p-text);
 }
-.dark .layout-editor__pill {
-  color: rgba(226, 232, 240, 0.72);
-}
-.dark .layout-editor__pill--active {
-  background: rgba(255, 255, 255, 0.85);
-  color: #16233d;
+.layout-editor__scheme-pills > button[aria-pressed="true"] {
+  color: var(--p-text);
+  font-weight: 600;
 }
 .layout-editor__list {
+  /* 占满编辑栏剩余高度（其余块 flex:none），编辑栏 max-height 命中时
+     这里内部滚动；保底 120px（约 3-4 行）——全部隐藏时由修饰类收紧 */
+  flex: 1 1 auto;
   display: flex;
   flex-direction: column;
   gap: 2px;
-  max-height: 34vh;
+  min-height: 120px;
   overflow-y: auto;
   padding-right: 2px;
+}
+.layout-editor--all-hidden .layout-editor__list {
+  min-height: 72px;
+}
+/* 窄容器 / 特大字号档（容器 panel 是面板 #root；.panel-shell 限定只作用
+   悬浮面板）：固定说明块收敛，保住卡片清单的可见高度。260 档各收一行，
+   ≤250 直接隐藏并让「显示方案」标签与分段控件上下排 */
+@container panel (max-width: 280px) {
+  .panel-shell .layout-editor__hint {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 1;
+    overflow: hidden;
+  }
+}
+@container panel (max-width: 250px) {
+  .panel-shell .layout-editor__hint {
+    display: none;
+  }
+  .panel-shell .layout-editor__schemes {
+    flex-direction: column;
+    align-items: stretch;
+  }
 }
 .layout-editor__row {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 4px;
-  padding: 3px 4px;
-  border-radius: 7px;
-  background: rgba(255, 255, 255, 0.5);
-  border: 1px solid transparent;
+  gap: 3px 6px;
+  padding: 4px 6px;
+  border-radius: 8px;
 }
 .layout-editor__row:hover {
-  border-color: rgba(14, 165, 233, 0.2);
+  background: var(--p-hover);
 }
 .layout-editor__row.is-dragging {
   opacity: 0.55;
 }
+/* 被隐藏的卡片：名字置灰，右侧控件照常可用（主窗口改版时定的规矩） */
 .layout-editor__row.is-hidden .layout-editor__name {
-  opacity: 0.5;
-  text-decoration: line-through;
-}
-.dark .layout-editor__row {
-  background: rgba(15, 23, 42, 0.4);
+  opacity: 0.45;
 }
 .layout-editor__grip {
   flex: none;
-  color: rgba(51, 65, 85, 0.35);
-  font-size: 11px;
+  color: var(--p-text-3);
+  font-size: 12px;
   line-height: 1;
   cursor: grab;
   user-select: none;
 }
-.dark .layout-editor__grip {
-  color: rgba(226, 232, 240, 0.35);
-}
 .layout-editor__name {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   flex: 1;
-  min-width: 90px;
-  font-size: 9px;
-  color: rgba(15, 23, 42, 0.82);
-}
-.dark .layout-editor__name {
-  color: rgba(226, 232, 240, 0.85);
+  min-width: 96px;
+  font-size: 12.5px;
+  color: var(--p-text);
+  cursor: pointer;
 }
 .layout-editor__name input {
-  accent-color: #0ea5e9;
-  width: 12px;
-  height: 12px;
+  accent-color: var(--p-accent);
+  width: 13px;
+  height: 13px;
+  margin: 0;
 }
 .layout-editor__row-actions {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 3px;
   flex-wrap: wrap;
 }
 .layout-editor__select {
-  height: 18px;
-  padding: 0 2px;
-  border: 1px solid rgba(15, 23, 42, 0.1);
-  border-radius: 5px;
-  background: rgba(255, 255, 255, 0.7);
-  color: rgba(51, 65, 85, 0.8);
-  font-size: 8px;
-}
-.dark .layout-editor__select {
-  border-color: rgba(226, 232, 240, 0.14);
-  background: rgba(15, 23, 42, 0.6);
-  color: rgba(226, 232, 240, 0.8);
-}
-.layout-editor__mini {
-  height: 18px;
+  height: 24px;
   padding: 0 4px;
-  border: 1px solid rgba(15, 23, 42, 0.08);
-  border-radius: 5px;
-  background: transparent;
-  color: rgba(51, 65, 85, 0.65);
-  font-size: 8px;
+  border: 1px solid var(--p-line);
+  border-radius: 7px;
+  background: var(--p-surface-2);
+  color: var(--p-text-2);
+  font-family: inherit;
+  font-size: 11px;
   cursor: pointer;
 }
+.layout-editor__mini {
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid var(--p-line);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--p-text-2);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 0.12s ease, border-color 0.12s ease, background 0.12s ease;
+}
 .layout-editor__mini:hover:not(:disabled) {
-  color: #0284c7;
-  border-color: rgba(14, 165, 233, 0.3);
+  color: var(--p-accent);
+  border-color: color-mix(in srgb, var(--p-accent) 38%, var(--p-line));
 }
 .layout-editor__mini:disabled {
   opacity: 0.35;
   cursor: default;
 }
 .layout-editor__mini.is-on {
-  color: #0284c7;
-  background: rgba(14, 165, 233, 0.1);
-}
-.dark .layout-editor__mini {
-  border-color: rgba(226, 232, 240, 0.12);
-  color: rgba(226, 232, 240, 0.68);
-}
-.dark .layout-editor__mini.is-on {
-  color: #7dd3fc;
-  background: rgba(56, 189, 248, 0.12);
+  color: var(--p-accent);
+  border-color: color-mix(in srgb, var(--p-accent) 38%, var(--p-line));
+  background: color-mix(in srgb, var(--p-accent) 10%, transparent);
 }
 .layout-editor__mini--icon {
-  width: 18px;
+  width: 24px;
   padding: 0;
-  font-size: 10px;
 }
+/* 编辑态里「所有卡片都已隐藏」的行内提示：中性浅底 + 恢复按钮 */
 .layout-editor__empty {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 6px;
-  padding: 5px 6px;
-  border-radius: 7px;
-  background: rgba(245, 158, 11, 0.1);
-  color: rgba(120, 53, 15, 0.9);
-  font-size: 8.5px;
-}
-.dark .layout-editor__empty {
-  background: rgba(245, 158, 11, 0.14);
-  color: #fde68a;
+  gap: 4px 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--p-surface-2);
+  color: var(--p-text-2);
+  font-size: 11.5px;
+  flex: none;
 }
 
-/* 字号控件：增减按钮（输入框与预设复用两窗通用工具类） */
+/* 字号控件：步进器按钮（中性小方钮，与输入框同族；预设胶囊走 .p-pill） */
 .font-size-control__step {
   display: inline-flex;
   align-items: center;
@@ -1213,74 +1648,49 @@ body.card-resizing * {
   height: 26px;
   flex: none;
   padding: 0;
-  border: 1px solid rgba(15, 23, 42, 0.1);
+  border: 1px solid var(--p-line);
   border-radius: 8px;
-  background: rgba(255, 255, 255, 0.4);
-  color: rgba(51, 65, 85, 0.75);
+  background: var(--p-surface-2);
+  color: var(--p-text-2);
   font-size: 14px;
   line-height: 1;
   cursor: pointer;
   transition: background 0.12s ease, color 0.12s ease;
 }
 .font-size-control__step:hover:not(:disabled) {
-  background: rgba(15, 23, 42, 0.06);
-  color: rgba(15, 23, 42, 0.85);
+  background: color-mix(in srgb, var(--p-text) 6%, var(--p-surface-2));
+  color: var(--p-text);
 }
 .font-size-control__step:disabled {
   opacity: 0.4;
   cursor: not-allowed;
 }
-.dark .font-size-control__step {
-  border-color: rgba(226, 232, 240, 0.12);
-  background: rgba(15, 23, 42, 0.35);
-  color: rgba(226, 232, 240, 0.72);
+/* 字号自定义输入框：标准中性输入框观感（JSX 是共用组件，只在面板换肤） */
+.panel-shell .font-size-control__field {
+  background: var(--p-surface-2);
+  border-color: var(--p-line);
+  border-radius: 8px;
 }
-.dark .font-size-control__step:hover:not(:disabled) {
-  background: rgba(226, 232, 240, 0.1);
-  color: rgba(226, 232, 240, 0.92);
+/* 「恢复默认」：灰色文字按钮（原强调色是主窗口的观感）；与「−」「+」
+   步进器同高、行内居中——裸 inline 按钮文字基线偏低，看起来矮一截 */
+.panel-shell .font-size-control button.text-sky-600 {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  color: var(--p-text-2);
+  font-size: 11.5px;
+}
+.panel-shell .font-size-control button.text-sky-600:hover {
+  color: var(--p-text);
+}
+/* 特大字号 / 英文窄窗：预设胶囊（小/标准/大/特大/自定义）左右内边距收紧，
+   「自定义」两个字不再横向溢出 2px */
+@container panel (max-width: 260px) {
+  .panel-shell .font-size-control .p-pill {
+    padding: 0 5px;
+  }
 }
 
-/* 字号分档下的面板头部适配：整体缩放后 CSS 布局宽度变窄，11 个图标按钮
-   不再按 22px 硬撑一行——换行/让时间范围预设换行，保证所有入口仍可点击 */
-html[data-font-tier="md"] .panel-topbar,
-html[data-font-tier="lg"] .panel-topbar,
-html[data-font-tier="xl"] .panel-topbar {
-  flex-wrap: wrap;
-  row-gap: 4px;
-}
-html[data-font-tier="md"] .panel-toolbar,
-html[data-font-tier="lg"] .panel-toolbar,
-html[data-font-tier="xl"] .panel-toolbar {
-  margin-left: auto;
-  flex: 1 1 100%;
-  max-width: 100%;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  row-gap: 2px;
-}
-/* 图标按钮保持 22px 命中区，不允许被 flex 压扁；宁可换行也不缩小入口 */
-html[data-font-tier="md"] .panel-toolbar > .toolbar-btn,
-html[data-font-tier="lg"] .panel-toolbar > .toolbar-btn,
-html[data-font-tier="xl"] .panel-toolbar > .toolbar-btn {
-  flex: none;
-}
-html[data-font-tier="md"] .panel-range__presets,
-html[data-font-tier="lg"] .panel-range__presets,
-html[data-font-tier="xl"] .panel-range__presets {
-  flex-wrap: wrap;
-  row-gap: 3px;
-}
-html[data-font-tier="md"] .panel-range__presets > button,
-html[data-font-tier="lg"] .panel-range__presets > button,
-html[data-font-tier="xl"] .panel-range__presets > button {
-  flex: 1 1 30%;
-  min-width: 30%;
-}
-html[data-font-tier="md"] .panel-range > .flex,
-html[data-font-tier="lg"] .panel-range > .flex,
-html[data-font-tier="xl"] .panel-range > .flex {
-  flex-wrap: wrap;
-}
 /* 特大字号：整体缩放后面板逻辑宽度只剩约 200px，内容区左右内边距略收，
    给卡片多留横向空间，减少额度行 / 趋势刻度把页面撑出横向滚动 */
 html[data-font-tier="xl"] .page-stack {
@@ -1444,8 +1854,6 @@ html[data-font-tier="xl"] .page-stack {
     0 2px 6px rgba(22, 22, 32, 0.06);
   --p-switch-on: var(--p-accent);
   --p-switch-knob: #ffffff;
-  /* 旧英雄卡渐变大数字（汇总页重排时移除） */
-  --p-value-grad: linear-gradient(118deg, #0284c7 0%, #4f46e5 100%);
 }
 
 .dark {
@@ -1475,8 +1883,6 @@ html[data-font-tier="xl"] .page-stack {
   --p-menu-shadow: 0 0 0 1px rgba(255, 255, 255, 0.09), 0 16px 40px rgba(0, 0, 0, 0.5);
   --p-switch-on: var(--p-accent);
   --p-switch-knob: #ffffff;
-  /* 旧英雄卡渐变大数字（汇总页重排时移除） */
-  --p-value-grad: linear-gradient(118deg, #f4f7ff 0%, #c4d0ff 100%);
 }
 
 /* ---------- 图标按钮 ----------
@@ -1664,15 +2070,24 @@ html[data-font-tier="xl"] .page-stack {
   width: 100%;
   height: 100%;
 }
+/* 中性图标块（设计稿 .tile.neutral）：非品牌图标（项目行的文件夹等），
+ * 底 --p-surface-2、图标 --p-text-2，图形 17px（同 32px .tile.glyph） */
+.p-tile--neutral {
+  background: var(--p-surface-2);
+  color: var(--p-text-2);
+}
+.p-tile--neutral svg {
+  width: 17px;
+  height: 17px;
+}
 /* 选中标签里的品牌块描一圈细环，从白底滑块上「托」出来（.tab.on .mini-tile） */
 .p-tab[aria-pressed="true"] .p-tile {
   box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.06);
 }
 
-/* ---------- 第二行：时间范围 + 设备筛选 ----------
- * 设计稿 .bar。RangePicker 自带 .p-row（分段控件 flex:1 + 设备胶囊），
- * 这里只负责行内边距；速度页暂不渲染这一行（后续任务接手，届时把
- * 显示条件与 trailing 换掉即可，StatsPanel 里有对应注释块） */
+/* ---------- 第二行：时间范围 + 行尾控件 ----------
+ * 设计稿 .bar。RangePicker 自带 .p-row（分段控件 flex:1 + trailing）：
+ * 其它页面 trailing 是设备筛选胶囊，速度页是本机 / 全部口径开关（.p-scope） */
 .p-toolbar {
   flex: none;
   padding: 8px 12px 10px;
@@ -1749,7 +2164,8 @@ html[data-font-tier="xl"] .page-stack {
   min-width: 62px;
   max-width: 60%;
 }
-.p-toolbar .p-device > button {
+.p-toolbar .p-device > button,
+.p-sesshead .p-device > button {
   height: 30px;
   padding: 0 9px 0 11px;
   border-radius: 10px;
@@ -1758,16 +2174,19 @@ html[data-font-tier="xl"] .page-stack {
   font-size: 12px;
   font-weight: 500;
 }
-.p-toolbar .p-device > button:hover:not(:disabled) {
+.p-toolbar .p-device > button:hover:not(:disabled),
+.p-sesshead .p-device > button:hover:not(:disabled) {
   background: color-mix(in srgb, var(--p-text) 5%, var(--p-track));
 }
-.p-toolbar .p-device > button > span {
+.p-toolbar .p-device > button > span,
+.p-sesshead .p-device > button > span {
   max-width: none;
   color: var(--p-text-2);
   font-size: 12px;
   font-weight: 500;
 }
-.p-toolbar .p-device > button > svg {
+.p-toolbar .p-device > button > svg,
+.p-sesshead .p-device > button > svg {
   width: 12px;
   height: 12px;
   color: var(--p-text-2);
@@ -1775,7 +2194,8 @@ html[data-font-tier="xl"] .page-stack {
 }
 /* 展开的设备列表：与「更多」菜单同一套卡片观感（同样作用域限定，
  * 主窗口的下拉不受影响） */
-.p-toolbar .p-device [role="listbox"] {
+.p-toolbar .p-device [role="listbox"],
+.p-sesshead .p-device [role="listbox"] {
   border: 0;
   border-radius: 14px;
   background: var(--p-menu-bg);
@@ -1783,15 +2203,51 @@ html[data-font-tier="xl"] .page-stack {
   padding: 6px;
   min-width: 148px;
 }
-.p-toolbar .p-device [role="option"] {
+.p-toolbar .p-device [role="option"],
+.p-sesshead .p-device [role="option"] {
   height: 30px;
   border-radius: 8px;
   font-size: 13px;
   color: var(--p-text);
 }
 .p-toolbar .p-device [role="option"]:hover,
-.p-toolbar .p-device [role="option"][aria-selected="true"] {
+.p-toolbar .p-device [role="option"][aria-selected="true"],
+.p-sesshead .p-device [role="option"]:hover,
+.p-sesshead .p-device [role="option"][aria-selected="true"] {
   background: var(--p-hover);
+}
+
+/* 速度页口径开关（trailing 槽，设计稿 .seg.mini.scope）：小分段 本机 | 全部，
+ * 选中格用滑块底色（与时间分段同一枚「托起」观感） */
+.p-scope {
+  flex: none;
+  display: flex;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--p-track);
+}
+.p-scope__item {
+  height: 20px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--p-text-2);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 0.15s ease;
+}
+.p-scope__item:hover {
+  color: var(--p-text);
+}
+.p-scope__item[aria-selected="true"] {
+  background: var(--p-thumb);
+  color: var(--p-text);
+  font-weight: 600;
+  box-shadow: var(--p-thumb-shadow);
 }
 
 /* 窄容器（≤280px：260 窗与放大字号档）下的时间行紧凑适配，
@@ -1805,9 +2261,13 @@ html[data-font-tier="xl"] .page-stack {
     padding: 0 2px;
     font-size: 11.5px;
   }
-  /* 设备胶囊的内边距也收一点（设计稿 ≤280 档对 .pop 的做法） */
+  /* 设备胶囊 / 口径开关的内边距也收一点（设计稿 ≤280 档对 .pop /
+   * .seg.mini.scope 的做法） */
   .p-toolbar .p-device > button {
     padding: 0 7px 0 8px;
+  }
+  .p-scope__item {
+    padding: 0 6px;
   }
   .p-seg__item--custom .p-seg__label {
     display: none;
@@ -1815,17 +2275,16 @@ html[data-font-tier="xl"] .page-stack {
   .p-seg__item--custom .p-seg__icon {
     display: block;
   }
-  /* 趋势图横轴刻度：11px 的「00:00」在 260 窗会与相邻刻度相碰
-   * （标签间距由 TrendChart 的桶距启发式决定，JSX 两窗共用不能动），
-   * 窄容器下收到 10px 换取不重叠；300 宽及以上保持 11px 下限。
-   * 加 .panel-shell 前缀提高特异性：基础规则在文件更靠后，同特异性
-   * 会被源顺序覆盖回去。 */
-  .panel-shell .p-chart-label {
-    font-size: 10px;
-  }
-  /* 首个刻度左对齐（其余居中），260 窗下会碰到第二个刻度：略收字距 */
-  .panel-shell .p-chart-label:first-child {
-    letter-spacing: -0.08em;
+  /* 趋势图刻度密度已由 TrendChart 的 labelTarget（面板传 4）从源头收稀，
+   * 11px 微字下限的刻度不再重叠，此前的 10px 临时缩字规则删除 */
+}
+
+/* 速度页的口径开关（≈80px）比设备胶囊（最小 62px）宽：逻辑宽度 ≤330 时
+ * 分段格内边距收到 2px（「自定义」文字右缘仍在自身盒内，不产生截断）。
+ * 只作用于挂口径开关的那一档（data-scope），其它页面的设备筛选不受影响 */
+@container panel (max-width: 330px) {
+  .p-toolbar[data-scope] .p-seg__item {
+    padding: 0 2px;
   }
 }
 
@@ -1845,6 +2304,20 @@ html[data-font-tier="xl"] .page-stack {
   }
 }
 
+/* 英文 + 速度页：口径开关（Local / All）比设备胶囊宽，≤360 就把开关折到
+ * 第二行右缘（时间分段整行）；其它页面的设备胶囊维持原折行阈值不动 */
+@container panel (max-width: 360px) {
+  .p-toolbar[data-locale="en"][data-scope] .p-row {
+    flex-wrap: wrap;
+  }
+  .p-toolbar[data-locale="en"][data-scope] .p-seg {
+    flex: 1 1 100%;
+  }
+  .p-toolbar[data-locale="en"][data-scope] .p-scope {
+    margin-left: auto;
+  }
+}
+
 /* 英文专属折行兜底（逻辑宽度 ≤290，实测 300 单行刚好够、260 不够）：
  * 分段整段折行（占满第一行、设备胶囊落到第二行右缘） */
 @container panel (max-width: 290px) {
@@ -1861,7 +2334,7 @@ html[data-font-tier="xl"] .page-stack {
 }
 
 /* 更窄的兜底（≤250px，如特大字号档 16px 时逻辑宽度约 244）：单行 +
- * 图标也放不下，分段整段折行（占满第一行、设备胶囊落到第二行右缘），
+ * 图标也放不下，分段整段折行（占满第一行、行尾控件落到第二行右缘），
  * 任何一项都不截断，滑块等分逻辑保持成立；不限语言 */
 @container panel (max-width: 250px) {
   .p-toolbar .p-row {
@@ -1870,7 +2343,8 @@ html[data-font-tier="xl"] .page-stack {
   .p-toolbar .p-seg {
     flex: 1 1 100%;
   }
-  .p-toolbar .p-device {
+  .p-toolbar .p-device,
+  .p-toolbar .p-scope {
     margin-left: auto;
     max-width: 100%;
   }
@@ -1891,204 +2365,7 @@ html[data-font-tier="xl"] .page-stack {
   flex: none;
 }
 
-/* ---------- 英雄卡（合计花费）---------- */
-.p-hero {
-  position: relative;
-  flex: none;
-  overflow: hidden;
-  border-radius: 14px;
-  padding: 10px 12px 11px;
-  border: 1px solid var(--p-card-border);
-  background: var(--p-card);
-  box-shadow: var(--p-card-shadow);
-}
-.p-hero::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  background: radial-gradient(
-      130% 100% at 100% 0%,
-      rgba(14, 165, 233, 0.16),
-      transparent 58%
-    ),
-    radial-gradient(
-      90% 80% at 0% 100%,
-      rgba(99, 102, 241, 0.1),
-      transparent 62%
-    );
-}
-.dark .p-hero::before {
-  background: radial-gradient(
-      130% 100% at 100% 0%,
-      rgba(56, 189, 248, 0.2),
-      transparent 58%
-    ),
-    radial-gradient(
-      90% 80% at 0% 100%,
-      rgba(129, 140, 248, 0.14),
-      transparent 62%
-    );
-}
-.p-hero > * {
-  position: relative;
-}
-.p-hero__head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.p-eyebrow {
-  font-size: 12px;
-  font-weight: 500;
-  letter-spacing: 0.01em;
-  color: var(--p-text-2);
-}
-.p-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 6px;
-  border-radius: 999px;
-  font-size: 8.5px;
-  font-weight: 600;
-  color: var(--p-ok);
-  background: color-mix(in srgb, var(--p-ok) 13%, transparent);
-}
-.p-badge i {
-  width: 4px;
-  height: 4px;
-  border-radius: 50%;
-  background: currentColor;
-}
-.p-hero__value {
-  margin-top: 3px;
-  font-size: 28px;
-  font-weight: 700;
-  line-height: 1.06;
-  letter-spacing: -0.03em;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  background: var(--p-value-grad);
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-}
-.p-hero__foot {
-  margin-top: 8px;
-  padding-top: 7px;
-  border-top: 1px solid var(--p-sep);
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: 12px;
-  align-items: start;
-}
-.p-label {
-  font-size: 11.5px;
-  font-weight: 500;
-  letter-spacing: 0.01em;
-  color: var(--p-text-3);
-}
-.p-hero__tokens {
-  margin-top: 2px;
-  font-size: 14px;
-  font-weight: 650;
-  letter-spacing: -0.01em;
-  color: var(--p-text);
-}
-.p-dist {
-  display: flex;
-  gap: 2px;
-  height: 4px;
-  margin-top: 6px;
-  border-radius: 999px;
-  overflow: hidden;
-}
-.p-dist i {
-  height: 100%;
-  min-width: 2px;
-  border-radius: 2px;
-}
-.p-legend {
-  display: flex;
-  flex-wrap: nowrap;
-  gap: 0 8px;
-  margin-top: 6px;
-  overflow: hidden;
-  font-size: 8px;
-  color: var(--p-text-3);
-}
-.p-legend span {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-.p-legend b {
-  flex: none;
-  width: 4px;
-  height: 4px;
-  border-radius: 50%;
-  display: inline-block;
-}
-
-/* ---------- 来源卡（Agent 花费 / Token）---------- */
-.p-agent {
-  --accent: #0ea5e9;
-  position: relative;
-  flex: none;
-  display: flex;
-  gap: 9px;
-  padding: 8px 10px 9px;
-  border-radius: 12px;
-  border: 1px solid var(--p-card-border);
-  background: var(--p-card);
-  box-shadow: var(--p-card-shadow);
-  transition: border-color 0.15s ease, background 0.15s ease;
-}
-.p-agent:hover {
-  background: var(--p-card-hover);
-  border-color: color-mix(in srgb, var(--accent) 28%, var(--p-card-border));
-}
-.p-agent__icon {
-  flex: none;
-  width: 24px;
-  height: 24px;
-  border-radius: 7px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 13%, transparent);
-}
-.p-agent__icon svg {
-  width: 13px;
-  height: 13px;
-}
-.p-agent__body {
-  flex: 1;
-  min-width: 0;
-}
-.p-agent__top {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-}
-.p-agent__name {
-  font-size: 11px;
-  font-weight: 650;
-  letter-spacing: -0.005em;
-  color: var(--p-text);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
+/* ---------- 通用胶囊（p-tag：来源行套餐 / 账号等级等中性小胶囊）---------- */
 .p-tag {
   flex: none;
   padding: 1.5px 6px;
@@ -2099,62 +2376,10 @@ html[data-font-tier="xl"] .page-stack {
   background: var(--p-surface-2);
   white-space: nowrap;
 }
-.p-agent__cost {
-  margin-left: auto;
-  flex: none;
-  font-size: 12px;
-  font-weight: 650;
-  letter-spacing: -0.01em;
-  color: var(--p-text);
-}
-.p-agent__mid {
-  display: flex;
-  align-items: baseline;
-  gap: 5px;
-  margin-top: 2px;
-  min-width: 0;
-}
-.p-agent__tokens {
-  font-size: 13px;
-  font-weight: 650;
-  letter-spacing: -0.01em;
-  color: var(--p-text);
-}
-.p-agent__unit {
-  font-size: 8.5px;
-  font-weight: 500;
-  color: var(--p-text-3);
-}
-.p-agent__share {
-  margin-left: auto;
-  flex: none;
-  font-size: 8.5px;
-  font-weight: 600;
-  /* 中性色：品牌色留给图标与占比条，小字号彩色字在浅底上对比不足 */
-  color: var(--p-text-2);
-}
-.p-agent__bar {
-  height: 3px;
-  margin-top: 6px;
-  border-radius: 999px;
-  background: var(--p-track);
-  overflow: hidden;
-}
-.p-agent__fill {
-  height: 100%;
-  border-radius: inherit;
-  background: linear-gradient(
-    90deg,
-    color-mix(in srgb, var(--accent) 52%, transparent),
-    var(--accent)
-  );
-  transition: width 0.5s cubic-bezier(0.2, 0.9, 0.2, 1);
-}
-.p-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  margin-top: 6px;
+/* 「当前」等需要从一排中性胶囊里挑出来的项：强调色浅底 */
+.p-tag--accent {
+  color: var(--p-accent);
+  background: color-mix(in srgb, var(--p-accent) 13%, transparent);
 }
 .p-chip {
   display: inline-flex;
@@ -2176,24 +2401,23 @@ html[data-font-tier="xl"] .page-stack {
   color: var(--p-warn-text);
   background: color-mix(in srgb, var(--p-warn) 14%, transparent);
 }
-
-/* ---------- 通用数据卡（额度 / 趋势 / 模型）---------- */
-.p-card__head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  margin-bottom: 7px;
-  min-width: 0;
+/* 红浅底胶囊（凭证卡「查询失败」状态 / 整体失败提示卡卡头） */
+.p-chip--danger {
+  color: var(--p-danger);
+  background: color-mix(in srgb, var(--p-danger) 12%, transparent);
 }
-.p-card__title {
-  font-size: 13px;
-  font-weight: 600;
-  letter-spacing: 0;
-  color: var(--p-text);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+/* 强调色文字按钮（设计稿 .card-head .link：「添加凭证」「查看接入步骤」） */
+.p-link {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--p-accent);
+  transition: filter 0.14s ease;
+}
+.p-link:hover {
+  filter: brightness(1.12);
+}
+.p-link:active {
+  filter: brightness(0.92);
 }
 
 /* 卡片外框（复用 card-frame 交互，只换外观）：白卡 + 发丝环投影 */
@@ -2237,6 +2461,10 @@ html[data-font-tier="xl"] .page-stack {
   font-size: 12px;
   font-weight: 500;
   color: var(--p-text-2);
+  /* 标题 + 套餐/状态胶囊 + 更新时间一行放不下时（如凭证卡的「平台账号 +
+     按量计费 + 更新于 …」），更新时间整段掉到第二行靠右，任何一项都不截断 */
+  flex-wrap: wrap;
+  row-gap: 2px;
 }
 .p-qcard__titletext {
   min-width: 0;
@@ -2333,6 +2561,92 @@ html[data-font-tier="xl"] .page-stack {
   padding: 8px 16px 11px;
   font-size: 11.5px;
   color: var(--p-text-3);
+}
+/* foot 变体：内容自带左右缩进（Z.ai 多账号分组里的窗口行自带 16px）时，
+   去掉 foot 自带的左右内边距，避免双重缩进 */
+.p-qcard__foot--flush {
+  padding: 8px 0 6px;
+}
+/* Z.ai 页「全部账号」多账号分组（foot 内）：分组标签 + 每账号一组——
+   组头（名称 + 「当前」/等级胶囊 + 非当前组的切换按钮）+ 该账号的窗口行；
+   组头样式与汇总页 ZCode 分组（.p-qs__acchead）同观感 */
+.p-qcard__acctslabel {
+  padding: 0 16px 2px;
+  font-size: 11.5px;
+  color: var(--p-text-3);
+}
+.p-qcard__acct + .p-qcard__acct {
+  margin-top: 3px;
+}
+.p-qcard__acchead {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 3px 16px 1px;
+}
+.p-qcard__accname {
+  min-width: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--p-text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.p-qcard__acchead .p-tag {
+  flex: none;
+}
+.p-qcard__accswitch {
+  margin-left: auto;
+  flex: none;
+}
+/* 组内账号额度查询失败的一行红字（title 是失败原因） */
+.p-qcard__accfail {
+  margin: 2px 16px 5px;
+  font-size: 11.5px;
+  color: var(--p-danger);
+}
+/* 账号切换结果反馈（额度卡下面的一行小字）：成功绿短暂展示、失败红保留 */
+.p-qcard__switchnotice {
+  margin: 6px 2px 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  word-break: break-all;
+}
+.p-qcard__switchnotice--ok {
+  color: var(--p-ok);
+}
+.p-qcard__switchnotice--err {
+  color: var(--p-danger);
+}
+/* Cursor 套餐额度卡的计费周期行（foot 内两端对齐，放不下折行） */
+.p-qcard__cycles {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+}
+/* 页内的一行部分报错（如 Cursor events 拉取失败但套餐数据可用） */
+.p-pageerror {
+  margin: 0 2px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--p-warn-text) 12%, transparent);
+  color: var(--p-warn-text);
+  font-size: 11.5px;
+  line-height: 1.5;
+  word-break: break-all;
+}
+/* 空态提示卡（如 Cursor 无 events 数据：出错原因或「暂无数据」） */
+.p-emptynote {
+  padding: 18px 16px;
+  text-align: center;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--p-text-3);
+  word-break: break-all;
 }
 
 /* ===== 窗口行（QuotaLine，设计稿 .qrow）===== */
@@ -2865,6 +3179,9 @@ html[data-font-tier="xl"] .page-stack {
   gap: 6px;
   min-height: 34px;
   padding: 12px 16px 2px;
+  /* 极端组合（英文 + 特大字号档）下右侧操作区折行，标题不截断 */
+  flex-wrap: wrap;
+  row-gap: 2px;
 }
 .p-cardhead__title {
   min-width: 0;
@@ -2923,6 +3240,684 @@ html[data-font-tier="xl"] .page-stack {
   .p-cardhead__end .p-sort__item {
     padding: 0 5px;
   }
+  /* 模型行副行（请求 N · Token N）英文更长，窄容器降到微字下限 */
+  .p-mrow__sub {
+    font-size: 11px;
+  }
+  /* 额度卡卡头（任务 5）：长标题（Coding Plan / 窗口名+增量胶囊）挤时
+     收紧间距并给标题降一号；主行「窗口名剩余 + 增量胶囊」放不下折行，
+     完整文字始终可见（悬浮提示兜底仍在） */
+  .p-qcard__head {
+    gap: 10px;
+    /* 左右再各收 2px：给「Coding Plan」这类长标题让出完整宽度 */
+    padding-left: 14px;
+    padding-right: 14px;
+  }
+  .p-qcard__titlerow {
+    gap: 4px;
+  }
+  .p-qcard__titletext {
+    font-size: 11px;
+  }
+  .p-qcard__headmeta {
+    gap: 4px;
+  }
+  .p-qcard__left {
+    flex-wrap: wrap;
+    white-space: normal;
+  }
+  .p-qcard__leftname {
+    white-space: normal;
+  }
+  .p-inline__refresh {
+    width: 20px;
+    height: 20px;
+  }
+}
+
+/* ============================================================
+ * 汇总页（SummaryTab，任务 4）：合计花费英雄卡、来源列表卡、
+ * 「套餐余量」与「模型用量」的卡头对齐、简洁预设的两张卡。
+ * 设计稿：spec/mock.css 的 .hero* / .ring-center / .row.src / .qs* /
+ * .speed* / .metrics / .card-foot；结构对照 build-mock.py 的 hero() /
+ * source_row() / quota_home_card() / speed_card() / usage_card() /
+ * models_card() / ring()。
+ * ============================================================ */
+
+/* ---------- 合计花费英雄卡（设计稿 .hero，跟随主题）----------
+ * 亮色 = 普通白卡；暗色 = 深色墨面（渐变 + 内描边 + 投影）。占比环绝对
+ * 定位在卡片右上角、从标题行顶部开始，标题行右侧给环留出宽度。 */
+.p-shero {
+  /* 环宽（含右侧留白基准）：--long / 窄容器 / 宽容器各档在下面覆盖 */
+  --ring: 84px;
+  --ring-gap: 10px;
+  position: relative;
+  flex: none;
+  border-radius: 16px;
+  padding: 15px 16px 16px;
+  background: var(--p-card);
+  box-shadow: var(--p-card-shadow);
+}
+.p-shero__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  /* 右侧留出环的宽度：环绝对定位 top 与标题行顶对齐（right = 卡片内边距） */
+  padding-right: calc(var(--ring) + var(--ring-gap) + 2px);
+  min-height: 16px;
+}
+.p-shero__label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--p-text-2);
+}
+.p-shero__top {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding-right: calc(var(--ring) + var(--ring-gap));
+}
+.p-shero__main {
+  flex: 1;
+  min-width: 0;
+}
+.p-shero__value {
+  margin-top: 5px;
+  font-size: 40px;
+  font-weight: 700;
+  line-height: 1.04;
+  letter-spacing: -0.035em;
+  color: var(--p-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.p-shero__cur {
+  margin-right: 1px;
+  font-size: 0.56em;
+  font-weight: 600;
+  letter-spacing: 0;
+  color: var(--p-text-2);
+}
+.p-shero__sub {
+  margin-top: 5px;
+  font-size: 12px;
+  color: var(--p-text-3);
+}
+.p-shero__ring {
+  position: absolute;
+  top: 15px;
+  right: 16px;
+  width: var(--ring);
+  height: var(--ring);
+}
+.p-shero__ring svg {
+  display: block;
+  width: var(--ring);
+  height: var(--ring);
+}
+.p-shero__ringcenter {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  line-height: 1.1;
+}
+.p-shero__ringcenter b {
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--p-text);
+}
+.p-shero__ringcenter span {
+  margin-top: 1px;
+  font-size: 11px;
+  color: var(--p-text-3);
+}
+/* 金额位数多：环缩小、数字降一档（设计稿 .hero.long） */
+.p-shero--long {
+  --ring: 56px;
+}
+.p-shero--long .p-shero__value {
+  font-size: 34px;
+}
+.p-shero--long .p-shero__ringcenter b {
+  font-size: 14px;
+}
+.p-shero--long .p-shero__ringcenter span {
+  font-size: 10px;
+}
+/* 容器 ≤280（260 窗 / 放大字号档）：数字 34、环 68（--long 数字 28） */
+@container panel (max-width: 280px) {
+  .p-shero {
+    --ring: 68px;
+    --ring-gap: 8px;
+  }
+  .p-shero__value {
+    font-size: 34px;
+  }
+  .p-shero--long .p-shero__value {
+    font-size: 28px;
+  }
+}
+/* 容器 ≥380：数字 46、环 96（--long 40 / 64） */
+@container panel (min-width: 380px) {
+  .p-shero {
+    --ring: 96px;
+    --ring-gap: 12px;
+    padding-top: 16px;
+  }
+  .p-shero__ring {
+    top: 16px;
+  }
+  .p-shero__value {
+    font-size: 46px;
+  }
+  .p-shero--long {
+    --ring: 64px;
+  }
+  .p-shero--long .p-shero__value {
+    font-size: 40px;
+  }
+}
+/* 花费卡跟随主题：暗色下换成深色墨面（设计稿 .dark .hero），
+ * 标签 / 货币符号 / 小字半透明白，数字与环中心数字纯白 */
+.dark .p-shero {
+  background: linear-gradient(160deg, #26262b 0%, #111113 100%);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.28), inset 0 0 0 1px rgba(255, 255, 255, 0.07);
+}
+.dark .p-shero .p-shero__label {
+  color: rgba(255, 255, 255, 0.66);
+}
+.dark .p-shero .p-shero__value {
+  color: #ffffff;
+}
+.dark .p-shero .p-shero__cur {
+  color: rgba(255, 255, 255, 0.58);
+}
+.dark .p-shero .p-shero__sub,
+.dark .p-shero .p-shero__ringcenter span {
+  color: rgba(255, 255, 255, 0.56);
+}
+.dark .p-shero .p-shero__ringcenter b {
+  color: #ffffff;
+}
+
+/* ---------- 来源列表卡（设计稿 source_row / .row.src）----------
+ * 一张分组列表卡，每个来源一行：32px 品牌块 + 名称/套餐 + Token +
+ * 右上角花费/右下角占比 + 第三行缓存/速度胶囊；行间分隔线从品牌块
+ * 右边开始（left = 12 内边距 + 32 品牌块 + 10 间距）。 */
+.p-scard {
+  flex: none;
+  border-radius: 16px;
+  background: var(--p-card);
+  box-shadow: var(--p-card-shadow);
+}
+.p-srow {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-height: 72px;
+  padding: 9px 14px 9px 12px;
+}
+.p-srow + .p-srow::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 54px;
+  right: 0;
+  border-top: 1px solid var(--p-sep);
+}
+.p-srow__top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 34px;
+}
+.p-srow__main {
+  flex: 1;
+  min-width: 0;
+}
+.p-srow__title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 6px;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--p-text);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.p-srow__name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* 名字放得下时不折行、胶囊不截断；名字 + 胶囊一起放不下时（如本地采集型
+ * 的模型名徽标）胶囊折到第二行完整显示，不出现省略号 */
+.p-srow__title .p-tag {
+  max-width: 100%;
+}
+.p-srow__sub {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--p-text-3);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.p-srow__end {
+  flex: none;
+  text-align: right;
+}
+.p-srow__cost {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--p-text);
+  white-space: nowrap;
+}
+.p-srow__share {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--p-text-3);
+}
+/* 第三行胶囊：细分隔点隔开（设计稿 .row-chips） */
+.p-srow__chips {
+  display: flex;
+  align-items: center;
+  margin: 5px 0 0 42px;
+  font-size: 11.5px;
+  color: var(--p-text-3);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.p-srow__chips > span {
+  flex: none;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.p-srow__chips > span + span {
+  position: relative;
+  padding-left: 11px;
+}
+.p-srow__chips > span + span::before {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 50%;
+  width: 2px;
+  height: 2px;
+  margin-top: -1px;
+  border-radius: 50%;
+  background: var(--p-text-3);
+  opacity: 0.8;
+}
+/* 容器 ≤280：第三行两个胶囊允许折行，不截断信息（设计稿 ≤280 档） */
+@container panel (max-width: 280px) {
+  .p-srow {
+    padding-right: 12px;
+  }
+  .p-srow__chips {
+    flex-wrap: wrap;
+    column-gap: 10px;
+    row-gap: 2px;
+    overflow: visible;
+    white-space: normal;
+  }
+  .p-srow__chips > span + span {
+    padding-left: 0;
+  }
+  .p-srow__chips > span + span::before {
+    display: none;
+  }
+}
+
+/* ---------- 汇总页 SectionCard 卡头对齐（设计稿 .card-head）----------
+ * 套餐余量 / 模型用量 / 简洁预设两张卡：取消卡片整体内边距（由卡头与
+ * 行内容各自控制），卡头高约 34px、左右 16px。折叠 / 恢复高度控件统一
+ * 绝对定位到卡片右上角（带同色底），不挤占卡头操作区、不顶动标题。 */
+.p-sumcard.card-frame {
+  padding: 0;
+  overflow: visible;
+}
+.p-sumcard .card-frame__head > div {
+  margin-bottom: 0;
+  padding: 12px 16px 2px;
+  min-height: 34px;
+  align-items: center;
+  /* 极端组合（英文文案 + 特大字号档）下操作区折到第二行，标题与控件都完整 */
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+.p-sumcard .card-frame__controls {
+  position: absolute;
+  top: 7px;
+  right: 8px;
+  z-index: 4;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--p-card);
+}
+.p-sumcard .card-frame__summary {
+  margin: 0;
+  padding: 6px 16px 8px;
+}
+/* 卡片高度手动固定时正文内部滚动：恢复外框的裁剪（其余卡片同款行为） */
+.p-sumcard.card-frame--fixed {
+  overflow: hidden;
+}
+
+/* ---------- 套餐余量（设计稿 quota_home_card / .qs）----------
+ * 每个来源一个块：块头（18px 品牌块 + 名称 + 套餐胶囊 + 当前模型 + 周期
+ * 重置）+ 该来源的各窗口行（QuotaLine home 排法，行间顶线由 QuotaLine
+ * 自己画）。块与块之间 1px 分隔（首块上方不画）。 */
+.p-qslist {
+  padding-bottom: 2px;
+}
+.p-qs {
+  position: relative;
+}
+/* 每个块上方一条分隔线（第一块的顶线充当卡头下的分隔线，设计稿 .qs 同款） */
+.p-qs::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 16px;
+  right: 16px;
+  border-top: 1px solid var(--p-sep);
+}
+.p-qs--anchor {
+  position: relative;
+}
+.p-qs__head {
+  display: flex;
+  align-items: center;
+  /* 放不下时当前模型 / 周期重置折到第二行完整显示（不截断） */
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  min-width: 0;
+  padding: 8px 16px 2px;
+}
+.p-qs__name {
+  flex: none;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--p-text);
+  white-space: nowrap;
+}
+.p-qs__head .p-tag {
+  flex: none;
+}
+.p-qs__model {
+  flex: 1 1 auto;
+  min-width: 24px;
+  font-size: 11.5px;
+  color: var(--p-text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.p-qs__meta {
+  margin-left: auto;
+  flex: none;
+  font-size: 11.5px;
+  color: var(--p-text-3);
+  white-space: nowrap;
+}
+.p-qs__empty {
+  margin: 0 16px;
+  padding: 1px 0 9px;
+  font-size: 11.5px;
+  color: var(--p-text-3);
+}
+.p-qs__fail {
+  margin: 0 16px;
+  padding: 1px 0 9px;
+  font-size: 11.5px;
+  color: var(--p-danger);
+}
+.p-qs__notice {
+  margin: 2px 16px 0;
+  padding-bottom: 6px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  word-break: break-all;
+}
+.p-qs__notice--ok {
+  color: var(--p-ok);
+}
+.p-qs__notice--fail {
+  color: var(--p-danger);
+}
+/* 多账号分组 */
+.p-qs__accts {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 0 16px;
+}
+.p-qs__acct + .p-qs__acct {
+  margin-top: 4px;
+}
+.p-qs__acchead {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 2px 0 3px;
+}
+.p-qs__accname {
+  min-width: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--p-text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.p-qs__accswitch {
+  margin-left: auto;
+  flex: none;
+}
+.p-qs__rows {
+  padding-bottom: 8px;
+}
+/* Kimi 凭证分组（QuotaEntryCard，任务 6 换成 QuotaCard）：分组在「套餐余量」
+ * 白卡内部，去掉嵌套卡的白底与投影，只留卡内容（卡头 / 窗口行 / foot），
+ * 块间用上下 margin 与指标行分隔 */
+.p-qs__creds {
+  margin: 2px 0 2px;
+}
+.p-qs__creds .p-qcard {
+  background: none;
+  box-shadow: none;
+}
+/* 分组里每张凭证卡之间的间距（容器自带 space-y-1.5，这里只兜底首张贴行） */
+.p-qs__creds .p-qcard__rows {
+  border-top-color: var(--p-sep);
+}
+
+/* ---------- 简洁预设 · 当前速度卡（设计稿 speed_card / .speed）---------- */
+.p-speed {
+  padding: 10px 16px 2px;
+}
+.p-speed__main {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.p-speed__val {
+  font-size: 30px;
+  font-weight: 700;
+  line-height: 1.05;
+  letter-spacing: -0.03em;
+  color: var(--p-ink);
+  white-space: nowrap;
+}
+.p-speed__unit {
+  margin-left: 3px;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0;
+  color: var(--p-text-2);
+}
+.p-speed__approx {
+  font-size: 0.6em;
+  font-weight: 600;
+  color: var(--p-text-2);
+  vertical-align: 0.14em;
+  margin-right: 1px;
+}
+.p-speed__meta {
+  display: flex;
+  align-items: center;
+  padding: 5px 0 0 48px;
+  font-size: 12px;
+  color: var(--p-text-3);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.p-speed__meta b {
+  flex: none;
+  font-weight: 600;
+  color: var(--p-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.p-speed__meta i {
+  flex: none;
+  width: 2px;
+  height: 2px;
+  margin: 0 6px;
+  border-radius: 50%;
+  background: var(--p-text-3);
+  opacity: 0.8;
+}
+.p-speed__ttft {
+  padding: 2px 0 0 48px;
+  font-size: 11.5px;
+  color: var(--p-text-3);
+}
+.p-speed__others {
+  border-top: 1px solid var(--p-sep);
+  margin-top: 8px;
+  padding: 3px 0 5px;
+}
+.p-speed__other {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  height: 26px;
+  font-size: 12px;
+  color: var(--p-text-3);
+}
+.p-speed__other > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.p-speed__other b {
+  flex: none;
+  font-weight: 500;
+  color: var(--p-text-2);
+}
+/* 空态（无速度样本） */
+.p-speed--empty {
+  padding-bottom: 10px;
+}
+.p-speed__nonetitle {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--p-text-2);
+}
+.p-speed__nonehint {
+  margin-top: 2px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--p-text-3);
+}
+
+/* ---------- 简洁预设 · Token 用量卡（设计稿 usage_card / .metrics.c3）----
+ * 指标条自带的上边线正好充当「卡头下的分隔线」（设计稿同款） */
+.p-usage__hint {
+  padding: 2px 16px 8px;
+  font-size: 11.5px;
+  color: var(--p-text-3);
+}
+/* 花费格的货币符号：小一号、轻一档、次要色（设计稿 .metric .v .cur） */
+.p-metric__cur {
+  font-size: 0.72em;
+  font-weight: 500;
+  letter-spacing: 0;
+  color: var(--p-text-2);
+}
+/* 卡头右侧的时间范围文字（速度卡 / Token 用量卡共用） */
+.p-sumcard__range {
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--p-text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ---------- 汇总页窄容器适配（特大字号档逻辑宽 ≈244px 同样命中）---- */
+@container panel (max-width: 280px) {
+  /* 趋势图卡头：空间不够时环比胶囊收起（口径 + 涨跌仍在标题悬浮提示里，
+     见 widgets.tsx TrendChart 的 p-trend-title title 兜底） */
+  .p-trend-delta {
+    display: none;
+  }
+  /* 汇总页卡头紧凑排布：标题完整优先，卡头内边距与排序切换收紧 */
+  .p-sumcard .card-frame__head > div {
+    padding-left: 12px;
+    padding-right: 12px;
+  }
+  .p-sumcard .p-sort__item {
+    padding: 0 4px;
+  }
+  /* 「套餐余量」块头的胶囊放不下时折行完整显示（与来源行标题同策略） */
+  .p-qs__head .p-tag {
+    max-width: 100%;
+  }
+  /* 「当前速度」单行卡的 meta 行（模型名 · 来源 · 速度口径）：窄容器下
+     允许折行、隐藏分隔点（折行后行首不再出现「·」），信息完整不截断 */
+  .p-speed__meta {
+    flex-wrap: wrap;
+    row-gap: 2px;
+    column-gap: 10px;
+    white-space: normal;
+    padding-left: 40px;
+  }
+  .p-speed__meta i {
+    display: none;
+  }
+}
+/* 英文界面同一行更长（「Local average speed」）：300 逻辑宽也放不下，
+   300 窗的英文档折行（中文 300 宽单行装得下，不受影响；430 宽窗不命中） */
+@container panel (max-width: 305px) {
+  html:lang(en) .p-speed__meta {
+    flex-wrap: wrap;
+    row-gap: 2px;
+    column-gap: 10px;
+    white-space: normal;
+  }
+  html:lang(en) .p-speed__meta i {
+    display: none;
+  }
+  /* 来源行名字在窄容器下允许折词（DeepSeek Harness 这类长名在 244 逻辑宽
+     连单行都放不下）：完整显示优先于省略号，行高随内容自然撑开 */
+  .p-srow__name {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
 }
 
 /* ---------- 底栏 ----------
@@ -2948,10 +3943,15 @@ html[data-font-tier="xl"] .page-stack {
   color: var(--p-text-3);
   white-space: nowrap;
 }
-.panel-foot__live > span {
+/* 整句 / 短句并存：默认显示整句（放不下单行省略），短句只由下面的
+   窄容器规则切出来。省略规则只作用在整句上，别把短句截断 */
+.panel-foot__live > .panel-foot__livefull {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.panel-foot__liveshort {
+  display: none;
 }
 .panel-foot__live i {
   flex: none;
@@ -3038,6 +4038,39 @@ html[data-font-tier="xl"] .page-stack {
   font-size: 12px;
   color: var(--p-text-3);
   white-space: nowrap;
+}
+
+/* ---------- 底栏窄容器适配 ----------
+ * 英文整句「Synced · N devices」比中文宽，280 逻辑宽（260 窗）放不下；
+ * 特大字号档逻辑宽 ≈244 连中文整句也紧张。放不下时改显短文案
+ * 「已同步 / Synced」，完整状态始终在 title 悬浮提示里（JSX 里两个
+ * span 并存，这里只决定显示哪个） */
+@container panel (max-width: 280px) {
+  .panel-foot[data-locale="en"] .panel-foot__livefull {
+    display: none;
+  }
+  .panel-foot[data-locale="en"] .panel-foot__liveshort {
+    display: inline;
+  }
+  /* 英文更新胶囊「New version vX.Y.Z」太宽（实测 132px，260 窗总溢出
+     14px，把右侧按钮挤出画）：允许折成两行完整显示 */
+  .panel-foot[data-locale="en"] .panel-foot__update {
+    height: auto;
+    min-width: 0;
+    padding: 3px 9px;
+    white-space: normal;
+    line-height: 1.25;
+  }
+}
+/* 更窄的兜底：特大字号档逻辑宽 ≈244。实测中文整句（86px）放得下，
+   保留整句；英文在 ≤280 已切短句，这里按同口径兜底（防未来更挤的档位） */
+@container panel (max-width: 250px) {
+  .panel-foot[data-locale="en"] .panel-foot__livefull {
+    display: none;
+  }
+  .panel-foot[data-locale="en"] .panel-foot__liveshort {
+    display: inline;
+  }
 }
 
 /* ---------- 「更多」菜单 ----------
@@ -3186,6 +4219,617 @@ html[data-font-tier="xl"] .page-stack {
   transform: translateX(12px);
 }
 
+/* ============================================================
+ * 二级界面（悬浮面板改版任务 8）：设置页 / 下拉弹层 / 日历 /
+ * 「＋添加服务」菜单 / 凭证与确认弹层 / 导出弹层，全部复用外壳令牌：
+ * 浮层 = 14px 圆角 + --p-menu-bg + --p-menu-shadow，卡 = 16px 圆角 +
+ * --p-card-shadow，字号下限 11px。共用组件（DropdownMenu / DatePicker、
+ * ModelUsageExport 等）的 JSX 不动，观感全部走 .panel-shell 作用域覆盖，
+ * 主窗口不受影响。
+ * ============================================================ */
+
+/* ---------- 危险操作按钮（删除 / 重置凭证文件）：红实底；切换账号用红浅底 */
+.btn-danger,
+.btn-danger-soft {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 26px;
+  padding: 4px 12px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border: none;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.btn-danger {
+  background: var(--p-danger);
+  color: #fff;
+}
+.btn-danger:hover {
+  background: color-mix(in srgb, var(--p-danger) 86%, #000);
+}
+.btn-danger-soft {
+  background: color-mix(in srgb, var(--p-danger) 13%, transparent);
+  color: var(--p-danger);
+}
+.btn-danger-soft:hover {
+  background: color-mix(in srgb, var(--p-danger) 20%, transparent);
+}
+.btn-danger:disabled,
+.btn-danger-soft:disabled {
+  background: color-mix(in srgb, var(--p-danger) 26%, transparent);
+  color: color-mix(in srgb, var(--p-danger) 62%, transparent);
+  cursor: not-allowed;
+}
+
+/* ---------- 设置页（SettingsPanel）：顶栏 / 卡片 / 更新引导条 ---------- */
+/* 顶栏（PageHeader + p-pageheader）：返回 --p-text-2、标题 13px/600，
+ * 分隔线换成发丝 --p-sep；右侧主题 / 语言按钮已是 .toolbar-btn 观感 */
+.panel-shell .p-pageheader {
+  border-bottom: 1px solid var(--p-sep);
+  padding-bottom: 8px;
+}
+.panel-shell .p-pageheader h1 {
+  font-weight: 600;
+  color: var(--p-text);
+}
+/* 设置卡（SettingsCard + p-setcard）：说明 11.5px --p-text-3，
+ * 控件离标题 10px（默认 mb-2 偏窄） */
+.panel-shell .p-setcard > p {
+  font-size: 11.5px;
+  color: var(--p-text-3);
+  margin-bottom: 10px;
+}
+/* 「打开灵动岛设置」说明行 */
+.panel-shell .p-setcard .text-slate-500.leading-relaxed {
+  color: var(--p-text-3);
+  font-size: 11.5px;
+}
+/* 更新就绪引导条：中性浅底一行卡 */
+.p-setnotice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: var(--p-surface-2);
+}
+.p-setnotice__text {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--p-text-2);
+}
+.p-setnotice__fail {
+  font-size: 11px;
+  color: var(--p-danger);
+}
+.p-setnotice__btn {
+  min-height: 24px;
+  padding: 3px 10px;
+  font-size: 11px;
+}
+
+/* ---------- 下拉菜单弹层（DropdownMenu，共用组件）：面板内换浮层卡 ---------- */
+/* 触发器：面板里统一为中性输入框观感（32px 常规档；紧凑档走 .p-device） */
+.panel-shell button[aria-haspopup="listbox"]:not(.p-device > button) {
+  border-color: var(--p-line);
+  background: var(--p-surface-2);
+  border-radius: 8px;
+}
+.panel-shell button[aria-haspopup="listbox"]:not(.p-device > button):hover {
+  background: color-mix(in srgb, var(--p-text) 5%, var(--p-surface-2));
+}
+/* 弹层列表：14px 圆角浮层卡（.p-device 里的设备下拉已有同款作用域规则，
+ * 特异性更高、优先命中） */
+.panel-shell [role="listbox"] {
+  border-radius: 14px;
+  border: none;
+  background: var(--p-menu-bg);
+  box-shadow: var(--p-menu-shadow);
+  padding: 4px;
+}
+.panel-shell [role="option"] {
+  height: 28px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  padding: 0 8px;
+}
+.panel-shell [role="option"]:hover {
+  background: var(--p-hover);
+}
+
+/* ---------- 日历（DatePicker）：中性触发框 + 浮层卡 ---------- */
+.p-cal__trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--p-line);
+  background: var(--p-surface-2);
+  color: var(--p-text);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.p-cal__trigger svg {
+  color: var(--p-text-3);
+}
+.p-cal__trigger:hover {
+  border-color: color-mix(in srgb, var(--p-accent) 30%, var(--p-line));
+}
+.p-cal__trigger.is-open {
+  border-color: var(--p-accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--p-accent) 14%, transparent);
+}
+.p-cal__pop {
+  z-index: 50;
+  padding: 10px;
+  border-radius: 14px;
+  background: var(--p-menu-bg);
+  box-shadow: var(--p-menu-shadow);
+}
+.p-cal__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+.p-cal__month {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--p-text);
+  user-select: none;
+}
+.p-cal__nav {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--p-text-2);
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.p-cal__nav:hover {
+  background: var(--p-hover);
+  color: var(--p-text);
+}
+.p-cal__weeks {
+  display: grid;
+  margin-bottom: 2px;
+}
+.p-cal__week {
+  height: 22px;
+  display: grid;
+  place-items: center;
+  font-size: 11px;
+  color: var(--p-text-3);
+  user-select: none;
+}
+.p-cal__grid {
+  display: grid;
+}
+.p-cal__cell {
+  height: 30px;
+  display: grid;
+  place-items: center;
+}
+.p-cal__day {
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--p-text);
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.p-cal__day:hover:not(:disabled):not(.is-selected) {
+  background: var(--p-hover);
+}
+/* 今天：强调色细环；选中：强调色实底白字 */
+.p-cal__day.is-today:not(.is-selected) {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--p-accent) 55%, transparent);
+  color: var(--p-accent);
+}
+.p-cal__day.is-selected,
+.p-cal__day.is-selected:hover {
+  background: var(--p-accent);
+  color: #fff;
+  font-weight: 600;
+}
+/* 范围外 / 不可选：弱化 */
+.p-cal__day.is-out:not(.is-selected) {
+  color: var(--p-text-3);
+  opacity: 0.5;
+}
+.p-cal__day:disabled {
+  color: var(--p-text-3);
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* ---------- 「＋添加服务」菜单（AddServiceMenu）---------- */
+.p-addmenu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 30;
+  width: 232px;
+  /* 最高到窗口底部上方 52px（给底栏留位置），内部滚动。
+     100vh 是物理视口高，#root 按 --ui-scale 缩放，除回得到逻辑高；
+     减去菜单顶部到窗口顶（标签行约 50px）与底部预留 52px。 */
+  max-height: calc(100vh / var(--ui-scale) - 110px);
+  display: flex;
+  flex-direction: column;
+  padding: 6px;
+  border-radius: 14px;
+  background: var(--p-menu-bg);
+  box-shadow: var(--p-menu-shadow);
+}
+.p-addmenu__head {
+  flex: none;
+  padding: 6px 8px 7px;
+}
+.p-addmenu__title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--p-text);
+}
+.p-addmenu__hint {
+  margin: 2px 0 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--p-text-3);
+}
+.p-addmenu__list {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.p-addmenu__item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 8px;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+.p-addmenu__item:hover {
+  background: var(--p-hover);
+}
+.p-addmenu__tile {
+  margin-top: 1px;
+}
+.p-addmenu__body {
+  min-width: 0;
+  flex: 1;
+}
+.p-addmenu__nameline {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.p-addmenu__name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--p-text);
+}
+.p-addmenu__desc {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  margin-top: 2px;
+  /* 服务说明里有长域名 URL，不可断词会横向撑出 3px，允许词内断行 */
+  overflow-wrap: anywhere;
+  min-width: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--p-text-3);
+}
+
+/* ---------- 凭证表单 / 设备码登录（CredentialFormDialog，大弹层）---------- */
+/* 遮罩：盖住所在容器（一张凭证卡或整个面板），圆角跟随容器 */
+.p-dialog__scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 50;
+  border-radius: inherit;
+  background: rgba(0, 0, 0, 0.28);
+}
+.dark .p-dialog__scrim {
+  background: rgba(0, 0, 0, 0.42);
+}
+/* 弹层卡：14px 圆角浮层；absolute inset 定位（不用百分比 max-height——
+ * flex 子项的百分比高度基准在部分场景不可靠），四边留 12px、高度即遮罩
+ * 内可用高度；内容超高时中间滚动区内部滚动，按钮区吸底始终可见 */
+.p-dialog {
+  position: absolute;
+  inset: 12px;
+  /* 被覆盖的卡片可能极矮（折叠的凭证卡只有卡头）：保底 280px 表单空间，
+     卡片装不下时弹层向下突破卡片边界（absolute 下 min-height 优先于
+     bottom 约束），内部滚动保证表单可用 */
+  min-height: 280px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px;
+  border-radius: 14px;
+  background: var(--p-menu-bg);
+  box-shadow: var(--p-menu-shadow);
+}
+.p-dialog__title {
+  flex: none;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--p-text);
+}
+.p-dialog__scroll {
+  /* 中间滚动区：basis 0 + grow 1，高度完全由弹层剩余空间决定（与内容
+     高度无关），超出部分内部滚动——不写 flex 会被内容高度撑出弹层 */
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.p-dialog__hint {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--p-text-3);
+}
+.p-dialog__hint--flush {
+  margin-top: 3px;
+}
+.p-dialog__hint--pulse {
+  animation: p-dialog-pulse 1.6s ease-in-out infinite;
+}
+.p-dialog__hint--warn {
+  color: var(--p-warn-text);
+}
+.p-dialog__hint--ok {
+  color: var(--p-ok);
+}
+@keyframes p-dialog-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.55; }
+}
+.p-dialog__field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.p-dialog__label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--p-text-2);
+}
+.p-dialog__labelhint {
+  margin-left: 4px;
+  font-weight: 400;
+  color: var(--p-text-3);
+}
+.p-dialog__secret {
+  /* 右侧让出眼睛图标的位置；占位/内容单行省略（input 原生裁剪加 ellipsis） */
+  padding-right: 30px;
+  text-overflow: ellipsis;
+}
+.p-dialog__eye {
+  position: absolute;
+  right: 7px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--p-text-3);
+  transition: color 0.12s ease;
+}
+.p-dialog__eye:hover {
+  color: var(--p-text);
+}
+.p-dialog__err {
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--p-danger);
+}
+.p-dialog__err--block {
+  margin: 0;
+  word-break: break-all;
+}
+.p-dialog__err--warn {
+  color: var(--p-warn-text);
+}
+.p-dialog__acts {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 2px;
+}
+.p-dialog__btn {
+  /* 窄卡放不下时整行下移（wrap 后各占一行），文字本身不折行 */
+  flex: 1 1 auto;
+  white-space: nowrap;
+}
+/* OAuth 网页登录入口块：内嵌浅面 */
+.p-dialog__oauth {
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--p-surface-2);
+}
+.p-dialog__obtn {
+  min-height: 22px;
+  padding: 2px 9px;
+  font-size: 11px;
+}
+/* 凭证类型切换（kimi 添加表单）：中性胶囊，选中强调色浅底；
+   胶囊文字不折行，放不下时整行换行 */
+.p-dialog__kinds {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.p-dialog__kind {
+  padding: 2px 9px;
+  border: none;
+  border-radius: 7px;
+  background: var(--p-surface-2);
+  color: var(--p-text-2);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.p-dialog__kind:hover {
+  color: var(--p-text);
+}
+.p-dialog__kind.is-on {
+  background: color-mix(in srgb, var(--p-accent) 13%, transparent);
+  color: var(--p-accent);
+  font-weight: 600;
+}
+/* 设备码：等宽大一号（标识类内容）+ 复制按钮 */
+.p-dialog__code {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: var(--p-surface-2);
+}
+.p-dialog__codetext {
+  min-width: 0;
+  /* 设备码是标识内容，窄卡/特大字号下折行完整显示而不是省略 */
+  overflow-wrap: anywhere;
+  white-space: normal;
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  color: var(--p-ink);
+}
+
+/* ---------- 小确认弹层（删除 / 重置 / 切换账号）：白底填满所在卡片 ---------- */
+/* 遮罩只盖卡片一小块时会露出一圈「框」；改为直接铺满卡片（四边不留缝、
+ * 圆角跟随卡片），不再露出遮罩，内容垂直居中 */
+.p-fillcover {
+  position: absolute;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  padding: 16px;
+  border-radius: 16px;
+  background: var(--p-card);
+  text-align: center;
+  /* 被覆盖的卡片可能比视口高（Z.ai 多账号额度卡）：内容用 margin:auto 居中，
+     空间不足时退化为顶对齐 + fillcover 自身滚动，确认按钮始终可达 */
+  overflow-y: auto;
+}
+.p-fillcover__inner {
+  /* 垂直位置由 JS 设置（SwitchConfirmOverlay 打开时定位到卡片在视口内的
+     可见区；完全可见的矮卡居中）——absolute 后不受 flex 拉伸影响 */
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+.p-fillcover__title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--p-text);
+}
+.p-fillcover__text {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--p-text-3);
+}
+.p-fillcover__acts {
+  display: flex;
+  gap: 6px;
+  width: 100%;
+  margin-top: 6px;
+}
+.p-fillcover__btn {
+  flex: 1;
+}
+
+/* ---------- 汇总页「所有卡片都隐藏」提示卡（SummaryTab，JSX 不动）---------- */
+.panel-shell .card-base.px-4.py-6 {
+  border-radius: 16px;
+}
+.panel-shell .card-base.px-4.py-6 .text-\[12px\].font-semibold {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--p-text);
+}
+/* 说明文字（<p> 内的 text-[10px]）；选择器必须限定在 p 内——主按钮上也
+   有 text-[10px]，裸类选择器会把按钮文字一起染成灰色 */
+.panel-shell .card-base.px-4.py-6 p .text-\[10px\] {
+  font-size: 11.5px;
+  color: var(--p-text-3);
+}
+/* 「恢复全部」主按钮：胶囊改方角 8px（与 btn-primary 同族观感），白字 */
+.panel-shell .card-base.px-4.py-6 .rounded-full.bg-sky-500 {
+  border-radius: 8px;
+  font-size: 11.5px;
+  padding: 4px 12px;
+  font-weight: 600;
+  color: #fff;
+}
+
+/* ---------- 模型用量导出弹层（ModelUsageExportModal，共用组件）---------- */
+/* 遮罩 + 卡片换面板浮层观感；内部图片预览与布局类不动 */
+.panel-shell .fixed.inset-0.z-\[90\] {
+  background: rgba(0, 0, 0, 0.28);
+  padding: 10px;
+}
+.dark .panel-shell .fixed.inset-0.z-\[90\] {
+  background: rgba(0, 0, 0, 0.42);
+}
+.panel-shell .fixed.inset-0.z-\[90\] > .bg-elevated {
+  max-width: 100%;
+  border: none;
+  border-radius: 14px;
+  background: var(--p-menu-bg);
+  box-shadow: var(--p-menu-shadow);
+  max-height: calc(100% - 0px);
+}
+.panel-shell .fixed.inset-0.z-\[90\] > .bg-elevated .bg-slate-950\/90 {
+  border-radius: 10px;
+}
+
 /* 面板内复用 card-frame 交互时的外观微调：新卡片不叠旧 card-base 底 */
 .p-card--frame .card-frame__summary {
   border-top-color: var(--p-sep);
@@ -3199,257 +4843,309 @@ html[data-font-tier="xl"] .page-stack {
   display: none;
 }
 
-/* ---------- 额度监控行 ----------
- * 窄面板里额度用「标签 + 细进度条 + 重置倒计时 + 剩余%」单行排布：
- * 比「标签一行、条一行、增量一行」省一半高度，扫视也更像仪表盘。
- * 观感对齐设计稿 .qrow：条 6px、轨道灰、填充/百分比走三档色、
- * 百分比 12px/600、重置时间 11.5px 弱化。 */
-.p-quota {
+/* ---------- 单行额度行（旧 QuotaEntryCard 的窗口条，任务 6 已换 QuotaCard）----------
+ * .p-quota / .p-quota__* / .p-quota-meta 规则已随 QuotaWindowBar 删除，
+ * 凭证配额卡现走 panelCards 的 QuotaCard（.p-qcard / .p-qrow）。 */
+
+/* ===== 按量余额块（QuotaEntryCard 的 foot，设计稿无独立块——
+ * 「余额」标签 + 金额（15px/600）+ 赠送/充值/累计消费灰色小字）===== */
+.p-qbal {
   display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  height: 18px;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 8px;
 }
-.p-quota__label {
-  flex: none;
-  width: 32px;
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--p-text-3);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.p-quota__track {
-  flex: 1 1 auto;
-  min-width: 16px;
-  height: 6px;
-  border-radius: 999px;
-  background: var(--p-track);
-  overflow: hidden;
-}
-.p-quota__fill {
-  height: 100%;
-  border-radius: inherit;
-  transition: width 0.45s cubic-bezier(0.2, 0.9, 0.2, 1);
-}
-/* 双开「时间点 · 倒计时」会变长：允许收缩并省略尾部，避免把进度条挤没
-   （时间点在前，被省略的是倒计时尾巴，绝对时刻始终可见） */
-.p-quota__reset {
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.p-qbal__label {
   font-size: 11.5px;
   color: var(--p-text-3);
-  white-space: nowrap;
 }
-.p-quota__pct {
-  flex: none;
-  min-width: 30px;
-  text-align: right;
-  font-size: 12px;
-  font-weight: 600;
-}
-/* 今日增量：中性小胶囊（设计稿 .chip），不再用彩色文字 */
-.p-quota__delta {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 6px;
-  border-radius: 6px;
-  background: var(--p-surface-2);
-  font-size: 11px;
-  font-weight: 500;
-  line-height: 1.35;
-  color: var(--p-text-2);
-  white-space: nowrap;
-}
-
-/* 两行版额度行（汇总页「额度监控」/ Z.ai 页三个窗口）：上行「标签 + 条 + 剩余%」，
- * 下行「重置时间 + 今日增量」。改版后重置/增量 11.5px、百分比 12px/600，
- * 行高随字号放开（不再固定像素），由内容自然撑开。 */
-.p-quota--stacked {
-  flex-direction: column;
-  align-items: stretch;
-  height: auto;
-  gap: 2px;
-}
-
-.p-quota__main {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  height: 18px;
-}
-
-.p-quota__meta {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-  /* 与上行进度条左缘对齐（label 40px + gap 6px） */
-  padding-left: 46px;
-}
-
-.p-quota--stacked .p-quota__label {
-  width: 40px;
-}
-
-.p-quota--stacked .p-quota__reset {
-  font-size: 11.5px;
-}
-
-/* 第二行两项都可收缩：极窄窗口下先省略倒计时/增量尾部，绝不把整行撑宽 */
-.p-quota--stacked .p-quota__reset,
-.p-quota--stacked .p-quota__delta {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.p-quota--stacked .p-quota__meta {
-  overflow: hidden;
-}
-
-/* 额度区的单个来源块 */
-.p-quota-agent {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  padding: 7px 0;
-  border-top: 1px solid var(--p-sep);
-}
-.p-quota-agent:first-child {
-  border-top: 0;
-  padding-top: 1px;
-}
-.p-quota-agent__head {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-}
-.p-quota-agent__dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  flex: none;
-}
-.p-quota-agent__name {
-  flex: none;
-  font-size: 12px;
+.p-qbal__num {
+  font-size: 15px;
   font-weight: 600;
   color: var(--p-text);
-  white-space: nowrap;
 }
-.p-quota-agent__model {
-  min-width: 0;
+.p-qbal__split {
+  flex-basis: 100%;
   font-size: 11px;
   color: var(--p-text-3);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.p-quota-agent__meta {
-  margin-left: auto;
-  flex: none;
-  font-size: 11px;
-  color: var(--p-text-3);
-  white-space: nowrap;
-}
-.p-quota-agent__empty {
-  font-size: 11px;
-  color: var(--p-text-3);
-  padding: 1px 0 2px;
 }
 
-/* 多账号分组标题（当前账号徽标 / 等级 / 切换按钮） */
-.p-quota-account {
+/* ===== provider 额度整体查询失败卡（ProviderQuotaErrorBanner）=====
+ * 红色系提示卡：「查询失败」红浅底胶囊 + 失败时刻；错误原文红字可折行；
+ * 凭证文件损坏时内嵌自愈入口（琥珀说明 + 红浅底小按钮 + 结果反馈），
+ * 二次确认是覆盖本卡的圆角小弹层。 */
+.p-quotaerr {
+  padding: 10px 14px 12px;
+}
+.p-quotaerr__head {
   display: flex;
   align-items: center;
-  gap: 5px;
-  min-width: 0;
-  margin-bottom: 2px;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
 }
-.p-quota-account__name {
+.p-quotaerr__when {
+  flex: none;
+  font-size: 11.5px;
+  color: var(--p-text-3);
+}
+.p-quotaerr__msg {
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--p-danger);
+  word-break: break-all;
+}
+.p-quotaerr__hint {
+  margin-top: 6px;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--p-warn-text);
+}
+.p-quotaerr__acts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin-top: 8px;
+}
+.p-quotaerr__btn {
+  flex: none;
+  padding: 3px 10px;
+  border-radius: 8px;
+  font-size: 11px;
+  font-weight: 500;
+  background: color-mix(in srgb, var(--p-danger) 12%, transparent);
+  color: var(--p-danger);
+}
+.p-quotaerr__btn:hover {
+  background: color-mix(in srgb, var(--p-danger) 20%, transparent);
+}
+.p-quotaerr__result {
   min-width: 0;
   font-size: 11px;
+  line-height: 1.5;
+  word-break: break-all;
+}
+.p-quotaerr__result--ok {
+  color: var(--p-ok);
+}
+.p-quotaerr__result--err {
+  color: var(--p-danger);
+}
+.p-quotaerr__dialog {
+  /* 覆盖整卡的圆角小弹层：白卡（暗色同 CredentialsCard 弹层的近实底浮层） */
+  width: 100%;
+  margin: 0 12px;
+  padding: 12px;
+  border-radius: 16px;
+  background: var(--color-elevated);
+  border: 1px solid var(--p-line);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.18);
+}
+.p-quotaerr__dtitle {
+  font-size: 12.5px;
   font-weight: 600;
+  color: var(--p-text);
+  margin-bottom: 4px;
+}
+.p-quotaerr__dtext {
+  font-size: 11.5px;
+  line-height: 1.55;
   color: var(--p-text-2);
+}
+
+/* ===== 凭证卡（CredentialsCard 列表 / 空态，设计稿 detail_inner 的
+ * 「凭证」卡 .cred）：凭证行 = 状态点 + 备注名（12.5px/600）+ 类型/区域
+ * 胶囊 + 「编辑 / 删除」文字按钮；第二行掩码 + 「更新于」。每行上方一条
+ * 1px 分隔线（第一条与卡头之间也画，设计稿同款）。 ===== */
+.p-credrow {
+  position: relative;
+  padding: 8px 0 9px;
+}
+.p-credrow::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  border-top: 1px solid var(--p-sep);
+}
+.p-credrow__top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px 7px;
+  min-height: 24px;
+}
+.p-credrow__dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+.p-credrow__name {
+  min-width: 0;
+  max-width: 100%;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--p-text);
+  word-break: break-all;
+  line-height: 1.35;
+}
+.p-credrow__top .p-chip {
+  flex: none;
+}
+.p-credrow__acts {
+  margin-left: auto;
+  flex: none;
+  display: inline-flex;
+  gap: 12px;
+  font-size: 11.5px;
+  font-weight: 500;
+}
+.p-credrow__edit {
+  color: var(--p-text-2);
+}
+.p-credrow__edit:hover {
+  color: var(--p-text);
+}
+.p-credrow__remove {
+  color: var(--p-danger);
+}
+.p-credrow__remove:hover {
+  filter: brightness(1.12);
+}
+.p-credrow__acts button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.p-credrow__sub {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 0;
+  margin-top: 3px;
+  padding-left: 15px;
+  font-size: 11.5px;
+  color: var(--p-text-3);
+}
+.p-credrow__mask {
+  min-width: 0;
+  word-break: break-all;
+  line-height: 1.45;
+}
+/* 掩码与「更新于」之间的细分隔点（flex-wrap 掉行时点随掩码行尾） */
+.p-credrow__sub i {
+  flex: none;
+  display: inline-block;
+  width: 2px;
+  height: 2px;
+  margin: 0 6px;
+  border-radius: 50%;
+  background: var(--p-text-3);
+  opacity: 0.8;
+  vertical-align: 0.28em;
+}
+.p-credrow__when {
+  flex: none;
+  white-space: nowrap;
+}
+
+/* 凭证卡空态（引导 + 接入步骤展开 + 主按钮） */
+.p-credempty {
+  padding: 10px 12px 12px;
+  border-radius: 12px;
+  background: var(--p-surface-2);
+}
+
+/* 占位说明卡（查询中 / 即将上线 / 无凭证说明）：灰色文字卡，左对齐 */
+.p-crednote {
+  padding: 14px 16px;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--p-text-3);
+  word-break: break-all;
+}
+.p-credempty__title {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--p-text);
+}
+.p-credempty__brief {
+  margin-top: 3px;
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--p-text-3);
+}
+.p-credempty__guide {
+  margin-top: 4px;
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--p-text-3);
+  word-break: break-all;
+}
+.p-credempty__toggle {
+  margin-top: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--p-accent);
+}
+.p-credempty__toggle:hover {
+  filter: brightness(1.08);
+}
+.p-credempty__add {
+  margin-top: 8px;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 9px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: #ffffff;
+  background: var(--p-accent);
+  transition: filter 0.14s ease;
+}
+.p-credempty__add:hover {
+  filter: brightness(1.06);
+}
+.p-credempty__add:active {
+  filter: brightness(0.94);
+}
+
+/* ===== Kimi 加油包余额卡（KimiPanel 页顶小卡）：标签 + 金额（20px/600，
+ * 货币符号小一号）+ 本月已用灰色小字 ===== */
+.p-booster {
+  padding: 12px 16px 13px;
+}
+.p-booster__label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--p-text-2);
+}
+.p-booster__value {
+  margin-top: 4px;
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.15;
+  color: var(--p-ink);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.p-booster__cur {
+  margin-right: 1px;
+  font-size: 0.62em;
+  font-weight: 600;
+  color: var(--p-text-2);
+}
+.p-booster__used {
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: var(--p-text-3);
 }
 
 /* ---------- 模型排行 ---------- */
-.p-model-row {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  padding: 4px 6px;
-  border-radius: 7px;
-  overflow: hidden;
-  transition: background 0.12s ease;
-}
-.p-model-row:hover {
-  background: var(--p-hover);
-}
-.p-model-row__bar {
-  position: absolute;
-  inset: 0 auto 0 0;
-  pointer-events: none;
-  border-radius: 7px;
-  opacity: 0.5;
-}
-.p-model-row__dot {
-  position: relative;
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  flex: none;
-}
-.p-model-row__name {
-  position: relative;
-  flex: 1;
-  min-width: 0;
-  font-size: 10.5px;
-  font-weight: 550;
-  color: var(--p-text);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.p-model-row__nums {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex: none;
-  font-family: "SF Mono", ui-monospace, monospace;
-  font-size: 8.5px;
-  white-space: nowrap;
-}
-.p-model-row__req {
-  color: var(--p-text-3);
-}
-.p-model-row__tok {
-  color: var(--p-text-2);
-}
-.p-model-row__cost {
-  min-width: 34px;
-  text-align: right;
-  font-weight: 650;
-  color: var(--p-text);
-}
-.p-model-row__cost--none {
-  color: var(--p-text-3);
-}
+/* （改版后模型行走 panelCards 的 ModelRows / .p-mrow，旧的 .p-model-row
+ *  系列——Z.ai 页 / Cursor 页专用——已随两页改版删除） */
 
 /* 标签过长时（如本地采集型的模型名）截断，避免把来源名挤成省略号 */
 .p-tag {
@@ -3514,172 +5210,7 @@ html[data-font-tier="xl"] .page-stack {
   color: var(--p-text-3);
 }
 
-/* 英雄卡品牌变体（详情页 HeroMetric）：品牌色只点亮顶部光晕与大数字 */
-.p-hero--sky {
-  --hero-accent: #0ea5e9;
-}
-.p-hero--emerald {
-  --hero-accent: #10b981;
-}
-.p-hero--orange {
-  --hero-accent: #f97316;
-}
-.p-hero--violet {
-  --hero-accent: #8b5cf6;
-}
-.p-hero--indigo {
-  --hero-accent: #6366f1;
-}
-.p-hero--brand::before {
-  background: radial-gradient(
-    130% 110% at 100% 0%,
-    color-mix(in srgb, var(--hero-accent) 17%, transparent),
-    transparent 60%
-  );
-}
-.p-hero--brand .p-hero__value {
-  background: none;
-  -webkit-text-fill-color: var(--hero-accent);
-  color: var(--hero-accent);
-}
-.p-hero__foot--stack {
-  display: block;
-}
-
-/* ---------- 大字号档位适配 ----------
- * #root 按 --ui-scale 放大后逻辑宽度变窄（300px 宽、1.25 档 ≈ 240px），
- * 五个时间范围预设 + 设备胶囊挤在一行会截断。原来的折行规则按字号档位
- * 写在 .panel-nav 上；改版后统一并进上方 @container panel (max-width:
- * 280px) 的容器查询（transform 后逻辑宽度变窄同样命中），此处不再按档位
- * 重复。 */
-
-/* 多账号行的次要指标行（5小时 / MCP / 今日增量） */
-.p-quota-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 1px 10px;
-  margin-top: 3px;
-  font-size: 11px;
-  color: var(--p-text-3);
-}
-
-/* ---------- 深色毛玻璃：卡面 / 英雄卡高光 ----------
- * 深色下不用蓝紫渐变铺底，而是「白色低透明度玻璃 + 边缘高光 + 极淡品牌光晕」，
- * 与灵动岛收起胶囊同一套材质（island.css 的 --panel / --glass-highlight）。 */
-.dark .p-hero {
-  background:
-    linear-gradient(
-      155deg,
-      rgba(255, 255, 255, 0.085) 0%,
-      rgba(255, 255, 255, 0.04) 46%,
-      rgba(255, 255, 255, 0.022) 100%
-    );
-  border-color: rgba(255, 255, 255, 0.13);
-  box-shadow:
-    0 2px 10px rgba(0, 0, 0, 0.28),
-    inset 0 1px 0 rgba(255, 255, 255, 0.09);
-}
-.dark .p-hero::before {
-  background:
-    radial-gradient(
-      120% 100% at 86% -8%,
-      rgba(126, 166, 255, 0.2),
-      transparent 58%
-    ),
-    radial-gradient(
-      82% 74% at 2% 112%,
-      rgba(192, 168, 255, 0.12),
-      transparent 62%
-    );
-}
-/* 详情页英雄卡：深色下大数字用亮银白，品牌色退回光晕与徽标 */
-.dark .p-hero--brand .p-hero__value {
-  -webkit-text-fill-color: #f0f4ff;
-  color: #f0f4ff;
-}
-.dark .p-hero--brand::before {
-  background: radial-gradient(
-    130% 110% at 100% 0%,
-    color-mix(in srgb, var(--hero-accent) 22%, transparent),
-    transparent 58%
-  );
-}
-/* 卡片外框统一玻璃高光（表达来自 --p-card-shadow，这里补内描边） */
-.dark .p-agent {
-  box-shadow:
-    0 1px 2px rgba(0, 0, 0, 0.24),
-    inset 0 1px 0 rgba(255, 255, 255, 0.05);
-}
-
-/* ---------- 详情页通用小组件（三栏指标 / 明细行 / 当前模型条）---------- */
-/* 指标格（设计稿 .metric 的 .k / .v）：白卡 + 标签 11.5px 弱化、数值 15px/600 */
-.p-stat {
-  min-width: 0;
-  padding: 10px 6px 11px;
-  border-radius: 16px;
-  background: var(--p-card);
-  box-shadow: var(--p-card-shadow);
-  text-align: center;
-  color: var(--p-text);
-}
-.p-stat__label {
-  font-size: 11.5px;
-  color: var(--p-text-3);
-  white-space: nowrap;
-}
-.p-stat__value {
-  margin-top: 3px;
-  font-size: 15px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-  white-space: nowrap;
-}
-
-/* 明细行（设计稿 .qrow 单行版的条）：4px 高细条，标签/数值走中性文字 */
-.p-detail {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-  height: 20px;
-}
-.p-detail__label {
-  flex: none;
-  width: 44px;
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--p-text-2);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.p-detail__track {
-  flex: 1 1 auto;
-  min-width: 16px;
-  height: 4px;
-  border-radius: 999px;
-  background: var(--p-track);
-  overflow: hidden;
-}
-.p-detail__fill {
-  height: 100%;
-  border-radius: inherit;
-  opacity: 0.75;
-  transition: width 0.45s cubic-bezier(0.2, 0.9, 0.2, 1);
-}
-.p-detail__value {
-  flex: none;
-  width: 56px;
-  text-align: right;
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--p-text);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
+/* ---------- 详情页通用小组件（当前模型条）---------- */
 /* 当前模型条（设计稿 .inline）：白卡单行，标签弱化、值加重、时间靠右弱化 */
 .p-inline {
   display: flex;
@@ -3714,12 +5245,6 @@ html[data-font-tier="xl"] .page-stack {
   font-size: 11.5px;
   color: var(--p-text-3);
   white-space: nowrap;
-}
-
-/* 次要说明文字（计费周期等） */
-.p-faint-text {
-  font-size: 11.5px;
-  color: var(--p-text-3);
 }
 
 

@@ -17,7 +17,7 @@ import { useDataCache } from "./DataCache";
 import { QuotaPanel } from "./QuotaPanel";
 import { RangePicker } from "./RangePicker";
 import { ZaiStatsContent } from "./ZaiStatsContent";
-import { ModelSpeedPanel } from "./ModelSpeedPanel";
+import { ModelSpeedPanel, SpeedScopeToggle, type SpeedScope } from "./ModelSpeedPanel";
 import { CodexPanel } from "./CodexPanel";
 import { ClaudePanel } from "./ClaudePanel";
 import { CursorPanel } from "./CursorPanel";
@@ -173,6 +173,21 @@ const REGION_PROVIDERS: readonly string[] = [
   "minimax",
   "moonshot",
 ];
+
+/** 速度页数据口径偏好 key（默认本机——全部设备依赖同步已启用）。状态与
+ *  读写逻辑自 ModelSpeedPanel 原样搬来：口径开关在外壳第二行的 trailing
+ *  槽（速度页那一档），状态必须放在外壳 */
+const SPEED_SCOPE_KEY = "zbar-speed-scope";
+
+function loadSpeedScope(): SpeedScope {
+  try {
+    const saved = localStorage.getItem(SPEED_SCOPE_KEY);
+    if (saved === "local" || saved === "all") return saved;
+  } catch {
+    // 存储不可用时使用默认口径（本机）。
+  }
+  return "local";
+}
 
 /** provider → region 下拉选项（无区域概念的服务返回 undefined，弹层不显示）。
  *  tab 面板与「＋添加服务」表单共用同一份配置。 */
@@ -638,6 +653,17 @@ export function StatsPanel({
   // 触及不到，需独立令牌联动（面板 useEffect 消费该 prop）
   const [speedRefresh, setSpeedRefresh] = useState(0);
 
+  // 速度页数据口径（本机 / 全部）：偏好持久化（原 ModelSpeedPanel 逻辑
+  // 原样搬来；存储异常静默，不影响主流程）
+  const [speedScope, setSpeedScope] = useState<SpeedScope>(loadSpeedScope);
+  useEffect(() => {
+    try {
+      localStorage.setItem(SPEED_SCOPE_KEY, speedScope);
+    } catch {
+      /* ignore storage errors */
+    }
+  }, [speedScope]);
+
   // 简洁用量卡的时间范围文案：与顶部 RangePicker 同一 preset / custom 状态
   const summaryRangeLabel =
     preset === "custom"
@@ -817,39 +843,45 @@ export function StatsPanel({
         </div>
       </div>
 
-      {/* 外壳第二行：时间范围 + 设备筛选。速度页接全局时间范围是后续任务
-          的事：届时只需改这里的显示条件，并把 trailing 换成速度页自己的
-          口径开关（本机 / 全部）；其余外壳不动。data-locale 给 CSS 识别
-          英文界面用（英文分段文案更长，窄窗要提前折行，见 index.css） */}
-      {tab !== "speed" && (
-        <div className="p-toolbar" data-locale={locale}>
-          <RangePicker
-            preset={preset}
-            custom={custom}
-            onChange={(p, c) => {
-              setPreset(p);
-              setCustom(c);
-            }}
-            trailing={
-              syncEnabled ? (
-                // 紧凑设备筛选胶囊：宽度按内容自适应（最小 62px、上限为
-                // 本行剩余宽度、文字单行省略），观感见 index.css 的
-                // .p-toolbar .p-device 作用域
-                <DropdownMenu
-                  compact
-                  className="p-device"
-                  align="end"
-                  title={`${t("stats.deviceFilter")}：${summaryDeviceLabel}`}
-                  ariaLabel={t("stats.deviceFilter")}
-                  options={deviceOptions}
-                  value={deviceFilter}
-                  onChange={setDeviceFilter}
-                />
-              ) : undefined
-            }
-          />
-        </div>
-      )}
+      {/* 外壳第二行：时间范围 + 行尾控件。速度页也用同一套时间范围
+          （本机 / 全部口径开关进 trailing 槽，状态见 speedScope）；其它
+          页面是设备筛选。data-locale 给 CSS 识别英文界面用（英文分段
+          文案更长，窄窗要提前折行，见 index.css）；data-scope 标记当前
+          挂的是口径开关（比设备胶囊宽，窄窗 / 英文的折行阈值单独收紧） */}
+      <div
+        className="p-toolbar"
+        data-locale={locale}
+        data-scope={tab === "speed" ? "1" : undefined}
+      >
+        <RangePicker
+          preset={preset}
+          custom={custom}
+          onChange={(p, c) => {
+            setPreset(p);
+            setCustom(c);
+          }}
+          trailing={
+            tab === "speed" ? (
+              // 速度页口径开关（小分段 本机 | 全部）：偏好见 speedScope
+              <SpeedScopeToggle scope={speedScope} onChange={setSpeedScope} />
+            ) : syncEnabled ? (
+              // 紧凑设备筛选胶囊：宽度按内容自适应（最小 62px、上限为
+              // 本行剩余宽度、文字单行省略），观感见 index.css 的
+              // .p-toolbar .p-device 作用域
+              <DropdownMenu
+                compact
+                className="p-device"
+                align="end"
+                title={`${t("stats.deviceFilter")}：${summaryDeviceLabel}`}
+                ariaLabel={t("stats.deviceFilter")}
+                options={deviceOptions}
+                value={deviceFilter}
+                onChange={setDeviceFilter}
+              />
+            ) : undefined
+          }
+        />
+      </div>
       {/* 标签内容（zai：额度卡与统计内容同处一个滚动流，额度卡不再固定置顶
           挤压统计区高度，向下滚动时随内容滚出视野。
           额度采样由 DataProvider 全局定时器负责，与组件挂载无关。 */}
@@ -979,8 +1011,14 @@ export function StatsPanel({
         />
       ) : tab === "speed" ? (
         // 模型速度统计：本地库即席查询（与 Agent 面板的 DataProvider 流
-        // 独立），自取数据自管时间范围；refreshToken 驱动全局 ↻ 联动重查
-        <ModelSpeedPanel refreshToken={speedRefresh} />
+        // 独立），时间范围用外壳共享的 preset / custom，口径开关的状态
+        // 也在外壳；refreshToken 驱动全局 ↻ 联动重查
+        <ModelSpeedPanel
+          refreshToken={speedRefresh}
+          preset={preset}
+          custom={custom}
+          scope={speedScope}
+        />
       ) : (
         <SummaryTab
           stats={stats}
@@ -1008,7 +1046,7 @@ export function StatsPanel({
       {/* 底栏：左侧 = 更新胶囊 / 打开失败的轻提示 / 同步状态（三者互斥，
           只占一个元素位）；右侧 = 刷新 · 时间 · 「更多」。原来的两个文字
           入口「调整显示 / 价格设置」挪进「更多」菜单 */}
-      <div className="panel-foot">
+      <div className="panel-foot" data-locale={locale}>
         {readyVersion ? (
           <button
             type="button"
@@ -1032,11 +1070,20 @@ export function StatsPanel({
             title={updatedText}
           >
             <i aria-hidden />
-            <span>
-              {syncEnabled
-                ? t("stats.footSynced", { count: syncedDevices })
-                : t("stats.footLocal")}
-            </span>
+            {/* 整句 / 短句两个 span 并存，由底栏的容器查询规则决定显示
+                哪个（英文窄窗、特大字号档放不下整句，见 index.css 底栏一节） */}
+            {syncEnabled ? (
+              <>
+                <span className="panel-foot__livefull">
+                  {t("stats.footSynced", { count: syncedDevices })}
+                </span>
+                <span className="panel-foot__liveshort">
+                  {t("stats.footSyncedShort")}
+                </span>
+              </>
+            ) : (
+              <span>{t("stats.footLocal")}</span>
+            )}
           </span>
         )}
         <span className="panel-foot__acts">

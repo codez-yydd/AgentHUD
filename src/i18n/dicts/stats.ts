@@ -28,6 +28,8 @@ export const stats = {
   // 底栏同步状态：未开启同步 = 只看本机库
   "stats.footLocal": "本地数据",
   "stats.footSynced": "已同步 {count} 台设备",
+  // 底栏窄容器（英文窄窗 / 特大字号档）放不下整句时的短文案
+  "stats.footSyncedShort": "已同步",
   // HUD 停靠条开关按钮（点击托盘图标弹出的悬浮面板顶部）
   "stats.hudBar": "灵动岛",
   "stats.hudBarOn": "灵动岛已开启（点击关闭）",
@@ -94,8 +96,10 @@ export const stats = {
   "stats.opencodeOtherAccounts": "其他账号",
   "stats.minimaxOtherAccounts": "其他账号",
   // DeepSeek Harness 底部：手动 DeepSeek 开放平台 API Key → 账户余额。
-  // 标题按「余额」而非「其他账号」——它是平台账户余额，不是另一个账号的用量
+  // 底部凭证区标题用「其他账号」（stats.dshOtherAccounts），与页顶「平台余额」
+  // 板块（stats.dshPlatformBalance，仍在用）区分开，不再两处同名
   "stats.dshPlatformBalance": "DeepSeek 平台余额",
+  "stats.dshOtherAccounts": "其他账号",
   "stats.kimiNotFound": "未检测到 Kimi Code",
   "stats.kimiNotFoundHint":
     "请安装并使用 Kimi Code CLI 产生本地会话记录\n（~/.kimi-code/sessions）后再查看",
@@ -109,6 +113,10 @@ export const stats = {
   "cursor.account": "账户",
   "cursor.unknown": "未知",
   "cursor.planQuota": "套餐额度",
+  // 额度卡卡头主行文案（QuotaCardRow.headLabel）：英文窗口名直接拼「剩余」
+  // 会挤成「Auto剩余」，改带空格的专用文案（英文是「X left」语序）
+  "cursor.autoRemaining": "Auto 剩余",
+  "cursor.apiRemaining": "API 剩余",
   "cursor.noQuotaData": "暂无额度数据",
   "cursor.onDemand": "按需用量",
   "cursor.cycle": "周期 {date}",
@@ -182,8 +190,12 @@ export const speed = {
   "speed.empty": "所选时间范围内暂无模型请求",
   "speed.emptyHint": "在 ZCode、Codex、Claude 等 Agent 中发起对话后自动统计",
   "speed.fail": "模型速度统计查询失败：{msg}",
-  // 数据截至标识（每次查询成功后更新，Ns 随时间自走）
+  // 数据截至标识（每次查询成功后更新，Ns 随时间自走）；行内用短文案
+  //（300 宽下与左侧「每 30 秒自动更新」放不下一行），完整句进悬浮提示
   "speed.updatedAt": "数据截至 {time} · {ago}s 前",
+  "speed.updatedShort": "{time} · {ago}s 前",
+  // 模型行成功率低于 95% 的琥珀色小圆点说明（圆点本体放不下文字）
+  "speed.lowSuccessTip": "成功率低于 95%",
   "speed.updatedHint": "最近一次查询成功时刻；每 30 秒自动刷新",
   "speed.refresh": "立即刷新",
 };

@@ -5,6 +5,8 @@
 export const summary = {
   "summary.totalCost": "合计花费",
   "summary.sources": "{count} 来源",
+  // 花费卡占比环中心的单位（不带数字，数字单独渲染）
+  "summary.sourcesShort": "来源",
   "summary.totalTokens": "合计 Token",
   "summary.costDist": "花费分布",
   "summary.quotaMonitor": "额度监控",

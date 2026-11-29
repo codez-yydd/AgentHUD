@@ -10,8 +10,6 @@ import {
 import type { BrandIconName } from "./BrandIcon";
 import { ProviderQuotaErrorBanner, QuotaEntryCard } from "./QuotaEntryCard";
 import { InlineArrow, InlineCard, InlineRefreshButton } from "./panelCards";
-import { useResetDisplay } from "./resetDisplay";
-import { useNow } from "./nowClock";
 
 export interface ProviderAccountsSectionProps {
   /** 凭证 provider id（决定凭证文件 ~/.agenthud/credentials/<provider>.json 与查询分发）。
@@ -71,7 +69,6 @@ export function ProviderAccountsSection({
   renderQuotaCards = false,
 }: ProviderAccountsSectionProps) {
   const { t } = useI18n();
-  const resetDisplay = useResetDisplay();
   const {
     credentials,
     refreshCredentials,
@@ -111,10 +108,8 @@ export function ProviderAccountsSection({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasCreds, provider]);
 
-  // 倒计时显示用时钟：收敛为共享 context（内存压降专项 6，见 nowClock.tsx）。
-  // 原先「有重置数据才启定时器」的门槛随共享时钟取消——全局定时器只剩
-  // 一个，无重置数据的组件仅多几次幂等重渲染。
-  const now = useNow();
+  // 倒计时显示用时钟：由 QuotaCard（配额卡）内部的共享 context 自取，
+  // 本组件不再单独起 useNow。
 
   // 凭证列表未加载完成不渲染（防闪：加载为本地文件读，瞬时完成）。
   // 整体查询失败时仍渲染：坏文件会让凭证列表永远读取失败（entriesLoaded
@@ -124,8 +119,9 @@ export function ProviderAccountsSection({
 
   return (
     // 改版后随 after 并进页面的滚动流：普通流式块（不再自带 max-height /
-    // 滚动条 / 外边距），区块头换成与 ClaudeOtherAccounts 同款的
-    // InlineCard 单行卡；open 内容结构原样（内部样式任务 5 统一处理）
+    // 滚动条 / 外边距），区块头是 InlineCard 单行卡，展开内容（凭证卡 /
+    // 失败提示 / 查询中提示 / 每账号一张配额卡）与单行卡之间统一吃容器
+    // 的 10px 间距（不再用 mt-1.5 叠加）
     <div className="flex flex-col gap-2.5">
       {/* 单行入口：标题 + 条数 + 手动刷新（有凭证时）+ 展开收起箭头 */}
       <InlineCard
@@ -168,32 +164,24 @@ export function ProviderAccountsSection({
               现（opencodego / minimax 的额度块在面板顶部已渲染，本区不重复）。
               凭证文件损坏时本卡内嵌「重置凭证文件」自愈入口（见组件注释） */}
           {renderQuotaCards && (
-            <ProviderQuotaErrorBanner
-              provider={provider}
-              className="mt-1.5"
-            />
+            <ProviderQuotaErrorBanner provider={provider} />
           )}
 
           {/* 额度查询中提示（有凭证但条目未返回；空 entries 时收敛展示） */}
           {renderQuotaCards && quotaEntries.length === 0 && refreshing && (
-            <div className="card-base rounded-2xl px-3 py-2 mt-1.5">
-              <p className="text-[10px] text-slate-500 leading-relaxed">
-                {t("credentials.quotaRefreshing")}
-              </p>
+            <div className="p-card--frame p-crednote">
+              <p>{t("credentials.quotaRefreshing")}</p>
             </div>
           )}
 
           {/* 每条手动凭证一张配额卡（与 GenericQuotaPanel / 顶部额度块共用渲染） */}
           {renderQuotaCards &&
             quotaEntries.map((entry) => (
-              <div key={entry.credentialId} className="mt-1.5 first:mt-0">
-                <QuotaEntryCard
-                  entry={entry}
-                  accent={accent}
-                  resetDisplay={resetDisplay}
-                  now={now}
-                />
-              </div>
+              <QuotaEntryCard
+                key={entry.credentialId}
+                entry={entry}
+                accent={accent}
+              />
             ))}
         </>
       )}

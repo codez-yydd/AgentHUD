@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import type { MessageKey } from "./i18n";
 import { useI18n } from "./i18n";
@@ -255,9 +255,9 @@ export function CredentialsCard({
     <SectionCard
       title={t("credentials.cardTitle")}
       action={
-        <span className="flex items-center gap-1">
+        <span className="flex items-center gap-1.5">
           {entries && entries.length > 0 && (
-            <span className="num text-[9px] text-slate-500">
+            <span className="num text-[11.5px] font-normal text-slate-500">
               {t("credentials.countBadge", { n: entries.length })}
             </span>
           )}
@@ -270,7 +270,7 @@ export function CredentialsCard({
                 setActionError(null);
               }}
               disabled={busy}
-              className="text-[9px] px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-700/80 hover:bg-sky-500/20 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+              className="p-link disabled:opacity-40 disabled:cursor-not-allowed"
             >
               {t("credentials.add")}
             </button>
@@ -281,94 +281,95 @@ export function CredentialsCard({
     >
       {/* 空态引导：图标 + 指引 + 添加按钮（长引导文案只显示首句，完整步骤可展开） */}
       {entries !== undefined && entries.length === 0 && (
-        <div className="flex items-start gap-2 rounded-md px-1.5 py-1.5 bg-slate-900/4">
-          <span className="shrink-0 mt-0.5">
-            {brand ? (
-              <BrandIcon brand={brand} className="h-4 w-4" />
-            ) : (
-              <KeyGlyph className="h-3.5 w-3.5 text-slate-600/60" />
-            )}
-          </span>
-          <div className="min-w-0">
-            <div className="text-[10px] text-slate-900/80 font-medium">
-              {localOnly
-                ? t(
-                    isDualModeAgent(provider)
-                      ? "credentials.localEmptyTitleDual"
-                      : "credentials.localEmptyTitle"
-                  )
-                : t("credentials.emptyTitle")}
-            </div>
-            {/* 本地口径空态：纯本地型只有「无需凭证」一句；双数据源（opencodego）
-                还要给出 API Key 这条并列路径，并复用「查看接入步骤」展开完整说明 */}
-            {localOnly ? (
-              <>
-                <p className="text-[9px] text-slate-500 leading-relaxed mt-0.5">
-                  {t(
-                    isDualModeAgent(provider)
-                      ? dualHintKey
-                      : "credentials.localEmptyHint"
-                  )}
-                </p>
-                {isDualModeAgent(provider) && (
-                  <>
-                    {guideExpanded && (
-                      <p className="text-[9px] text-slate-500 leading-relaxed mt-1">
-                        {t(guideKey)}
-                      </p>
+        <div className="p-credempty">
+          <div className="flex items-start gap-2">
+            <span className="shrink-0 mt-0.5">
+              {brand ? (
+                <BrandIcon brand={brand} className="h-4 w-4" />
+              ) : (
+                <KeyGlyph className="h-3.5 w-3.5 text-slate-600/60" />
+              )}
+            </span>
+            <div className="min-w-0">
+              <div className="p-credempty__title">
+                {localOnly
+                  ? t(
+                      isDualModeAgent(provider)
+                        ? "credentials.localEmptyTitleDual"
+                        : "credentials.localEmptyTitle"
+                    )
+                  : t("credentials.emptyTitle")}
+              </div>
+              {/* 本地口径空态：纯本地型只有「无需凭证」一句；双数据源（opencodego）
+                  还要给出 API Key 这条并列路径，并复用「查看接入步骤」展开完整说明 */}
+              {localOnly ? (
+                <>
+                  <p className="p-credempty__brief">
+                    {t(
+                      isDualModeAgent(provider)
+                        ? dualHintKey
+                        : "credentials.localEmptyHint"
                     )}
-                    <button
-                      onClick={() => setGuideExpanded((v) => !v)}
-                      className="mt-1 text-[9px] text-sky-700/80 hover:text-sky-700 transition-colors"
-                    >
-                      {guideExpanded
-                        ? t("credentials.guideLess")
-                        : t("credentials.guideMore")}
-                    </button>
-                  </>
-                )}
-              </>
-            ) : (
-              <>
-                {/* 首句（去哪登录/获取）；前提条件等长尾说明收进展开区 */}
-                <p className="text-[9px] text-slate-500 leading-relaxed mt-0.5">
-                  {t(
-                    `credentials.guideBrief.${provider}` as MessageKey
-                  )}
-                </p>
-                {guideExpanded && (
-                  <p className="text-[9px] text-slate-500 leading-relaxed mt-1">
-                    {t(guideKey)}
                   </p>
-                )}
-                <button
-                  onClick={() => setGuideExpanded((v) => !v)}
-                  className="mt-1 text-[9px] text-sky-700/80 hover:text-sky-700 transition-colors"
-                >
-                  {guideExpanded
-                    ? t("credentials.guideLess")
-                    : t("credentials.guideMore")}
-                </button>
-              </>
-            )}
-            {showAddEntry && (
-              <button
-                onClick={() => {
-                  setAdding(true);
-                  setActionError(null);
-                }}
-                className="mt-1.5 text-[9px] px-2 py-0.5 rounded-md bg-sky-500 text-white hover:bg-sky-600 transition-colors"
-              >
-                {t("credentials.add")}
-              </button>
-            )}
+                  {isDualModeAgent(provider) && (
+                    <>
+                      {guideExpanded && (
+                        <p className="p-credempty__guide">{t(guideKey)}</p>
+                      )}
+                      <button
+                        onClick={() => setGuideExpanded((v) => !v)}
+                        className="p-credempty__toggle"
+                      >
+                        {guideExpanded
+                          ? t("credentials.guideLess")
+                          : t("credentials.guideMore")}
+                      </button>
+                    </>
+                  )}
+                </>
+              ) : (
+                <>
+                  {/* 首句（去哪登录/获取）；前提条件等长尾说明收进展开区 */}
+                  <p className="p-credempty__brief">
+                    {t(
+                      `credentials.guideBrief.${provider}` as MessageKey
+                    )}
+                  </p>
+                  {guideExpanded && (
+                    <p className="p-credempty__guide">{t(guideKey)}</p>
+                  )}
+                  <button
+                    onClick={() => setGuideExpanded((v) => !v)}
+                    className="p-credempty__toggle"
+                  >
+                    {guideExpanded
+                      ? t("credentials.guideLess")
+                      : t("credentials.guideMore")}
+                  </button>
+                </>
+              )}
+              {showAddEntry && (
+                <div>
+                  <button
+                    onClick={() => {
+                      setAdding(true);
+                      setActionError(null);
+                    }}
+                    className="p-credempty__add"
+                  >
+                    {t("credentials.add")}
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}
 
-      {/* 凭证列表：状态点 + 备注名 + 类型/区域徽章 + 掩码 + 更新时间 + 操作 */}
+      {/* 凭证列表：状态点 + 备注名 + 类型/区域胶囊 + 掩码 + 更新时间 + 操作
+         （行间分隔线由 .p-credrow 自画，首条上方也有一条与卡头隔开） */}
       {entries && entries.length > 0 && (
-        <div className="space-y-0.5">
+        <div>
           {entries.map((entry) => (
             <CredentialRow
               key={entry.id}
@@ -389,19 +390,19 @@ export function CredentialsCard({
 
       {/* 读取失败（仅首次加载失败提示，不阻塞后续操作重试） */}
       {entries === undefined && !loadError && (
-        <div className="text-[10px] text-slate-500 py-1">
+        <div className="text-[11.5px] text-slate-500 py-1">
           {t("common.loading")}
         </div>
       )}
       {loadError && (
         <div className="mt-1">
-          <p className="text-[9px] text-rose-600 leading-relaxed break-all">
+          <p className="text-[11.5px] text-red-600 leading-relaxed break-all">
             {loadError}
           </p>
           {/* 自愈入口：文件损坏（JSON 解析失败等）时增删改全废，提供
               「重置凭证文件」出口（红色危险样式 + 二次确认弹层） */}
           {actionError && (
-            <p className="text-[9px] text-rose-600 leading-relaxed break-all">
+            <p className="mt-1 text-[11.5px] text-red-600 leading-relaxed break-all">
               {actionError}
             </p>
           )}
@@ -411,14 +412,14 @@ export function CredentialsCard({
               setConfirmReset(true);
             }}
             disabled={busy}
-            className="mt-1.5 text-[9px] px-2 py-0.5 rounded bg-red-500/10 text-red-600 hover:bg-red-500/20 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+            className="p-quotaerr__btn mt-1.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
           >
             {t("credentials.resetFile")}
           </button>
         </div>
       )}
       {flash && (
-        <p className="text-[9px] text-emerald-600 mt-1.5 leading-relaxed break-all">
+        <p className="text-[11.5px] text-emerald-500 mt-1.5 leading-relaxed break-all">
           {flash}
         </p>
       )}
@@ -466,10 +467,11 @@ export function CredentialsCard({
         />
       )}
 
-      {/* 操作进行中遮罩提示（薄层，z-40 在弹层 z-50 之下，不遮挡弹层内容） */}
+      {/* 操作进行中遮罩提示（薄层，z-40 在弹层 z-50 之下，不遮挡弹层内容；
+          圆角与卡片一致 16px） */}
       {busy && (
         <div className="absolute inset-0 z-40 rounded-2xl bg-white/40 dark:bg-black/20 flex items-center justify-center">
-          <span className="text-[10px] text-slate-600/60">
+          <span className="text-[11.5px] text-slate-500">
             {t("common.saving")}
           </span>
         </div>
@@ -478,7 +480,10 @@ export function CredentialsCard({
   );
 }
 
-/** 单条凭证行 */
+/** 单条凭证行（设计稿 .cred 的行版）：状态点 + 备注名（12.5px/600）+
+ *  类型 / 区域中性胶囊 + 「编辑 / 删除」文字按钮（删除红、禁用 40%）；
+ *  第二行掩码（等宽数字、可断行）+ 细分隔点 +「更新于 {time}」。
+ *  行上方 1px 分隔线由 .p-credrow::before 画（首条与卡头之间也有）。 */
 function CredentialRow({
   entry,
   busy,
@@ -493,72 +498,64 @@ function CredentialRow({
   const { t } = useI18n();
   const check = entry.lastCheck;
   // 状态点：ok 绿 / error 红 / 未校验灰
-  const dotCls = !check
-    ? "bg-slate-400/50"
+  const dotColor = !check
+    ? "color-mix(in srgb, var(--p-text-3) 55%, transparent)"
     : check.status === "ok"
-      ? "bg-emerald-500"
-      : "bg-rose-500";
+      ? "var(--p-ok)"
+      : "var(--p-danger)";
   const checkTitle = !check
     ? t("credentials.notChecked")
     : check.status === "ok"
       ? t("credentials.checkOk")
       : `${t("credentials.checkFail")}${check.message ? `：${check.message}` : ""}`;
-  const kindBadge = KIND_BADGE[entry.kind] ?? KIND_BADGE.apiKey;
+  const kindKey = (KIND_BADGE[entry.kind] ?? KIND_BADGE.apiKey).key;
 
   return (
-    <div className="group flex items-center justify-between gap-2 rounded-md px-1.5 py-1 hover:bg-slate-900/5 transition-colors">
-      <span className="min-w-0">
-        <span className="flex items-center gap-1.5">
-          <span
-            className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotCls}`}
-            title={checkTitle}
-          />
-          <span className="text-[10px] text-slate-900/80 truncate">
-            {entry.label}
+    <div className="p-credrow">
+      <div className="p-credrow__top">
+        <span
+          className="p-credrow__dot"
+          style={{ background: dotColor }}
+          title={checkTitle}
+        />
+        <span className="p-credrow__name">{entry.label}</span>
+        {/* 类型 / 区域：中性胶囊，不再按类型着色 */}
+        <span className="p-chip">{t(kindKey)}</span>
+        {entry.region && (
+          <span className="p-chip">
+            {entry.region === "cn"
+              ? t("credentials.regionCn")
+              : t("credentials.regionGlobal")}
           </span>
-          <span
-            className={`shrink-0 px-1 py-px rounded text-[8px] font-medium ${kindBadge.cls}`}
+        )}
+        <span className="p-credrow__acts">
+          <button
+            onClick={onEdit}
+            disabled={busy}
+            className="p-credrow__edit transition-colors"
           >
-            {t(kindBadge.key)}
-          </span>
-          {entry.region && (
-            <span className="shrink-0 px-1 py-px rounded text-[8px] font-medium bg-slate-900/8 text-slate-600">
-              {entry.region === "cn"
-                ? t("credentials.regionCn")
-                : t("credentials.regionGlobal")}
-            </span>
-          )}
-        </span>
-        <span className="flex items-center gap-1.5 mt-0.5">
-          <span
-            className="num text-[9px] text-slate-700/45 truncate"
-            title={checkTitle}
+            {t("credentials.edit")}
+          </button>
+          <button
+            onClick={onRemove}
+            disabled={busy}
+            className="p-credrow__remove transition-colors"
           >
-            {entry.maskedSecret}
-          </span>
-          <span className="num text-[8px] text-slate-500/60 shrink-0">
-            {t("credentials.updatedAt", {
-              time: formatResetStamp(entry.updatedAt),
-            })}
-          </span>
+            {t("common.delete")}
+          </button>
         </span>
-      </span>
-      <span className="flex items-center gap-1 shrink-0">
-        <button
-          onClick={onEdit}
-          disabled={busy}
-          className="text-[9px] px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-700/80 hover:bg-sky-500/20 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-        >
-          {t("credentials.edit")}
-        </button>
-        <button
-          onClick={onRemove}
-          disabled={busy}
-          className="text-[9px] px-1.5 py-0.5 rounded bg-rose-500/10 text-rose-600/90 hover:bg-rose-500/20 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-        >
-          {t("common.delete")}
-        </button>
-      </span>
+      </div>
+      <div className="p-credrow__sub">
+        <span className="p-credrow__mask num" title={checkTitle}>
+          {entry.maskedSecret}
+        </span>
+        <i aria-hidden />
+        <span className="p-credrow__when">
+          {t("credentials.updatedAt", {
+            time: formatResetStamp(entry.updatedAt),
+          })}
+        </span>
+      </div>
     </div>
   );
 }
@@ -783,33 +780,57 @@ export function CredentialFormDialog({
       ? t("credentials.oauthTitle")
       : titleText ?? (isEdit ? t("credentials.edit") : t("credentials.add"));
 
+  // 弹层收起校准：内容自然高度不足保底（280px）时去掉 min-height，按内容
+  // 高度收起（OAuth 设备码等短内容不再底部留一大块空白）；内容超过保底或
+  // 被所在卡片钳制时保持 280px 保底 + 内部滚动（矮卡场景表单仍可用）。
+  // CSS 的 min-height: 280px 是默认值，这里用内联样式覆盖；每次渲染后
+  // 校准（OAuth 阶段、凭证类型切换都会改变内容高度），开销可忽略。
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    const dlg = dialogRef.current;
+    if (!dlg) return;
+    const scroll = dlg.querySelector<HTMLElement>(".p-dialog__scroll");
+    if (!scroll) {
+      dlg.style.minHeight = "";
+      return;
+    }
+    const natural =
+      scroll.scrollHeight +
+      32 /* 弹层上下内边距 */ +
+      20 /* 两个 gap */ +
+      (dlg.querySelector<HTMLElement>(".p-dialog__title")?.offsetHeight ?? 0) +
+      (dlg.querySelector<HTMLElement>(".p-dialog__acts")?.offsetHeight ?? 0);
+    dlg.style.minHeight = natural < 280 ? "0" : "";
+  });
+
   return (
-    <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/30 rounded-2xl">
-      <div className="mx-3 w-full rounded-lg bg-elevated border border-slate-900/10 p-3 shadow-xl">
-        <div className="text-[12px] font-semibold text-slate-900 mb-2">
-          {dialogTitle}
-        </div>
+    <div className="p-dialog__scrim">
+      <div ref={dialogRef} className="p-dialog">
+        <div className="p-dialog__title">{dialogTitle}</div>
 
         {oauthView && !isEdit ? (
-          <OAuthDeviceView
-            info={oauthInfo}
-            phase={oauthPhase}
-            message={oauthMessage}
-            region={oauthRegion}
-            copyState={copyState}
-            onOpen={openVerification}
-            onCopy={copyUserCode}
-            onRestart={startOauth}
-            onBack={backToForm}
-          />
+          <div className="p-dialog__scroll">
+            <OAuthDeviceView
+              info={oauthInfo}
+              phase={oauthPhase}
+              message={oauthMessage}
+              region={oauthRegion}
+              copyState={copyState}
+              onOpen={openVerification}
+              onCopy={copyUserCode}
+              onRestart={startOauth}
+              onBack={backToForm}
+            />
+          </div>
         ) : (
         <>
+        <div className="p-dialog__scroll">
         {/* OAuth 网页登录入口（仅添加态且 provider 提供流程时显示；
             携带下方 region 下拉的当前值发起，设备码视图可随时返回） */}
         {!isEdit && oauth && (
-          <div className="mb-2 rounded-md bg-slate-900/4 px-2 py-1.5">
+          <div className="p-dialog__oauth">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[10px] font-medium text-slate-900/80">
+              <span className="p-dialog__label">
                 {t("credentials.oauthEntryTitle")}
               </span>
               {/* busy（手动提交进行中）期间同样禁用，避免与保存动作交叠 */}
@@ -817,12 +838,12 @@ export function CredentialFormDialog({
                 type="button"
                 onClick={startOauth}
                 disabled={busy}
-                className="text-[9px] px-2 py-0.5 rounded-md bg-indigo-500 text-white hover:bg-indigo-600 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                className="btn-primary p-dialog__obtn"
               >
                 {t("credentials.oauthEntryButton")}
               </button>
             </div>
-            <p className="text-[9px] text-slate-500 leading-relaxed mt-0.5">
+            <p className="p-dialog__hint p-dialog__hint--flush">
               {t("credentials.oauthEntryHint")}
             </p>
           </div>
@@ -831,17 +852,15 @@ export function CredentialFormDialog({
         {/* 凭证类型切换（仅 kindSelectable 的添加态显示；默认 OAuth 令牌）。
             OAuth 网页登录固定落 refresh_token 形态，不受此选择影响 */}
         {showKindSwitch && (
-          <div className="flex items-center gap-1.5 mb-2">
-            <span className="text-[10px] text-slate-600 shrink-0">
+          <div className="p-dialog__kinds">
+            <span className="p-dialog__label shrink-0">
               {t("credentials.kindLabel")}
             </span>
             <button
               type="button"
               onClick={() => setCredKind("token")}
-              className={`text-[9px] px-2 py-0.5 rounded transition-colors ${
-                credKind === "token"
-                  ? "bg-violet-500/15 text-violet-700 font-medium"
-                  : "bg-slate-900/5 text-slate-600 hover:bg-slate-900/10"
+              className={`p-dialog__kind${
+                credKind === "token" ? " is-on" : ""
               }`}
             >
               {t("credentials.kindOAuthToken")}
@@ -849,10 +868,8 @@ export function CredentialFormDialog({
             <button
               type="button"
               onClick={() => setCredKind("apiKey")}
-              className={`text-[9px] px-2 py-0.5 rounded transition-colors ${
-                credKind === "apiKey"
-                  ? "bg-sky-500/15 text-sky-700 font-medium"
-                  : "bg-slate-900/5 text-slate-600 hover:bg-slate-900/10"
+              className={`p-dialog__kind${
+                credKind === "apiKey" ? " is-on" : ""
               }`}
             >
               {t("credentials.kindApiKey")}
@@ -860,10 +877,10 @@ export function CredentialFormDialog({
           </div>
         )}
 
-        <label className="flex flex-col gap-1 text-[10px] mb-2">
-          <span className="text-slate-600">
+        <label className="p-dialog__field">
+          <span className="p-dialog__label">
             {t("credentials.label")}
-            <span className="text-slate-400 ml-1">
+            <span className="p-dialog__labelhint">
               {t("credentials.labelHint")}
             </span>
           </span>
@@ -877,20 +894,20 @@ export function CredentialFormDialog({
             onKeyDown={(e) => {
               if (e.key === "Enter") submit();
             }}
-            className="w-full px-1.5 py-1 rounded-md bg-slate-900/5 border border-slate-900/10 text-[11px] focus:outline-none focus:border-sky-400/60"
+            className="input-box"
           />
           {/* 校验态提示（非提交后才报）：编辑态清空备注时提交按钮同步禁用 */}
           {!labelValid && (
-            <span className="text-rose-600 text-[9px]">
+            <span className="p-dialog__err">
               {t("credentials.labelRequired")}
             </span>
           )}
         </label>
 
-        <label className="flex flex-col gap-1 text-[10px] mb-2">
-          <span className="text-slate-600">
+        <label className="p-dialog__field">
+          <span className="p-dialog__label">
             {t("credentials.secret")}
-            <span className="text-slate-400 ml-1">
+            <span className="p-dialog__labelhint">
               {/* 编辑时提示留空不变更；cookie 型添加时给出「请求头 / cURL
                   均可粘贴」的引导（后端会自动归一） */}
               {isEdit
@@ -910,19 +927,19 @@ export function CredentialFormDialog({
               onKeyDown={(e) => {
                 if (e.key === "Enter") submit();
               }}
-              className="w-full px-1.5 py-1 pr-6 rounded-md bg-slate-900/5 border border-slate-900/10 text-[11px] focus:outline-none focus:border-sky-400/60"
+              className="input-box p-dialog__secret"
             />
             <button
               type="button"
               onClick={() => setShowSecret((v) => !v)}
               title={showSecret ? t("credentials.secretHide") : t("credentials.secretShow")}
-              className="absolute right-1 top-1/2 -translate-y-1/2 text-slate-500/60 hover:text-slate-700 transition-colors"
+              className="p-dialog__eye"
             >
               {showSecret ? <EyeOffGlyph /> : <EyeGlyph />}
             </button>
           </span>
           {!secretValid && (
-            <span className="text-rose-600 text-[9px]">
+            <span className="p-dialog__err">
               {t("credentials.secretRequired")}
             </span>
           )}
@@ -930,16 +947,22 @@ export function CredentialFormDialog({
 
         {/* region 下拉：仅提供选项的 provider 显示。改用共用 DropdownMenu
             （原生弹层暗色下选中项是系统灰底、文字对比不足），label 结构与
-            提交校验保持原样；组件默认外观与旁边输入框同族 */}
+            提交校验保持原样；组件默认外观与旁边输入框同族。
+            选项头部插入「默认」（value = ""，即未选区域的提交语义）：改版前
+            初始值是空串、下拉显示一个空框，新样式下像坏了——显式给「默认」
+            选项后未选状态有可读文案，提交语义不变 */}
         {regionOptions && regionOptions.length > 0 && (
-          <label className="flex flex-col gap-1 text-[10px] mb-2">
-            <span className="text-slate-600">{t("credentials.region")}</span>
+          <label className="p-dialog__field">
+            <span className="p-dialog__label">{t("credentials.region")}</span>
             <DropdownMenu
               ariaLabel={t("credentials.region")}
-              options={regionOptions.map((opt) => ({
-                value: opt.value,
-                label: opt.label,
-              }))}
+              options={[
+                { value: "", label: t("credentials.regionNone") },
+                ...regionOptions.map((opt) => ({
+                  value: opt.value,
+                  label: opt.label,
+                })),
+              ]}
               value={region}
               onChange={setRegion}
               className="w-full"
@@ -949,23 +972,24 @@ export function CredentialFormDialog({
 
         {/* 失败错误：渲染在弹层内部（提交按钮上方），不被卡片遮罩盖住 */}
         {error && (
-          <p className="text-[9px] text-rose-600 leading-relaxed break-all mb-2">
+          <p className="p-dialog__err p-dialog__err--block">
             {error}
           </p>
         )}
+        </div>
 
-        <div className="flex gap-1.5">
+        <div className="p-dialog__acts">
           <button
             onClick={onCancel}
             disabled={busy}
-            className="flex-1 text-[11px] py-1 rounded-md bg-slate-900/5 text-slate-700/70 hover:bg-slate-900/10 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+            className="btn-secondary p-dialog__btn"
           >
             {t("common.cancel")}
           </button>
           <button
             disabled={!valid || busy}
             onClick={submit}
-            className="flex-1 text-[11px] py-1 rounded-md bg-sky-500 text-white hover:bg-sky-600 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+            className="btn-primary p-dialog__btn"
           >
             {busy ? t("common.saving") : t("common.confirm")}
           </button>
@@ -1012,24 +1036,25 @@ function OAuthDeviceView({
         : t("credentials.regionNone");
   return (
     <div>
-      <p className="text-[10px] text-slate-600 leading-relaxed mb-1">
+      <p className="p-dialog__hint">
         {t("credentials.oauthStepHint")}
       </p>
       {/* 当前会话使用的区域（发起时表单所选）：国际站账号需与账号站点一致 */}
-      <p className="text-[9px] text-slate-500 leading-relaxed mb-2">
+      <p className="p-dialog__hint p-dialog__hint--flush">
         {t("credentials.oauthRegionCurrent", { region: regionLabel })}
       </p>
 
-      {/* user_code 醒目展示 + 复制（验证页要求输入时用） */}
-      <div className="rounded-md bg-slate-900/5 border border-slate-900/10 px-2 py-2 mb-2 flex items-center justify-between gap-2">
-        <span className="num text-[16px] font-bold tracking-[0.2em] text-slate-900 truncate">
+      {/* user_code 醒目展示 + 复制（验证页要求输入时用）：等宽字体标识内容 */}
+      <div className="p-dialog__code">
+        <span className="p-dialog__codetext">
           {info?.userCode ?? "····"}
         </span>
         <button
           type="button"
           onClick={onCopy}
           disabled={!info}
-          className="shrink-0 text-[9px] px-1.5 py-0.5 rounded bg-slate-900/8 text-slate-600 hover:bg-slate-900/12 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+          className="p-mini-btn"
+          title={t("credentials.oauthCopy")}
         >
           {copyState === "copied"
             ? t("credentials.oauthCopied")
@@ -1041,12 +1066,12 @@ function OAuthDeviceView({
 
       {/* 阶段状态：发起中 / 等待授权（含有效期）/ 成功 / 终态原因 */}
       {phase === "starting" && (
-        <p className="text-[10px] text-slate-500 animate-pulse mb-2">
+        <p className="p-dialog__hint p-dialog__hint--pulse">
           {t("credentials.oauthStarting")}
         </p>
       )}
       {phase === "waiting" && (
-        <p className="text-[10px] text-amber-700/90 animate-pulse mb-2">
+        <p className="p-dialog__hint p-dialog__hint--pulse p-dialog__hint--warn">
           {t("credentials.oauthWaiting")}
           {info && info.expiresIn > 0
             ? ` ${t("credentials.oauthValidFor", {
@@ -1056,14 +1081,14 @@ function OAuthDeviceView({
         </p>
       )}
       {phase === "success" && (
-        <p className="text-[10px] text-emerald-600 mb-2">
+        <p className="p-dialog__hint p-dialog__hint--ok">
           {t("credentials.oauthSuccess")}
         </p>
       )}
       {(phase === "denied" || phase === "expired" || phase === "error") && (
         <p
-          className={`text-[9px] leading-relaxed break-all mb-2 ${
-            phase === "expired" ? "text-amber-700/90" : "text-rose-600"
+          className={`p-dialog__err p-dialog__err--block${
+            phase === "expired" ? " p-dialog__err--warn" : ""
           }`}
         >
           {message ??
@@ -1077,11 +1102,11 @@ function OAuthDeviceView({
 
       {/* 操作区：成功态已无需操作（弹层即将自动关闭），隐藏避免误点 */}
       {phase !== "success" && (
-        <div className="flex gap-1.5">
+        <div className="p-dialog__acts">
           <button
             type="button"
             onClick={onBack}
-            className="flex-1 text-[11px] py-1 rounded-md bg-slate-900/5 text-slate-700/70 hover:bg-slate-900/10 transition-colors"
+            className="btn-secondary p-dialog__btn"
           >
             {t("credentials.oauthBack")}
           </button>
@@ -1090,7 +1115,7 @@ function OAuthDeviceView({
               type="button"
               onClick={onOpen}
               disabled={!info}
-              className="flex-1 text-[11px] py-1 rounded-md bg-sky-500 text-white hover:bg-sky-600 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+              className="btn-primary p-dialog__btn"
             >
               {t("credentials.oauthOpen")}
             </button>
@@ -1098,7 +1123,7 @@ function OAuthDeviceView({
             <button
               type="button"
               onClick={onRestart}
-              className="flex-1 text-[11px] py-1 rounded-md bg-sky-500 text-white hover:bg-sky-600 transition-colors"
+              className="btn-primary p-dialog__btn"
             >
               {t("credentials.oauthRetry")}
             </button>
@@ -1109,8 +1134,9 @@ function OAuthDeviceView({
   );
 }
 
-/** 删除确认弹层（红色确认键，样式对齐 AccountsCard；busy 保持挂载，
- *  失败错误在浮层内可见，删除键禁用 + 进行中文案） */
+/** 删除确认弹层（红色确认键；busy 保持挂载，失败错误在浮层内可见）。
+ *  只盖一张凭证卡的小弹层：白底直接填满卡片（圆角跟随卡片、不露遮罩），
+ *  危险操作确认键红实底。 */
 function ConfirmRemoveOverlay({
   name,
   busy,
@@ -1126,31 +1152,31 @@ function ConfirmRemoveOverlay({
 }) {
   const { t } = useI18n();
   return (
-    <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/30 rounded-2xl">
-      <div className="mx-3 w-full rounded-lg bg-elevated border border-slate-900/10 p-3 shadow-xl">
-        <div className="text-[12px] font-semibold text-slate-900 mb-1">
+    <div className="p-fillcover">
+      <div className="p-fillcover__inner">
+        <div className="p-fillcover__title">
           {t("credentials.deleteTitle")}
         </div>
-        <p className="text-[10px] text-slate-700/65 leading-relaxed mb-2">
+        <p className="p-fillcover__text">
           {t("credentials.deleteConfirm", { name })}
         </p>
         {error && (
-          <p className="text-[9px] text-rose-600 leading-relaxed break-all mb-2">
+          <p className="p-dialog__err p-dialog__err--block">
             {error}
           </p>
         )}
-        <div className="flex gap-1.5">
+        <div className="p-fillcover__acts">
           <button
             onClick={onCancel}
             disabled={busy}
-            className="flex-1 text-[11px] py-1 rounded-md bg-slate-900/5 text-slate-700/70 hover:bg-slate-900/10 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+            className="btn-secondary p-fillcover__btn"
           >
             {t("common.cancel")}
           </button>
           <button
             onClick={onConfirm}
             disabled={busy}
-            className="flex-1 text-[11px] py-1 rounded-md bg-red-500 text-white hover:bg-red-600 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+            className="btn-danger p-fillcover__btn"
           >
             {busy ? t("common.deleting") : t("common.delete")}
           </button>
@@ -1175,31 +1201,31 @@ function ConfirmResetOverlay({
 }) {
   const { t } = useI18n();
   return (
-    <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/30 rounded-2xl">
-      <div className="mx-3 w-full rounded-lg bg-elevated border border-slate-900/10 p-3 shadow-xl">
-        <div className="text-[12px] font-semibold text-slate-900 mb-1">
+    <div className="p-fillcover">
+      <div className="p-fillcover__inner">
+        <div className="p-fillcover__title">
           {t("credentials.resetTitle")}
         </div>
-        <p className="text-[10px] text-slate-700/65 leading-relaxed mb-2">
+        <p className="p-fillcover__text">
           {t("credentials.resetConfirm")}
         </p>
         {error && (
-          <p className="text-[9px] text-rose-600 leading-relaxed break-all mb-2">
+          <p className="p-dialog__err p-dialog__err--block">
             {error}
           </p>
         )}
-        <div className="flex gap-1.5">
+        <div className="p-fillcover__acts">
           <button
             onClick={onCancel}
             disabled={busy}
-            className="flex-1 text-[11px] py-1 rounded-md bg-slate-900/5 text-slate-700/70 hover:bg-slate-900/10 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+            className="btn-secondary p-fillcover__btn"
           >
             {t("common.cancel")}
           </button>
           <button
             onClick={onConfirm}
             disabled={busy}
-            className="flex-1 text-[11px] py-1 rounded-md bg-red-500 text-white hover:bg-red-600 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+            className="btn-danger p-fillcover__btn"
           >
             {busy ? t("common.saving") : t("credentials.resetFile")}
           </button>

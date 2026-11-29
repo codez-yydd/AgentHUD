@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { switchAccount } from "./api";
 import { useDataCache } from "./DataCache";
 import { useI18n } from "./i18n";
@@ -83,8 +83,26 @@ export function useAccountSwitch() {
   };
 }
 
-/** 切换确认浮层：absolute 遮罩覆盖所在卡片（卡片需 relative），复刻
- *  AccountsCard ConfirmDialog 的视觉，确认键天蓝色（常规操作）。 */
+/** #root 的 --ui-scale 缩放系数：getBoundingClientRect 是物理坐标，
+ *  style.top 等样式是逻辑坐标，换算时除回 scale（解析失败按 1 处理）。 */
+function uiScale(): number {
+  try {
+    const v = parseFloat(
+      getComputedStyle(document.getElementById("root") ?? document.body).getPropertyValue(
+        "--ui-scale"
+      )
+    );
+    return Number.isFinite(v) && v > 0 ? v : 1;
+  } catch {
+    return 1;
+  }
+}
+
+/** 切换确认浮层：只盖所在卡片（卡片需 relative）的小弹层——白底直接填满
+ *  卡片（圆角跟随卡片、不露遮罩）；切换会退出并重启 ZCode，属不可逆重操作，
+ *  确认键红色浅底 + 红字。被覆盖的卡片可能比视口高（Z.ai 多账号额度卡）：
+ *  打开那一刻把确认内容定位到卡片在视口内的可见区顶部（卡片完整可见时
+ *  仍垂直居中），标题和按钮不用滚动就在视口里。 */
 export function SwitchConfirmOverlay({
   account,
   switching,
@@ -97,27 +115,55 @@ export function SwitchConfirmOverlay({
   onCancel: () => void;
 }) {
   const { t } = useI18n();
+  const coverRef = useRef<HTMLDivElement>(null);
+  const innerRef = useRef<HTMLDivElement>(null);
+  // 挂载绘制前定位一次（无闪烁）：可见区的上沿取最近的滚动容器
+  // （.panel-body——标签行 / 时间范围行盖在滚动区上方约 95px，用窗口顶会把
+  // 确认内容放到页头底下），找不到时退回窗口；确认框放在可见区上沿下方
+  // 12px，并夹在卡片内边距范围内（放不下时贴上沿、由 fillcover 内部滚动）。
+  // 卡片完整落在可见区内时仍垂直居中（视觉同删除/重置等矮卡确认）。
+  useLayoutEffect(() => {
+    const cover = coverRef.current;
+    const inner = innerRef.current;
+    if (!cover || !inner) return;
+    const scale = uiScale();
+    const rect = cover.getBoundingClientRect();
+    const scroller = cover.closest<HTMLElement>(".panel-body");
+    const refTop = scroller ? scroller.getBoundingClientRect().top : 0;
+    const refBottom = scroller
+      ? scroller.getBoundingClientRect().bottom
+      : window.innerHeight;
+    const h = inner.offsetHeight / scale;
+    const fullyVisible = rect.top >= refTop && rect.bottom <= refBottom;
+    if (fullyVisible) {
+      inner.style.top = `${(rect.height / scale - h) / 2}px`;
+      return;
+    }
+    const offTop = (Math.max(rect.top, refTop) - rect.top) / scale;
+    const maxTop = Math.max(rect.height / scale - h - 12, 12);
+    inner.style.top = `${Math.min(Math.max(offTop + 12, 12), maxTop)}px`;
+  }, []);
   return (
-    <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/30 rounded-2xl">
-      <div className="mx-4 w-full rounded-lg bg-elevated border border-slate-900/10 p-3 shadow-xl">
-        <div className="text-[12px] font-semibold text-slate-900 mb-1">
+    <div ref={coverRef} className="p-fillcover">
+      <div ref={innerRef} className="p-fillcover__inner">
+        <div className="p-fillcover__title">
           {t("settings.accountsConfirmTitle")}
         </div>
-        <p className="text-[10px] text-slate-700/65 leading-relaxed mb-2">
+        <p className="p-fillcover__text">
           {t("settings.accountsConfirmDesc", { name: account.display_name })}
         </p>
-        <div className="flex gap-1.5">
+        <div className="p-fillcover__acts">
           <button
             onClick={onCancel}
             disabled={switching}
-            className="flex-1 text-[11px] py-1 rounded-md bg-slate-900/5 text-slate-700/70 hover:bg-slate-900/10 transition-colors disabled:opacity-40"
+            className="btn-secondary p-fillcover__btn"
           >
             {t("common.cancel")}
           </button>
           <button
             onClick={onConfirm}
             disabled={switching}
-            className="flex-1 text-[11px] py-1 rounded-md bg-sky-500 text-white hover:bg-sky-600 transition-colors disabled:opacity-40"
+            className="btn-danger-soft p-fillcover__btn"
           >
             {switching
               ? t("settings.accountsSwitching")

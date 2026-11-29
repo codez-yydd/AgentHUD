@@ -76,6 +76,7 @@ export const en: typeof zh = {
     // Speed / current model
     "common.avgSpeed": "Avg speed",
     "common.avgSpeedLocal": "Local avg speed",
+    "common.avgSpeedLocalShort": "Local avg",
     "common.fastestRequest": "Fastest request",
     "common.ttft": "First token",
     "common.currentModel": "Current model",
@@ -103,6 +104,10 @@ export const en: typeof zh = {
 
     // 日期选择器星期表头
     "date.weekdays": "Su Mo Tu We Th Fr Sa",
+
+    // 日期选择器上/下月图标按钮（无文字，读屏用）
+    "date.prevMonth": "Previous month",
+    "date.nextMonth": "Next month",
   } satisfies typeof common),
 
   ...({
@@ -136,6 +141,7 @@ export const en: typeof zh = {
     "stats.menuDark": "Dark appearance",
     "stats.footLocal": "Local only",
     "stats.footSynced": "Synced · {count} devices",
+    "stats.footSyncedShort": "Synced",
     "stats.hudBar": "Dynamic island",
     "stats.hudBarOn": "Dynamic island is on (click to hide)",
     "stats.hudBarOff": "Dynamic island is off (click to show)",
@@ -201,6 +207,8 @@ export const en: typeof zh = {
     "stats.minimaxOtherAccounts": "Other accounts",
     // DeepSeek Harness bottom section: manual DeepSeek platform API key → balance
     "stats.dshPlatformBalance": "DeepSeek platform balance",
+    // Bottom credential section title, distinct from the top platform-balance block
+    "stats.dshOtherAccounts": "Other accounts",
     "stats.kimiNotFound": "No Kimi Code detected",
     "stats.kimiNotFoundHint":
       "Install and run Kimi Code CLI to create local sessions\n(~/.kimi-code/sessions), then check back",
@@ -215,6 +223,10 @@ export const en: typeof zh = {
     "cursor.account": "Account",
     "cursor.unknown": "Unknown",
     "cursor.planQuota": "Plan quotas",
+    // Primary-row labels in the plan quota card head (spacing between the
+    // English window name and the remaining marker)
+    "cursor.autoRemaining": "Auto left",
+    "cursor.apiRemaining": "API left",
     "cursor.noQuotaData": "No quota data",
     "cursor.onDemand": "On-demand",
     "cursor.cycle": "Cycle {date}",
@@ -285,8 +297,11 @@ export const en: typeof zh = {
     "speed.empty": "No model requests in the selected range",
     "speed.emptyHint": "Stats appear automatically after you chat in ZCode, Codex, Claude, etc.",
     "speed.fail": "Failed to load model speed stats: {msg}",
-    // 数据截至标识（每次查询成功后更新，Ns 随时间自走）
+    // 数据截至标识（每次查询成功后更新，Ns 随时间自走）；短句用于行内
     "speed.updatedAt": "As of {time} · {ago}s ago",
+    "speed.updatedShort": "{time} · {ago}s ago",
+    // Amber dot next to models whose success rate is below 95%
+    "speed.lowSuccessTip": "Success rate below 95%",
     "speed.updatedHint": "Last successful query; auto-refreshes every 30s",
     "speed.refresh": "Refresh now",
   } satisfies typeof speed),
@@ -294,6 +309,7 @@ export const en: typeof zh = {
   ...({
     "summary.totalCost": "Total cost",
     "summary.sources": "{count} sources",
+    "summary.sourcesShort": "sources",
     "summary.totalTokens": "Total tokens",
     "summary.costDist": "Cost split",
     "summary.quotaMonitor": "Quotas",
@@ -1034,6 +1050,7 @@ export const en: typeof zh = {
     "projects.emptyHint":
       "Projects with sessions in the selected range will show up here.",
     "projects.agentMix": "Agent mix",
+    "projects.count": "{n} total",
     "projects.sessionCount": "{count} sessions",
 
     "projects.sessionsOf": "Sessions of {name}",

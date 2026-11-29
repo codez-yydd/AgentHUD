@@ -30,18 +30,15 @@ import {
 } from "./modelName";
 import {
   TrendChart,
-  quotaFillColor,
-  quotaTextColor,
 } from "./widgets";
 import { useDataCache } from "./DataCache";
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useI18n } from "./i18n";
 import { useNow } from "./nowClock";
 import { ModelUsageExportModal } from "./ModelUsageExport";
 import type { AgentId, AgentVisibility } from "./agentVisibility";
 import { AGENT_COLOR } from "./agentVisibility";
 import { useResetDisplay } from "./resetDisplay";
-import { BrandIcon, type BrandIconName } from "./BrandIcon";
 import { QuotaEntryCard } from "./QuotaEntryCard";
 import { CardFrame } from "./cardFrame";
 import { LAYOUT_EDIT_REQUEST_EVENT } from "./layoutEditor";
@@ -57,7 +54,9 @@ import {
   PageLayoutEditProvider,
   usePageLayoutEditor,
 } from "./layoutEditor";
-import { SimpleSpeedCard, SimpleUsageCard } from "./SimpleSummaryCards";
+import { AGENT_BRAND, SimpleSpeedCard, SimpleUsageCard } from "./SimpleSummaryCards";
+import { BrandTile } from "./BrandTile";
+import { ModelRows, QuotaLine, resetParts, splitMoney } from "./panelCards";
 
 interface Props {
   stats: Stats | null;
@@ -154,14 +153,16 @@ interface AgentSummary {
   /** 套餐级重置时间（Cursor 计费周期结束），显示在标题行 */
   cycleResetAt?: number | null;
   cycleResetDate?: string | null;
+  /** badge 是最近使用的模型名（DSH 无 plan_type 可作徽标时的退路）：
+   *  「套餐余量」块头不再重复显示 currentModel（同一个 id），来源行
+   *  标题放不下时胶囊折行完整显示（不截断） */
+  badgeIsModel?: boolean;
 }
 
-/** 来源花费卡：品牌图标 + Token + 花费 + 占比条。
- *
- * 视觉走面板新卡片系统（.p-agent）：中性底 + 品牌色只出现在图标底、角标、
- * 占比条上，比整卡铺一层品牌淡色更安静；右上是花费、第二行是 Token，扫视
- * 顺序与「花了多少 → 用了多少」一致。 */
-function AgentCostCard({
+/** 来源行（设计稿 source_row / spec/mock.css 的 .row.src）：32px 品牌块 +
+ *  名称/套餐胶囊 + Token + 右上角花费/右下角占比 + 第三行缓存/速度胶囊。
+ *  品牌色只出现在品牌块上；每行的花费占比同时画在汇总页英雄卡的占比环里。 */
+function SourceRow({
   agent,
   currency,
   costPct,
@@ -170,49 +171,26 @@ function AgentCostCard({
   agent: AgentSummary;
   currency: Currency;
   costPct: number;
-  /** 设备筛选合并了远端数据时为 true：速度字段只来自本机，标签显式标注 */
+  /** 设备筛选合并了远端数据时为 true：速度字段只来自本机，标签用简称并在
+   *  悬浮提示里写全称（与改版前一致） */
   speedLocal?: boolean;
 }) {
   const { t } = useI18n();
-  const brandMap: Record<AgentId, BrandIconName | null> = {
-    zai: "zai",
-    codex: "codex",
-    claude: "claude",
-    cursor: "cursor",
-    kimi: "kimi",
-    // 本地采集型（DeepSeek Harness）：独立品牌图形（鲸鱼）
-    dsh: "dsh",
-    // 凭证驱动的新 provider（汇总卡片暂只汇总前 5 个，键先补齐保证类型完整）
-    gemini: "gemini",
-    grok: "grok",
-    qoder: "qoder",
-    opencodego: "opencodego",
-    minimax: "minimax",
-    moonshot: "moonshot",
-    deepseek: "deepseek",
-    longcat: "longcat",
-    mimo: "mimo",
-    alibaba: "alibaba",
-    alibabatoken: "alibabatoken",
-    stepfun: "stepfun",
-    doubao: "doubao",
-  };
-  const brand = brandMap[agent.id];
-
-  // 速度行：平均语义直接写在卡片上（request_average 带 ≈；含远端合并时速度
-  // 仅代表本机，标签写「本机平均速度」）。260px 窄窗 + 1.25 字号档下整行会
-  // 被挤宽——truncate 单行省略，完整文案 + TTFT 提示由 title 悬浮兜底。
-  const speedText =
+  const brand = AGENT_BRAND[agent.id] ?? null;
+  const speedCell =
     agent.avgTps != null
-      ? `${speedLocal ? t("common.avgSpeedLocal") : t("common.avgSpeed")} ` +
-        `${agent.speedQuality === "request_average" ? "≈" : ""}${formatTps(agent.avgTps)} t/s`
+      ? `${agent.speedQuality === "request_average" ? "≈" : ""}${formatTps(agent.avgTps)} t/s`
       : null;
+  // 行内用简称（合并远端时「本机均速」，否则「平均速度」）；全称 + TTFT 提示进 title
+  const speedLine = speedCell
+    ? `${speedLocal ? t("common.avgSpeedLocalShort") : t("common.avgSpeed")} ${speedCell}`
+    : null;
   const speedTitle =
-    speedText == null
+    speedLine == null
       ? undefined
       : agent.avgTtftMs != null
-        ? `${speedText} · ${t("common.ttft")} ${formatMs(agent.avgTtftMs)}`
-        : speedText;
+        ? `${speedLocal ? t("common.avgSpeedLocal") : t("common.avgSpeed")} ${speedCell} · ${t("common.ttft")} ${formatMs(agent.avgTtftMs)}`
+        : `${speedLocal ? t("common.avgSpeedLocal") : t("common.avgSpeed")} ${speedCell}`;
   const cacheText =
     agent.cacheHitPct != null && agent.cacheHitPct > 0
       ? t("common.cacheHit", { pct: `${Math.round(agent.cacheHitPct)}%` })
@@ -221,91 +199,40 @@ function AgentCostCard({
   const tokenText = formatTokens(agent.tokens);
 
   return (
-    <div
-      className="p-agent"
-      style={{ "--accent": agent.color } as CSSProperties}
-    >
-      <span className="p-agent__icon" aria-hidden>
-        {brand && <BrandIcon brand={brand} className="h-3.5 w-3.5" />}
-      </span>
-      <div className="p-agent__body">
-        <div className="p-agent__top">
-          <span className="p-agent__name" title={agent.name}>
-            {agent.name}
-          </span>
-          {agent.badge && <span className="p-tag">{agent.badge}</span>}
-          <span className="p-agent__cost num" title={costText}>
-            {costText}
-          </span>
-        </div>
-        <div className="p-agent__mid">
-          <span className="p-agent__tokens num" title={tokenText}>
-            {tokenText}
-          </span>
-          <span className="p-agent__unit">Token</span>
-          <span className="p-agent__share num">
-            {Math.round(costPct * 100)}%
-          </span>
-        </div>
-        <div className="p-agent__bar">
-          <div
-            className="p-agent__fill"
-            style={{
-              width: `${Math.max(costPct * 100, agent.cost > 0 ? 4 : 0)}%`,
-            }}
-          />
-        </div>
-        {(cacheText || speedText) && (
-          <div className="p-chips">
-            {cacheText && <span className="p-chip">{cacheText}</span>}
-            {speedText && (
-              <span className="p-chip" title={speedTitle}>
-                ⚡ {speedText}
+    <div className="p-srow">
+      <div className="p-srow__top">
+        {brand && <BrandTile brand={brand} color={agent.color} size={32} />}
+        <div className="p-srow__main">
+          <div className="p-srow__title">
+            <span className="p-srow__name" title={agent.name}>
+              {agent.name}
+            </span>
+            {agent.badge && (
+              <span className="p-tag" title={agent.badge}>
+                {agent.badge}
               </span>
             )}
           </div>
-        )}
+          <div className="p-srow__sub num" title={`${tokenText} Token`}>
+            {tokenText} Token
+          </div>
+        </div>
+        <div className="p-srow__end">
+          <div className="p-srow__cost num" title={costText}>
+            {costText}
+          </div>
+          <div className="p-srow__share num">
+            {Math.round(costPct * 100)}%
+          </div>
+        </div>
       </div>
-    </div>
-  );
-}
-
-/** 花费分布条：按来源花费比例切段（flex-grow = 花费），段间留 2px 缝隙。 */
-function CostBar({ agents }: { agents: AgentSummary[] }) {
-  const total = agents.reduce((s, a) => s + a.cost, 0);
-  if (total <= 0) return <div className="p-dist" aria-hidden />;
-  return (
-    <div className="p-dist">
-      {agents
-        .filter((a) => a.cost > 0)
-        .sort((a, b) => b.cost - a.cost)
-        .map((a) => (
-          <i
-            key={a.id}
-            style={{ flex: a.cost, background: a.color }}
-            title={`${a.name} ${Math.round((a.cost / total) * 100)}%`}
-          />
-        ))}
-    </div>
-  );
-}
-
-/** 花费图例：列出花费最高的三个来源，其余合并成「+N」（整行宽度，窄窗也不换行）。 */
-function CostLegend({ agents }: { agents: AgentSummary[] }) {
-  const total = agents.reduce((s, a) => s + a.cost, 0);
-  const visible = agents
-    .filter((a) => a.cost > 0)
-    .sort((a, b) => b.cost - a.cost);
-  if (total <= 0) return null;
-  return (
-    <div className="p-legend">
-      {visible.slice(0, 3).map((a) => (
-        <span key={a.id} title={a.name}>
-          <b style={{ background: a.color }} />
-          {a.name} {Math.round((a.cost / total) * 100)}%
-        </span>
-      ))}
-      {visible.length > 3 && <span>+{visible.length - 3}</span>}
+      {/* 第三行：缓存命中 / 速度两个胶囊，细分隔点隔开；≤280 窄容器允许折行 */}
+      {(cacheText || speedLine) && (
+        <div className="p-srow__chips">
+          {cacheText && <span title={cacheText}>{cacheText}</span>}
+          {speedLine && <span title={speedTitle}>{speedLine}</span>}
+        </div>
+      )}
     </div>
   );
 }
@@ -554,139 +481,98 @@ function buildModelRows(
   return rows;
 }
 
-/** 额度一行：标签 + 重置倒计时 + 剩余% 在上，进度条在下 */
-function QuotaMiniRow({
-  label,
-  usedPct,
-  resetAt,
-  now,
-  delta,
-}: {
-  label: string;
-  usedPct: number;
-  resetAt?: number | null;
-  now: number;
-  delta?: AgentQuotaDelta;
-}) {
-  const { t } = useI18n();
-  const display = useResetDisplay();
-  const remain = Math.max(0, 100 - usedPct);
-  const showReset = resetAt != null && resetAt > now;
-  // 重置时间四态同行文本：双开「↻ 08-30 14:37 · 45m」（时间点在前——窄行
-  // 触发 CSS 截断时先保住绝对时刻），仅时间点 / 仅倒计时各一项，都关则不渲染
-  const stamp = showReset ? formatResetStamp(resetAt) : "";
-  const countdown = showReset ? formatCountdownCore(resetAt - now) : "";
-  const resetText = !showReset
-    ? ""
-    : display.countdown && display.datetime
-      ? `↻ ${stamp} · ${countdown}`
-      : display.datetime
-        ? `↻ ${stamp}`
-        : display.countdown
-          ? `↻ ${countdown}`
-          : "";
-  const deltaText =
-    delta && delta.samples >= 2 && delta.pct > 0
-      ? t("quota.todayDelta", { pct: Math.round(delta.pct) })
-      : null;
-
-  return (
-    <div className="p-quota p-quota--stacked">
-      <div className="p-quota__main">
-        <span className="p-quota__label" title={label}>
-          {label}
-        </span>
-        <div className="p-quota__track">
-          <div
-            className="p-quota__fill"
-            style={{
-              width: `${remain}%`,
-              background: quotaFillColor(remain),
-            }}
-          />
-        </div>
-        <span
-          className="p-quota__pct num"
-          style={{ color: quotaTextColor(remain) }}
-          title={t("common.remaining", { pct: Math.round(remain) })}
-        >
-          {Math.round(remain)}%
-        </span>
-      </div>
-      {/* 第二行：重置时间 + 今日增量。原来三者挤在一行、文案被压到 8px；
-          分行后两处都能放大到 10px，进度条也不再被挤窄 */}
-      {(resetText || deltaText) && (
-        <div className="p-quota__meta">
-          {resetText && (
-            <span
-              className="p-quota__reset"
-              title={
-                display.countdown && display.datetime
-                  ? `↻ ${countdown} · ${stamp}`
-                  : resetText
-              }
-            >
-              {resetText}
-            </span>
-          )}
-          {deltaText && (
-            <span className="p-quota__delta" title={deltaText}>
-              {deltaText}
-            </span>
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
-
 function cycleEndMs(iso: string | null | undefined): number | null {
   if (!iso) return null;
   const t = Date.parse(iso);
   return Number.isFinite(t) ? t : null;
 }
 
-/** ZCode 多账号额度分组：快照 ≥2 时在额度监控区按账号逐组展示。
+/** 账号分组的一个窗口行数据（QuotaLine home 排法的输入） */
+interface AccountQuotaRow {
+  key: string;
+  label: string;
+  remaining: number;
+  resetAt?: number | null;
+  delta?: AgentQuotaDelta;
+}
+
+/** ZCode 多账号额度分组：快照 ≥2 时在「套餐余量」按账号逐组展示。
  *  每组子标题（账号名 + 当前徽标 + 等级徽标 + 非当前组的切换按钮）
- *  + 该账号的 5小时/每周/MCP 行——各账号的 MCP 月度额度相互独立，
- *  均逐账号展示；每个账号的每周行挂各自的今日增量
+ *  + 该账号的 5小时/每周/MCP 行（QuotaLine home 排法）——各账号的 MCP 月度
+ *  额度相互独立，均逐账号展示；每个账号的每周行挂各自的今日增量
  *  （entry.today_delta 来自该账号的带指纹采样；当前账号由 DataCache
- *  用 30s live 值覆盖，两路同账号采样已按 (ts, account) 防抖合流）。 */
+ *  用 30s live 值覆盖，两路同账号采样已按 (ts, account) 防抖合流）。
+ *  胶囊统一中性（不再按品牌 / 紫 / 天蓝染色），「当前」用强调色浅底区分。 */
 function AccountQuotaGroup({
   entries,
-  now,
   onSwitch,
   switchDisabled,
 }: {
   entries: AccountQuotaEntry[];
-  now: number;
   /** 非当前账号的切换回调（点击弹确认） */
   onSwitch: (e: AccountQuotaEntry) => void;
   switchDisabled?: boolean;
 }) {
   const { t } = useI18n();
+  const resetDisplay = useResetDisplay();
+  const now = useNow();
+  const resetAtLabel = t("common.resetAt", { time: "" });
+  const buildReset = (at?: number | null) =>
+    resetParts(at, now, resetDisplay, resetAtLabel);
+  const deltaText = (d?: AgentQuotaDelta) =>
+    d && d.samples >= 2 && d.pct > 0
+      ? t("quota.todayDelta", { pct: Math.round(d.pct) })
+      : null;
   return (
-    <div className="space-y-2">
+    <div className="p-qs__accts">
       {entries.map((e) => {
         const q = e.quota;
+        const allRows: (AccountQuotaRow | null)[] = [
+          q?.hour5
+            ? {
+                key: "hour5",
+                label: t("common.hour5"),
+                remaining: 100 - q.hour5.percentage,
+                resetAt: q.hour5.nextResetTime,
+              }
+            : null,
+          q?.weekly
+            ? {
+                key: "weekly",
+                label: t("common.weekly"),
+                remaining: 100 - q.weekly.percentage,
+                resetAt: q.weekly.nextResetTime,
+                delta: e.today_delta
+                  ? { pct: e.today_delta[0], samples: e.today_delta[1] }
+                  : undefined,
+              }
+            : null,
+          q?.mcp
+            ? {
+                key: "mcp",
+                label: "MCP",
+                remaining: 100 - q.mcp.percentage,
+                resetAt: q.mcp.nextResetTime,
+              }
+            : null,
+        ];
+        const rows: AccountQuotaRow[] = allRows.filter(
+          (x): x is AccountQuotaRow => x != null
+        );
         return (
-          <div key={e.id}>
-            <div className="p-quota-account">
-              <span className="p-quota-account__name" title={e.display_name}>
+          <div key={e.id} className="p-qs__acct">
+            <div className="p-qs__acchead">
+              <span className="p-qs__accname" title={e.display_name}>
                 {e.display_name}
               </span>
               {e.is_current && (
-                <span className="p-tag" style={{ "--accent": "#8b5cf6" } as CSSProperties}>
+                <span className="p-tag p-tag--accent">
                   {t("settings.accountsCurrent")}
                 </span>
               )}
-              {q?.level && (
-                <span className="p-tag" style={{ "--accent": "#0ea5e9" } as CSSProperties}>
-                  {levelLabel(q.level)}
-                </span>
-              )}
+              {q?.level && <span className="p-tag">{levelLabel(q.level)}</span>}
               {!e.is_current && (
-                <span className="ml-auto shrink-0">
+                <span className="p-qs__accswitch">
                   <SwitchAccountButton
                     onClick={() => onSwitch(e)}
                     disabled={switchDisabled}
@@ -695,42 +581,21 @@ function AccountQuotaGroup({
               )}
             </div>
             {q ? (
-              <div className="space-y-1">
-                {q.hour5 && (
-                  <QuotaMiniRow
-                    label={t("common.hour5")}
-                    usedPct={q.hour5.percentage}
-                    resetAt={q.hour5.nextResetTime}
-                    now={now}
+              <div className="p-qs__rows">
+                {rows.map((row, i) => (
+                  <QuotaLine
+                    key={row.key}
+                    variant="home"
+                    label={row.label}
+                    remaining={row.remaining}
+                    reset={buildReset(row.resetAt)}
+                    delta={deltaText(row.delta)}
+                    last={i === rows.length - 1}
                   />
-                )}
-                {q.weekly && (
-                  <QuotaMiniRow
-                    label={t("common.weekly")}
-                    usedPct={q.weekly.percentage}
-                    resetAt={q.weekly.nextResetTime}
-                    now={now}
-                    delta={
-                      e.today_delta
-                        ? { pct: e.today_delta[0], samples: e.today_delta[1] }
-                        : undefined
-                    }
-                  />
-                )}
-                {q.mcp && (
-                  <QuotaMiniRow
-                    label="MCP"
-                    usedPct={q.mcp.percentage}
-                    resetAt={q.mcp.nextResetTime}
-                    now={now}
-                  />
-                )}
+                ))}
               </div>
             ) : (
-              <div
-                className="text-[9px] text-rose-500/90"
-                title={e.error ?? undefined}
-              >
+              <div className="p-qs__fail" title={e.error ?? undefined}>
                 ⚠ {t("quota.quotaFail")}
               </div>
             )}
@@ -757,7 +622,7 @@ function KimiCredentialGroup({
 }) {
   const resetDisplay = useResetDisplay();
   return (
-    <div className="space-y-1.5">
+    <div className="space-y-1.5 p-qs__creds">
       {entries.map((entry) => (
         <QuotaEntryCard
           key={entry.credentialId}
@@ -788,8 +653,6 @@ export function SummaryTab({
   pricing,
   agentVisibility,
   rangeLabel,
-  rangePreset,
-  onRangeChange,
   deviceLabel,
 }: Props) {
   const { t } = useI18n();
@@ -1298,7 +1161,7 @@ export function SummaryTab({
       // claude/kimi 同级——有花费/token 与速度，但**没有订阅额度窗口**
       // （后端无 rate_limits 字段），故 metrics 恒为空数组。
       // 额度区那行改用**真实用量摘要**（今日 Token + 花费）而不是「暂无额度
-      // 数据」空文案：DSH 确实没有额度上限，不能用 QuotaMiniRow 编造百分比
+      // 数据」空文案：DSH 确实没有额度上限，不能编造百分比给额度窗口
       // （它要画「剩余 %」进度条），但把今日实际用量摆出来对用户是有信息量的。
       // 因无 plan_type 可作徽标，徽标退回最近使用的模型名。
       id: "dsh",
@@ -1308,6 +1171,7 @@ export function SummaryTab({
       nameClass: "text-blue-700",
       badge: dsh?.stats.current_model?.model_id ?? null,
       badgeClass: "bg-blue-600/12 text-blue-700",
+      badgeIsModel: true,
       cost: dshCostRaw,
       tokens: dshTokens,
       // 有 error 说明已确认未安装/失败，允许被隐藏
@@ -1543,13 +1407,6 @@ export function SummaryTab({
       sortBy === "cost" ? b.cost : sortBy === "token" ? b.tokens : b.requests;
     return bv - av;
   });
-  const maxModelVal = sortedModels[0]
-    ? sortBy === "cost"
-      ? sortedModels[0].cost
-      : sortBy === "token"
-        ? sortedModels[0].tokens
-        : sortedModels[0].requests
-    : 0;
 
   // 折叠态摘要 / 展开按钮所需的汇总数（只做展示，不改变任何统计口径）
   const modelTokenTotal = sortedModels.reduce((sum, m) => sum + m.tokens, 0);
@@ -1603,6 +1460,36 @@ export function SummaryTab({
   const heroCardSummary = `${formatCost(totalCost, currency)} · ${formatTokens(
     totalTokens
   )}`;
+  // 英雄卡：金额拆「符号 + 数字」（符号小一号、轻一档、次要色）；金额连符号
+  // 超过 5 个字符（如 ¥1286.40）时环缩小让位、数字降一档（设计稿 hero --long）
+  const heroValue = formatCost(totalCost, currency);
+  const heroLong = heroValue.length > 5;
+  const heroMoney = splitMoney(heroValue);
+  // 环几何：84px / 线宽 8；--long（金额位数多）时 56px / 线宽 7（设计稿 ring()）
+  const ringSize = heroLong ? 56 : 84;
+  const ringStroke = heroLong ? 7 : 8;
+  const ringR = (ringSize - ringStroke) / 2;
+  const ringC = ringSize / 2;
+  // 占比环：与改版前分布条同口径——全量来源里花费 > 0 的（不按展示开关过滤，
+  // 否则隐藏高花费来源后环与列表占比分叉），按花费降序分段；环中心数字 =
+  // 展示中的来源数（与原「N 来源」角标口径一致）
+  const ringSegments = allAgents
+    .filter((a) => a.cost > 0)
+    .sort((a, b) => b.cost - a.cost)
+    .map((a) => ({
+      key: a.id,
+      name: a.name,
+      color: a.color,
+      share: totalCost > 0 ? (a.cost / totalCost) * 100 : 0,
+    }));
+  // 「套餐余量」窗口行（QuotaLine）的重置时间 / 今日增量文案
+  const resetAtLabel = t("common.resetAt", { time: "" });
+  const buildReset = (at?: number | null) =>
+    resetParts(at, now, resetDisplay, resetAtLabel);
+  const deltaTextOf = (d?: AgentQuotaDelta) =>
+    d && d.samples >= 2 && d.pct > 0
+      ? t("quota.todayDelta", { pct: Math.round(d.pct) })
+      : null;
   // 来源卡组不套单一卡片外框：单独读取注册表状态用于顺序 / 显隐
   const agentsCardState = editor.layout.cards["summary.agents"];
   const agentsOrder = editor.layout.order.indexOf("summary.agents");
@@ -1619,7 +1506,7 @@ export function SummaryTab({
   return (
     <div className="panel-body">
       <PageLayoutEditProvider editor={editor}>
-        {editor.editing && <LayoutEditorBar editor={editor} />}
+        {editor.editing && <LayoutEditorBar editor={editor} thumb />}
 
         {editor.allHidden && !editor.editing && (
           <div className="card-base rounded-2xl px-4 py-6 text-center">
@@ -1644,68 +1531,97 @@ export function SummaryTab({
 
         <CardFrame
           frame={{ window: "panel", page: "summary", id: "summary.hero" }}
-          className="p-hero"
+          className={`p-shero${heroLong ? " p-shero--long" : ""}`}
           summary={heroCardSummary}
           head={(controls) => (
-            <div className="p-hero__head">
-              <span className="p-eyebrow">{t("summary.totalCost")}</span>
-              <div className="flex items-center gap-1 shrink-0">
-                <span className="p-badge">
-                  <i />
-                  {t("summary.sources", { count: activeAgents.length })}
-                </span>
-                {controls}
-              </div>
+            <div className="p-shero__head">
+              <span className="p-shero__label">{t("summary.totalCost")}</span>
+              {controls}
             </div>
           )}
         >
-          <div
-            className="p-hero__value num"
-            title={formatCost(totalCost, currency)}
-          >
-            {formatCost(totalCost, currency)}
-          </div>
-          <div className="p-hero__foot">
-            <div className="min-w-0">
-              <div className="p-label">{t("summary.totalTokens")}</div>
-              <div
-                className="p-hero__tokens num"
-                title={formatTokens(totalTokens)}
-              >
-                {formatTokens(totalTokens)}
+          <div className="p-shero__top">
+            <div className="p-shero__main">
+              <div className="p-shero__value num" title={heroValue}>
+                {heroMoney.symbol !== "" && (
+                  <span className="p-shero__cur">{heroMoney.symbol}</span>
+                )}
+                {heroMoney.num}
+              </div>
+              <div className="p-shero__sub num" title={formatTokens(totalTokens)}>
+                {formatTokens(totalTokens)} Token
               </div>
             </div>
-            <div className="min-w-0">
-              <div className="p-label">{t("summary.costDist")}</div>
-              {/* 分布条与总花费同口径：传全量来源（不按展示开关过滤），否则
-                  隐藏高花费来源后同屏两处"占比"语义分叉 */}
-              <CostBar agents={allAgents} />
+            {/* 占比环：绝对定位在卡片右上角、从标题行顶部开始（视觉与设计稿
+                一致）。画法照 build-mock.py 的 ring()：段间留 1.3 的缝、
+                每段悬浮提示「{来源名} {占比}%」 */}
+            <div className="p-shero__ring">
+              <svg viewBox={`0 0 ${ringSize} ${ringSize}`} aria-hidden="true">
+                <circle
+                  cx={ringC}
+                  cy={ringC}
+                  r={ringR}
+                  fill="none"
+                  stroke="var(--p-track)"
+                  strokeWidth={ringStroke}
+                />
+                {(() => {
+                  let start = 0;
+                  return ringSegments.map((seg) => {
+                    const sweep = Math.max(seg.share - 1.3, 0.7);
+                    const el = (
+                      <circle
+                        key={seg.key}
+                        cx={ringC}
+                        cy={ringC}
+                        r={ringR}
+                        fill="none"
+                        stroke={seg.color}
+                        strokeWidth={ringStroke}
+                        pathLength={100}
+                        strokeDasharray={`${sweep.toFixed(3)} ${(100 - sweep).toFixed(3)}`}
+                        strokeDashoffset={(-start).toFixed(3)}
+                        transform={`rotate(-90 ${ringC} ${ringC})`}
+                      >
+                        <title>{`${seg.name} ${Math.round(seg.share)}%`}</title>
+                      </circle>
+                    );
+                    start += seg.share;
+                    return el;
+                  });
+                })()}
+              </svg>
+              <div className="p-shero__ringcenter">
+                <b className="num">{activeAgents.length}</b>
+                <span>{t("summary.sourcesShort")}</span>
+              </div>
             </div>
           </div>
-          <CostLegend agents={allAgents} />
         </CardFrame>
 
-        <SimpleSpeedCard agents={speedAgents} speedLocal={speedLocalLabel} />
+        <SimpleSpeedCard
+          agents={speedAgents}
+          speedLocal={speedLocalLabel}
+          rangeLabel={rangeLabel ?? t("customize.usage.noRange")}
+        />
         <SimpleUsageCard
           tokens={totalTokens}
           cost={totalCost}
           requests={totalRequests}
           currency={currency}
           rangeLabel={rangeLabel ?? t("customize.usage.noRange")}
-          rangePreset={rangePreset}
-          onRangeChange={onRangeChange}
         />
 
         {activeAgents.length > 0 && (
           <div
-            className="flex flex-col gap-1.5 shrink-0"
+            className="p-scard"
             style={{
               order: agentsOrder >= 0 ? agentsOrder + 10 : undefined,
               display: agentsCardState?.hidden ? "none" : undefined,
             }}
           >
             {activeAgents.map((a) => (
-              <AgentCostCard
+              <SourceRow
                 key={a.id}
                 agent={a}
                 currency={currency}
@@ -1718,69 +1634,64 @@ export function SummaryTab({
 
       {agents.some((a) => a.metrics.length > 0 || a.empty) && (
         <SectionCard
-          title={t("summary.quotaMonitor")}
+          title={t("customize.card.quota")}
           card={{ window: "panel", page: "summary", id: "summary.quota" }}
           cardSummary={quotaCardSummary}
-          className="p-card--frame"
+          className="p-card--frame p-sumcard"
         >
-          <div>
+          <div className="p-qslist">
             {agents.map((a) => (
               <div
                 key={a.id}
-                className={`p-quota-agent ${
-                  a.id === "zai" ? "relative" : ""
-                }`}
+                className={`p-qs${a.id === "zai" ? " p-qs--anchor" : ""}`}
               >
-                <div className="p-quota-agent__head">
-                  <span
-                    className="p-quota-agent__dot"
-                    style={{ background: a.color }}
-                  />
-                  <span className="p-quota-agent__name" title={a.name}>
+                <div className="p-qs__head">
+                  {(() => {
+                    const brand = AGENT_BRAND[a.id] ?? null;
+                    return brand ? (
+                      <BrandTile brand={brand} color={a.color} size={18} />
+                    ) : null;
+                  })()}
+                  <span className="p-qs__name" title={a.name}>
                     {a.name}
                   </span>
                   {a.badge && (
-                    <span
-                      className="p-tag"
-                      style={{ "--accent": a.color } as CSSProperties}
-                      title={a.badge}
-                    >
+                    <span className="p-tag" title={a.badge}>
                       {a.badge}
                     </span>
                   )}
-                  {a.currentModel && (
+                  {/* badge 就是最近使用的模型名（DSH）时不再重复显示 currentModel */}
+                  {a.currentModel && !a.badgeIsModel && (
                     <span
-                      className="p-quota-agent__model"
-                        title={
-                          // 默认 tooltip 是「当前模型」标签；标签被缩短（去掉了
-                          // provider 配置名前缀）时补上完整 id
-                          displayModelName(a.currentModel.model_id) !== a.currentModel.model_id
-                            ? `${t("common.currentModel")} · ${a.currentModel.model_id}`
-                            : t("common.currentModel")
-                        }
-                      >
-                        {displayModelName(a.currentModel.model_id)}
-                      </span>
+                      className="p-qs__model"
+                      title={
+                        // 默认 tooltip 是「当前模型」标签；标签被缩短（去掉了
+                        // provider 配置名前缀）时补上完整 id
+                        displayModelName(a.currentModel.model_id) !== a.currentModel.model_id
+                          ? `${t("common.currentModel")} · ${a.currentModel.model_id}`
+                          : t("common.currentModel")
+                      }
+                    >
+                      {displayModelName(a.currentModel.model_id)}
+                    </span>
                   )}
                   {a.cycleResetAt != null && a.cycleResetAt > now ? (
                     // Cursor 的 billing_cycle_end 只有日期精度：时间点仅出 MM-DD，
                     // 禁止显示由 ISO 日期解析出的假时分；双开「↻ 5d · 09-01」
                     resetDisplay.datetime ? (
-                      <span className="p-quota-agent__meta">
+                      <span className="p-qs__meta num">
                         ↻{" "}
                         {resetDisplay.countdown
                           ? `${formatCountdownCore(a.cycleResetAt - now)} · ${formatResetStamp(a.cycleResetAt, { withTime: false })}`
                           : formatResetStamp(a.cycleResetAt, { withTime: false })}
                       </span>
                     ) : resetDisplay.countdown ? (
-                      <span className="p-quota-agent__meta">
+                      <span className="p-qs__meta num">
                         ↻ {formatCountdownCore(a.cycleResetAt - now)}
                       </span>
-                    ) : (
-                      <span />
-                    )
+                    ) : null
                   ) : a.cycleResetDate ? (
-                    <span className="p-quota-agent__meta">
+                    <span className="p-qs__meta">
                       {t("summary.resetDate", { date: a.cycleResetDate })}
                     </span>
                   ) : null}
@@ -1791,16 +1702,15 @@ export function SummaryTab({
                   <>
                     <AccountQuotaGroup
                       entries={accountQuotas}
-                      now={now}
                       onSwitch={(e) => sw.request(e)}
                       switchDisabled={sw.switching}
                     />
                     {sw.notice && (
                       <p
-                        className={`text-[9px] mt-1 leading-relaxed break-all ${
+                        className={`p-qs__notice ${
                           sw.notice.kind === "ok"
-                            ? "text-emerald-600"
-                            : "text-rose-600"
+                            ? "p-qs__notice--ok"
+                            : "p-qs__notice--fail"
                         }`}
                       >
                         {sw.notice.text}
@@ -1822,15 +1732,16 @@ export function SummaryTab({
                   // 无凭证时 entries 为空，不进本分支、走原有指标/空文案
                   <>
                     {a.metrics.length > 0 && (
-                      <div className="flex flex-col gap-0.5 mb-1">
-                        {a.metrics.map((m) => (
-                          <QuotaMiniRow
+                      <div className="p-qs__rows">
+                        {a.metrics.map((m, i) => (
+                          <QuotaLine
                             key={m.label}
+                            variant="home"
                             label={m.label}
-                            usedPct={m.usedPct}
-                            resetAt={m.resetAt}
-                            now={now}
-                            delta={m.delta}
+                            remaining={100 - m.usedPct}
+                            reset={buildReset(m.resetAt)}
+                            delta={deltaTextOf(m.delta)}
+                            last={i === a.metrics.length - 1}
                           />
                         ))}
                       </div>
@@ -1841,20 +1752,21 @@ export function SummaryTab({
                     />
                   </>
                 ) : a.metrics.length > 0 ? (
-                  <div className="flex flex-col gap-0.5">
-                    {a.metrics.map((m) => (
-                      <QuotaMiniRow
+                  <div className="p-qs__rows">
+                    {a.metrics.map((m, i) => (
+                      <QuotaLine
                         key={m.label}
+                        variant="home"
                         label={m.label}
-                        usedPct={m.usedPct}
-                        resetAt={m.resetAt}
-                        now={now}
-                        delta={m.delta}
+                        remaining={100 - m.usedPct}
+                        reset={buildReset(m.resetAt)}
+                        delta={deltaTextOf(m.delta)}
+                        last={i === a.metrics.length - 1}
                       />
                     ))}
                   </div>
                 ) : (
-                  <div className="p-quota-agent__empty">{a.empty}</div>
+                  <div className="p-qs__empty">{a.empty}</div>
                 )}
               </div>
             ))}
@@ -1870,6 +1782,7 @@ export function SummaryTab({
           currency={currency}
           metric={trendMetric}
           onMetricChange={setTrendMetric}
+          labelTarget={4}
           fill={sortedModels.length === 0}
           card={{ window: "panel", page: "summary", id: "summary.trend" }}
           cardSummary={trendCardSummary}
@@ -1882,8 +1795,8 @@ export function SummaryTab({
           title={t("common.modelUsage")}
           card={{ window: "panel", page: "summary", id: "summary.models" }}
           cardSummary={modelCardSummary}
-          className="p-card--frame"
-          list={{ total: sortedModels.length, collapsedCount: 4 }}
+          className="p-card--frame p-sumcard"
+          list={{ total: sortedModels.length, collapsedCount: 3 }}
           action={
             <div className="flex items-center gap-1">
               <SortToggle
@@ -1922,74 +1835,26 @@ export function SummaryTab({
           }
         >
           {({ listExpanded, fixed }) => (
-          <div
-            className={`${
-              listExpanded || fixed
-                ? ""
-                : "max-h-36 overflow-y-auto"
-            } overflow-x-hidden overscroll-contain space-y-1`}
-          >
-            {sortedModels.map((m) => {
-              const sortVal =
-                sortBy === "cost"
-                  ? m.cost
-                  : sortBy === "token"
-                    ? m.tokens
-                    : m.requests;
-              const pct =
-                maxModelVal > 0 ? Math.max(sortVal / maxModelVal, 0.02) : 0;
-              return (
-                <div key={m.key} className="p-model-row">
-                  <div
-                    className={`p-model-row__bar ${m.barBg}`}
-                    style={{ width: `${pct * 100}%` }}
-                  />
-                  <span
-                    className="p-model-row__dot"
-                    style={{ background: m.color }}
-                    title={m.source}
-                  />
-                  <span
-                    className="p-model-row__name"
-                    title={
-                      m.mergedNote
-                        ? `${m.source} · ${m.name}（${m.mergedNote}）`
-                        : `${m.source} · ${m.name}`
-                    }
-                  >
-                    {displayModelName(m.name)}
-                  </span>
-                  {!m.hasPrice && (
-                    <span className="p-chip p-chip--warn" title={t("common.noPrice")}>
-                      ⚠
-                    </span>
-                  )}
-                  <div className="p-model-row__nums">
-                    {/* 请求/Token/花费三列深浅递进（浅→中→深），便于扫视区分 */}
-                    <span
-                      className="p-model-row__req"
-                      title={t("common.requestCount")}
-                    >
-                      {formatTokens(m.requests)}
-                    </span>
-                    <span
-                      className="p-model-row__tok"
-                      title={t("common.totalTokens")}
-                    >
-                      {formatTokens(m.tokens)}
-                    </span>
-                    <span
-                      className={`p-model-row__cost ${
-                        m.hasPrice ? "" : "p-model-row__cost--none"
-                      }`}
-                    >
-                      {m.hasPrice ? formatCost(m.cost, currency) : "—"}
-                    </span>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+            // 收起时只渲染前 3 行（行高 ~58px，卡内滚动会把行切一半）；
+            // 展开全部 / 手动高度时渲染全部，滚动交给页面 / 卡片外框
+            <ModelRows
+              rows={(listExpanded || fixed
+                ? sortedModels
+                : sortedModels.slice(0, 3)
+              ).map((m) => ({
+                key: m.key,
+                name: displayModelName(m.name),
+                title: m.mergedNote
+                  ? `${m.source} · ${m.name}（${m.mergedNote}）`
+                  : `${m.source} · ${m.name}`,
+                sourceDot: m.color,
+                sourceLabel: m.source,
+                warn: m.hasPrice ? undefined : t("common.noPrice"),
+                sub: `${t("common.requests")} ${formatTokens(m.requests)} · Token ${formatTokens(m.tokens)}`,
+                cost: m.hasPrice ? formatCost(m.cost, currency) : "—",
+                costMuted: !m.hasPrice,
+              }))}
+            />
           )}
         </SectionCard>
       )}

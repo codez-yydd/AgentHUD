@@ -106,15 +106,20 @@ export function PageHeader({
   onBack,
   right,
   subtitle,
+  className = "",
 }: {
   title: string;
   onBack?: () => void;
   right?: ReactNode;
   subtitle?: ReactNode;
+  /** 附加类名（悬浮面板设置页用 p-pageheader 接新观感；默认不影响主窗口） */
+  className?: string;
 }) {
   const { t } = useI18n();
   return (
-    <div className="px-3 pt-2.5 pb-2 border-b border-slate-900/8 shrink-0">
+    <div
+      className={`px-3 pt-2.5 pb-2 border-b border-slate-900/8 shrink-0 ${className}`.trim()}
+    >
       <div className="flex items-center justify-between">
         {onBack ? (
           <button onClick={onBack} className="btn-ghost text-[11px] px-1 -ml-1">
@@ -167,14 +172,17 @@ export function SettingsCard({
   action,
   hint,
   children,
+  className = "",
 }: {
   title: string;
   action?: ReactNode;
   hint?: string;
   children: ReactNode;
+  /** 附加类名（悬浮面板设置页用 p-setcard 接新观感；默认不影响主窗口） */
+  className?: string;
 }) {
   return (
-    <div className="card-base rounded-2xl p-3">
+    <div className={`card-base rounded-2xl p-3 ${className}`.trim()}>
       <div className="flex items-center justify-between mb-2">
         <span className="section-title">{title}</span>
         {action}
@@ -249,63 +257,6 @@ export function SectionCard({
         fixed: false,
         detail: "primary",
       }) : children}
-    </div>
-  );
-}
-
-/** 英雄指标卡：大数字 + 副指标。
- *
- * 观感与汇总页的新英雄卡同源（.p-hero）：中性卡片 + 品牌色只出现在顶部
- * 径向光晕与大数字上；不再整卡铺一层品牌渐变，暗色下也不会发灰。 */
-export function HeroMetric({
-  label,
-  value,
-  accent = "sky",
-  badge,
-  footer,
-  card,
-  cardSummary,
-}: {
-  label: string;
-  value: string;
-  accent?: "sky" | "emerald" | "orange" | "violet" | "indigo";
-  badge?: ReactNode;
-  footer?: ReactNode;
-  /** 接入统一卡片外框（可调高度 / 折叠 / 排序） */
-  card?: CardFrameRef;
-  cardSummary?: ReactNode;
-}) {
-  const head = (controls?: ReactNode) => (
-    <div className="p-hero__head">
-      <span className="p-eyebrow">{label}</span>
-      <div className="flex items-center gap-1 shrink-0">
-        {badge}
-        {controls}
-      </div>
-    </div>
-  );
-  const body = (
-    <>
-      {/* 大号数值单行截断：260px 窄窗 + 大字号档下长金额不折行顶破卡片；
-          完整值由 title 悬浮兜底 */}
-      <div className="p-hero__value num" title={value}>
-        {value}
-      </div>
-      {footer && <div className="p-hero__foot p-hero__foot--stack">{footer}</div>}
-    </>
-  );
-  const cls = `p-hero p-hero--brand p-hero--${accent}`;
-  if (card) {
-    return (
-      <CardFrame frame={card} className={cls} summary={cardSummary} head={head}>
-        {body}
-      </CardFrame>
-    );
-  }
-  return (
-    <div className={cls}>
-      {head()}
-      {body}
     </div>
   );
 }
@@ -505,43 +456,6 @@ export function InputBox({
       {...props}
       className={`input-box ${className}`}
     />
-  );
-}
-
-/** 双栏副指标（英雄卡底部用）：小标签 + 等宽数字，与新卡片系统一致 */
-export function MetricPair({
-  left,
-  right,
-}: {
-  left: { label: string; value: string };
-  right: { label: string; value: ReactNode };
-}) {
-  return (
-    <div className="grid grid-cols-2 gap-3">
-      <div className="min-w-0">
-        <div className="p-label truncate">{left.label}</div>
-        <div
-          className="num mt-0.5 text-[13px] font-semibold text-slate-900 truncate"
-          title={left.value}
-        >
-          {left.value}
-        </div>
-      </div>
-      <div className="min-w-0">
-        <div className="p-label truncate">{right.label}</div>
-        {/* 右侧值是 ReactNode：字符串（百分比/请求数）加截断保护，组件
-            （如占比条）原样渲染，避免把弹性条截成固定宽 */}
-        <div className="mt-1 min-w-0">
-          {typeof right.value === "string" ? (
-            <span className="block truncate" title={right.value}>
-              {right.value}
-            </span>
-          ) : (
-            right.value
-          )}
-        </div>
-      </div>
-    </div>
   );
 }
 

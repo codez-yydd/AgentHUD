@@ -47,6 +47,8 @@ export const common = {
   "common.avgSpeed": "平均速度",
   // 设备筛选合并远端数据时速度只代表本机（远端无耗时数据）的可见标注
   "common.avgSpeedLocal": "本机平均速度",
+  // 行内简称（来源行第三行胶囊）；全称仍用 avgSpeedLocal（悬浮提示）
+  "common.avgSpeedLocalShort": "本机均速",
   "common.fastestRequest": "单请求最快",
   "common.ttft": "首字延迟",
   "common.currentModel": "当前模型",
@@ -74,4 +76,8 @@ export const common = {
 
   // 日期选择器星期表头（空格分隔，渲染时 split）
   "date.weekdays": "日 一 二 三 四 五 六",
+
+  // 日期选择器上/下月图标按钮（无文字，读屏用）
+  "date.prevMonth": "上一月",
+  "date.nextMonth": "下一月",
 };

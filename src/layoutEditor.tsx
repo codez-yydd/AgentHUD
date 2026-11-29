@@ -350,17 +350,40 @@ export function LayoutEntryButton({
   );
 }
 
-/** 编辑工具栏：方案选择 + 卡片显隐/排序/展示级别 + 完成/取消/恢复默认 */
-export function LayoutEditorBar({ editor }: { editor: PageLayoutEditor }) {
+/** 编辑工具栏：方案选择 + 卡片显隐/排序/展示级别 + 完成/取消/恢复默认。
+ *  两窗共用结构与类名：主窗口观感由 dashboard.css 的同名规则决定，悬浮面板
+ *  的新观感全部在 index.css 的 .layout-editor* 段（吸顶浮卡 + 令牌化）。
+ *  thumb：悬浮面板传 true 时渲染「显示方案」分段控件的白色滑块（主窗口
+ *  dashboard.css 没有该规则，默认 false 保证主窗口 DOM 与改前逐字等价）。 */
+export function LayoutEditorBar({
+  editor,
+  thumb = false,
+}: {
+  editor: PageLayoutEditor;
+  /** 悬浮面板专属：显示方案分段控件的白色滑块 */
+  thumb?: boolean;
+}) {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(true);
   const [dragId, setDragId] = useState<string | null>(null);
   const layout = editor.layout;
   const pageDefs = cardDefinitions(editor.windowKind, editor.page);
   const hiddenCount = pageDefs.filter((d) => layout.cards[d.id]?.hidden).length;
+  const schemes = [
+    ["classic", "customize.schemeClassic", "customize.schemeClassicHint"],
+    ["simple", "customize.schemeSimple", "customize.schemeSimpleHint"],
+    ["custom", "customize.schemeCustom", "customize.schemeCustomHint"],
+  ] as const;
+  const schemeIndex = Math.max(
+    0,
+    schemes.findIndex(([value]) => layout.scheme === value)
+  );
 
   return (
-    <section className="layout-editor" aria-label={t("customize.title")}>
+    <section
+      className={`layout-editor${editor.allHidden ? " layout-editor--all-hidden" : ""}`}
+      aria-label={t("customize.title")}
+    >
       <div className="layout-editor__top">
         <div className="layout-editor__heading">
           <span className="layout-editor__title">{t("customize.title")}</span>
@@ -377,18 +400,21 @@ export function LayoutEditorBar({ editor }: { editor: PageLayoutEditor }) {
             onClick={() => setExpanded((v) => !v)}
             aria-expanded={expanded}
           >
-            {expanded ? "▲" : "▼"} {t("customize.selectCards")}
+            <span className="layout-editor__caret" aria-hidden>
+              {expanded ? "▲" : "▼"}
+            </span>{" "}
+            {t("customize.selectCards")}
           </button>
           <button
             type="button"
-            className="layout-editor__btn"
+            className="layout-editor__btn layout-editor__btn--sec"
             onClick={editor.cancelEditor}
           >
             {t("customize.cancel")}
           </button>
           <button
             type="button"
-            className="layout-editor__btn"
+            className="layout-editor__btn layout-editor__btn--ghost"
             onClick={editor.resetAll}
           >
             {t("customize.resetDefault")}
@@ -408,19 +434,25 @@ export function LayoutEditorBar({ editor }: { editor: PageLayoutEditor }) {
       <div className="layout-editor__schemes">
         <span className="layout-editor__label">{t("customize.scheme")}</span>
         <div className="layout-editor__scheme-pills">
-          {(
-            [
-              ["classic", "customize.schemeClassic", "customize.schemeClassicHint"],
-              ["simple", "customize.schemeSimple", "customize.schemeSimpleHint"],
-              ["custom", "customize.schemeCustom", "customize.schemeCustomHint"],
-            ] as const
-          ).map(([value, labelKey, hintKey]) => (
+          {/* 白色滑块（同外壳时间范围分段控件）：宽度 = 1/N、按索引位移。
+              仅悬浮面板渲染（thumb），主窗口走 dashboard.css 的逐按钮高亮 */}
+          {thumb && (
+            <span
+              className="layout-editor__thumb"
+              aria-hidden
+              style={{
+                width: `calc((100% - 4px) / ${schemes.length})`,
+                transform: `translateX(${schemeIndex * 100}%)`,
+              }}
+            />
+          )}
+          {schemes.map(([value, labelKey, hintKey]) => (
             <button
               key={value}
               type="button"
               title={t(hintKey)}
-              className={`layout-editor__pill ${
-                layout.scheme === value ? "layout-editor__pill--active" : ""
+              className={`layout-editor__pill${
+                layout.scheme === value ? " layout-editor__pill--active" : ""
               }`}
               aria-pressed={layout.scheme === value}
               onClick={() => editor.switchScheme(value)}

@@ -9,6 +9,8 @@ export const projects = {
   "projects.back": "返回项目列表",
 
   // ===== 项目列表 =====
+  // 卡头右侧的项目数（「项目 · 23 个」）
+  "projects.count": "{n} 个",
   "projects.unknown": "未知项目",
   "projects.loadFail": "项目数据加载失败：{msg}",
   "projects.empty": "当前范围暂无项目数据",

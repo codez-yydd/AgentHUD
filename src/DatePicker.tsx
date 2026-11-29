@@ -16,6 +16,9 @@ interface DatePickerProps {
 // 在不同环境下推断不一致，导致日历被父容器掐窄、日期挤成一团。
 const GRID_COLS = "repeat(7, 1fr)";
 const POPUP_WIDTH = 248;
+// 日历自然高度（内边距 20 + 月份行 26 + 星期行 24 + 6 行 × 32 + 余量）；
+// 展开后用实际渲染高度校准，这里只做首帧翻转判断。
+const POPUP_EST_HEIGHT = 276;
 
 function pad(n: number): string {
   return n < 10 ? "0" + n : String(n);
@@ -31,10 +34,29 @@ function parseYMD(s: string): Date | null {
   return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
 }
 
+/** #root 的 --ui-scale 缩放系数：fixed 弹层挂在 #root（transform 祖先）下，
+ *  top/left 是相对 #root 的逻辑坐标，而 getBoundingClientRect / innerHeight
+ *  是物理坐标，换算时除回 scale（解析失败按 1 处理）。 */
+function uiScale(): number {
+  try {
+    const v = parseFloat(
+      getComputedStyle(document.getElementById("root") ?? document.body).getPropertyValue(
+        "--ui-scale"
+      )
+    );
+    return Number.isFinite(v) && v > 0 ? v : 1;
+  } catch {
+    return 1;
+  }
+}
+
 /**
  * 轻量日期选择器：替代原生 <input type="date">。
  * 原生控件的弹出日历跟随系统 locale（此 WebView 下为英文）且样式不可控，
- * 这里自建以保证文案跟随 UI 语言 + 与毛玻璃面板一致的视觉。
+ * 这里自建以保证文案跟随 UI 语言 + 面板新设计一致的视觉（浮层卡 14px 圆角、
+ * 选中 = 强调色实底白字、今天 = 强调色细环，样式见 index.css 的 .p-cal*）。
+ * 弹层 fixed 定位（containing block 是 #root），展开时量触发器位置：下方
+ * 放不下就翻到上方；260×430 的最小窗口里也保持完整可见。
  */
 export function DatePicker({
   value,
@@ -50,9 +72,11 @@ export function DatePicker({
     const d = parseYMD(value) ?? new Date();
     return { year: d.getFullYear(), month: d.getMonth() };
   });
+  // 弹层定位（逻辑坐标，相对 #root）：top 可能因下方空间不足翻到触发器上方
   const [popupTop, setPopupTop] = useState<number>(0);
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const popupRef = useRef<HTMLDivElement>(null);
 
   // 展开时：点击外部 / Esc 关闭
   useEffect(() => {
@@ -80,13 +104,37 @@ export function DatePicker({
       if (next) {
         const d = parseYMD(value);
         if (d) setView({ year: d.getFullYear(), month: d.getMonth() });
-        // 弹出层 fixed 定位，top 取触发器底部
-        const r = triggerRef.current?.getBoundingClientRect();
-        if (r) setPopupTop(r.bottom + 4);
+        placePopup(POPUP_EST_HEIGHT);
       }
       return next;
     });
   }
+
+  /** 按给定弹层高度算 top（逻辑坐标）：默认贴触发器下方 4px；放不下且上方
+   *  更宽裕时翻到上方；仍越界（极矮窗口）则夹在窗口内。 */
+  function placePopup(estHeight: number) {
+    const trigger = triggerRef.current;
+    if (!trigger) return;
+    const scale = uiScale();
+    const vh = window.innerHeight / scale;
+    const triggerBottom = trigger.getBoundingClientRect().bottom / scale;
+    const triggerTop = trigger.getBoundingClientRect().top / scale;
+    let top = triggerBottom + 4;
+    if (top + estHeight > vh - 6 && triggerTop - estHeight - 4 > 0) {
+      top = Math.max(6, triggerTop - estHeight - 4);
+    }
+    setPopupTop(Math.min(top, Math.max(6, vh - estHeight - 6)));
+  }
+
+  // 首帧后用实际渲染高度校准一次位置（估计值与真实值有出入时纠正翻转方向）
+  useEffect(() => {
+    if (!open) return;
+    const popup = popupRef.current;
+    if (!popup) return;
+    const scale = uiScale();
+    const realHeight = popup.getBoundingClientRect().height / scale;
+    if (Math.abs(realHeight - POPUP_EST_HEIGHT) > 4) placePopup(realHeight);
+  }, [open]);
 
   function shiftMonth(delta: number) {
     setView(({ year, month }) => {
@@ -127,11 +175,8 @@ export function DatePicker({
         ref={triggerRef}
         type="button"
         onClick={toggle}
-        className={`num inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] transition-colors ${
-          open
-            ? "bg-sky-500/10 border-sky-400/60 text-sky-700"
-            : "bg-slate-900/5 border-slate-900/10 text-slate-900/80 hover:bg-slate-900/10"
-        }`}
+        aria-expanded={open}
+        className={`p-cal__trigger num${open ? " is-open" : ""}`}
       >
         <svg
           width="12"
@@ -142,7 +187,7 @@ export function DatePicker({
           strokeWidth="1.6"
           strokeLinecap="round"
           strokeLinejoin="round"
-          className={open ? "text-sky-600" : "text-slate-400"}
+          aria-hidden
         >
           <rect x="3" y="4" width="18" height="17" rx="2" />
           <path d="M3 9h18M8 2v4M16 2v4" />
@@ -151,6 +196,7 @@ export function DatePicker({
       </button>
       {open && (
         <div
+          ref={popupRef}
           style={{
             position: "fixed",
             left: "50%",
@@ -158,14 +204,15 @@ export function DatePicker({
             transform: "translateX(-50%)",
             width: POPUP_WIDTH,
           }}
-          className="z-50 p-2.5 rounded-lg bg-elevated backdrop-blur-md border border-slate-900/10 shadow-[0_6px_20px_-4px_rgba(15,23,42,0.14)]"
+          className="p-cal__pop"
         >
           {/* 月份切换 */}
-          <div className="flex items-center justify-between mb-2">
+          <div className="p-cal__head">
             <button
               type="button"
               onClick={() => shiftMonth(-1)}
-              className="w-6 h-6 grid place-items-center rounded-md text-slate-500 hover:bg-slate-900/10 hover:text-slate-800 transition-colors"
+              className="p-cal__nav"
+              aria-label={t("date.prevMonth")}
             >
               <svg
                 width="13"
@@ -180,7 +227,7 @@ export function DatePicker({
                 <polyline points="15 18 9 12 15 6" />
               </svg>
             </button>
-            <span className="num text-xs font-semibold text-slate-800 select-none">
+            <span className="p-cal__month num">
               {new Intl.DateTimeFormat(dateLocale(locale), {
                 year: "numeric",
                 month: "long",
@@ -189,7 +236,8 @@ export function DatePicker({
             <button
               type="button"
               onClick={() => shiftMonth(1)}
-              className="w-6 h-6 grid place-items-center rounded-md text-slate-500 hover:bg-slate-900/10 hover:text-slate-800 transition-colors"
+              className="p-cal__nav"
+              aria-label={t("date.nextMonth")}
             >
               <svg
                 width="13"
@@ -206,21 +254,15 @@ export function DatePicker({
             </button>
           </div>
           {/* 星期表头 */}
-          <div
-            className="grid mb-1"
-            style={{ gridTemplateColumns: GRID_COLS }}
-          >
+          <div className="p-cal__weeks" style={{ gridTemplateColumns: GRID_COLS }}>
             {weekHeaders.map((w) => (
-              <div
-                key={w}
-                className="h-6 grid place-items-center text-[10px] font-medium text-slate-400 select-none"
-              >
+              <div key={w} className="p-cal__week">
                 {w}
               </div>
             ))}
           </div>
           {/* 日期网格 */}
-          <div className="grid" style={{ gridTemplateColumns: GRID_COLS }}>
+          <div className="p-cal__grid" style={{ gridTemplateColumns: GRID_COLS }}>
             {cells.map((c) => {
               const disabled =
                 (min !== undefined && c.ymd < min) ||
@@ -228,22 +270,14 @@ export function DatePicker({
               const selected = c.ymd === value;
               const isToday = c.ymd === todayStr;
               return (
-                <div key={c.ymd} className="h-8 grid place-items-center">
+                <div key={c.ymd} className="p-cal__cell">
                   <button
                     type="button"
                     disabled={disabled}
                     onClick={() => pick(c.ymd)}
-                    className={`num w-7 h-7 grid place-items-center rounded-full text-[13px] font-medium tabular-nums transition-colors ${
-                      selected
-                        ? "bg-sky-500 text-white font-semibold"
-                        : disabled
-                        ? "text-slate-300 cursor-not-allowed"
-                        : isToday
-                        ? "text-sky-700 ring-1 ring-inset ring-sky-500/45 hover:bg-sky-500/10"
-                        : c.inMonth
-                        ? "text-slate-700 hover:bg-sky-500/10"
-                        : "text-slate-400/60 hover:bg-sky-500/10"
-                    }`}
+                    className={`p-cal__day num${selected ? " is-selected" : ""}${
+                      isToday ? " is-today" : ""
+                    }${c.inMonth ? "" : " is-out"}`}
                   >
                     {c.day}
                   </button>

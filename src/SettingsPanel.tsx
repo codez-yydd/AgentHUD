@@ -117,7 +117,11 @@ export function SettingsPanel({ onBack }: Props) {
 
   return (
     <PageShell>
-      <PageHeader title={t("settings.title")} onBack={onBack} />
+      <PageHeader
+        title={t("settings.title")}
+        onBack={onBack}
+        className="p-pageheader"
+      />
 
       <PageBody className="page-stack">
         {error && <AlertBanner>{error}</AlertBanner>}
@@ -127,6 +131,7 @@ export function SettingsPanel({ onBack }: Props) {
         <SettingsCard
           title={t("font.panelTitle")}
           hint={t("font.panelHint")}
+          className="p-setcard"
         >
           <FontSizeControl
             target="panel"
@@ -142,6 +147,7 @@ export function SettingsPanel({ onBack }: Props) {
         <SettingsCard
           title={t("settings.winSize")}
           hint={t("settings.winSizeHint")}
+          className="p-setcard"
         >
           <PillGroup>
             {WIN_PRESETS.map((p) => (
@@ -173,7 +179,7 @@ export function SettingsPanel({ onBack }: Props) {
 
         {/* 语言：与顶栏 LanguageToggle 读写同一 Context，切换后全站即时同步。
             位置紧随字号 / 窗口大小，构成外观三连（字号 / 大小 / 语言） */}
-        <SettingsCard title={t("settings.language")}>
+        <SettingsCard title={t("settings.language")} className="p-setcard">
           <PillGroup>
             <PillButton
               active={locale === "zh"}
@@ -194,6 +200,7 @@ export function SettingsPanel({ onBack }: Props) {
             只能从这里重新打开（否则透明度/穿透等设置被锁死无法调整） */}
         <SettingsCard
           title={t("settings.islandSettings")}
+          className="p-setcard"
           action={
             <BtnPrimary
               onClick={() =>
@@ -216,19 +223,19 @@ export function SettingsPanel({ onBack }: Props) {
             关于页），本页不再挂载；更新就绪时在底部给一条去主窗口关于页
             安装的引导（顶栏菜单设置入口的红点仍照常点亮），无更新时不渲染 */}
         {updateReady && (
-          <div className="flex items-center justify-between gap-2 rounded-md bg-sky-500/10 px-2 py-1.5">
-            <span className="text-[9px] leading-relaxed text-sky-700/90">
+          <div className="p-setnotice">
+            <span className="p-setnotice__text">
               {t("settings.updateReadyMainHint")}
             </span>
             <span className="flex shrink-0 items-center gap-1.5">
               {mainOpenFailed && (
-                <span className="text-[9px] text-rose-600">
+                <span className="p-setnotice__fail">
                   {t("settings.openMainWindowFail")}
                 </span>
               )}
               <button
                 onClick={() => openMainWindowWithToast("about")}
-                className="rounded bg-sky-500 px-1.5 py-0.5 text-[9px] text-white transition-colors hover:bg-sky-600"
+                className="btn-primary p-setnotice__btn"
               >
                 {t("settings.openMainWindow")}
               </button>

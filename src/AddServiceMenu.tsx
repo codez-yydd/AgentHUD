@@ -19,6 +19,7 @@ import type { MessageKey } from "./i18n";
 import { useI18n } from "./i18n";
 import { useDataCache } from "./DataCache";
 import {
+  AGENT_COLOR,
   AGENT_VISIBILITY_OPTIONS,
   CREDENTIAL_AGENTS,
   CREDENTIAL_AGENT_KIND,
@@ -27,7 +28,7 @@ import {
 } from "./agentVisibility";
 import { KIND_BADGE } from "./CredentialsCard";
 import { NOT_YET_PROVIDERS } from "./GenericQuotaPanel";
-import { BrandIcon } from "./BrandIcon";
+import { BrandTile } from "./BrandTile";
 
 /** 可添加凭证的服务清单：凭证型 provider 去掉两类——「无凭证可录」的纯本地型
  *  （gemini）与「产品上不提供录入入口」的 provider（现仅 moonshot，见
@@ -57,17 +58,17 @@ export function AddServiceMenu({ onPick }: AddServiceMenuProps) {
 
   return (
     <div
-      className="absolute right-0 top-full mt-1 z-30 w-56 rounded-lg bg-elevated border border-slate-900/10 shadow-xl p-1.5"
+      className="p-addmenu"
       role="menu"
       aria-label={t("credentials.addServiceTitle")}
     >
-      <div className="text-[11px] font-semibold text-slate-900 px-1 pt-0.5">
-        {t("credentials.addServiceTitle")}
+      <div className="p-addmenu__head">
+        <div className="p-addmenu__title">
+          {t("credentials.addServiceTitle")}
+        </div>
+        <p className="p-addmenu__hint">{t("credentials.addServiceHint")}</p>
       </div>
-      <p className="text-[9px] text-slate-500 leading-relaxed px-1 pb-1 pt-0.5">
-        {t("credentials.addServiceHint")}
-      </p>
-      <div className="max-h-64 overflow-y-auto overscroll-contain space-y-0.5">
+      <div className="p-addmenu__list">
         {ADDABLE_SERVICES.map((id) => {
           const label =
             AGENT_VISIBILITY_OPTIONS.find((o) => o.id === id)?.label ?? id;
@@ -79,31 +80,30 @@ export function AddServiceMenu({ onPick }: AddServiceMenuProps) {
               type="button"
               role="menuitem"
               onClick={() => onPick(id)}
-              className="w-full flex items-start gap-1.5 rounded-md px-1.5 py-1.5 text-left hover:bg-sky-500/10 transition-colors"
+              className="p-addmenu__item"
             >
-              <BrandIcon brand={id} className="h-4 w-4 shrink-0 mt-0.5" />
-              <span className="min-w-0 flex-1">
-                <span className="flex items-center gap-1 flex-wrap">
-                  <span className="text-[10px] font-medium text-slate-900/85">
-                    {label}
-                  </span>
-                  <span
-                    className={`shrink-0 px-1 py-px rounded text-[8px] font-medium ${kindBadge.cls}`}
-                  >
-                    {t(kindBadge.key)}
-                  </span>
+              <BrandTile
+                brand={id}
+                color={AGENT_COLOR[id]}
+                size={20}
+                className="p-addmenu__tile"
+              />
+              <span className="p-addmenu__body">
+                <span className="p-addmenu__nameline">
+                  <span className="p-addmenu__name">{label}</span>
+                  <span className="p-chip">{t(kindBadge.key)}</span>
                   {count > 0 && (
-                    <span className="num shrink-0 px-1 py-px rounded text-[8px] bg-emerald-500/12 text-emerald-700">
+                    <span className="p-chip" title={t("credentials.entriesCount", { n: count })}>
                       {t("credentials.entriesCount", { n: count })}
                     </span>
                   )}
                   {NOT_YET_PROVIDERS.includes(id) && (
-                    <span className="shrink-0 px-1 py-px rounded text-[8px] font-medium bg-amber-500/12 text-amber-700">
+                    <span className="p-chip">
                       {t("credentials.comingSoon")}
                     </span>
                   )}
                 </span>
-                <span className="block text-[9px] text-slate-500 leading-relaxed mt-0.5 line-clamp-2">
+                <span className="p-addmenu__desc">
                   {t(`credentials.guideBrief.${id}` as MessageKey)}
                 </span>
               </span>

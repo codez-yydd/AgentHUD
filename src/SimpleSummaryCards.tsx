@@ -1,13 +1,46 @@
 /**
  * 简洁方案的核心卡片（悬浮面板汇总页）：当前速度 + Token 用量。
+ * 观感对齐设计稿 spec/build-mock.py 的 speed_card() / usage_card()
+ * （样式在 spec/mock.css 的 .speed* / .metrics / .metric；面板侧类名见
+ * index.css「汇总页 · 简洁预设卡」分节）。
  * 只消费已取到的真实数据：没有速度样本时显示真实空态，不填 0 / 占位数值；
- * 用量卡的时间范围与顶部 RangePicker 同步，卡内提供 今日/7天/30天 快捷切换。
+ * 用量卡的时间范围与外壳第二行的范围选择器是同一状态（卡头只显示范围文字，
+ * 卡内不再放 今日/7天/30天 快捷切换）。
  */
-import type { CurrentModel, Currency, RangePreset, SpeedQuality } from "./types";
+import type { ReactNode } from "react";
+import type { CurrentModel, Currency, SpeedQuality } from "./types";
 import { formatCost, formatMs, formatTokens, formatTps } from "./format";
 import { displayModelName } from "./modelName";
 import { useI18n } from "./i18n";
 import { SectionCard } from "./layout";
+import { MetricsBar, splitMoney } from "./panelCards";
+import { BrandTile } from "./BrandTile";
+import type { BrandIconName } from "./BrandIcon";
+
+/** AgentId → 品牌图标名（汇总页来源行 / 速度卡的品牌块共用）。
+ *  本地采集型（DeepSeek Harness）有独立品牌图形（鲸鱼）；凭证驱动的新
+ *  provider（汇总卡片暂只汇总前 5 个）键先补齐保证类型完整。 */
+export const AGENT_BRAND: Record<string, BrandIconName | null> = {
+  zai: "zai",
+  codex: "codex",
+  claude: "claude",
+  cursor: "cursor",
+  kimi: "kimi",
+  dsh: "dsh",
+  gemini: "gemini",
+  grok: "grok",
+  qoder: "qoder",
+  opencodego: "opencodego",
+  minimax: "minimax",
+  moonshot: "moonshot",
+  deepseek: "deepseek",
+  longcat: "longcat",
+  mimo: "mimo",
+  alibaba: "alibaba",
+  alibabatoken: "alibabatoken",
+  stepfun: "stepfun",
+  doubao: "doubao",
+};
 
 /** 速度卡需要的来源摘要（SummaryTab 的 AgentSummary 子集） */
 export interface SpeedAgentView {
@@ -20,19 +53,16 @@ export interface SpeedAgentView {
   avgTtftMs: number | null;
 }
 
-const SPEED_RANGES: { value: RangePreset; labelKey: "range.today" | "range.7d" | "range.30d" }[] = [
-  { value: "today", labelKey: "range.today" },
-  { value: "7d", labelKey: "range.7d" },
-  { value: "30d", labelKey: "range.30d" },
-];
-
 export function SimpleSpeedCard({
   agents,
   speedLocal,
+  rangeLabel,
 }: {
   agents: SpeedAgentView[];
   /** 设备筛选合并远端时速度只来自本机，标签显式标注 */
   speedLocal: boolean;
+  /** 当前时间范围文字（卡头右侧；与 Token 用量卡同一来源） */
+  rangeLabel: string;
 }) {
   const { t } = useI18n();
   const withSpeed = agents
@@ -42,6 +72,7 @@ export function SimpleSpeedCard({
         (b.currentModel?.last_used_ms ?? 0) - (a.currentModel?.last_used_ms ?? 0)
     );
   const top = withSpeed[0] ?? null;
+  const others = withSpeed.slice(1);
   const approx = top?.speedQuality === "request_average" ? "≈" : "";
   const speedText =
     top?.avgTps != null ? `${approx}${formatTps(top.avgTps)} t/s` : null;
@@ -53,74 +84,66 @@ export function SimpleSpeedCard({
         speedText ?? t("customize.speed.none")
       }`
     : t("customize.speed.none");
+  const brand = top ? (AGENT_BRAND[top.id] ?? null) : null;
 
   return (
     <SectionCard
       title={t("customize.card.speed")}
       card={{ window: "panel", page: "summary", id: "summary.speed" }}
       cardSummary={summary}
-      className="p-card--frame"
+      className="p-card--frame p-sumcard"
+      action={<span className="p-sumcard__range">{rangeLabel}</span>}
     >
       {({ detail }) =>
         top ? (
-          <div className="min-w-0">
-            <div className="flex items-baseline justify-between gap-2 min-w-0">
-              <span
-                className="num text-[22px] font-bold leading-none text-sky-700 truncate"
-                title={speedText ?? undefined}
-              >
-                {speedText}
-              </span>
-              <span className="text-[9px] text-slate-500 shrink-0">
-                {t("customize.speed.today")}
-              </span>
+          <div className="p-speed">
+            <div className="p-speed__main">
+              {brand && <BrandTile brand={brand} color={top.color} size={36} />}
+              <div className="p-speed__val num" title={speedText ?? undefined}>
+                {approx !== "" && <span className="p-speed__approx">≈</span>}
+                {formatTps(top.avgTps!)}
+                <span className="p-speed__unit">t/s</span>
+              </div>
             </div>
-            <div className="mt-1.5 flex items-center gap-1 min-w-0 text-[10px] text-slate-600">
-              <span className="shrink-0">{t("customize.speed.model")}</span>
-              <span className="font-medium text-slate-900/85 truncate">
+            <div className="p-speed__meta">
+              <b>
                 {top.currentModel
                   ? displayModelName(top.currentModel.model_id)
-                  : "—"}
-              </span>
+                  : top.name}
+              </b>
+              <i aria-hidden />
+              <span>{top.name}</span>
+              <i aria-hidden />
+              <span>{speedLabel}</span>
             </div>
-            <div className="mt-0.5 flex items-center gap-1 text-[9px] text-slate-500 min-w-0">
-              <span
-                className="w-1.5 h-1.5 rounded-full shrink-0"
-                style={{ background: top.color }}
-              />
-              <span className="truncate">{top.name}</span>
-              <span className="shrink-0">· {speedLabel}</span>
-            </div>
+            {/* 「完整信息」级别且有首字延迟时补一行（悬浮提示兜底全称） */}
             {detail === "full" && top.avgTtftMs != null && (
-              <div className="num mt-1 text-[9px] text-slate-500">
+              <div className="p-speed__ttft num">
                 {t("common.ttft")} {formatMs(top.avgTtftMs)}
               </div>
             )}
-            {detail === "full" && withSpeed.length > 1 && (
-              <div className="mt-1.5 pt-1.5 border-t border-slate-900/6 flex flex-col gap-0.5">
-                {withSpeed.slice(1, 3).map((agent) => (
-                  <div
-                    key={agent.id}
-                    className="flex items-center justify-between gap-2 text-[9px] text-slate-500 min-w-0"
-                  >
-                    <span className="truncate">{agent.name}</span>
-                    <span className="num shrink-0">
-                      {agent.speedQuality === "request_average" ? "≈" : ""}
-                      {formatTps(agent.avgTps!)} t/s
-                    </span>
-                  </div>
-                ))}
+            {/* 其它有速度的来源：主要信息列前 2 个、完整信息列前 4 个
+                （customize.speed.fullHint「完整信息显示更多模型与 TTFT」） */}
+            {others.length > 0 && (
+              <div className="p-speed__others">
+                {(detail === "full" ? others.slice(0, 4) : others.slice(0, 2)).map(
+                  (agent) => (
+                    <div key={agent.id} className="p-speed__other">
+                      <span title={agent.name}>{agent.name}</span>
+                      <b className="num">
+                        {agent.speedQuality === "request_average" ? "≈" : ""}
+                        {formatTps(agent.avgTps!)} t/s
+                      </b>
+                    </div>
+                  )
+                )}
               </div>
             )}
           </div>
         ) : (
-          <div className="py-1">
-            <div className="text-[11px] font-medium text-slate-600">
-              {t("customize.speed.none")}
-            </div>
-            <div className="mt-0.5 text-[9px] leading-relaxed text-slate-500">
-              {t("customize.speed.noneHint")}
-            </div>
+          <div className="p-speed p-speed--empty">
+            <div className="p-speed__nonetitle">{t("customize.speed.none")}</div>
+            <div className="p-speed__nonehint">{t("customize.speed.noneHint")}</div>
           </div>
         )
       }
@@ -134,78 +157,60 @@ export function SimpleUsageCard({
   requests,
   currency,
   rangeLabel,
-  rangePreset,
-  onRangeChange,
 }: {
   tokens: number;
   cost: number;
   requests: number;
   currency: Currency;
+  /** 当前时间范围文字（卡头右侧） */
   rangeLabel: string;
-  rangePreset?: RangePreset;
-  onRangeChange?: (preset: RangePreset) => void;
 }) {
   const { t } = useI18n();
   const summary = `${rangeLabel} · ${formatTokens(tokens)} Token`;
+  const tokenText = formatTokens(tokens);
+  const costText = formatCost(cost, currency);
+  const { symbol, num } = splitMoney(costText);
 
   return (
     <SectionCard
       title={t("customize.card.usage")}
       card={{ window: "panel", page: "summary", id: "summary.usage" }}
       cardSummary={summary}
-      className="p-card--frame"
-      action={
-        onRangeChange ? (
-          <div className="flex gap-0.5 p-0.5 rounded-lg bg-slate-900/4">
-            {SPEED_RANGES.map((item) => (
-              <button
-                key={item.value}
-                type="button"
-                className={`px-1.5 py-0.5 rounded-md text-[9px] transition-all duration-150 ${
-                  rangePreset === item.value
-                    ? "bg-sky-500 text-white shadow-sm"
-                    : "text-slate-500 hover:text-slate-700"
-                }`}
-                aria-pressed={rangePreset === item.value}
-                onClick={() => onRangeChange(item.value)}
-              >
-                {t(item.labelKey)}
-              </button>
-            ))}
-          </div>
-        ) : undefined
-      }
+      className="p-card--frame p-sumcard"
+      action={<span className="p-sumcard__range">{rangeLabel}</span>}
     >
       {({ detail }) => (
-        <div className="min-w-0">
-          <div className="text-[9px] text-slate-500">
-            {t("customize.usage.rangeTokens")} · {rangeLabel}
-          </div>
-          <div className="num mt-0.5 text-[24px] font-bold leading-none text-slate-900/90 truncate">
-            {formatTokens(tokens)}
-          </div>
-          <div className="mt-0.5 text-[9px] text-slate-500">
-            {t("customize.usage.rangeHint")}
-          </div>
+        <div className="p-usage">
+          {/* 主要信息：只显示 Token 一格（占满整行）；完整信息：Token / 花费 / 请求 三格 */}
+          <MetricsBar
+            className="p-usage__metrics"
+            metrics={[
+              { label: "Token", value: tokenText, title: tokenText },
+              ...(detail === "full"
+                ? [
+                    {
+                      label: t("customize.usage.rangeCost"),
+                      value: (
+                        <>
+                          {symbol !== "" && (
+                            <span className="p-metric__cur">{symbol}</span>
+                          )}
+                          {num}
+                        </>
+                      ) as ReactNode,
+                      title: costText,
+                    },
+                    {
+                      label: t("customize.usage.requests"),
+                      value: formatTokens(requests),
+                      title: requests.toLocaleString(),
+                    },
+                  ]
+                : []),
+            ]}
+          />
           {detail === "full" && (
-            <div className="mt-2 pt-2 border-t border-slate-900/6 grid grid-cols-2 gap-2">
-              <div className="min-w-0">
-                <div className="text-[8px] text-slate-500">
-                  {t("customize.usage.rangeCost")}
-                </div>
-                <div className="num text-[11px] font-semibold text-slate-800 truncate">
-                  {formatCost(cost, currency)}
-                </div>
-              </div>
-              <div className="min-w-0">
-                <div className="text-[8px] text-slate-500">
-                  {t("customize.usage.requests")}
-                </div>
-                <div className="num text-[11px] font-semibold text-slate-800 truncate">
-                  {formatTokens(requests)}
-                </div>
-              </div>
-            </div>
+            <div className="p-usage__hint">{t("customize.usage.rangeHint")}</div>
           )}
         </div>
       )}

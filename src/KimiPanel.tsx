@@ -6,7 +6,6 @@ import type {
   TrendBucket,
 } from "./types";
 import { AgentUsagePanel } from "./AgentUsagePanel";
-import { SectionCard } from "./layout";
 import { useI18n } from "./i18n";
 import { AGENT_COLOR } from "./agentVisibility";
 import { ProviderAccountsSection } from "./ProviderAccountsSection";
@@ -49,27 +48,32 @@ export function KimiPanel(props: Props) {
       cacheRateMode="separate"
       before={
         <>
-          {/* 加油包余额：与下方额度卡语义相邻的页顶区块（内部样式任务 5 做） */}
+          {/* 加油包余额小卡：「加油包余额」标签 + 金额（20px/600，货币符号
+              小一号）+「本月已用」灰色小字（改版任务 6） */}
           {booster?.booster_balance != null && (
-            <SectionCard title={t("stats.boosterBalance")}>
-              <div className="flex items-baseline gap-3">
-                <span className="num text-[15px] font-bold text-indigo-700">
-                  ¥{booster.booster_balance.toFixed(2)}
-                </span>
-                {booster.booster_monthly_used != null && (
-                  <span className="num text-[10px] text-slate-500">
-                    {t("stats.boosterMonthlyUsed", {
-                      amount: booster.booster_monthly_used.toFixed(2),
-                    })}
-                  </span>
-                )}
+            <div className="p-card--frame p-booster">
+              <div className="p-booster__label">{t("stats.boosterBalance")}</div>
+              <div
+                className="p-booster__value num"
+                title={`¥${booster.booster_balance.toFixed(2)}`}
+              >
+                <span className="p-booster__cur">¥</span>
+                {booster.booster_balance.toFixed(2)}
               </div>
-            </SectionCard>
+              {booster.booster_monthly_used != null && (
+                <div className="p-booster__used num">
+                  {t("stats.boosterMonthlyUsed", {
+                    amount: booster.booster_monthly_used.toFixed(2),
+                  })}
+                </div>
+              )}
+            </div>
           )}
-          {/* 额度获取失败：统计仍正常展示，仅透出失败原因（与 booster 块同位互斥） */}
+          {/* 额度获取失败：统计仍正常展示，仅透出失败原因（与 booster 块同位
+              互斥）；琥珀色文字卡（⚠ 额度查询失败：原因，改版任务 6） */}
           {snapshot && !snapshot.rate_limits && snapshot.rate_limits_error && (
             <p
-              className="text-[9px] text-amber-700/90 leading-relaxed break-all"
+              className="p-pageerror"
               title={snapshot.rate_limits_error}
             >
               ⚠ {t("quota.quotaFail")}：{snapshot.rate_limits_error}

@@ -1,8 +1,7 @@
 import { useState } from "react";
 import type { ReactNode } from "react";
-import type { Currency, CurrentModel, SpeedQuality, TrendPoint } from "./types";
-import { formatCost, formatMs, formatTps, formatTokens, dateStr } from "./format";
-import { displayModelName } from "./modelName";
+import type { Currency, TrendPoint } from "./types";
+import { formatCost, formatTokens } from "./format";
 import { useI18n } from "./i18n";
 import { CardFrame, type CardFrameRef } from "./cardFrame";
 
@@ -95,181 +94,6 @@ export function quotaTextColor(remaining: number): string {
   return "var(--p-accent)";
 }
 
-/** 通用进度条 */
-export function ProgressBar({
-  pct,
-  color = "bg-sky-500",
-  gradient,
-  track = "bg-slate-900/10",
-  height = "h-1.5",
-}: {
-  pct: number;
-  color?: string;
-  /** CSS background 渐变（额度剩余条用，优先于 color） */
-  gradient?: string;
-  track?: string;
-  height?: string;
-}) {
-  return (
-    <div className={`flex-1 ${height} rounded-full overflow-hidden ${track}`}>
-      <div
-        className={`h-full rounded-full ${gradient ? "" : color} transition-all duration-500`}
-        style={{
-          width: `${Math.min(Math.max(pct * 100, 0), 100)}%`,
-          ...(gradient ? { background: gradient } : null),
-        }}
-      />
-    </div>
-  );
-}
-
-/** 三栏指标卡片 */
-export function Metric({
-  label,
-  value,
-  accent,
-  title,
-}: {
-  label: string;
-  value: string;
-  accent?: string;
-  /** 悬浮提示（如速度卡展示最快值） */
-  title?: string;
-}) {
-  return (
-    <div className="p-stat" title={title}>
-      {/* 标签与数值均单行截断：260px 窄窗 + 1.25 字号档下值（如「≈ 99.9 t/s」）
-          在空格处折行会顶破卡片；截断后的完整值由 title 悬浮兜底 */}
-      <div className="p-stat__label truncate">{label}</div>
-      <div
-        className={`p-stat__value num truncate ${accent ?? ""}`}
-        title={value}
-      >
-        {value}
-      </div>
-    </div>
-  );
-}
-
-/** 明细行（带占比条） */
-export function DetailRow({
-  label,
-  value,
-  pct,
-  color,
-}: {
-  label: string;
-  value: string;
-  pct: number;
-  color: string;
-}) {
-  return (
-    <div className="p-detail">
-      {/* 标签/数值列固定宽 + 单行截断，完整文本由 title 悬浮兜底 */}
-      <span className="p-detail__label" title={label}>
-        {label}
-      </span>
-      <div className="p-detail__track">
-        <div
-          className={`p-detail__fill ${color}`}
-          style={{ width: `${Math.min(pct * 100, 100)}%` }}
-        />
-      </div>
-      <span className="p-detail__value num" title={value}>
-        {value}
-      </span>
-    </div>
-  );
-}
-
-/** 速度/首字延迟指标卡行。仅数据源带耗时（ZCode/Claude/Kimi）时 overall 上有值，
- *  无值返回 null（Codex/Cursor 面板自动不渲染，不出现空卡片）。
- *  - request_average 口径（仅请求总耗时，如 Claude/Kimi）：数值带 ≈ 前缀；
- *  - mergedRemote（设备筛选含远端合并）时速度只代表本机，标签写
- *    「本机平均速度」，语义直接可见、不依赖悬浮；
- *  - max_tps 以「单请求最快」卡片直接可见（不再只藏 title），单位统一 t/s。 */
-export function SpeedMetricsGrid({
-  overall,
-  mergedRemote,
-}: {
-  overall: {
-    avg_tps?: number | null;
-    max_tps?: number | null;
-    avg_ttft_ms?: number | null;
-    speedQuality?: SpeedQuality | null;
-  };
-  /** 当前 stats 是否合并了远端设备数据（速度字段仍只来自本机） */
-  mergedRemote?: boolean;
-}) {
-  const { t } = useI18n();
-  const hasTps = overall.avg_tps != null && Number.isFinite(overall.avg_tps);
-  const hasMax = overall.max_tps != null && Number.isFinite(overall.max_tps);
-  const hasTtft = overall.avg_ttft_ms != null && Number.isFinite(overall.avg_ttft_ms);
-  if (!hasTps && !hasMax && !hasTtft) return null;
-  const approx = overall.speedQuality === "request_average";
-  const approxPrefix = approx ? "≈" : "";
-  const speedLabel = mergedRemote
-    ? t("common.avgSpeedLocal")
-    : t("common.avgSpeed");
-  const cards: { label: string; value: string; accent?: string }[] = [];
-  if (hasTps) {
-    cards.push({
-      label: speedLabel,
-      value: `${approxPrefix}${formatTps(overall.avg_tps!)}\u00A0t/s`,
-      accent: "text-sky-700",
-    });
-  }
-  if (hasMax) {
-    cards.push({
-      label: t("common.fastestRequest"),
-      value: `${approxPrefix}${formatTps(overall.max_tps!)}\u00A0t/s`,
-      accent: "text-sky-700/80",
-    });
-  }
-  if (hasTtft) {
-    cards.push({
-      label: t("common.ttft"),
-      value: formatMs(overall.avg_ttft_ms!),
-      accent: "text-sky-700",
-    });
-  }
-  const cols =
-    cards.length >= 3 ? "grid-cols-3" : cards.length === 2 ? "grid-cols-2" : "grid-cols-1";
-  return (
-    <div className={`grid ${cols} gap-1.5`}>
-      {cards.map((c) => (
-        <Metric key={c.label} label={c.label} value={c.value} accent={c.accent} />
-      ))}
-    </div>
-  );
-}
-
-/** 当前模型条：最近使用的模型 + 相对时间（null 不渲染） */
-export function CurrentModelBar({ model }: { model?: CurrentModel | null }) {
-  const { t } = useI18n();
-  if (!model) return null;
-  // 相对时间：刚刚 / N分钟前 / N小时前 / N天前，超 30 天回退日期
-  const min = Math.floor(Math.max(0, Date.now() - model.last_used_ms) / 60_000);
-  const rel =
-    min < 1
-      ? t("common.justNow")
-      : min < 60
-        ? t("common.minutesAgo", { n: min })
-        : min < 1440
-          ? t("common.hoursAgo", { n: Math.floor(min / 60) })
-          : min < 43200
-            ? t("common.daysAgo", { n: Math.floor(min / 1440) })
-            : dateStr(model.last_used_ms);
-  return (
-    <div className="p-inline">
-      <span className="p-inline__label">{t("common.currentModel")}</span>
-      <span className="p-inline__value" title={model.model_id}>
-        {displayModelName(model.model_id)}
-      </span>
-      <span className="p-inline__meta num">{rel}</span>
-    </div>
-  );
-}
 
 /** 趋势图指标：花费 / Token / 请求（报告页三选，其余页面默认前两者） */
 export type TrendMetric = "cost" | "token" | "requests";
@@ -287,6 +111,7 @@ export function TrendChart<M extends TrendMetric>({
   fill = false,
   card,
   cardSummary,
+  labelTarget,
 }: {
   points: TrendPoint[];
   bucket: "hour" | "day";
@@ -301,6 +126,9 @@ export function TrendChart<M extends TrendMetric>({
   /** 接管卡片外框（高度 / 折叠 / 摘要），不传保持原有纯展示卡片 */
   card?: CardFrameRef;
   cardSummary?: ReactNode;
+  /** 横轴刻度目标数（替换默认的 7；悬浮面板窄卡传 4）。
+   *  不传时计算路径与历史版本完全一致，主窗口等既有调用方不受影响。 */
+  labelTarget?: number;
 }) {
   const { t } = useI18n();
   const metricOptions: M[] = metrics ?? (["cost", "token"] as M[]);
@@ -347,17 +175,29 @@ export function TrendChart<M extends TrendMetric>({
   const n = points.length;
   // 间距：柱子越多越收紧。日桶 30 天/大跨度可达 30+ 根。
   const barGap = n > 20 ? "gap-px" : n > 10 ? "gap-0.5" : "gap-1";
-  // 标签步长：目标约显示 6~8 个标签，避免文字重叠。
-  // n<=8 全显示；否则向上取整到合适的步长。
+  // 标签步长：目标约显示 labelTarget（默认 7）个标签，避免文字重叠。
+  // n 不多于目标档（默认 8）全显示；否则向上取整到合适的步长。
+  // labelTarget 未传时与历史版本逐值一致（n<=8 全显、步长 ceil(n/7)）。
+  const labelGoal = labelTarget ?? 7;
   const labelStep =
-    n <= 8 ? 1 : Math.max(2, Math.ceil(n / 7));
-  // 实际渲染的刻度下标：先按步进取首/尾与阶梯位，再从右往左剔掉与右侧标签
+    n <= (labelTarget == null ? 8 : labelGoal)
+      ? 1
+      : Math.max(2, Math.ceil(n / labelGoal));
+  // 实际渲染的刻度下标。labelTarget 传入时（悬浮面板）：首尾必显 + 中间按
+  // 均分步长取，总数不超过 target（设计稿 .axis 最多 4 个刻度、对准柱心）。
+  // 未传入时走历史算法：先按步进取首/尾与阶梯位，再从右往左剔掉与右侧标签
   // 过近的（间距 < 图宽 11%，约一个 "00:00" 的宽度）——否则末段两个标签叠字。
   const labelIdx: number[] = [];
-  for (let i = 0; i < n; i++) {
-    const farFromLast = n - 1 - i >= Math.max(1, Math.ceil(labelStep / 2));
-    if (i === 0 || i === n - 1 || (i % labelStep === 0 && farFromLast)) {
-      labelIdx.push(i);
+  if (labelTarget != null) {
+    const step = Math.max(1, Math.ceil((n - 1) / Math.max(labelTarget - 1, 1)));
+    for (let i = 0; i < n - 1; i += step) labelIdx.push(i);
+    if (labelIdx[labelIdx.length - 1] !== n - 1) labelIdx.push(n - 1);
+  } else {
+    for (let i = 0; i < n; i++) {
+      const farFromLast = n - 1 - i >= Math.max(1, Math.ceil(labelStep / 2));
+      if (i === 0 || i === n - 1 || (i % labelStep === 0 && farFromLast)) {
+        labelIdx.push(i);
+      }
     }
   }
   const shownLabels: number[] = [];
@@ -376,11 +216,23 @@ export function TrendChart<M extends TrendMetric>({
     <div className="flex items-center justify-between gap-1 mb-2 shrink-0">
       <div className="flex items-center gap-1.5 min-w-0">
         <div className="section-title">
-          <span>{t("common.usageTrend")}</span>
+          {/* 环比信息兜底进标题悬浮提示：窄容器（≤280，含特大字号档）下
+              胶囊被 CSS 藏起（见 index.css .p-trend-delta），口径 + 涨跌
+              仍可从这里看到；正常宽度下胶囊自身就有 title，不冲突 */}
+          <span
+            className="p-trend-title"
+            title={
+              deltaText
+                ? `${isHour ? t("common.trendVsHour") : t("common.trendVsDay")} ${deltaText}`
+                : undefined
+            }
+          >
+            {t("common.usageTrend")}
+          </span>
         </div>
         {deltaText && (
           <span
-            className={`num text-[8.5px] font-semibold px-1.5 py-px rounded-full ${
+            className={`p-trend-delta num text-[8.5px] font-semibold px-1.5 py-px rounded-full ${
               deltaKind !== "pct"
                 ? "text-slate-600 bg-slate-900/6"
                 : deltaUp

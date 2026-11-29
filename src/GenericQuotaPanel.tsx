@@ -2,7 +2,6 @@ import { useEffect } from "react";
 import type { MessageKey } from "./i18n";
 import { useI18n } from "./i18n";
 import { useDataCache } from "./DataCache";
-import { useNow } from "./nowClock";
 import type { CredentialKind, ProviderQuotaEntry } from "./types";
 import {
   AGENT_COLOR,
@@ -12,9 +11,8 @@ import {
   type CredentialAgentId,
 } from "./agentVisibility";
 import { CredentialsCard, type CredentialRegionOption } from "./CredentialsCard";
-import { BrandIcon } from "./BrandIcon";
 import { ProviderQuotaErrorBanner, QuotaEntryCard } from "./QuotaEntryCard";
-import { useResetDisplay } from "./resetDisplay";
+import { PageHead } from "./panelCards";
 
 interface GenericQuotaPanelProps {
   /** provider 标识（决定凭证文件与引导文案键） */
@@ -36,12 +34,14 @@ interface GenericQuotaPanelProps {
 export const NOT_YET_PROVIDERS: readonly string[] = ["doubao"];
 
 /**
- * 通用额度面板：顶部凭证管理卡 + 每条凭证一张配额卡 + 面板级手动刷新。
- * 数据从 DataCache 的 providerQuota 缓存读取（后端 get_provider_quota 按
- * provider 分发，把各服务接口响应映射为 ProviderQuotaEntry[]，本组件不感知
- * 具体接口差异）。凭证未就绪时的展示门槛由 StatsPanel 的 tab 逻辑控制，
- * 本面板只在「已进入 tab」后渲染：无凭证 → 凭证卡引导；有凭证 → 查询中/
- * 未接入提示或配额卡。
+ * 通用额度面板（凭证型来源页，改版任务 6）：整页一个滚动流（.panel-body，
+ * 与别的标签页一致）——页内标题行（品牌块 + 来源名 + 刷新）→ 凭证卡 →
+ * 整体查询失败提示 → 占位卡（查询中 / 即将上线 / 无凭证说明）→ 每条凭证
+ * 一张配额卡。数据从 DataCache 的 providerQuota 缓存读取（后端
+ * get_provider_quota 按 provider 分发，把各服务接口响应映射为
+ * ProviderQuotaEntry[]，本组件不感知具体接口差异）。凭证未就绪时的展示
+ * 门槛由 StatsPanel 的 tab 逻辑控制，本面板只在「已进入 tab」后渲染：
+ * 无凭证 → 凭证卡引导；有凭证 → 查询中/未接入提示或配额卡。
  */
 export function GenericQuotaPanel({
   provider,
@@ -51,7 +51,6 @@ export function GenericQuotaPanel({
   regionOptions,
 }: GenericQuotaPanelProps) {
   const { t } = useI18n();
-  const resetDisplay = useResetDisplay();
   const { credentials, providerQuota, providerQuotaErrors, refreshProviderQuota } =
     useDataCache();
   const cacheEntry = providerQuota[provider];
@@ -75,28 +74,62 @@ export function GenericQuotaPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasCreds]);
 
-  // 倒计时显示用时钟：收敛为共享 context（内存压降专项 6，见 nowClock.tsx）。
-  // 原先「有重置数据才启定时器」的门槛随共享时钟取消——全局定时器只剩
-  // 一个，无重置数据的组件仅多几次幂等重渲染。
-  const now = useNow();
+  // 额度空态三档：无凭证（凭证卡空态已含引导，不重复提示）/
+  // 有凭证查询中（refreshing 或未完成首轮）/ 确认未接入
+  // （doubao 等后端暂无查询分支的 provider，首轮返回空数组）。
+  // 本地型 provider 即使没有凭证也会真的发起查询（数据来自本地库），
+  // 因此「查询中」占位同样适用，否则纯本地用户会看到面板空白。
+  // 无凭证录入入口的 provider（现仅 moonshot）另给一条说明：
+  // 它没有凭证卡，既无已存凭证也无本地数据时不能让面板一片空白。
+  // 整体查询失败且未在刷新（错误静置态）时改由上方错误卡表达，
+  // 不能再显示「查询中」误导用户以为查询仍在进行。
+  const showPlaceholder =
+    quotaEntries.length === 0 &&
+    (hasCreds || isLocalAgent(provider) || !hasCredentialEntry(provider)) &&
+    (refreshing ||
+      !firstRoundDone ||
+      NOT_YET_PROVIDERS.includes(provider) ||
+      !hasCredentialEntry(provider)) &&
+    !(quotaError && !refreshing);
+  const placeholderText = refreshing || !firstRoundDone
+    ? t("credentials.quotaRefreshing")
+    : NOT_YET_PROVIDERS.includes(provider)
+      ? t("credentials.quotaPending")
+      : !hasCreds && !isLocalAgent(provider)
+        ? t("credentials.noCredentialEntry")
+        : null;
 
   return (
-    <div className="flex-1 min-h-0 overflow-y-auto px-3 py-2.5 page-stack">
-      {/* 面板头：品牌 + 标题 + 手动刷新（查询中禁用转灰，照 StatsPanel 先例） */}
-      <div className="flex items-center justify-between gap-2 -mb-1">
-        <div className="flex items-center gap-1.5 min-w-0">
-          <BrandIcon brand={provider} className="h-3.5 w-3.5 shrink-0" />
-          <span className="section-title truncate">{title}</span>
-        </div>
-        <button
-          onClick={() => void refreshProviderQuota(provider)}
-          disabled={refreshing}
-          className={`toolbar-btn shrink-0 ${refreshing ? "opacity-40" : ""}`}
-          title={t("common.refresh")}
-        >
-          ↻
-        </button>
-      </div>
+    <div className="panel-body">
+      {/* 页内标题行：16px 品牌块 + 来源名 + 手动刷新（查询中禁用转 40%，
+          照 StatsPanel 先例；全局 ↻ 不刷 providerQuota，故保留此入口） */}
+      <PageHead
+        title={title}
+        tile={{ brand: provider, color: accent }}
+        end={
+          <button
+            onClick={() => void refreshProviderQuota(provider)}
+            disabled={refreshing}
+            className={`toolbar-btn ${refreshing ? "opacity-40" : ""}`}
+            title={t("common.refresh")}
+            aria-label={t("common.refresh")}
+          >
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.9"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              className="h-[15px] w-[15px]"
+              aria-hidden
+            >
+              <path d="M20.5 11.5a8.5 8.5 0 1 0-2.6 6.1" />
+              <path d="M20.5 4.5v6.2h-6.2" />
+            </svg>
+          </button>
+        }
+      />
 
       {/* 凭证卡按产品口径收口：不提供录入入口的 provider（现仅 moonshot）
           整块不渲染——它的额度卡照旧来自后端查询（已存在的凭证仍然生效），
@@ -120,44 +153,17 @@ export function GenericQuotaPanel({
           知道它已不再新鲜。 */}
       <ProviderQuotaErrorBanner provider={provider} />
 
-      {/* 额度空态三档：无凭证（凭证卡空态已含引导，不重复提示）/
-          有凭证查询中（refreshing 或未完成首轮）/ 确认未接入
-          （doubao 等后端暂无查询分支的 provider，首轮返回空数组）。
-          本地型 provider 即使没有凭证也会真的发起查询（数据来自本地库），
-          因此「查询中」占位同样适用，否则纯本地用户会看到面板空白。
-          无凭证录入入口的 provider（现仅 moonshot）另给一条说明：
-          它没有凭证卡，既无已存凭证也无本地数据时不能让面板一片空白。
-          整体查询失败且未在刷新（错误静置态）时改由上方错误卡表达，
-          不能再显示「查询中」误导用户以为查询仍在进行。 */}
-      {quotaEntries.length === 0 &&
-        (hasCreds || isLocalAgent(provider) || !hasCredentialEntry(provider)) &&
-        (refreshing ||
-          !firstRoundDone ||
-          NOT_YET_PROVIDERS.includes(provider) ||
-          !hasCredentialEntry(provider)) &&
-        !(quotaError && !refreshing) && (
-        <div className="card-base rounded-2xl px-3 py-3">
-          <p className="text-[10px] text-slate-500 leading-relaxed">
-            {refreshing || !firstRoundDone
-              ? t("credentials.quotaRefreshing")
-              : NOT_YET_PROVIDERS.includes(provider)
-                ? t("credentials.quotaPending")
-                : !hasCreds && !isLocalAgent(provider)
-                  ? t("credentials.noCredentialEntry")
-                  : null}
-          </p>
+      {/* 占位卡（查询中 / 即将上线 / 无凭证说明）：灰色文字卡，三档文案与
+          条件照旧 */}
+      {showPlaceholder && (
+        <div className="p-card--frame p-crednote">
+          <p>{placeholderText}</p>
         </div>
       )}
 
-      {/* 每条凭证一张配额卡（共享组件，Claude 面板「其他账号」区复用） */}
+      {/* 每条凭证一张配额卡（共享组件，各来源页「其他账号」区复用） */}
       {quotaEntries.map((entry) => (
-        <QuotaEntryCard
-          key={entry.credentialId}
-          entry={entry}
-          accent={accent}
-          resetDisplay={resetDisplay}
-          now={now}
-        />
+        <QuotaEntryCard key={entry.credentialId} entry={entry} accent={accent} />
       ))}
     </div>
   );

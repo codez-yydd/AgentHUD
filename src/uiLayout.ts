@@ -122,6 +122,9 @@ export const CARD_REGISTRY: readonly CardDefinition[] = [
     classic: false,
     simple: true,
     minHeight: 100,
+    // 设计稿默认就是三格指标（Token / 花费 / 请求），「主要信息」级别
+    // 只剩 Token 一个数反而单薄：出厂默认完整信息
+    defaultDetail: "full",
     caps: { ...ALL_CAPS, detail: true },
   },
   {

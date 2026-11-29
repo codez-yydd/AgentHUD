@@ -28,6 +28,7 @@ import {
   QuotaCard,
   SpendCard,
   TokenStackCard,
+  tokenStackSegments,
   useRangeLabel,
   type ModelRowItem,
   type QuotaCardRow,
@@ -301,31 +302,10 @@ export function AgentUsagePanel({
 
   // ===== Token 构成四段（设计稿 stack）。
   //  口径与旧 DetailRow 版不同：旧「输入」占比是 input_tokens / total_tokens，
-  //  与缓存行加起来会超过 100%；新画法是真正的构成（四段合计 = total）：
-  //  输入 = input（included 口径 input 已含缓存读，扣除 cache_read 才是
-  //  真实新输入）；缓存 = cache_read + cache_write；输出 = output − reasoning；
-  //  推理 = reasoning（为 0 不出段）。宽度由 TokenStackCard 按四段合计归一化。
-  const inputTokens =
-    cacheRateMode === "included"
-      ? Math.max(0, ov.input_tokens - ov.cache_read_tokens)
-      : ov.input_tokens;
-  const cacheTokens = ov.cache_read_tokens + ov.cache_write_tokens;
-  const outputTokens = Math.max(0, ov.output_tokens - ov.reasoning_tokens);
-  const stackSegments = [
-    { key: "input", label: t("common.input"), tokens: inputTokens, tone: 0 as const },
-    { key: "cache", label: t("common.cache"), tokens: cacheTokens, tone: 1 as const },
-    { key: "output", label: t("common.output"), tokens: outputTokens, tone: 2 as const },
-    ...(ov.reasoning_tokens > 0
-      ? [
-          {
-            key: "reasoning",
-            label: t("common.reasoning"),
-            tokens: ov.reasoning_tokens,
-            tone: 3 as const,
-          },
-        ]
-      : []),
-  ];
+  //  与缓存行加起来会超过 100%；新画法是真正的构成（四段合计 = total）。
+  //  算法已抽到 panelCards 的 tokenStackSegments（Z.ai 页共用），口径说明见
+  //  该函数注释；这里只做调用，行为不变。
+  const stackSegments = tokenStackSegments(ov, cacheRateMode, t);
 
   // ===== 当前模型 + 相对时间（与改版前 CurrentModelBar 同口径）=====
   const model = stats.current_model;
@@ -462,7 +442,7 @@ export function AgentUsagePanel({
         />
       )}
 
-      {/* 用量趋势（已换新观感，传参照旧） */}
+      {/* 用量趋势（已换新观感，传参照旧）。labelTarget=4：窄卡刻度照设计稿收稀 */}
       {snapshot.trend.length > 0 && (
         <TrendChart
           points={snapshot.trend}
@@ -470,6 +450,7 @@ export function AgentUsagePanel({
           currency={currency}
           metric={trendMetric}
           onMetricChange={setTrendMetric}
+          labelTarget={4}
         />
       )}
 
