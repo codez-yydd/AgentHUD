@@ -10,7 +10,7 @@ export const settings = {
   "settings.panelOpacity": "面板透明度",
   "settings.opacity": "透明度",
   "settings.opacityHint":
-    "调整面板背景透明度，值越低毛玻璃越透；暗色主题建议保持 60% 以上，过低时文字可能不清晰",
+    "悬浮面板默认不透明。调低后背景会透出后面的内容，过低时文字可能不清晰",
   "settings.fontSize": "字体大小",
   "settings.fontSmall": "小",
   "settings.fontStandard": "标准",

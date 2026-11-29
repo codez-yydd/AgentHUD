@@ -56,20 +56,54 @@ export function RangePicker({ preset, custom, min, onChange, trailing }: Props) 
               transform: `translateX(${index * 100}%)`,
             }}
           />
-          {PRESETS.map((p) => (
-            <button
-              key={p.value}
-              type="button"
-              aria-pressed={preset === p.value}
-              onClick={() => {
-                onChange(p.value, custom);
-                setShowCustom(p.value === "custom");
-              }}
-              className="p-seg__item"
-            >
-              {t(p.labelKey)}
-            </button>
-          ))}
+          {PRESETS.map((p) =>
+            p.value === "custom" ? (
+              // 「自定义」：窄容器（≤280，英文 ≤360）下文字换成一枚日历图标
+              // （文字由 .p-seg__label 控制，图标态由容器查询切换），读屏与
+              // 悬停提示始终用完整文案，滑块等分逻辑不受影响
+              <button
+                key={p.value}
+                type="button"
+                aria-pressed={preset === p.value}
+                aria-label={t(p.labelKey)}
+                title={t(p.labelKey)}
+                onClick={() => {
+                  onChange(p.value, custom);
+                  setShowCustom(true);
+                }}
+                className="p-seg__item p-seg__item--custom"
+              >
+                <span className="p-seg__label">{t(p.labelKey)}</span>
+                <svg
+                  className="p-seg__icon"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.9"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden
+                  focusable="false"
+                >
+                  <rect x="3.5" y="5" width="17" height="15.5" rx="3" />
+                  <path d="M3.5 10h17M8 3v4M16 3v4" />
+                </svg>
+              </button>
+            ) : (
+              <button
+                key={p.value}
+                type="button"
+                aria-pressed={preset === p.value}
+                onClick={() => {
+                  onChange(p.value, custom);
+                  setShowCustom(false);
+                }}
+                className="p-seg__item"
+              >
+                {t(p.labelKey)}
+              </button>
+            )
+          )}
         </div>
         {trailing}
       </div>

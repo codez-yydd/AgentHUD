@@ -11,8 +11,8 @@ import {
   Metric,
   ProgressBar,
   TrendChart,
-  remainingGradient,
-  remainingTextColor,
+  quotaFillColor,
+  quotaTextColor,
 } from "./widgets";
 import { SortToggle } from "./layout";
 import { useI18n } from "./i18n";
@@ -64,7 +64,7 @@ function PlanQuotaRow({
       <div className="p-quota__track">
         <div
           className="p-quota__fill"
-          style={{ width: `${remain}%`, background: remainingGradient(remain) }}
+          style={{ width: `${remain}%`, background: quotaFillColor(remain) }}
         />
       </div>
       {deltaText && (
@@ -74,7 +74,7 @@ function PlanQuotaRow({
       )}
       <span
         className="p-quota__pct num"
-        style={{ color: remainingTextColor(remain) }}
+        style={{ color: quotaTextColor(remain) }}
         title={t("common.remaining", { pct: Math.round(remain) })}
       >
         {Math.round(remain)}%
@@ -243,7 +243,7 @@ function CursorPanelContent({
             <ProgressBar
               pct={(odLimitUsd - odUsedUsd) / odLimitUsd}
               height="h-1"
-              gradient={remainingGradient(
+              gradient={quotaFillColor(
                 ((odLimitUsd - odUsedUsd) / odLimitUsd) * 100
               )}
             />

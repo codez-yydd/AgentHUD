@@ -14,7 +14,7 @@ import { useDataCache } from "./DataCache";
 import type { ProviderQuotaEntry } from "./types";
 import { resetProviderCredentials } from "./api";
 import { notifyCredentialsChanged } from "./agentVisibility";
-import { remainingGradient, remainingTextColor } from "./widgets";
+import { quotaFillColor, quotaTextColor } from "./widgets";
 import { formatCountdownCore, formatResetStamp } from "./format";
 
 /** 凭证状态 → 徽章文案与配色（ok 为正常态，不渲染徽章） */
@@ -368,7 +368,7 @@ export function ProviderQuotaErrorBanner({
  *
  *  **口径统一（重要）**：与 Z.ai / Codex / Claude / Cursor 的额度条一致，
  *  一律按「剩余」展示——右侧数字是「剩 X%」，进度条长度 = 剩余百分比，
- *  配色也按剩余分段（remainingGradient / remainingTextColor）。
+ *  配色也按剩余分段（quotaFillColor / quotaTextColor）。
  *  后端 ProviderQuotaWindow.usedPercent 是**已用**百分比（各 provider 模块
  *  按同一口径产出，如 kimi 的 pct_from_limit_remaining、minimax 的
  *  100 - remaining_percent），故此处在渲染层取补数，不改后端契约。
@@ -448,7 +448,7 @@ function QuotaWindowBar({
               className="p-quota__fill"
               style={{
                 width: `${remain}%`,
-                background: remainingGradient(remain),
+                background: quotaFillColor(remain),
               }}
             />
           </div>
@@ -461,7 +461,7 @@ function QuotaWindowBar({
         {numText && (
           <span
             className="p-quota__pct num"
-            style={{ color: remainingTextColor(remain) }}
+            style={{ color: quotaTextColor(remain) }}
             title={numText}
           >
             {hasBar ? `${Math.round(remain)}%` : numText}

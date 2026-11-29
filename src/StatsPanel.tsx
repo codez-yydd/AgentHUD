@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, Fragment } from "react";
 import { UPDATE_READY_KEY, UPDATE_READY_EVENT } from "./updater";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { getVersion } from "@tauri-apps/api/app";
+import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import type {
   CredentialKind,
@@ -28,6 +30,7 @@ import { ProjectsPanel } from "./ProjectsPanel";
 import { GenericQuotaPanel } from "./GenericQuotaPanel";
 import { AddServiceMenu } from "./AddServiceMenu";
 import { DropdownMenu } from "./DropdownMenu";
+import { BrandTile } from "./BrandTile";
 import {
   CredentialFormDialog,
   type CredentialOAuthFlow,
@@ -38,9 +41,10 @@ import {
   pollKimiDeviceAuth,
   startKimiDeviceAuth,
 } from "./api";
-import { BrandIcon, type BrandIconName } from "./BrandIcon";
+import type { BrandIconName } from "./BrandIcon";
 import {
   AGENT_VISIBILITY_OPTIONS,
+  AGENT_COLOR,
   CREDENTIAL_AGENT_KIND,
   enableAgentByCredential,
   isCredentialAgent,
@@ -49,13 +53,18 @@ import {
   type AgentVisibility,
   type CredentialAgentId,
 } from "./agentVisibility";
-import { ThemeToggle } from "./layout";
+import {
+  APPEARANCE_CHANGED_EVENT,
+  loadTheme,
+  toggleTheme,
+  type Theme,
+} from "./appearance";
 import { requestLayoutEdit } from "./layoutEditor";
 import { useI18n, type TFn } from "./i18n";
 import { dateLocale } from "./i18n/locale";
 // 软件 logo：与主窗口标题栏（dashboard/TitleBar.tsx）、dashboard.html 的窗口
-// 图标同源，Vite 打包成带哈希的资源 URL。面板头部曾自绘三根"信号柱" SVG
-// 顶替 logo，现统一换成真图
+// 图标同源，Vite 打包成带哈希的资源 URL。改版后用在「更多」菜单头部
+// （28px 圆角方块），面板外壳本身不再放品牌区
 import logo from "./assets/logo.png";
 
 /** GitHub 仓库地址：托盘工具栏 GitHub 按钮用系统浏览器打开（openUrl
@@ -136,6 +145,20 @@ const ICON_PIN = (
 const ICON_PLUS = (
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" aria-hidden>
     <path d="M12 5v14M5 12h14" />
+  </svg>
+);
+
+/* 「更多」菜单里的两个新增图标（与上方图标集同一套 24 视口描边风格） */
+const ICON_MOON = (
+  <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden>
+    <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+  </svg>
+);
+
+const ICON_TAG = (
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+    <path d="M20.6 13.4 13.4 20.6a2 2 0 0 1-2.8 0L4 14V4h10l6.6 6.6a2 2 0 0 1 0 2.8Z" />
+    <circle cx="8.2" cy="8.2" r="1.3" />
   </svg>
 );
 
@@ -406,6 +429,18 @@ export function StatsPanel({
     return () => observer.disconnect();
   }, [visibleTabs.length]);
 
+  // 滚过之后左缘也渐隐（设计稿 .tabs-scroll.scrolled，scrollLeft > 0 判定）：
+  // 右缘渐隐提示「后面还有」，左缘渐隐提示「前面还有」——两侧都有时的完整观感
+  const [tabScrolled, setTabScrolled] = useState(false);
+  useEffect(() => {
+    const el = tabScrollRef.current;
+    if (!el) return;
+    const sync = () => setTabScrolled(el.scrollLeft > 0);
+    el.addEventListener("scroll", sync, { passive: true });
+    sync();
+    return () => el.removeEventListener("scroll", sync);
+  }, []);
+
   // 鼠标滚轮左右滑动 tab 栏（Agent 变多后 tab 经常溢出，滚轮是最顺手的通道）：
   // - 只有确实溢出时才接管，否则完全不动默认行为（不溢出时滚轮该滚页面就滚页面）；
   // - 触控板横向手势（deltaX 为主）直接用；普通鼠标纵向滚轮（deltaY）换算成横向；
@@ -557,6 +592,38 @@ export function StatsPanel({
     return () => window.removeEventListener(UPDATE_READY_EVENT, sync);
   }, []);
 
+  // ===== 「更多」菜单的「深色外观」开关 =====
+  // 行为与 layout.tsx 的 ThemeToggle 完全一致（toggleTheme：切 .dark + 持久化
+  // 主题与来源偏好 + 广播外观变更事件，HUD 等窗口跟着变）。按钮侧同步：
+  // 其它窗口 / 系统主题变化后会广播 zbar://appearance-changed，这里重读
+  // 偏好刷新开关显示（只读不写、不广播；监听失败静默保持挂载值）
+  const [theme, setTheme] = useState<Theme>(() => loadTheme());
+  useEffect(() => {
+    let dispose: (() => void) | undefined;
+    let cancelled = false;
+    listen(APPEARANCE_CHANGED_EVENT, () => setTheme(loadTheme()))
+      .then((unlisten) => {
+        if (cancelled) unlisten();
+        else dispose = unlisten;
+      })
+      .catch(() => {
+        /* 静默：保持挂载时读取的主题 */
+      });
+    return () => {
+      cancelled = true;
+      dispose?.();
+    };
+  }, []);
+
+  // ===== 「更多」菜单头部的版本号 =====
+  // getVersion 异步取，失败显示「—」（主窗口 AboutPage 同口径）
+  const [appVersion, setAppVersion] = useState("");
+  useEffect(() => {
+    getVersion()
+      .then(setAppVersion)
+      .catch(() => setAppVersion(""));
+  }, []);
+
   // 记忆当前标签（localStorage 异常静默，对齐 cache.ts：记忆仅锦上添花，不影响主流程）
   useEffect(() => {
     try {
@@ -638,13 +705,20 @@ export function StatsPanel({
     fn();
   };
 
-  // 头部副标题：最近一次成功刷新的时刻（与底栏原来显示的是同一个值）
+  // 上次成功刷新的完整时刻文案（底栏时间与同步状态的悬浮提示共用）
   const updatedText = lastUpdate
     ? t("dashboard.overview.lastUpdated", {
         time: new Date(lastUpdate).toLocaleTimeString(dateLocale(locale), {
           hour: "2-digit",
           minute: "2-digit",
         }),
+      })
+    : t("common.loading");
+  // 底栏时间只显示 HH:mm，完整时刻放进 title / aria-label
+  const timeShort = lastUpdate
+    ? new Date(lastUpdate).toLocaleTimeString(dateLocale(locale), {
+        hour: "2-digit",
+        minute: "2-digit",
       })
     : t("common.loading");
 
@@ -672,16 +746,15 @@ export function StatsPanel({
     1 + selectableRemoteDevices(remoteDevices, syncConfig?.device_id).length;
 
   return (
-    // relative：承载「＋添加服务」的添加凭证全卡弹层（CredentialFormDialog
-    // 的 absolute inset-0 以最近定位祖先为界）
+    // relative：承载「＋添加服务」的添加凭证全卡弹层与「更多」菜单 / 遮罩
+    // （absolute 定位以最近定位祖先为界，即面板根部）
     <div className="relative flex flex-col h-full">
-      {/* 顶部：品牌 + 刷新时间 + 三个入口。「更多」菜单只留开窗直达与
-          设置类动作（报表 / 设备同步 / 皮肤入口已完全迁往主窗口，
-          与托盘菜单同一套语言） */}
+      {/* 第一行：标签行 = 横向滚动区 + 右侧固定「＋添加服务」。改版后外壳
+          没有独立头部，这一行同时是 Windows 无边框窗口的拖动区（原头部
+          逻辑原样挪来，按钮 / 链接 / 输入框豁免） */}
       <div
-        className="panel-head"
+        className="p-tabs"
         onMouseDown={
-          // Windows 无边框窗口：头部空白处可拖动（按钮与菜单项豁免）
           isWindows
             ? (e) => {
                 if (!(e.target as HTMLElement).closest("button, a, input")) {
@@ -691,152 +764,65 @@ export function StatsPanel({
             : undefined
         }
       >
-        {/* 品牌区：软件 logo + 产品名 + 更新时间。logo 用项目里的真图
-            （128px 满底 PNG），不再自绘信号柱 SVG；alt 留空——产品名就在
-            旁边，读屏不重复播报 */}
-        <img className="panel-mark" src={logo} alt="" aria-hidden draggable={false} />
-        <div className="panel-head__text">
-          <span className="panel-head__name">AgentHUD</span>
-          <span className="panel-head__sub" title={updatedText}>
-            {updatedText}
-          </span>
+        <div
+          ref={tabScrollRef}
+          className={`p-tabs__scroll ${tabOverflow ? "p-tabs--fade" : ""} ${
+            tabScrolled ? "p-tabs--scrolled" : ""
+          }`}
+          aria-label={t("stats.sourcesAria")}
+        >
+          {visibleTabs.map((item, i) => (
+            <Fragment key={item.id}>
+              {/* 固定标签（汇总 / 项目 / 速度）与来源标签之间一条竖线；
+                  没有来源标签时 index 3 不存在，自然不画 */}
+              {i === 3 && <span className="p-tabs__cut" aria-hidden />}
+              <button
+                onClick={() => setTab(item.id)}
+                type="button"
+                aria-pressed={tab === item.id}
+                className="p-tab"
+              >
+                {item.brand && (
+                  <BrandTile
+                    brand={item.brand}
+                    color={AGENT_COLOR[item.id as keyof typeof AGENT_COLOR]}
+                    size={16}
+                  />
+                )}
+                <span>{item.label}</span>
+              </button>
+            </Fragment>
+          ))}
         </div>
-        <div className="panel-head__actions">
-          {readyVersion && (
-            <button
-              type="button"
-              className="panel-update-btn"
-              onClick={() => openMainWindowWithToast("about")}
-              title={t("settings.updateReady", { v: readyVersion })}
-            >
-              {t("settings.newVersion", { v: readyVersion })}
-            </button>
-          )}
+        <div ref={addAnchorRef} className="relative shrink-0">
           <button
-            onClick={() => {
-              refresh();
-              setSpeedRefresh((v) => v + 1);
-            }}
-            disabled={refreshing}
-            className={`p-icon ${refreshing ? "p-icon--spin" : ""}`}
-            title={t("common.refresh")}
-            aria-label={t("common.refresh")}
+            type="button"
+            onClick={() => setAddMenuOpen((v) => !v)}
+            title={t("credentials.addService")}
+            aria-label={t("credentials.addService")}
+            aria-expanded={addMenuOpen}
+            className="p-tab-add"
           >
-            {ICON_REFRESH}
+            {ICON_PLUS}
           </button>
-          <ThemeToggle className="p-icon" accent={false} />
-          <div ref={moreAnchorRef} className="relative">
-            <button
-              onClick={() => setMoreOpen((v) => !v)}
-              className={`p-icon ${moreOpen ? "is-on" : ""}`}
-              title={t("stats.more")}
-              aria-label={t("stats.more")}
-              aria-haspopup="menu"
-              aria-expanded={moreOpen}
-            >
-              {ICON_MORE}
-              {readyVersion && <span className="p-icon__dot" />}
-            </button>
-            {moreOpen && (
-              <div className="p-menu" role="menu" aria-label={t("stats.more")}>
-                <div className="p-menu__label">{t("stats.menuViews")}</div>
-                {/* 报表 / 设备同步 / 皮肤入口已完全迁往主窗口（用量报告 /
-                    同步与设备 / 皮肤中心页），窄窗只保留开窗直达 */}
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="p-menu__item"
-                  onClick={menuAction(() => openMainWindowWithToast())}
-                >
-                  <span className="p-menu__icon">{ICON_MONITOR}</span>
-                  {t("dashboard.openMainWindow")}
-                </button>
-                {/* 「调整显示」只在汇总页有意义：其他 tab 的卡片注册表不同 */}
-                {tab === "summary" && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="p-menu__item"
-                    onClick={menuAction(requestLayoutEdit)}
-                  >
-                    <span className="p-menu__icon">{ICON_SLIDERS}</span>
-                    {t("customize.entry")}
-                  </button>
-                )}
-                <div className="p-menu__sep" />
-                <div className="p-menu__label">{t("stats.menuGeneral")}</div>
-                <button
-                  type="button"
-                  role="menuitemcheckbox"
-                  aria-checked={hudEnabled}
-                  className="p-menu__item"
-                  onClick={() => toggleHudBar()}
-                  disabled={hudBusy}
-                >
-                  <span className="p-menu__icon">{ICON_ISLAND}</span>
-                  {t("stats.hudBar")}
-                  <span className="p-switch" data-on={hudEnabled ? "true" : "false"} />
-                </button>
-                {isWindows && (
-                  <button
-                    type="button"
-                    role="menuitemcheckbox"
-                    aria-checked={pinned}
-                    className="p-menu__item"
-                    onClick={() => {
-                      const next = !pinned;
-                      setPinned(next);
-                      setPin(next).catch(() => setPinned(!next));
-                    }}
-                  >
-                    <span className="p-menu__icon">{ICON_PIN}</span>
-                    {pinned ? t("stats.unpin") : t("stats.pin")}
-                    <span className="p-switch" data-on={pinned ? "true" : "false"} />
-                  </button>
-                )}
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="p-menu__item"
-                  onClick={menuAction(() => setLocale(locale === "zh" ? "en" : "zh"))}
-                >
-                  <span className="p-menu__icon">{ICON_GLOBE}</span>
-                  {locale === "zh" ? "English" : "中文"}
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="p-menu__item"
-                  onClick={menuAction(() =>
-                    openUrl(GITHUB_REPO).catch(() => window.open(GITHUB_REPO, "_blank"))
-                  )}
-                >
-                  <span className="p-menu__icon">{ICON_GITHUB}</span>
-                  {t("stats.github")}
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="p-menu__item"
-                  onClick={menuAction(onGoSettings)}
-                >
-                  <span className="p-menu__icon">
-                    {ICON_GEAR}
-                    {readyVersion && (
-                      <span className="p-icon__dot" style={{ top: -2, right: -2 }} />
-                    )}
-                  </span>
-                  {t("stats.settings")}
-                </button>
-              </div>
-            )}
-          </div>
+          {addMenuOpen && (
+            <AddServiceMenu
+              onPick={(p) => {
+                setAddMenuOpen(false);
+                setAddError(null);
+                setAddProvider(p);
+              }}
+            />
+          )}
         </div>
       </div>
 
-      {/* 导航：时间范围 + 设备筛选同行；数据源标签单独一行 */}
-      <div className="panel-nav">
-        {tab !== "speed" && (
+      {/* 外壳第二行：时间范围 + 设备筛选。速度页接全局时间范围是后续任务
+          的事：届时只需改这里的显示条件，并把 trailing 换成速度页自己的
+          口径开关（本机 / 全部）；其余外壳不动。data-locale 给 CSS 识别
+          英文界面用（英文分段文案更长，窄窗要提前折行，见 index.css） */}
+      {tab !== "speed" && (
+        <div className="p-toolbar" data-locale={locale}>
           <RangePicker
             preset={preset}
             custom={custom}
@@ -846,10 +832,12 @@ export function StatsPanel({
             }}
             trailing={
               syncEnabled ? (
-                // 紧凑设备筛选：与分段控件同高、同款浅底，占位约 66px
+                // 紧凑设备筛选胶囊：宽度按内容自适应（最小 62px、上限为
+                // 本行剩余宽度、文字单行省略），观感见 index.css 的
+                // .p-toolbar .p-device 作用域
                 <DropdownMenu
                   compact
-                  className="w-[66px] shrink-0"
+                  className="p-device"
                   align="end"
                   title={`${t("stats.deviceFilter")}：${summaryDeviceLabel}`}
                   ariaLabel={t("stats.deviceFilter")}
@@ -860,56 +848,8 @@ export function StatsPanel({
               ) : undefined
             }
           />
-        )}
-        {/* tab 栏：横向滚动区 + 右侧固定「＋添加服务」入口。渐隐遮罩只盖
-            滚动区；「＋」在遮罩之外始终可见——新 provider 的 tab 默认隐藏，
-            这是新用户添加第一个凭证服务的唯一常驻入口 */}
-        <div className="p-tabs">
-          <div
-            ref={tabScrollRef}
-            className={`p-tabs__scroll ${tabOverflow ? "p-tabs--fade" : ""}`}
-            aria-label={t("stats.sourcesAria")}
-          >
-            {visibleTabs.map((item) => (
-              <button
-                key={item.id}
-                onClick={() => setTab(item.id)}
-                type="button"
-                aria-pressed={tab === item.id}
-                className="p-tab"
-              >
-                {item.brand && (
-                  <span className="p-tab__ico">
-                    <BrandIcon brand={item.brand} className="h-3 w-3" />
-                  </span>
-                )}
-                <span>{item.label}</span>
-              </button>
-            ))}
-          </div>
-          <div ref={addAnchorRef} className="relative shrink-0">
-            <button
-              type="button"
-              onClick={() => setAddMenuOpen((v) => !v)}
-              title={t("credentials.addService")}
-              aria-label={t("credentials.addService")}
-              aria-expanded={addMenuOpen}
-              className="p-tab-add"
-            >
-              {ICON_PLUS}
-            </button>
-            {addMenuOpen && (
-              <AddServiceMenu
-                onPick={(p) => {
-                  setAddMenuOpen(false);
-                  setAddError(null);
-                  setAddProvider(p);
-                }}
-              />
-            )}
-          </div>
         </div>
-      </div>
+      )}
       {/* 标签内容（zai：额度卡与统计内容同处一个滚动流，额度卡不再固定置顶
           挤压统计区高度，向下滚动时随内容滚出视野。
           额度采样由 DataProvider 全局定时器负责，与组件挂载无关。 */}
@@ -1065,44 +1005,233 @@ export function StatsPanel({
         />
       )}
 
-      {/* 底部状态条：同步状态 + 「调整显示 / 价格设置」两个轻入口。
-          刷新时刻已上移到头部副标题，这一行只留操作；打开主窗口失败的
-          轻提示仍在这里（2.4s 自动消失的红色小胶囊） */}
+      {/* 底栏：左侧 = 更新胶囊 / 打开失败的轻提示 / 同步状态（三者互斥，
+          只占一个元素位）；右侧 = 刷新 · 时间 · 「更多」。原来的两个文字
+          入口「调整显示 / 价格设置」挪进「更多」菜单 */}
       <div className="panel-foot">
-        <span className="panel-foot__live" title={updatedText}>
-          <i />
-          {syncEnabled
-            ? t("stats.footSynced", { count: syncedDevices })
-            : t("stats.footLocal")}
-        </span>
-        <span className="panel-foot__links">
-          {mainOpenFailed && (
-            <span className="p-chip p-chip--warn">
-              {t("dashboard.openMainWindowFailed")}
-            </span>
-          )}
-          {tab === "summary" && (
-            <>
-              <button
-                type="button"
-                className="panel-foot__link"
-                onClick={requestLayoutEdit}
-                title={t("customize.entryHint")}
-              >
-                {t("customize.entry")}
-              </button>
-              <span className="panel-foot__sep" />
-            </>
-          )}
+        {readyVersion ? (
           <button
             type="button"
-            className="panel-foot__link"
-            onClick={() => openMainWindowWithToast("pricing")}
-            title={t("stats.priceSettingsHint")}
-            aria-label={t("stats.priceSettingsHint")}
+            className="panel-foot__update"
+            onClick={() => openMainWindowWithToast("about")}
+            title={t("settings.updateReady", { v: readyVersion })}
           >
-            {t("stats.priceSettings")}
+            {t("stats.newVersionShort", { v: `v${readyVersion}` })}
           </button>
+        ) : mainOpenFailed ? (
+          // 打开主窗口失败的红色小胶囊：顶替左侧同步状态位，不挤右侧按钮
+          //（2.4s 自动消失，见 openMainWindowWithToast）
+          <span className="panel-foot__fail">
+            {t("dashboard.openMainWindowFailed")}
+          </span>
+        ) : (
+          <span
+            className={`panel-foot__live ${
+              syncEnabled ? "" : "panel-foot__live--local"
+            }`}
+            title={updatedText}
+          >
+            <i aria-hidden />
+            <span>
+              {syncEnabled
+                ? t("stats.footSynced", { count: syncedDevices })
+                : t("stats.footLocal")}
+            </span>
+          </span>
+        )}
+        <span className="panel-foot__acts">
+          <button
+            onClick={() => {
+              refresh();
+              setSpeedRefresh((v) => v + 1);
+            }}
+            disabled={refreshing}
+            className={`panel-foot__refresh ${refreshing ? "is-busy" : ""}`}
+            title={t("common.refresh")}
+            aria-label={t("common.refresh")}
+          >
+            {ICON_REFRESH}
+          </button>
+          <span
+            className="panel-foot__time"
+            title={updatedText}
+            aria-label={updatedText}
+          >
+            {timeShort}
+          </span>
+          {/* 「更多」按钮 + 弹层锚点。锚点不再定位（菜单 / 遮罩 absolute
+              到面板根部：菜单贴右下角、遮罩盖全面板），但外部点击豁免、
+              Esc 关闭仍以它为界——菜单里的点击不算「点外面」 */}
+          <div ref={moreAnchorRef}>
+            <button
+              onClick={() => setMoreOpen((v) => !v)}
+              className={`p-icon ${moreOpen ? "is-on" : ""}`}
+              title={t("stats.more")}
+              aria-label={t("stats.more")}
+              aria-haspopup="menu"
+              aria-expanded={moreOpen}
+            >
+              {ICON_MORE}
+              {readyVersion && <span className="p-icon__dot" />}
+            </button>
+            {moreOpen && (
+              <>
+                {/* 淡遮罩盖住整个面板（面板内容仍可见，不整块压暗）。
+                    遮罩虽然渲染在锚点容器里，但自身点击直接关闭菜单，
+                    不能依赖外部点击豁免（遮罩盖住面板，豁免会把它当成
+                    「里面」导致菜单关不掉）。用 click 而不是 mousedown：
+                    按下-抬起-点击都落在遮罩上，不透传给底下的标签页或卡片 */}
+                <div
+                  className="p-menu__scrim"
+                  aria-hidden
+                  onClick={() => setMoreOpen(false)}
+                />
+                <div className="p-menu" role="menu" aria-label={t("stats.more")}>
+                  <div className="p-menu__head">
+                    <img
+                      className="p-menu__logo"
+                      src={logo}
+                      alt=""
+                      aria-hidden
+                      draggable={false}
+                    />
+                    <div className="p-menu__id">
+                      <b>AgentHUD</b>
+                      {/* 有新版本时这一行用强调色给出去处提示 */}
+                      <span className={readyVersion ? "is-new" : ""}>
+                        {readyVersion
+                          ? t("stats.updateReadyShort", { v: `v${readyVersion}` })
+                          : t("stats.appVersion", {
+                              v: appVersion ? `v${appVersion}` : "—",
+                            })}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="p-menu__sep" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="p-menu__item"
+                    onClick={menuAction(() => openMainWindowWithToast())}
+                  >
+                    <span className="p-menu__icon">{ICON_MONITOR}</span>
+                    {t("dashboard.openMainWindow")}
+                  </button>
+                  {/* 「调整显示」只在汇总页有意义：其他 tab 的卡片注册表不同 */}
+                  {tab === "summary" && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="p-menu__item"
+                      onClick={menuAction(requestLayoutEdit)}
+                    >
+                      <span className="p-menu__icon">{ICON_SLIDERS}</span>
+                      {t("customize.entry")}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="p-menu__item"
+                    onClick={menuAction(() => openMainWindowWithToast("pricing"))}
+                    title={t("stats.priceSettingsHint")}
+                    aria-label={t("stats.priceSettingsHint")}
+                  >
+                    <span className="p-menu__icon">{ICON_TAG}</span>
+                    {t("stats.priceSettings")}
+                  </button>
+                  <div className="p-menu__sep" />
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={hudEnabled}
+                    className="p-menu__item"
+                    onClick={() => toggleHudBar()}
+                    disabled={hudBusy}
+                  >
+                    <span className="p-menu__icon">{ICON_ISLAND}</span>
+                    {t("stats.hudBar")}
+                    <span
+                      className="p-switch"
+                      data-on={hudEnabled ? "true" : "false"}
+                      aria-hidden
+                    />
+                  </button>
+                  {/* 深色外观开关取代原头部的主题图标按钮：行为与
+                      layout.tsx 的 ThemeToggle 一致（见上方 theme 状态） */}
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={theme === "dark"}
+                    className="p-menu__item"
+                    onClick={() => setTheme((cur) => toggleTheme(cur))}
+                  >
+                    <span className="p-menu__icon">{ICON_MOON}</span>
+                    {t("stats.menuDark")}
+                    <span
+                      className="p-switch"
+                      data-on={theme === "dark" ? "true" : "false"}
+                      aria-hidden
+                    />
+                  </button>
+                  {isWindows && (
+                    <button
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={pinned}
+                      className="p-menu__item"
+                      onClick={() => {
+                        const next = !pinned;
+                        setPinned(next);
+                        setPin(next).catch(() => setPinned(!next));
+                      }}
+                    >
+                      <span className="p-menu__icon">{ICON_PIN}</span>
+                      {pinned ? t("stats.unpin") : t("stats.pin")}
+                      <span
+                        className="p-switch"
+                        data-on={pinned ? "true" : "false"}
+                        aria-hidden
+                      />
+                    </button>
+                  )}
+                  <div className="p-menu__sep" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="p-menu__item"
+                    onClick={menuAction(() => setLocale(locale === "zh" ? "en" : "zh"))}
+                  >
+                    <span className="p-menu__icon">{ICON_GLOBE}</span>
+                    {locale === "zh" ? "English" : "中文"}
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="p-menu__item"
+                    onClick={menuAction(() =>
+                      openUrl(GITHUB_REPO).catch(() => window.open(GITHUB_REPO, "_blank"))
+                    )}
+                  >
+                    <span className="p-menu__icon">{ICON_GITHUB}</span>
+                    {t("stats.github")}
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="p-menu__item"
+                    onClick={menuAction(onGoSettings)}
+                  >
+                    <span className="p-menu__icon">
+                      {ICON_GEAR}
+                      {readyVersion && <span className="p-icon__dot" />}
+                    </span>
+                    {t("stats.settings")}
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
         </span>
       </div>
 

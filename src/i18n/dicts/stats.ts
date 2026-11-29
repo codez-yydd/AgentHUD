@@ -18,6 +18,13 @@ export const stats = {
   "stats.more": "更多",
   "stats.menuViews": "视图",
   "stats.menuGeneral": "通用",
+  // 改版后的底栏更新胶囊与「更多」菜单：菜单头部版本行（有新版本时用
+  // updateReadyShort 并以强调色显示，取不到版本号时 v 为「—」）、深色
+  // 外观开关行
+  "stats.newVersionShort": "新版本 {v}",
+  "stats.updateReadyShort": "有新版本 {v}",
+  "stats.appVersion": "版本 {v}",
+  "stats.menuDark": "深色外观",
   // 底栏同步状态：未开启同步 = 只看本机库
   "stats.footLocal": "本地数据",
   "stats.footSynced": "已同步 {count} 台设备",
@@ -46,6 +53,12 @@ export const stats = {
   "quota.quotaFail": "额度查询失败",
   "quota.weekShort": "周剩",
   "quota.hour5Short": "5h",
+  // 悬浮面板改版：来源详情页额度卡（QuotaCard）与「其他账号」单行卡
+  "quota.windowRemaining": "{name}剩余",
+  "quota.extraUsedOf": "已用 {used} / {limit}",
+  "quota.extraUsedOnly": "已用 {used}",
+  "quota.expand": "展开",
+  "quota.collapse": "收起",
 
   // ===== Agent 用量面板（Codex / Claude / Cursor 共用结构）=====
   "stats.rateLimits": "额度",

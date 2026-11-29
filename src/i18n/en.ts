@@ -127,6 +127,13 @@ export const en: typeof zh = {
     "stats.more": "More",
     "stats.menuViews": "Views",
     "stats.menuGeneral": "General",
+    // Footer update pill and the redesigned "More" menu: version line in the
+    // menu header (updateReadyShort in accent color when an update is ready,
+    // v falls back to "—") and the dark-appearance toggle row
+    "stats.newVersionShort": "New version {v}",
+    "stats.updateReadyShort": "Update available: {v}",
+    "stats.appVersion": "Version {v}",
+    "stats.menuDark": "Dark appearance",
     "stats.footLocal": "Local only",
     "stats.footSynced": "Synced · {count} devices",
     "stats.hudBar": "Dynamic island",
@@ -153,6 +160,12 @@ export const en: typeof zh = {
     "quota.quotaFail": "Quota query failed",
     "quota.weekShort": "Wk",
     "quota.hour5Short": "5h",
+    // 悬浮面板改版：来源详情页额度卡（QuotaCard）与「其他账号」单行卡
+    "quota.windowRemaining": "{name} left",
+    "quota.extraUsedOf": "{used} of {limit} used",
+    "quota.extraUsedOnly": "{used} used",
+    "quota.expand": "Show",
+    "quota.collapse": "Hide",
 
     // Agent 用量面板
     "stats.rateLimits": "Quotas",
@@ -548,7 +561,7 @@ export const en: typeof zh = {
     "settings.panelOpacity": "Panel opacity",
     "settings.opacity": "Opacity",
     "settings.opacityHint":
-      "Lower values make the frosted panel more translucent. On dark theme keep it above 60% so text stays readable.",
+      "The floating panel is opaque by default. Lower the value to let the background show through; text may be hard to read at very low values.",
     "settings.language": "Language",
     "settings.langZh": "简体中文",
     "settings.langEn": "English",

@@ -7,7 +7,7 @@ import {
   formatTokens,
   levelLabel,
 } from "./format";
-import { remainingGradient, remainingTextColor } from "./widgets";
+import { quotaFillColor, quotaTextColor } from "./widgets";
 import { useI18n } from "./i18n";
 import { useResetDisplay } from "./resetDisplay";
 import {
@@ -244,7 +244,7 @@ function AccountQuotaRow({
             className={`num text-[9.5px] font-semibold shrink-0 whitespace-nowrap ${
               onSwitch ? "ml-1.5" : "ml-auto"
             }`}
-            style={{ color: remainingTextColor(weeklyRemain) }}
+            style={{ color: quotaTextColor(weeklyRemain) }}
             title={t("common.remaining", { pct: Math.round(weeklyRemain) })}
           >
             {t("quota.weekShort")} {Math.round(weeklyRemain)}%
@@ -257,7 +257,7 @@ function AccountQuotaRow({
             className="p-quota__fill"
             style={{
               width: `${weeklyRemain}%`,
-              background: remainingGradient(weeklyRemain),
+              background: quotaFillColor(weeklyRemain),
             }}
           />
         </div>
@@ -351,13 +351,13 @@ function QuotaBar({
             className="p-quota__fill"
             style={{
               width: `${remaining}%`,
-              background: remainingGradient(remaining),
+              background: quotaFillColor(remaining),
             }}
           />
         </div>
         <span
           className="p-quota__pct num"
-          style={{ color: remainingTextColor(remaining) }}
+          style={{ color: quotaTextColor(remaining) }}
           title={t("common.remaining", { pct: Math.round(remaining) })}
         >
           {Math.round(remaining)}%
@@ -429,13 +429,13 @@ function McpBar({
             className="p-quota__fill"
             style={{
               width: `${remaining}%`,
-              background: remainingGradient(remaining),
+              background: quotaFillColor(remaining),
             }}
           />
         </div>
         <span
           className="p-quota__pct num"
-          style={{ color: remainingTextColor(remaining) }}
+          style={{ color: quotaTextColor(remaining) }}
           title={t("common.remaining", { pct: Math.round(remaining) })}
         >
           {Math.round(remaining)}%

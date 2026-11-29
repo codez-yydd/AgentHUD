@@ -21,18 +21,13 @@ interface Props {
   agentQuotaDelta?: AgentQuotaDelta;
 }
 
-/** Codex 用量面板：通用 AgentUsagePanel 的 OpenAI 品牌皮肤（emerald）。 */
+/** Codex 用量面板：通用 AgentUsagePanel 的详情页（无额外区块，也不传
+ *  before / after——整页滚动流就是面板本体）。 */
 export function CodexPanel(props: Props) {
   const { t } = useI18n();
   return (
     <AgentUsagePanel
       {...props}
-      theme={{
-        rowBar: "bg-emerald-500/10",
-        sortSelected: "bg-emerald-500/20 text-emerald-700",
-        badge: "bg-emerald-500/15 text-emerald-700",
-        accent: "emerald",
-      }}
       empty={{
         name: "Codex",
         icon: "⌨️",

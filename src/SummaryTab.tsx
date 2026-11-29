@@ -30,8 +30,8 @@ import {
 } from "./modelName";
 import {
   TrendChart,
-  remainingGradient,
-  remainingTextColor,
+  quotaFillColor,
+  quotaTextColor,
 } from "./widgets";
 import { useDataCache } from "./DataCache";
 import { useEffect, useRef, useState, type CSSProperties } from "react";
@@ -601,13 +601,13 @@ function QuotaMiniRow({
             className="p-quota__fill"
             style={{
               width: `${remain}%`,
-              background: remainingGradient(remain),
+              background: quotaFillColor(remain),
             }}
           />
         </div>
         <span
           className="p-quota__pct num"
-          style={{ color: remainingTextColor(remain) }}
+          style={{ color: quotaTextColor(remain) }}
           title={t("common.remaining", { pct: Math.round(remain) })}
         >
           {Math.round(remain)}%

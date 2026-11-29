@@ -59,6 +59,42 @@ export function remainingAccentColor(remaining: number): string {
   return `hsl(${h}, ${Math.min(s, 82)}%, ${Math.min(Math.max(l + 18, 58), 68)}%)`;
 }
 
+// ============================================================
+// 额度三档色（悬浮面板改版）：进度条 / 环填充与百分比文字按「剩余百分比」
+// 取设计稿的三档纯色。阈值同主窗口额度驾驶舱 riskOf（>50 充足、
+// 20–50 偏低、≤20 告急）。入参越界先钳到 0–100，NaN 按 0（告急）处理。
+// 返回 CSS 变量字符串，亮暗主题靠 index.css 的令牌自动翻转。
+// ============================================================
+
+/** 额度三档：剩余 > 50% 充足、20%–50% 偏低、≤ 20% 告急 */
+export type QuotaTone = "ok" | "warn" | "danger";
+
+/** 剩余百分比 → 三档档位（NaN 视为 0，显示为告急） */
+export function quotaTone(remaining: number): QuotaTone {
+  const r = Number.isFinite(remaining)
+    ? Math.min(Math.max(remaining, 0), 100)
+    : 0;
+  if (r <= 20) return "danger";
+  if (r <= 50) return "warn";
+  return "ok";
+}
+
+/** 进度条 / 环的填充色（CSS 变量字符串，亮暗主题自动翻转） */
+export function quotaFillColor(remaining: number): string {
+  const tone = quotaTone(remaining);
+  if (tone === "danger") return "var(--p-danger)";
+  if (tone === "warn") return "var(--p-warn)";
+  return "var(--p-accent)";
+}
+
+/** 百分比数字的颜色（偏低一档用更深的文字色，保证小字对比度） */
+export function quotaTextColor(remaining: number): string {
+  const tone = quotaTone(remaining);
+  if (tone === "danger") return "var(--p-danger)";
+  if (tone === "warn") return "var(--p-warn-text)";
+  return "var(--p-accent)";
+}
+
 /** 通用进度条 */
 export function ProgressBar({
   pct,

@@ -9,6 +9,7 @@ import {
 } from "./CredentialsCard";
 import type { BrandIconName } from "./BrandIcon";
 import { ProviderQuotaErrorBanner, QuotaEntryCard } from "./QuotaEntryCard";
+import { InlineArrow, InlineCard, InlineRefreshButton } from "./panelCards";
 import { useResetDisplay } from "./resetDisplay";
 import { useNow } from "./nowClock";
 
@@ -122,38 +123,31 @@ export function ProviderAccountsSection({
   if (!entriesLoaded && !quotaError) return null;
 
   return (
-    <div className="shrink-0 max-h-[45%] overflow-y-auto overscroll-contain border-t border-slate-900/8 mx-3 pb-2.5">
-      {/* 区块头：标题 + 计数 + 手动刷新 + 展开收起 */}
-      <div className="flex items-center justify-between gap-2 pt-1.5 pb-1">
-        <button
-          onClick={() => setExpandedOverride(!open)}
-          className="flex items-center gap-1 min-w-0 text-[10px] text-slate-500 hover:text-slate-700 transition-colors"
-        >
-          <span
-            className={`inline-block transition-transform ${open ? "rotate-90" : ""}`}
-          >
-            ›
-          </span>
-          <span className="truncate">{t(titleKey)}</span>
-          {hasCreds && (
-            <span className="num text-[9px] text-slate-500/70 shrink-0">
-              {t("credentials.countBadge", { n: entries!.length })}
-            </span>
-          )}
-        </button>
-        <div className="flex items-center gap-1 shrink-0">
-          {hasCreds && (
-            <button
-              onClick={() => void refreshProviderQuota(provider)}
-              disabled={refreshing}
-              className={`toolbar-btn shrink-0 ${refreshing ? "opacity-40" : ""}`}
-              title={t("common.refresh")}
-            >
-              ↻
-            </button>
-          )}
-        </div>
-      </div>
+    // 改版后随 after 并进页面的滚动流：普通流式块（不再自带 max-height /
+    // 滚动条 / 外边距），区块头换成与 ClaudeOtherAccounts 同款的
+    // InlineCard 单行卡；open 内容结构原样（内部样式任务 5 统一处理）
+    <div className="flex flex-col gap-2.5">
+      {/* 单行入口：标题 + 条数 + 手动刷新（有凭证时）+ 展开收起箭头 */}
+      <InlineCard
+        label={t(titleKey)}
+        value={hasCreds ? t("credentials.countBadge", { n: entries!.length }) : undefined}
+        quiet
+        onClick={() => setExpandedOverride(!open)}
+        expanded={open}
+        ariaLabel={open ? t("quota.collapse") : t("quota.expand")}
+        end={
+          <>
+            {hasCreds && (
+              <InlineRefreshButton
+                onClick={() => void refreshProviderQuota(provider)}
+                disabled={refreshing}
+                title={t("common.refresh")}
+              />
+            )}
+            <InlineArrow expanded={open} />
+          </>
+        }
+      />
 
       {open && (
         <>

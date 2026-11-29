@@ -289,3 +289,16 @@ export function BrandIcon({ brand, ...props }: BrandIconProps) {
     </svg>
   );
 }
+
+/**
+ * 该品牌是否自带底色：zai 的圆角方块、凭证型 provider 的圆底图标（走
+ * CREDENTIAL_AGENT_TILES）本身就带品牌色表面；其余是单色 currentColor
+ * 图形。BrandTile 据此决定「品牌色块 + 白色图形」还是「直接渲染图标
+ * 本身」（纯判断函数，不影响 BrandIcon 的既有渲染）。
+ */
+export function brandIconHasOwnSurface(brand: BrandIconName): boolean {
+  return (
+    brand === "zai" ||
+    brand in (CREDENTIAL_AGENT_TILES as Record<string, unknown>)
+  );
+}
