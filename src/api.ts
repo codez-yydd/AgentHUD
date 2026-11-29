@@ -204,8 +204,30 @@ export async function saveReport(
 
 // ===== 多设备同步 =====
 
+export class SyncConfigCorruptError extends Error {
+  override toString(): string {
+    return this.message;
+  }
+}
+
 export async function getSyncConfig(): Promise<SyncConfig> {
-  return invoke<SyncConfig>("get_sync_config");
+  try {
+    return await invoke<SyncConfig>("get_sync_config");
+  } catch (error) {
+    if (
+      typeof error === "object" &&
+      error !== null &&
+      "corruptConfig" in error &&
+      typeof error.corruptConfig === "string"
+    ) {
+      throw new SyncConfigCorruptError(error.corruptConfig);
+    }
+    throw error;
+  }
+}
+
+export function recoverSyncConfig(): Promise<boolean> {
+  return invoke<boolean>("recover_sync_config");
 }
 
 export async function setSyncConfig(config: SyncConfig): Promise<void> {

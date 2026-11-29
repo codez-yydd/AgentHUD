@@ -14,7 +14,7 @@
  * 配置 / 设备 / 清理状态 / 连通探测各自独立容错，一个失败不拖垮整页；
  * refreshAll 带请求序号守卫（loadReqId，照 ReportPanel 先例），旧请求的
  * 响应不覆盖新请求。对齐总览页不做自动轮询，刷新按钮拉全量。
- * 配置读失败（无任何数据）走专用错误重试态，防止已注册用户被误导重注册。
+ * 配置读失败时可重试，确认损坏时可在页面归档后重新连接。
  *
  * SyncConfig 写回铁律（照 SyncPanel.tsx 改名回写的事故注释先例）：改任何
  * 配置字段必须「先 getSyncConfig 取最新 → 只覆盖目标字段 → setSyncConfig
@@ -28,6 +28,7 @@ import { AlertBanner } from "../layout";
 import { DropdownMenu } from "../DropdownMenu";
 import { Card, PageTitleWithDesc, Skeleton } from "./primitives";
 import { RefreshIcon } from "./icons";
+import { clearSyncConfigCache } from "./syncConfig";
 import type {
   CleanupResult,
   CleanupStatus,
@@ -46,10 +47,12 @@ import {
   mergeDevices,
   pendingUploadCount,
   pingSyncServer,
+  recoverSyncConfig,
   registerDevice,
   renameDevice,
   setAutoCleanup,
   setSyncConfig,
+  SyncConfigCorruptError,
   syncNow,
 } from "../api";
 
@@ -74,9 +77,10 @@ function formatDateTime(ms: number): string {
   )}:${p(d.getMinutes())}`;
 }
 
-/** 确认弹层状态（五种危险操作共用一个弹层形态） */
+/** 确认弹层状态 */
 type ConfirmState =
   | { kind: "disconnect" }
+  | { kind: "recover" }
   | { kind: "device"; device: DeviceInfo }
   | { kind: "before" }
   | { kind: "all" }
@@ -87,7 +91,10 @@ export function SyncPage() {
 
   // ---- 数据（各块独立容错）----
   const [config, setConfig] = useState<SyncConfig | null>(null);
-  const [configError, setConfigError] = useState<string | null>(null);
+  const [configError, setConfigError] = useState<{
+    message: string;
+    corrupt: boolean;
+  } | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [pending, setPending] = useState(0);
@@ -206,7 +213,12 @@ export function SyncPage() {
       }
     } catch (e) {
       if (reqId !== loadReqId.current) return;
-      setConfigError(String(e));
+      const corrupt = e instanceof SyncConfigCorruptError;
+      if (corrupt) {
+        setConfig(null);
+        clearSyncConfigCache();
+      }
+      setConfigError({ message: String(e), corrupt });
     } finally {
       if (reqId === loadReqId.current) {
         setLoading(false);
@@ -220,6 +232,22 @@ export function SyncPage() {
     return () => window.clearTimeout(flashTimer.current);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  async function handleRecoverConfig() {
+    setBusy(true);
+    setActionError(null);
+    try {
+      const archived = await recoverSyncConfig();
+      clearSyncConfigCache();
+      await refreshAll();
+      if (archived) showFlash(t("dashboard.sync.recovered"), 6000);
+    } catch (e) {
+      setActionError(t("dashboard.sync.recoverFailed", { error: String(e) }));
+    } finally {
+      setBusy(false);
+      setConfirm(null);
+    }
+  }
 
   /**
    * SyncConfig 的读-改-写：先拉最新配置，只覆盖目标字段后写回。patch 支持函数
@@ -497,7 +525,7 @@ export function SyncPage() {
             type="button"
             className="db-btn"
             onClick={() => void refreshAll()}
-            disabled={refreshing}
+            disabled={refreshing || (busy && confirm?.kind === "recover")}
           >
             <RefreshIcon
               className={`h-3.5 w-3.5 ${refreshing ? "db-spin" : ""}`}
@@ -509,27 +537,40 @@ export function SyncPage() {
 
       {/* 配置刷新失败但已有旧数据：弱提示条保留（不清空已渲染内容） */}
       {configError && config != null && (
-        <AlertBanner type="error">{configError}</AlertBanner>
+        <AlertBanner type="error">{configError.message}</AlertBanner>
       )}
 
       {config == null && configError != null ? (
-        /* 配置读失败且无任何数据：专用错误重试态（照总览页 hardError 模式），
-           绝不落注册表单——已注册用户误重注册会在服务端产生重复设备 */
         <div className="db-errorstate">
           <div className="db-errorstate__title">
-            {t("dashboard.sync.errorTitle")}
+            {t(
+              configError.corrupt
+                ? "dashboard.sync.corruptTitle"
+                : "dashboard.sync.errorTitle"
+            )}
           </div>
           <div className="db-errorstate__reason">
-            {t("dashboard.sync.errorReason", { error: configError })}
+            {t("dashboard.sync.errorReason", { error: configError.message })}
           </div>
           <button
             type="button"
             className="db-btn"
             onClick={() => void refreshAll()}
+            disabled={refreshing || busy}
           >
             <RefreshIcon className="h-3.5 w-3.5" />
             {t("dashboard.sync.retry")}
           </button>
+          {configError.corrupt && (
+            <button
+              type="button"
+              className="db-btn db-btn--primary"
+              onClick={() => setConfirm({ kind: "recover" })}
+              disabled={refreshing || busy}
+            >
+              {t("dashboard.sync.recover")}
+            </button>
+          )}
         </div>
       ) : loading && config == null ? (
         /* 首屏骨架：状态卡 + 设备卡的形状占位 */
@@ -1103,6 +1144,9 @@ export function SyncPage() {
               case "disconnect":
                 void handleDisconnect();
                 break;
+              case "recover":
+                void handleRecoverConfig();
+                break;
               case "device":
                 void handleCleanup("device", confirm.device.device_id);
                 break;
@@ -1169,42 +1213,48 @@ function ConfirmDialog({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onCancel();
+      if (e.key === "Escape" && !busy) onCancel();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onCancel]);
+  }, [busy, onCancel]);
 
   const title =
-    state.kind === "disconnect"
-      ? t("dashboard.sync.confirmDisconnectTitle")
-      : state.kind === "device"
-        ? t("dashboard.sync.confirmDeviceTitle")
-        : state.kind === "before"
-          ? t("dashboard.sync.confirmBeforeTitle")
-          : state.kind === "all"
-            ? t("dashboard.sync.confirmAllTitle")
-            : t("dashboard.sync.confirmResetTitle");
+    state.kind === "recover"
+      ? t("dashboard.sync.corruptTitle")
+      : state.kind === "disconnect"
+        ? t("dashboard.sync.confirmDisconnectTitle")
+        : state.kind === "device"
+          ? t("dashboard.sync.confirmDeviceTitle")
+          : state.kind === "before"
+            ? t("dashboard.sync.confirmBeforeTitle")
+            : state.kind === "all"
+              ? t("dashboard.sync.confirmAllTitle")
+              : t("dashboard.sync.confirmResetTitle");
   const desc =
-    state.kind === "disconnect"
-      ? t("dashboard.sync.confirmDisconnectDesc")
-      : state.kind === "device"
-        ? t("dashboard.sync.confirmDeviceDesc")
-        : state.kind === "before"
-          ? t("dashboard.sync.confirmBeforeDesc", { days })
-          : state.kind === "all"
-            ? t("dashboard.sync.confirmAllDesc")
-            : t("dashboard.sync.confirmResetDesc");
+    state.kind === "recover"
+      ? t("dashboard.sync.confirmRecoverDesc")
+      : state.kind === "disconnect"
+        ? t("dashboard.sync.confirmDisconnectDesc")
+        : state.kind === "device"
+          ? t("dashboard.sync.confirmDeviceDesc")
+          : state.kind === "before"
+            ? t("dashboard.sync.confirmBeforeDesc", { days })
+            : state.kind === "all"
+              ? t("dashboard.sync.confirmAllDesc")
+              : t("dashboard.sync.confirmResetDesc");
   const confirmLabel =
-    state.kind === "disconnect"
-      ? t("dashboard.sync.confirmDisconnect")
-      : state.kind === "device"
-        ? t("dashboard.sync.confirmDelete")
-        : state.kind === "before"
-          ? t("dashboard.sync.confirmClean")
-          : state.kind === "all"
-            ? t("dashboard.sync.confirmClear")
-            : t("dashboard.sync.confirmReset");
+    state.kind === "recover"
+      ? t("dashboard.sync.confirmRecover")
+      : state.kind === "disconnect"
+        ? t("dashboard.sync.confirmDisconnect")
+        : state.kind === "device"
+          ? t("dashboard.sync.confirmDelete")
+          : state.kind === "before"
+            ? t("dashboard.sync.confirmClean")
+            : state.kind === "all"
+              ? t("dashboard.sync.confirmClear")
+              : t("dashboard.sync.confirmReset");
 
   return (
     <div className="db-confirm-mask">
@@ -1237,7 +1287,7 @@ function ConfirmDialog({
           <button
             type="button"
             className={`db-btn ${
-              state.kind === "disconnect"
+              state.kind === "disconnect" || state.kind === "recover"
                 ? "db-btn--primary"
                 : "db-btn--danger"
             }`}

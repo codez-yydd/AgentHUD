@@ -14,7 +14,8 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,7 @@ use tauri::{AppHandle, Emitter};
 use crate::agent_quota_history::{self, AgentQuotaSnapshot};
 use crate::db::{self, default_source, UsageRow};
 use crate::pricing::config_dir;
+use crate::provider_credentials::atomic_write;
 
 /// 桌面端价格表同步完成后通知前端重读本地 pricing.json。
 /// 未初始化（单测/无窗口）时 emit 为 no-op。
@@ -194,16 +196,72 @@ pub fn config_path() -> Result<PathBuf, String> {
     Ok(config_dir()?.join("sync.json"))
 }
 
-/// 读取同步配置；文件不存在返回默认空配置（不报错）。
-pub fn load_sync_config() -> Result<SyncConfig, String> {
-    let path = config_path()?;
-    if !path.exists() {
-        return Ok(SyncConfig::default());
+static SYNC_CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub(crate) enum SyncConfigReadError {
+    Unavailable(String),
+    Corrupt {
+        #[serde(rename = "corruptConfig")]
+        message: String,
+    },
+}
+
+impl SyncConfigReadError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Unavailable(message) | Self::Corrupt { message } => message,
+        }
     }
-    let data = std::fs::read_to_string(&path)
-        .map_err(|e| format!("读取同步配置失败: {e}"))?;
-    serde_json::from_str::<SyncConfig>(&data)
-        .map_err(|e| format!("解析同步配置失败: {e}"))
+}
+
+fn read_sync_config_at(path: &Path) -> Result<SyncConfig, SyncConfigReadError> {
+    let data = match std::fs::read_to_string(path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(SyncConfig::default()),
+        Err(e) if e.kind() == ErrorKind::InvalidData => {
+            return Err(SyncConfigReadError::Corrupt {
+                message: format!("读取同步配置失败: {e}"),
+            });
+        }
+        Err(e) => {
+            return Err(SyncConfigReadError::Unavailable(format!(
+                "读取同步配置失败: {e}"
+            )));
+        }
+    };
+    serde_json::from_str(&data).map_err(|e| SyncConfigReadError::Corrupt {
+        message: format!("解析同步配置失败: {e}"),
+    })
+}
+
+pub(crate) fn read_sync_config() -> Result<SyncConfig, SyncConfigReadError> {
+    let path = config_path().map_err(SyncConfigReadError::Unavailable)?;
+    read_sync_config_at(&path)
+}
+
+/// 读取同步配置；文件不存在返回默认空配置。
+pub fn load_sync_config() -> Result<SyncConfig, String> {
+    read_sync_config().map_err(SyncConfigReadError::into_message)
+}
+
+pub(crate) fn recover_sync_config() -> Result<bool, String> {
+    archive_corrupt_sync_config(&config_path()?)
+}
+
+fn archive_corrupt_sync_config(path: &Path) -> Result<bool, String> {
+    let _guard = SYNC_CONFIG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // 与保存共用锁，确认后重新读取，避免移走这期间已写好的配置。
+    match read_sync_config_at(path) {
+        Ok(_) => Ok(false),
+        Err(SyncConfigReadError::Unavailable(message)) => Err(message),
+        Err(SyncConfigReadError::Corrupt { .. }) => {
+            let backup = path.with_extension(format!("json.corrupt-{}.bak", uuid::Uuid::new_v4()));
+            std::fs::rename(path, backup).map_err(|e| format!("备份损坏的同步配置失败: {e}"))?;
+            Ok(true)
+        }
+    }
 }
 
 /// 写入同步配置。
@@ -213,7 +271,8 @@ pub fn save_sync_config(cfg: &SyncConfig) -> Result<(), String> {
     let path = config_path()?;
     let data = serde_json::to_string_pretty(cfg)
         .map_err(|e| format!("序列化同步配置失败: {e}"))?;
-    std::fs::write(&path, data).map_err(|e| format!("写入同步配置失败: {e}"))
+    let _guard = SYNC_CONFIG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    atomic_write(&path, &data).map_err(|e| format!("写入同步配置失败: {e}"))
 }
 
 // ===== HTTP 请求/响应结构（与服务端对齐）=====
@@ -2374,11 +2433,10 @@ pub(crate) fn map_http_err(op: &str) -> impl Fn(ureq::Error) -> String + '_ {
 #[cfg(test)]
 mod tests {
     //! 同步上传通道的单测：**一律不碰网络、不碰真实服务端、不碰真实 ~/.agenthud**
-    //! （配置读写用 serde 在内存里来回，派生库相关行为由各模块自己的测试覆盖）。
-    //! 覆盖四件事：
+    //! （配置恢复用临时目录，派生库相关行为由各模块自己的测试覆盖）。
     //! 1. 游标推进（pump_source_batches，各来源共用同一实现）；
     //! 2. 修订补传扫描（sweep_source_revisions，claude/dsh/opencode/kimi/minimaxcode 共用）；
-    //! 3. 配置文件向后兼容（旧 sync.json 缺新字段仍可反序列化）；
+    //! 3. 配置文件向后兼容与损坏恢复；
     //! 4. disconnect 的游标重置不漏来源。
 
     use super::*;
@@ -3137,5 +3195,44 @@ mod tests {
         assert_eq!(rows[0].output_tokens, 50);
         assert_eq!(rows[0].duration_ms, None, "无 duration_ms 列应恒 None");
         assert_eq!(rows[0].time_to_first_token_ms, None, "无 ttft 列应恒 None");
+    }
+
+    #[test]
+    fn corrupt_sync_config_is_archived_and_can_be_retried() {
+        let dir = std::env::temp_dir().join(format!("agenthud-sync-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("sync.json");
+
+        for (count, bytes) in [b"\0\0".as_slice(), b"", b"\xff", b"{\"enabled\":"]
+            .into_iter()
+            .enumerate()
+        {
+            std::fs::write(&path, bytes).unwrap();
+            assert!(matches!(
+                read_sync_config_at(&path),
+                Err(SyncConfigReadError::Corrupt { .. })
+            ));
+            assert!(archive_corrupt_sync_config(&path).unwrap());
+            assert!(!path.exists());
+            assert!(!read_sync_config_at(&path).unwrap().enabled);
+            assert!(!archive_corrupt_sync_config(&path).unwrap());
+            let backups: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| std::fs::read(entry.unwrap().path()).unwrap())
+                .collect();
+            assert_eq!(backups.len(), count + 1);
+            assert!(backups.iter().any(|backup| backup.as_slice() == bytes));
+        }
+
+        let valid = br#"{"enabled":true,"device_id":"existing"}"#;
+        std::fs::write(&path, valid).unwrap();
+        assert!(!archive_corrupt_sync_config(&path).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), valid);
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(archive_corrupt_sync_config(&path).is_err());
+        assert!(path.is_dir());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

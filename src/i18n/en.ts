@@ -1869,6 +1869,13 @@ export const en: typeof zh = {
     "dashboard.sync.errorTitle": "Failed to load",
     "dashboard.sync.errorReason": "Reason: {error}",
     "dashboard.sync.retry": "Reload",
+    "dashboard.sync.corruptTitle": "Sync settings are corrupted",
+    "dashboard.sync.recover": "Recover sync settings",
+    "dashboard.sync.confirmRecoverDesc":
+      "Recovery backs up the damaged settings and preserves local usage and server records. Then use the original server address and Master Token to register this device again.",
+    "dashboard.sync.confirmRecover": "Back up and recover",
+    "dashboard.sync.recovered": "Damaged settings backed up. Reconnect to your sync server.",
+    "dashboard.sync.recoverFailed": "Could not recover sync settings: {error}",
 
     // ===== Credentials & accounts page (wide window): ZCode snapshots + other-source credential overview =====
     // Time words (never/justNow/…) and the no-data dash reuse dashboard.sync.* above.

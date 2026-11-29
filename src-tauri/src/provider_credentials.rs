@@ -20,7 +20,7 @@
 
 use crate::pricing::config_dir;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -204,13 +204,25 @@ pub(crate) fn atomic_write(path: &Path, contents: &str) -> Result<(), String> {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "file".into());
-    let tmp = dir.join(format!(".{name}.tmp"));
-    let mut file = File::create(&tmp).map_err(|e| format!("写入临时文件失败: {e}"))?;
-    file.write_all(contents.as_bytes())
-        .map_err(|e| format!("写入临时文件失败: {e}"))?;
+    // 每次写入使用独立的临时文件，并发保存时不会截断彼此的内容。
+    let tmp = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| format!("创建临时文件失败: {e}"))?;
     harden_file(&tmp);
-    file.sync_all().map_err(|e| format!("同步临时文件失败: {e}"))?;
-    fs::rename(&tmp, path).map_err(|e| format!("替换文件失败: {e}"))
+    let flushed = file
+        .write_all(contents.as_bytes())
+        .map_err(|e| format!("写入临时文件失败: {e}"))
+        .and_then(|()| file.sync_all().map_err(|e| format!("同步临时文件失败: {e}")));
+    drop(file);
+    let result =
+        flushed.and_then(|()| fs::rename(&tmp, path).map_err(|e| format!("替换文件失败: {e}")));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// 读取 provider 文件；不存在视为空（首次添加前无需预建）。
@@ -779,22 +791,25 @@ mod tests {
         // ~/.agenthud）：写入 → rename 后目标内容一致、临时文件已消失；
         // 覆盖写走同一链路（临时文件重建后再 rename）
         let dir = std::env::temp_dir()
-            .join(format!("agenthud_atomic_write_{}", std::process::id()));
+            .join(format!("agenthud_atomic_write_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("cred.json");
-        let tmp = dir.join(".cred.json.tmp");
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(&tmp);
 
         let contents = r#"{"secret":"sk-1234567890abcdef"}"#;
         atomic_write(&path, contents).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), contents);
-        assert!(!tmp.exists(), "rename 后临时文件应不存在");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
 
         let updated = r#"{"secret":"sk-updated"}"#;
         atomic_write(&path, updated).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), updated);
-        assert!(!tmp.exists());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        let blocked_path = dir.join("blocked.json");
+        fs::create_dir(&blocked_path).unwrap();
+        assert!(atomic_write(&blocked_path, updated).is_err());
+        assert!(blocked_path.is_dir());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
 
         fs::remove_dir_all(&dir).unwrap();
     }

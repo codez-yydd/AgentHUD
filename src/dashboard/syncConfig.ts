@@ -21,6 +21,10 @@ const SYNC_CONFIG_TIMEOUT_MS = 5000;
 /** 最近一次读到的有效配置（模块级记忆；null = 尚未读到过） */
 let cachedSyncConfig: SyncConfig | null = null;
 
+export function clearSyncConfigCache() {
+  cachedSyncConfig = null;
+}
+
 /** 同步 peek（不发 IPC）：供懒初始化 useState 用——命中缓存的页面首帧即为
  *  「配置就绪」状态，范围控件不短暂禁用、数据范围不回落本机口径。 */
 export function peekSyncConfigCached(): SyncConfig | null {

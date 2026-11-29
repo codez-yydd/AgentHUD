@@ -2210,8 +2210,14 @@ use sync::{
 
 /// 读取同步配置
 #[tauri::command]
-fn get_sync_config() -> Result<SyncConfig, String> {
-    sync::load_sync_config()
+fn get_sync_config() -> Result<SyncConfig, sync::SyncConfigReadError> {
+    sync::read_sync_config()
+}
+
+/// 归档损坏的本地同步配置，让页面回到连接表单。
+#[tauri::command]
+fn recover_sync_config() -> Result<bool, String> {
+    sync::recover_sync_config()
 }
 
 /// 保存同步配置（仅持久化，不触发网络请求）
@@ -3884,6 +3890,7 @@ pub fn run() {
             toolbox::toolbox_image_inspect,
             toolbox::toolbox_image_save,
             get_sync_config,
+            recover_sync_config,
             set_sync_config,
             register_device,
             sync_now,

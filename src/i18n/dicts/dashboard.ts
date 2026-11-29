@@ -518,6 +518,13 @@ export const dashboard = {
   "dashboard.sync.errorTitle": "加载失败",
   "dashboard.sync.errorReason": "原因：{error}",
   "dashboard.sync.retry": "重新加载",
+  "dashboard.sync.corruptTitle": "同步配置已损坏",
+  "dashboard.sync.recover": "恢复同步配置",
+  "dashboard.sync.confirmRecoverDesc":
+    "恢复会备份损坏的配置，保留本机用量和服务端记录。完成后，请用原服务器地址和 Master Token 重新注册本机。",
+  "dashboard.sync.confirmRecover": "备份并恢复",
+  "dashboard.sync.recovered": "损坏的配置已备份，请重新连接同步服务器",
+  "dashboard.sync.recoverFailed": "恢复同步配置失败：{error}",
 
   // ===== 凭证与账号管理页（大窗）：ZCode 账号快照 + 其他源凭证一览 =====
   // 时间词组（never/justNow/minAgo 等）与无数据占位（noData）复用上方
