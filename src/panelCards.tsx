@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { JSX } from "react";
 import type { AgentQuotaDelta, OverallStat } from "./types";
 import {
@@ -26,7 +26,9 @@ import { useNow } from "./nowClock";
 // 类名对照（设计稿 → 本文件）：.q-head→.p-qcard__head、.q-ring→.p-qcard__ring、
 // .qbar→.p-qbar、.qrow→.p-qrow、.reset→.p-reset、.spend→.p-spend、
 // .metrics/.metric→.p-metrics/.p-metric、.inline→.p-inline、.stack→.p-stack、
-// .row（模型行）→.p-mrow、.card-head→.p-cardhead、.qs→.p-qrow--home。
+// .row（模型行）→.p-mrow、.card-head→.p-cardhead。
+// 任务 Q：窗口行合并为单行排法（设计稿的 .qrow 两行版 / .qs home 版都不再
+// 使用），额度卡新增 compact 变体（不画环、单行窗口行列表）。
 // ============================================================
 
 /** 重置时间图标（设计稿 UI["history"]）：不再用文字「↻」 */
@@ -119,12 +121,14 @@ export function resetParts(
 }
 
 /** 重置时间渲染：图标 + 时间点（.p-reset__stamp）+ 倒计时（.p-reset__cd）。
- *  仅时间点偏好下 stamp 加 --only 修饰（不画「 · 」尾符）。 */
+ *  仅时间点偏好下 stamp 加 --only 修饰（不画「 · 」尾符）；两段都有时加
+ *  --both（窗口行单行排法下默认只放倒计时一段，宽窗才两段都放，见 CSS）。 */
 function ResetStamp({ parts }: { parts: ResetParts }) {
   const stampOnly = parts.stamp !== "" && parts.countdown === "";
   const cdOnly = parts.stamp === "" && parts.countdown !== "";
+  const both = parts.stamp !== "" && parts.countdown !== "";
   return (
-    <span className="p-reset" title={parts.title}>
+    <span className={`p-reset${both ? " p-reset--both" : ""}`} title={parts.title}>
       {ICON_HISTORY}
       {parts.stamp !== "" && (
         <span className={`p-reset__stamp${stampOnly ? " p-reset__stamp--only" : ""}`}>
@@ -170,14 +174,19 @@ export interface QuotaLineProps {
   delta?: string | null;
   /** 窗口名后面的灰色小字（如 MCP 的「12/1000」） */
   note?: ReactNode;
-  /** remaining 有值时：条下面再补的一行小字；remaining 为 null 时兼作下行灰字 */
+  /** remaining 有值时：条下面再补的一行小字；remaining 为 null 时兼作右侧文案 */
   below?: ReactNode;
-  /** 最后一行：不画底部分隔线 */
+  /** 最后一行：不画底部分隔线（紧凑排法行间不画线，保留属性兼容调用方） */
   last?: boolean;
-  /** row = 额度卡行（默认）；home = 汇总页「套餐余量」排法 */
-  variant?: "row" | "home";
 }
 
+/** 窗口行：一个窗口一行（任务 Q，用户反馈额度区太占高度、条被胶囊挤短）。
+ *  上文字行（高 18px）：左 = 窗口名 + note + 今日增量胶囊，右 = 重置时间 +
+ *  百分比（列宽固定 36px，所有行的百分比右缘对齐）；下 = 占满整行宽度的
+ *  进度条（与文字行间距 3px），任何文字都不会把条挤短。行内左右分两组
+ *  （.p-qrow__grp--a/b），放不下时右组折到第二行文字（条仍占满整行）。
+ *  没有百分比（remaining == null）的行只有文字行：名字在左、金额文案靠右，
+ *  文案放不下整段折到第二行，不省略金额。行间不画分隔线（last 保留兼容）。 */
 export function QuotaLine({
   label,
   title,
@@ -188,97 +197,61 @@ export function QuotaLine({
   note,
   below,
   last,
-  variant = "row",
 }: QuotaLineProps): JSX.Element {
   const { t } = useI18n();
-  const home = variant === "home";
   const pct =
     remaining != null ? Math.min(Math.max(remaining, 0), 100) : null;
   const resetStamp = reset ? <ResetStamp parts={reset} /> : null;
-  // 重置位：自定义文案优先，其次 resetParts 的图标+两段；remaining 为 null
-  // 的行没有条，整段重置位落在下行灰字里（上行不再重复）
+  // 重置位：自定义文案优先，其次 resetParts 的图标+两段
   const resetSlot =
     resetText ? <span className="p-qrow__resettext">{resetText}</span> : resetStamp;
-  if (home) {
-    // 汇总页「套餐余量」排法（设计稿 .qs）：上行 = 名字 + note + 增量胶囊 +
-    // 靠右百分比；下行 = 条 + 重置时间（靠右），下行整体左缩进 32px
+  if (pct == null) {
+    // 没有百分比的行（超额消费金额、余额这类）：只有文字行，名字在左、
+    // 文案靠右；文案放不下时整段折到第二行（名字一行、文案一行）
     return (
-      <div className={`p-qrow p-qrow--home${last ? " p-qrow--last" : ""}`}>
-        <div className="p-qrow__hometop">
-          <span className="p-qrow__homename" title={title ?? label}>
-            {label}
+      <div className={`p-qrow p-qrow--quiet${last ? " p-qrow--last" : ""}`}>
+        <div className="p-qrow__text">
+          <span className="p-qrow__grp p-qrow__grp--a">
+            <span className="p-qrow__lab" title={title ?? label}>
+              {label}
+            </span>
           </span>
-          {note && <span className="p-qrow__homenote">{note}</span>}
-          {delta && (
-            <span className="p-chip" title={delta}>
-              {delta}
-            </span>
-          )}
-          {pct != null && (
-            <span
-              className="p-qrow__homepct num"
-              style={{ color: quotaTextColor(pct) }}
-              title={t("common.remaining", { pct: Math.round(pct) })}
-            >
-              {Math.round(pct)}%
-            </span>
-          )}
-        </div>
-        <div className="p-qrow__homebottom">
-          {pct != null ? (
-            <>
-              <span className="p-qbar">
-                <i
-                  style={{ width: `${pct}%`, background: quotaFillColor(pct) }}
-                />
-              </span>
-              {resetSlot}
-            </>
-          ) : (
-            <span className="p-qrow__quiet">{resetText ?? below ?? resetStamp}</span>
-          )}
+          <span className="p-qrow__grp p-qrow__grp--b">
+            {resetText ?? below ?? resetStamp}
+          </span>
         </div>
       </div>
     );
   }
-  // 额度卡行排法（设计稿 .qrow）：上行 = 窗口名 + note + 增量胶囊 + 靠右重置
-  // 时间；下行 = 条 + 靠右百分比。remaining 为 null 时下行是一行灰色文字
-  //（设计稿 .qrow-bottom.quiet：上行只有窗口名，重置位文字在下行）。
   return (
     <div className={`p-qrow${last ? " p-qrow--last" : ""}`}>
-      <div className="p-qrow__top">
-        <span className="p-qrow__lab" title={title ?? label}>
-          {label}
-        </span>
-        {note && <span className="p-qrow__note">{note}</span>}
-        {delta && (
-          <span className="p-chip" title={delta}>
-            {delta}
+      <div className="p-qrow__text">
+        <span className="p-qrow__grp p-qrow__grp--a">
+          <span className="p-qrow__lab" title={title ?? label}>
+            {label}
           </span>
-        )}
-        {pct != null && resetSlot}
+          {note && <span className="p-qrow__note">{note}</span>}
+          {delta && (
+            <span className="p-chip p-qrow__chip" title={delta}>
+              <span className="p-qrow__chiptext">{delta}</span>
+            </span>
+          )}
+        </span>
+        <span className="p-qrow__grp p-qrow__grp--b">
+          {resetSlot}
+          <span
+            className="p-qrow__pct num"
+            style={{ color: quotaTextColor(pct) }}
+            title={t("common.remaining", { pct: Math.round(pct) })}
+          >
+            {Math.round(pct)}%
+          </span>
+        </span>
       </div>
-      {pct != null ? (
-        <>
-          <div className="p-qrow__bottom">
-            <span className="p-qbar">
-              <i style={{ width: `${pct}%`, background: quotaFillColor(pct) }} />
-            </span>
-            <span
-              className="p-qrow__pct num"
-              style={{ color: quotaTextColor(pct) }}
-              title={t("common.remaining", { pct: Math.round(pct) })}
-            >
-              {Math.round(pct)}%
-            </span>
-          </div>
-          {below && <div className="p-qrow__below">{below}</div>}
-        </>
-      ) : (
-        <div className="p-qrow__bottom p-qrow__bottom--quiet">
-          {resetText ?? below ?? resetStamp}
-        </div>
-      )}
+      <span className="p-qbar">
+        <i style={{ width: `${pct}%`, background: quotaFillColor(pct) }} />
+      </span>
+      {below && <div className="p-qrow__below">{below}</div>}
     </div>
   );
 }
@@ -338,6 +311,10 @@ export interface QuotaCardProps {
   /** 覆盖卡头标题行的悬浮提示（缺省用 title 本身；如单条凭证出错时把
    *  更新时间降级到这里，右侧不再显示时刻） */
   headTitle?: string;
+  /** compact（任务 Q）：不画环——卡头只是一行标题（高 26px），所有窗口
+   *  （包括本来会做主行的那一行）都按原顺序用单行 QuotaLine 列出；主行
+   *  选择规则不变，只是 compact 时不用它画环。默认 false，观感不变。 */
+  compact?: boolean;
 }
 
 /** 额度卡（设计稿 quota_card）：有百分比的行里剩余最少的一行做主行画在卡头
@@ -356,10 +333,12 @@ export function QuotaCard({
   dot,
   chips,
   headTitle,
+  compact = false,
 }: QuotaCardProps): JSX.Element {
   const { t } = useI18n();
   const { build } = useResetContext();
-  // 主行 = 剩余最少的百分比行（设计稿 quota_card 同款规则）
+  // 主行 = 剩余最少的百分比行（设计稿 quota_card 同款规则）；compact 时
+  // 仍按同规则选出主行，只是不用它画环（所有行都进行列表）
   let primary: QuotaCardRow | null = null;
   let primaryRemaining = Infinity;
   for (const r of rows) {
@@ -368,7 +347,7 @@ export function QuotaCard({
       primaryRemaining = r.remaining;
     }
   }
-  const others = rows.filter((r) => r !== primary);
+  const others = compact ? rows : rows.filter((r) => r !== primary);
 
   const deltaText = (d?: AgentQuotaDelta) =>
     d && d.samples >= 2 && d.pct > 0
@@ -383,13 +362,21 @@ export function QuotaCard({
       </span>
       {tag != null && <span className="p-chip">{tag}</span>}
       {chips}
-      {meta != null && <span className="p-qcard__headmeta">{meta}</span>}
+      {/* string meta 挂 title：最窄档下放不收缩省略时兜底完整文字（2.8） */}
+      {meta != null && (
+        <span
+          className="p-qcard__headmeta"
+          title={typeof meta === "string" ? meta : undefined}
+        >
+          {meta}
+        </span>
+      )}
     </>
   );
 
   return (
     <section className={`p-card--frame p-qcard${className ? ` ${className}` : ""}`}>
-      {primary ? (
+      {primary && !compact ? (
         <div className="p-qcard__head">
           <div className="p-qcard__ring">
             {/* 环：弧长 = 剩余比例（越长剩得越多），线宽 6 圆头，最少画 2.5% */}
@@ -399,7 +386,7 @@ export function QuotaCard({
                 cy="29"
                 r="26"
                 fill="none"
-                stroke="var(--p-track)"
+                stroke="var(--p-bar-track)"
                 strokeWidth="6"
               />
               <circle
@@ -444,7 +431,11 @@ export function QuotaCard({
           </div>
         </div>
       ) : (
-        <div className="p-qcard__head p-qcard__head--plain">
+        <div
+          className={`p-qcard__head${
+            compact ? " p-qcard__head--compact" : " p-qcard__head--plain"
+          }`}
+        >
           <div className="p-qcard__titlerow" title={headTitle}>{titleRow}</div>
         </div>
       )}
@@ -498,12 +489,33 @@ export interface MetricsBarProps {
  *  格与格之间 1px 竖线；值为空字符串的指标不占格。grid 布局，行首格
  *  （index % cols === 0）不带左边线。
  *  value 接受 ReactNode（汇总页 Token 用量卡的花费格要拆货币符号缩小）；
- *  传 string 的既有调用方渲染与悬浮提示行为完全不变。 */
+ *  传 string 的既有调用方渲染与悬浮提示行为完全不变。
+ *  最窄档（特大字号 + 260 窗，条宽 ≈187px）每行 3 格放不下数值（每格只有
+ *  ~54px，数值要 55–64px）：量自身宽度，小于 210px 时每行压到 2 格（显式
+ *  cols 只在这种宽度下压到 2），边线按新的每行格数算（2.2）。其余档位
+ *  （默认 300 / 窄窗 260 / 宽窗 430 / 特大字号 300）宽度都在阈值之上，
+ *  排布与原先逐像素一致。首帧在 paint 前同步测量，不闪 3 列。 */
 export function MetricsBar({ metrics, cols, className }: MetricsBarProps): JSX.Element {
+  const rootRef = useRef<HTMLDivElement>(null);
+  const [narrow, setNarrow] = useState(false);
+  useLayoutEffect(() => {
+    const el = rootRef.current;
+    if (!el) return;
+    const apply = () => setNarrow(el.clientWidth > 0 && el.clientWidth < 210);
+    apply();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(apply);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
   const items = metrics.filter((m) => m.value !== "");
-  const per = Math.max(cols ?? (items.length > 4 ? 3 : items.length), 1);
+  const per = Math.max(
+    narrow ? Math.min(cols ?? (items.length > 4 ? 3 : items.length), 2) : cols ?? (items.length > 4 ? 3 : items.length),
+    1
+  );
   return (
     <div
+      ref={rootRef}
       className={`p-metrics${className ? ` ${className}` : ""}`}
       style={{ gridTemplateColumns: `repeat(${per}, minmax(0, 1fr))` }}
     >
@@ -620,7 +632,12 @@ export interface InlineCardProps {
 }
 
 /** 单行卡（设计稿 .inline）：标签弱化不收缩、值 13.5px/600 单行省略、
- *  meta 灰色小字、end 靠右。有 onClick 时渲染为按钮（悬停底色浅一档）。 */
+ *  meta 灰色小字、end 靠右。有 onClick 时渲染为 div[role=button]（悬停底色
+ *  浅一档）——不用 <button>：end 槽里可能放「其他账号」的刷新 <button>，
+ *  button 嵌 button 是不合法 HTML，键盘操作也会连带触发展开 / 收起。
+ *  值 / meta / end 包进尾部容器 .p-inline__tail（10A 第 3 条）：空间不够时
+ *  先让 meta（和按钮组）折到容器第二行靠右，值保持完整；窄到值自己一行都
+ *  放不下时值才收缩省略。 */
 export function InlineCard({
   label,
   value,
@@ -637,26 +654,43 @@ export function InlineCard({
       <span className="p-inline__label" title={label}>
         {label}
       </span>
-      {value != null && value !== "" && (
-        <span className={`p-inline__value${quiet ? " p-inline__value--quiet" : ""}`}>
-          {value}
+      {(value != null && value !== "") || meta != null || end != null ? (
+        <span className="p-inline__tail">
+          {value != null && value !== "" && (
+            <span
+              className={`p-inline__value${quiet ? " p-inline__value--quiet" : ""}`}
+              title={typeof value === "string" ? value : undefined}
+            >
+              {value}
+            </span>
+          )}
+          {meta != null && <span className="p-inline__meta num">{meta}</span>}
+          {end != null && <span className="p-inline__end">{end}</span>}
         </span>
-      )}
-      {meta != null && <span className="p-inline__meta num">{meta}</span>}
-      {end != null && <span className="p-inline__end">{end}</span>}
+      ) : null}
     </>
   );
   if (onClick) {
     return (
-      <button
-        type="button"
+      <div
         className={`p-inline p-inline--btn p-inline--push${className ? ` ${className}` : ""}`}
+        role="button"
+        tabIndex={0}
         onClick={onClick}
+        onKeyDown={(e) => {
+          // 事件目标是内层真按钮（如「其他账号」的刷新钮）时由它自己处理，
+          // 不再触发展开 / 收起
+          if (e.target !== e.currentTarget) return;
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            onClick();
+          }
+        }}
         aria-expanded={expanded}
         aria-label={ariaLabel}
       >
         {inner}
-      </button>
+      </div>
     );
   }
   return (
@@ -678,7 +712,9 @@ export function InlineArrow({ expanded }: { expanded?: boolean }) {
   );
 }
 
-/** 「其他账号」单行卡里的刷新图标按钮（与旧 toolbar-btn 同一动作口径） */
+/** 「其他账号」单行卡里的手动刷新图标按钮（与旧 toolbar-btn 同一动作口径）。
+ *  真 <button type="button">（10A 第 3 条）：外层单行卡已是 div[role=button]，
+ *  嵌套可交互元素必须是真的 button；阻止冒泡避免连带触发外层展开 / 收起 */
 export function InlineRefreshButton({
   onClick,
   disabled,
@@ -689,9 +725,8 @@ export function InlineRefreshButton({
   title: string;
 }) {
   return (
-    <span
-      role="button"
-      tabIndex={0}
+    <button
+      type="button"
       onClick={(e) => {
         e.stopPropagation();
         if (!disabled) onClick();
@@ -708,7 +743,7 @@ export function InlineRefreshButton({
       aria-disabled={disabled || undefined}
     >
       {ICON_REFRESH}
-    </span>
+    </button>
   );
 }
 

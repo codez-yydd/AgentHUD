@@ -24,7 +24,8 @@ export function ThemeToggle({
   accent = true,
 }: {
   className?: string;
-  /** 暗色下是否把图标染成琥珀色（面板顶栏用中性色，与相邻图标一致） */
+  /** 暗色下是否把图标染成琥珀色（仅主窗口在用；悬浮面板的深色外观开关
+   *  已收进「更多」菜单，不再渲染本按钮） */
   accent?: boolean;
 }) {
   const [theme, setTheme] = useState<Theme>(() => loadTheme());

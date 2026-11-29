@@ -28,15 +28,9 @@ export const PANEL_ALPHA_KEY = "zbar-panel-alpha";
  *  自身无需应用） */
 export const PANEL_ALPHA_CHANGED_EVENT = "zbar://panel-alpha-changed";
 /** 面板透明度默认值（与 index.css 中 --panel-alpha 初始值一致）。
- *  改版后面板默认不透明（设计稿是实底）；旧默认 0.55 由 loadPanelAlpha
- *  的一次性迁移翻成 1，用户自己调过的值不受影响 */
+ *  改版后面板默认不透明（设计稿是实底）；没调过透明度的用户 localStorage
+ *  里没有 zbar-panel-alpha，读取时直接落到这个默认值 */
 export const DEFAULT_PANEL_ALPHA = 1;
-/** 改版前的默认透明度（迁移判定值）：已保存值恰好等于它且未打过迁移
- *  标记的视为「用户没调过」，随默认值一起翻成 1 */
-export const LEGACY_PANEL_ALPHA = 0.55;
-/** 面板透明度迁移标记键（v2 = 改版默认值从 0.55 → 1 的那次迁移）。
- *  打过标记后即使用户手动调回 0.55 也不再迁移 */
-export const PANEL_ALPHA_MIGRATED_KEY = "zbar-panel-alpha-migrated-v2";
 /** 旧版整体缩放（字体大小）持久化键：仅 fontSettings 迁移时读取 */
 export const UI_SCALE_KEY = "zbar-ui-scale";
 
@@ -186,24 +180,14 @@ export function watchSystemTheme(): () => void {
 let systemThemeWatched = false;
 
 /**
- * 读取面板透明度：非数字或超出 [0.2, 1] 回退默认值。
- * 一次性迁移：改版把默认值从 0.55 提到 1——已保存值恰好等于旧默认
- * （用户没自己调过）且未打过迁移标记时，写入新默认值并打标记后返回 1；
- * 其它已保存的值（用户自定的透明度）原样返回。读取 / 写入失败按现有
- * 风格静默回退默认值。
+ * 读取面板透明度：未保存 / 非数字 / 超出 [0.2, 1] 回退默认值，其余原样
+ * 返回（用户在主窗口设置页拖滑杆保存的值，含自己调回的旧默认 0.55，
+ * 不做任何改写）。读取失败按现有风格静默回退默认值。
  */
 export function loadPanelAlpha(): number {
   try {
     const v = parseFloat(localStorage.getItem(PANEL_ALPHA_KEY) ?? "");
     if (isNaN(v) || v < 0.2 || v > 1) return DEFAULT_PANEL_ALPHA;
-    if (
-      v === LEGACY_PANEL_ALPHA &&
-      localStorage.getItem(PANEL_ALPHA_MIGRATED_KEY) !== "1"
-    ) {
-      localStorage.setItem(PANEL_ALPHA_MIGRATED_KEY, "1");
-      persistPanelAlpha(DEFAULT_PANEL_ALPHA);
-      return DEFAULT_PANEL_ALPHA;
-    }
     return v;
   } catch {
     return DEFAULT_PANEL_ALPHA;

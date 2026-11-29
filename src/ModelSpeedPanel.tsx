@@ -272,10 +272,15 @@ export function ModelSpeedPanel({ refreshToken = 0, preset, custom, scope }: Pro
   // 本机 SQLite 亚秒返回——切口径 / 时间范围 / 底栏刷新可与在途请求并发，
   // 慢的旧响应后到会覆盖新数据（数据与切换钮相反）、污染 error。序号递增
   // 后，旧请求的 then / catch / finally 三条路径全部静默丢弃（setStats /
-  // setRemoteFailed / setUpdatedAt / setError 四个 setter 全被守卫覆盖）；
-  // 页内不再有刷新按钮（底栏刷新联动 + 30 秒静默刷新），静默路径连 error
-  // 也不置——失败保留已展示数据，下一次刷新自愈
+  // setRemoteFailed / setUpdatedAt / setError / setAutoFailMsg 五个 setter
+  // 全被守卫覆盖）；页内不再有刷新按钮（底栏刷新联动 + 30 秒静默刷新），
+  // 静默路径连 error 也不置——失败保留已展示数据，下一次刷新自愈
   const requestSeq = useRef(0);
+
+  // 30 秒静默刷新最近一次失败的原因（成功即清）：不改 error / 不清数据，
+  // 只在顶部卡底行弱提示——旧数据仍在展示，「数据截至 …」一直在变老但
+  // 用户看不出查询已经失败
+  const [autoFailMsg, setAutoFailMsg] = useState<string | null>(null);
 
   const load = useCallback(
     (resetError: boolean, silent = false) => {
@@ -293,10 +298,17 @@ export function ModelSpeedPanel({ refreshToken = 0, preset, custom, scope }: Pro
           setRemoteFailed(resp.remoteFailed);
           setUpdatedAt(Date.now());
           setError(null);
+          setAutoFailMsg(null);
         })
         .catch((e) => {
           if (seq !== requestSeq.current) return;
-          if (!silent) setError(String(e));
+          if (!silent) {
+            setError(String(e));
+            return;
+          }
+          // 静默路径失败：底部行换成琥珀「自动刷新失败」（title 带原因），
+          // 下一次刷新成功恢复绿点「每 30 秒自动更新」
+          setAutoFailMsg(String(e));
         });
     },
     [preset, custom, scope]
@@ -455,9 +467,22 @@ export function ModelSpeedPanel({ refreshToken = 0, preset, custom, scope }: Pro
           </div>
         </div>
         <div className="p-speedhero__foot">
-          <span className="p-speedhero__live">
+          {/* 静默自动刷新失败时绿点换琥珀点、文字转「自动刷新失败」，title
+              带完整原因；下一次刷新成功即恢复（updatedAt / 文案照旧） */}
+          <span
+            className={`p-speedhero__live${
+              autoFailMsg ? " p-speedhero__live--fail" : ""
+            }`}
+            title={autoFailMsg ?? undefined}
+          >
             <i aria-hidden />
-            {updatedAt == null ? t("speed.waitingData") : t("speed.autoRefresh")}
+            {autoFailMsg ? (
+              t("speed.autoRefreshFailed")
+            ) : updatedAt == null ? (
+              t("speed.waitingData")
+            ) : (
+              t("speed.autoRefresh")
+            )}
           </span>
           {updatedAt != null && (
             <span

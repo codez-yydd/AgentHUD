@@ -386,7 +386,18 @@ export function LayoutEditorBar({
     >
       <div className="layout-editor__top">
         <div className="layout-editor__heading">
-          <span className="layout-editor__title">{t("customize.title")}</span>
+          {/* 面板窄档隐藏两段操作说明后，完整文字放进标题的 title 供悬浮
+              查看；主窗口（thumb 为 false）不出现 title 属性，DOM 不变 */}
+          <span
+            className="layout-editor__title"
+            title={
+              thumb
+                ? [t("customize.editBarHint"), t("customize.schemeSwitchHint")].join("\n")
+                : undefined
+            }
+          >
+            {t("customize.title")}
+          </span>
           <span className="layout-editor__badge">{t("customize.editing")}</span>
           <span className="layout-editor__meta">
             {t("customize.cardCount", { count: pageDefs.length })}

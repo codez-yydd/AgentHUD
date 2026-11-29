@@ -60,19 +60,18 @@ const WINDOW_TITLE_KEYS: Record<string, MessageKey> = {
 };
 
 /** 单条凭证的配额卡（QuotaCard）：备注名 + 套餐/状态胶囊 + 主行环 +
- *  窗口行 + 按量余额 + 错误/说明行。
- *
- *  resetDisplay / now：兼容保留的入参——改用 QuotaCard 后重置时间的展示
- *  偏好与时钟由 QuotaCard 内部的 useResetContext 自取（与调用方同源的
- *  共享 context），SummaryTab 等既有调用点无需改动。 */
+ *  窗口行 + 按量余额 + 错误/说明行。重置时间的展示偏好与时钟由 QuotaCard
+ *  内部的 useResetContext 自取（与调用方同源的共享 context）。 */
 export function QuotaEntryCard({
   entry,
   accent,
+  compact = false,
 }: {
   entry: ProviderQuotaEntry;
   accent: string;
-  resetDisplay?: { countdown: boolean; datetime: boolean };
-  now?: number;
+  /** compact（任务 Q）：透传 QuotaCard——不画环，标题行 + 单行窗口行
+   *  （汇总页 Kimi 凭证分组用）；不传（默认）保持带环卡不变。 */
+  compact?: boolean;
 }) {
   const { t } = useI18n();
   const badge = statusBadge(entry.status);
@@ -212,6 +211,7 @@ export function QuotaEntryCard({
       rows={rows}
       notice={notice}
       foot={foot}
+      compact={compact}
     />
   );
 }

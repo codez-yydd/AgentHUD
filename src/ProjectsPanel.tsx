@@ -80,6 +80,23 @@ function sessionTimeText(first: number, last: number): string {
   return a.slice(0, 5) === b.slice(0, 5) ? `${a} ~ ${b.slice(6)}` : `${a} ~ ${b}`;
 }
 
+/** 在路径最后一个「/」后插入换行机会（<wbr>，样式配合容器的
+ *  overflow-wrap:anywhere）：窄窗下路径优先在目录段末断行；断不开时按
+ *  - 自然断（hyphen 是合法断点，不算词中断）；整段放不下才字内兜底。
+ *  完整路径始终在行 title。不用 inline-block 拆段——WKWebView 的
+ *  -webkit-box 给 atomic inline 多算一行，两行内容会误带省略号。 */
+function PathSplit({ path }: { path: string }) {
+  const i = path.lastIndexOf("/");
+  if (i < 0 || i >= path.length - 1) return <>{path}</>;
+  return (
+    <>
+      {path.slice(0, i + 1)}
+      <wbr />
+      {path.slice(i + 1)}
+    </>
+  );
+}
+
 /** 项目列表的一行（整行按钮）：32px 中性文件夹块 + 项目名 + 花费 /
  *  胶囊行（Token · 请求 · 会话）/ 来源占比堆叠条 / 前二来源图例 + 其余个数 */
 function ProjectRow({
@@ -118,7 +135,11 @@ function ProjectRow({
           className={`p-prow__name${project.is_unknown ? " p-prow__name--unknown" : ""}`}
           title={project.display_path ?? undefined}
         >
-          {project.is_unknown ? t("projects.unknown") : project.display_path}
+          {project.is_unknown ? (
+            t("projects.unknown")
+          ) : (
+            project.display_path && <PathSplit path={project.display_path} />
+          )}
         </span>
         <span className="p-prow__cost">
           <CostCell usd={project.cost_usd} currency={currency} fxRate={fxRate} />
@@ -433,7 +454,10 @@ export function ProjectsPanel({ preset, custom, currency, fxRate }: Props) {
             <span className="p-sesshead__namefull">
               {t("projects.sessionsOf", { name: selName })}
             </span>
-            <span className="p-sesshead__nameshort">{selName}</span>
+            {/* 短名按项目列表行同款规则拆段：不在词中间断开（1.4） */}
+            <span className="p-sesshead__nameshort">
+              {sel.is_unknown ? selName : <PathSplit path={selName} />}
+            </span>
           </span>
           {/* 会话来源筛选：共用 DropdownMenu（与外壳设备筛选同款胶囊观感，
               作用域见 index.css 的 .p-sesshead .p-device）；空值哨兵沿用

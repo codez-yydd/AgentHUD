@@ -37,7 +37,7 @@ interface Props {
  * 设置页（悬浮窗）：只保留悬浮窗自身的窗口级设置——基准字号 / 窗口大小 /
  * 语言 / 灵动岛设置入口。
  * ZCode 账号切换与关于与更新两卡已迁至主窗口（凭证与账号页 / 设置页），
- * 本页仅在更新就绪时底部给一条去主窗口安装的引导（红点仍在顶栏菜单入口）。
+ * 本页仅在更新就绪时底部给一条去主窗口安装的引导（红点仍在「更多」菜单入口）。
  * 应用级配置（面板透明度、悬浮窗开关、开机自启、数据来源、重置时间展示、
  * 汇率、网络代理、全局快捷键）已全部迁至主窗口设置页，本页不再是其入口。
  * 单列滚动，改完即存（无整页保存按钮）。
@@ -47,7 +47,7 @@ export function SettingsPanel({ onBack }: Props) {
   const [error, setError] = useState<string | null>(null);
 
   // ===== 更新就绪引导：设置页不再挂更新卡（检查/下载/安装全部迁至主窗口
-  // 设置页），但顶栏菜单设置入口的红点（StatsPanel）仍按同一份 localStorage
+  // 设置页），但「更多」菜单设置入口的红点（StatsPanel）仍按同一份 localStorage
   // 标记点亮；这里同步读标记，就绪时给用户明确去处，无更新时不渲染 =====
   const [updateReady, setUpdateReady] = useState(() => {
     try {
@@ -177,8 +177,9 @@ export function SettingsPanel({ onBack }: Props) {
           </PillGroup>
         </SettingsCard>
 
-        {/* 语言：与顶栏 LanguageToggle 读写同一 Context，切换后全站即时同步。
-            位置紧随字号 / 窗口大小，构成外观三连（字号 / 大小 / 语言） */}
+        {/* 语言：与 LanguageToggle（主窗口页头 / 报表页）读写同一 Context，
+            切换后全站即时同步。位置紧随字号 / 窗口大小，构成外观三连
+            （字号 / 大小 / 语言） */}
         <SettingsCard title={t("settings.language")} className="p-setcard">
           <PillGroup>
             <PillButton
@@ -221,7 +222,7 @@ export function SettingsPanel({ onBack }: Props) {
 
         {/* ZCode 账号切换与关于与更新两卡已迁至主窗口（凭证与账号页 /
             关于页），本页不再挂载；更新就绪时在底部给一条去主窗口关于页
-            安装的引导（顶栏菜单设置入口的红点仍照常点亮），无更新时不渲染 */}
+            安装的引导（「更多」菜单设置入口的红点仍照常点亮），无更新时不渲染 */}
         {updateReady && (
           <div className="p-setnotice">
             <span className="p-setnotice__text">

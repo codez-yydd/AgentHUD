@@ -130,8 +130,6 @@ export const en: typeof zh = {
     "stats.unpin": "Disable always on top",
     "stats.github": "GitHub repository",
     "stats.more": "More",
-    "stats.menuViews": "Views",
-    "stats.menuGeneral": "General",
     // Footer update pill and the redesigned "More" menu: version line in the
     // menu header (updateReadyShort in accent color when an update is ready,
     // v falls back to "—") and the dark-appearance toggle row
@@ -220,7 +218,6 @@ export const en: typeof zh = {
     "cursor.notLoggedIn": "Cursor not signed in",
     "cursor.loginHint":
       "Sign in to the Cursor app; local usage is read automatically",
-    "cursor.account": "Account",
     "cursor.unknown": "Unknown",
     "cursor.planQuota": "Plan quotas",
     // Primary-row labels in the plan quota card head (spacing between the
@@ -240,11 +237,7 @@ export const en: typeof zh = {
 
   ...({
     // 模型速度统计面板
-    "speed.title": "Model Speed",
     "speed.subtitle": "Compare average streaming output speed across models",
-    "speed.rangeToday": "Today",
-    "speed.range7d": "7 days",
-    "speed.rangeLabel": "Speed range",
     // Data scope toggle (local / all devices, scope parameter)
     "speed.scopeLocal": "Local",
     "speed.scopeAll": "All",
@@ -256,6 +249,8 @@ export const en: typeof zh = {
     "speed.fastest": "Fastest average speed",
     "speed.fastestHint": "in selected range",
     "speed.autoRefresh": "Auto-refreshes every 30s",
+    // Weak hint when the silent 30s auto-refresh fails (restored on next success)
+    "speed.autoRefreshFailed": "Auto-refresh failed",
     "speed.overviewModels": "Models",
     "speed.overviewRequests": "Requests",
     "speed.overviewMean": "Average speed",
@@ -310,9 +305,6 @@ export const en: typeof zh = {
     "summary.totalCost": "Total cost",
     "summary.sources": "{count} sources",
     "summary.sourcesShort": "sources",
-    "summary.totalTokens": "Total tokens",
-    "summary.costDist": "Cost split",
-    "summary.quotaMonitor": "Quotas",
     "summary.resetDate": "Resets {date}",
     "summary.noToken": "Coding Plan not signed in",
     "summary.quotaFailed": "Quota unavailable",

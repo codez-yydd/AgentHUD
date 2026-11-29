@@ -16,8 +16,6 @@ export const stats = {
   "stats.github": "GitHub 仓库",
   // 顶栏「更多」菜单（视图 / 布局 / 通用 三组）
   "stats.more": "更多",
-  "stats.menuViews": "视图",
-  "stats.menuGeneral": "通用",
   // 改版后的底栏更新胶囊与「更多」菜单：菜单头部版本行（有新版本时用
   // updateReadyShort 并以强调色显示，取不到版本号时 v 为「—」）、深色
   // 外观开关行
@@ -110,7 +108,6 @@ export const stats = {
   // ===== Cursor 面板 =====
   "cursor.notLoggedIn": "未检测到 Cursor 登录",
   "cursor.loginHint": "请在 Cursor 应用中登录，登录后自动读取本地用量",
-  "cursor.account": "账户",
   "cursor.unknown": "未知",
   "cursor.planQuota": "套餐额度",
   // 额度卡卡头主行文案（QuotaCardRow.headLabel）：英文窗口名直接拼「剩余」
@@ -136,11 +133,7 @@ export const stats = {
 // 文案按用户习惯用“平均”）。键集与 en 保持
 // 一致（satisfies 约束）。
 export const speed = {
-  "speed.title": "模型速度",
   "speed.subtitle": "按平均速度比较模型的流式输出表现",
-  "speed.rangeToday": "今日",
-  "speed.range7d": "7天",
-  "speed.rangeLabel": "速度统计范围",
   // 数据口径切换（本机 / 全部设备，scope 参数）
   "speed.scopeLocal": "本机",
   "speed.scopeAll": "全部",
@@ -151,6 +144,8 @@ export const speed = {
   "speed.fastest": "最快平均速度",
   "speed.fastestHint": "当前范围内",
   "speed.autoRefresh": "每 30 秒自动更新",
+  // 30 秒静默刷新失败时顶部卡底行的弱提示（成功后恢复「每 30 秒自动更新」）
+  "speed.autoRefreshFailed": "自动刷新失败",
   "speed.overviewModels": "模型",
   "speed.overviewRequests": "请求",
   "speed.overviewMean": "平均速度",

@@ -15,7 +15,6 @@ import type {
   OverallStat,
   PricingConfig,
   ProviderQuotaEntry,
-  RangePreset,
   SpeedQuality,
   Stats,
   TrendPoint,
@@ -32,7 +31,7 @@ import {
   TrendChart,
 } from "./widgets";
 import { useDataCache } from "./DataCache";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useI18n } from "./i18n";
 import { useNow } from "./nowClock";
 import { ModelUsageExportModal } from "./ModelUsageExport";
@@ -81,10 +80,6 @@ interface Props {
   agentVisibility: AgentVisibility;
   /** 当前时间范围文案（简洁用量卡副标题；由 StatsPanel 传入） */
   rangeLabel?: string;
-  /** 当前时间范围档位（卡内快捷切换高亮用） */
-  rangePreset?: RangePreset;
-  /** 卡内快捷切换时间范围（与顶部 RangePicker 同一状态） */
-  onRangeChange?: (preset: RangePreset) => void;
   /** 当前设备筛选文案（完整导出图片头部用） */
   deviceLabel?: string;
 }
@@ -487,7 +482,7 @@ function cycleEndMs(iso: string | null | undefined): number | null {
   return Number.isFinite(t) ? t : null;
 }
 
-/** 账号分组的一个窗口行数据（QuotaLine home 排法的输入） */
+/** 账号分组的一个窗口行数据（QuotaLine 单行排法的输入） */
 interface AccountQuotaRow {
   key: string;
   label: string;
@@ -498,7 +493,7 @@ interface AccountQuotaRow {
 
 /** ZCode 多账号额度分组：快照 ≥2 时在「套餐余量」按账号逐组展示。
  *  每组子标题（账号名 + 当前徽标 + 等级徽标 + 非当前组的切换按钮）
- *  + 该账号的 5小时/每周/MCP 行（QuotaLine home 排法）——各账号的 MCP 月度
+ *  + 该账号的 5小时/每周/MCP 行（QuotaLine 单行排法）——各账号的 MCP 月度
  *  额度相互独立，均逐账号展示；每个账号的每周行挂各自的今日增量
  *  （entry.today_delta 来自该账号的带指纹采样；当前账号由 DataCache
  *  用 30s live 值覆盖，两路同账号采样已按 (ts, account) 防抖合流）。
@@ -585,7 +580,6 @@ function AccountQuotaGroup({
                 {rows.map((row, i) => (
                   <QuotaLine
                     key={row.key}
-                    variant="home"
                     label={row.label}
                     remaining={row.remaining}
                     reset={buildReset(row.resetAt)}
@@ -612,25 +606,13 @@ function AccountQuotaGroup({
  *  CLI 登录态与凭证体系是两个独立来源，CLI 可用时上方指标行被 CLI 占用
  *  （直连或后端回退），凭证额度只有这里可见，故 1 条即分组（zai 需 ≥2）；
  *  仅 CLI 可用且无凭证时 entries 为空、不渲染。单条复用 Kimi 页
- *  「其他账号」区同款 QuotaEntryCard，不做账号切换（凭证在凭证页管理）。 */
-function KimiCredentialGroup({
-  entries,
-  now,
-}: {
-  entries: ProviderQuotaEntry[];
-  now: number;
-}) {
-  const resetDisplay = useResetDisplay();
+ *  「其他账号」区同款 QuotaEntryCard，不做账号切换（凭证在凭证页管理）。
+ *  compact（任务 Q）：分组里不画环，标题行 + 单行窗口行，压高度。 */
+function KimiCredentialGroup({ entries }: { entries: ProviderQuotaEntry[] }) {
   return (
     <div className="space-y-1.5 p-qs__creds">
       {entries.map((entry) => (
-        <QuotaEntryCard
-          key={entry.credentialId}
-          entry={entry}
-          accent={AGENT_COLOR.kimi}
-          resetDisplay={resetDisplay}
-          now={now}
-        />
+        <QuotaEntryCard key={entry.credentialId} entry={entry} accent={AGENT_COLOR.kimi} compact />
       ))}
     </div>
   );
@@ -1465,6 +1447,31 @@ export function SummaryTab({
   const heroValue = formatCost(totalCost, currency);
   const heroLong = heroValue.length > 5;
   const heroMoney = splitMoney(heroValue);
+  // 金额字号随可用宽度缩放（10A 第 7 条）：--hero-fit = 基准字号下的文字宽 /
+  // 主列可用宽（下限 0.6），写在卡片元素上、CSS 里 font-size 乘它。只按「超过
+  // 5 个字符」降档盖不住更长的金额（¥30169.55 会压到占比环上），自适应补足。
+  // 量法：先把 --hero-fit 复位 1（读 scrollWidth 会同步强制布局），量完再写
+  // 回；监听卡片宽度（字号一变 value 高度就变，监听 value 自己会反复触发）。
+  const heroValueRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const val = heroValueRef.current;
+    if (!val) return;
+    const card = val.closest<HTMLElement>(".p-shero");
+    if (!card) return;
+    const apply = () => {
+      card.style.setProperty("--hero-fit", "1");
+      const need = val.scrollWidth; // 溢出被裁时仍是文字完整宽度
+      const have = val.clientWidth;
+      const fit =
+        need > 0 && have > 0 && need > have ? Math.max(0.6, have / need) : 1;
+      card.style.setProperty("--hero-fit", fit === 1 ? "1" : fit.toFixed(4));
+    };
+    apply();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(apply);
+    ro.observe(card);
+    return () => ro.disconnect();
+  }, [heroValue]);
   // 环几何：84px / 线宽 8；--long（金额位数多）时 56px / 线宽 7（设计稿 ring()）
   const ringSize = heroLong ? 56 : 84;
   const ringStroke = heroLong ? 7 : 8;
@@ -1513,7 +1520,7 @@ export function SummaryTab({
             <div className="text-[12px] font-semibold text-slate-700">
               {t("customize.noCardsTitle")}
             </div>
-            <p className="mt-1 text-[10px] leading-relaxed text-slate-500">
+            <p className="p-allhidden__hint mt-1 text-[10px] leading-relaxed text-slate-500">
               {t("customize.noCardsHint")}
             </p>
             <div className="mt-3 flex justify-center gap-2">
@@ -1542,14 +1549,22 @@ export function SummaryTab({
         >
           <div className="p-shero__top">
             <div className="p-shero__main">
-              <div className="p-shero__value num" title={heroValue}>
+              <div ref={heroValueRef} className="p-shero__value num" title={heroValue}>
                 {heroMoney.symbol !== "" && (
                   <span className="p-shero__cur">{heroMoney.symbol}</span>
                 )}
                 {heroMoney.num}
               </div>
-              <div className="p-shero__sub num" title={formatTokens(totalTokens)}>
+              {/* 「· N 来源」只在最窄档显示（占比环藏起时补回环中心的来源
+                  数，2.1；平时 display:none）；数字与环中心同源 */}
+              <div
+                className="p-shero__sub num"
+                title={`${formatTokens(totalTokens)} Token · ${t("summary.sources", { count: activeAgents.length })}`}
+              >
                 {formatTokens(totalTokens)} Token
+                <span className="p-shero__srcs">
+                  {` · ${t("summary.sources", { count: activeAgents.length })}`}
+                </span>
               </div>
             </div>
             {/* 占比环：绝对定位在卡片右上角、从标题行顶部开始（视觉与设计稿
@@ -1562,7 +1577,7 @@ export function SummaryTab({
                   cy={ringC}
                   r={ringR}
                   fill="none"
-                  stroke="var(--p-track)"
+                  stroke="var(--p-bar-track)"
                   strokeWidth={ringStroke}
                 />
                 {(() => {
@@ -1660,38 +1675,35 @@ export function SummaryTab({
                       {a.badge}
                     </span>
                   )}
-                  {/* badge 就是最近使用的模型名（DSH）时不再重复显示 currentModel */}
-                  {a.currentModel && !a.badgeIsModel && (
-                    <span
-                      className="p-qs__model"
-                      title={
-                        // 默认 tooltip 是「当前模型」标签；标签被缩短（去掉了
-                        // provider 配置名前缀）时补上完整 id
-                        displayModelName(a.currentModel.model_id) !== a.currentModel.model_id
-                          ? `${t("common.currentModel")} · ${a.currentModel.model_id}`
-                          : t("common.currentModel")
-                      }
-                    >
-                      {displayModelName(a.currentModel.model_id)}
-                    </span>
-                  )}
+                  {/* 当前模型名不再显示（任务 Q：一行放不下，来源页的
+                      「当前模型」卡里有；badge 是模型名时原本也不重复显示） */}
                   {a.cycleResetAt != null && a.cycleResetAt > now ? (
                     // Cursor 的 billing_cycle_end 只有日期精度：时间点仅出 MM-DD，
-                    // 禁止显示由 ISO 日期解析出的假时分；双开「↻ 5d · 09-01」
+                    // 禁止显示由 ISO 日期解析出的假时分；双开「↻ 5d · 09-01」，
+                    // 放不下省略时完整文字进悬浮提示
                     resetDisplay.datetime ? (
-                      <span className="p-qs__meta num">
+                      <span
+                        className="p-qs__meta num"
+                        title={`↻ ${formatCountdownCore(a.cycleResetAt - now)} · ${formatResetStamp(a.cycleResetAt, { withTime: false })}`}
+                      >
                         ↻{" "}
                         {resetDisplay.countdown
                           ? `${formatCountdownCore(a.cycleResetAt - now)} · ${formatResetStamp(a.cycleResetAt, { withTime: false })}`
                           : formatResetStamp(a.cycleResetAt, { withTime: false })}
                       </span>
                     ) : resetDisplay.countdown ? (
-                      <span className="p-qs__meta num">
+                      <span
+                        className="p-qs__meta num"
+                        title={`↻ ${formatCountdownCore(a.cycleResetAt - now)}`}
+                      >
                         ↻ {formatCountdownCore(a.cycleResetAt - now)}
                       </span>
                     ) : null
                   ) : a.cycleResetDate ? (
-                    <span className="p-qs__meta">
+                    <span
+                      className="p-qs__meta"
+                      title={t("summary.resetDate", { date: a.cycleResetDate })}
+                    >
                       {t("summary.resetDate", { date: a.cycleResetDate })}
                     </span>
                   ) : null}
@@ -1736,7 +1748,6 @@ export function SummaryTab({
                         {a.metrics.map((m, i) => (
                           <QuotaLine
                             key={m.label}
-                            variant="home"
                             label={m.label}
                             remaining={100 - m.usedPct}
                             reset={buildReset(m.resetAt)}
@@ -1746,17 +1757,13 @@ export function SummaryTab({
                         ))}
                       </div>
                     )}
-                    <KimiCredentialGroup
-                      entries={kimiCredentialEntries}
-                      now={now}
-                    />
+                    <KimiCredentialGroup entries={kimiCredentialEntries} />
                   </>
                 ) : a.metrics.length > 0 ? (
                   <div className="p-qs__rows">
                     {a.metrics.map((m, i) => (
                       <QuotaLine
                         key={m.label}
-                        variant="home"
                         label={m.label}
                         remaining={100 - m.usedPct}
                         reset={buildReset(m.resetAt)}

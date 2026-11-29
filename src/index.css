@@ -305,20 +305,21 @@ body,
   border-radius: 8px;
   font-size: 11.5px;
   font-weight: 600;
-  background: var(--p-accent);
+  /* 实底 + 白字用 --p-accent-fill（暗色较深，白字可读；亮色同 --p-accent） */
+  background: var(--p-accent-fill);
   color: #fff;
   transition: all 0.15s ease;
   border: none;
   cursor: pointer;
 }
 .btn-primary:hover {
-  background: color-mix(in srgb, var(--p-accent) 86%, #000);
+  background: color-mix(in srgb, var(--p-accent-fill) 86%, #000);
 }
 .btn-primary:disabled {
   /* 禁用态不用 opacity：透明窗口+popover 材质下 WKWebView 对快速 opacity
    * 切换的合成层清理不彻底，重新启用后残留半透明旧层（文字重影+淡斑），
    * 改用低透明度颜色表达，避免触发 opacity 合成层变化 */
-  background: color-mix(in srgb, var(--p-accent) 40%, transparent);
+  background: color-mix(in srgb, var(--p-accent-fill) 40%, transparent);
   color: rgba(255, 255, 255, 0.6);
   cursor: not-allowed;
 }
@@ -390,12 +391,12 @@ body,
   min-width: 0;
 }
 .p-speedhero__label {
-  /* 英文「Fastest average speed」在 300 宽的主列放不下一行：最多两行
-     钳制（词边界断行，放不下的段在字内兜底），纵向超出省略、完整说明
-     在 title。中文（「最快平均速度」6 字）任何档位都是一行 */
+  /* 英文「Fastest average speed」在 300 宽的主列 / 260 窄窗放不下一行：最多
+     三行钳制（词边界断行，放不下的段在字内兜底），纵向超出省略、完整说明
+     在 title。中文（「最快平均速度」6 字）任何档位都是一行，钳制不生效 */
   display: -webkit-box;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  -webkit-line-clamp: 3;
   overflow-wrap: anywhere;
   overflow: hidden;
   font-size: 12px;
@@ -458,6 +459,13 @@ body,
   color: var(--p-text);
   white-space: nowrap;
 }
+/* 每格（标签 + 数值）内容底对齐：一格标签折成两行（英文「Average speed」）
+   时数值不再比同行单行标签格的数值低一格基线（1.8） */
+.p-speedhero__side > div {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
 /* 底行（.sfoot）：左「每 30 秒自动更新」绿点 / 右数据截至短句（完整句进
    title）；英文长文案放不下时折行，不截断 */
 .p-speedhero__foot {
@@ -487,6 +495,13 @@ body,
 }
 .dark .p-speedhero__live i {
   background: #3fd984;
+}
+/* 30 秒静默自动刷新失败：绿点换琥珀点、文字转琥珀文字色（title 带原因） */
+.p-speedhero__live--fail i {
+  background: var(--p-warn);
+}
+.p-speedhero__live--fail {
+  color: var(--p-warn-text);
 }
 .p-speedhero__stamp {
   min-width: 0;
@@ -538,11 +553,15 @@ body,
 /* 加载失败态里的错误原因小字（EmptyState action 内） */
 .p-sstate__reason {
   max-width: 230px;
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1.5;
   color: var(--p-danger);
-  word-break: break-all;
+  /* 整句文字按词断，放不下的超长 token 再字内兜底（英文不从词中间掰开） */
+  word-break: normal;
+  overflow-wrap: anywhere;
   text-align: center;
+  /* 居中说明的末行不留两字孤行（旧内核不认识时自动忽略） */
+  text-wrap: balance;
 }
 
 /* ---------- 速度页 · 模型排行卡（.mrow / .mbar-wrap / .mm / .sdetail）------ */
@@ -594,6 +613,25 @@ body,
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+/* 最窄档（特大字号 + 260 窗）：长模型名（kimi-k3-turbo）不再单行省略——
+   按 - 自然断行最多两行，整段长过两行才词内兜底；右侧数值列不收缩（2.5） */
+@container panel (max-width: 230px) {
+  .p-sprow__name {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+/* 特大字号两档（≤250，中文 / 英文）：排行行顶部间距收紧 2px 让给名字列
+   （10A 第 10 条）——「claude-sonnet-5」要 106.1px、名字列只有 106.0px，
+   差 0.1px 出省略号；两档宽度都放得下单行，不放宽上面的两行钳制阈值 */
+@container panel (max-width: 250px) {
+  .p-sprow__top {
+    gap: 6px;
+  }
 }
 /* 成功率 < 95% 的琥珀小圆点（说明在 title：speed.lowSuccessTip） */
 .p-sprow__warndot {
@@ -680,16 +718,17 @@ body,
   color: var(--p-text-2);
 }
 /* 四格小指标（.mm）：慢 / 平均 / 快 / 首字，格间竖线；数值不带单位
-   （都是速度 t/s，设计稿同款；口径 ≈ 在标签侧，长英文标签折行不截断） */
+   （都是速度 t/s，设计稿同款；口径 ≈ 在标签侧）。轨道 minmax(auto, 1fr)：
+   空间够时四格均分（中文各档与改前逐像素一致）；放不下时轨道最低收到
+   内容宽（标签 nowrap 整词），英文长标签不再从词中间掰开（1.1） */
 .p-sprow__mm {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(4, minmax(auto, 1fr));
   margin: 10px 0 0 22px;
   padding-top: 10px;
   border-top: 1px solid var(--p-sep);
 }
 .p-sprow__mm > div {
-  min-width: 0;
   padding: 0 6px;
 }
 .p-sprow__mm > div + div {
@@ -706,7 +745,9 @@ body,
   font-size: 11.5px;
   line-height: 1.3;
   color: var(--p-text-3);
-  overflow-wrap: anywhere;
+  /* 标签整词一行：宁可整格换行也不词内断（去 anywhere，英文「Average」
+     不再断成 Averag/e；中文标签很短不受影响） */
+  white-space: nowrap;
 }
 .p-sprow__mm b {
   display: block;
@@ -747,9 +788,10 @@ body,
   color: var(--p-warn-text);
 }
 /* 窄容器（260 / 特大字号档）：四格内边距与字号收紧（「≈平均」在 ~34px
-   格里单行放得下），数值降一号；项目胶囊行折行、去分隔点（mock.css
-   ≤280 对 .row-chips 的做法——单行放不下时容器 overflow 会静默裁掉
-   尾项，折行保住全部信息） */
+   格里单行放得下），数值降一号；四格两行两列兜底（minmax 下限仍放不下的
+   特窄档，如英文特大字号 / 中文特大+260 窗——标签保持整词，不词内断）；
+   项目指标行 / 堆叠条 / 图例的 42px 左缩进去掉，和卡片左内边距对齐（3.3：
+   中文 260 窗下三项可排回同一行，堆叠条也更长） */
 @container panel (max-width: 280px) {
   .p-sprow__mm > div {
     padding: 0 4px;
@@ -761,16 +803,45 @@ body,
     font-size: 12.5px;
   }
   .p-prow__chips {
-    flex-wrap: wrap;
     column-gap: 10px;
-    row-gap: 2px;
-    overflow: visible;
   }
   .p-prow__chips > span + span {
     padding-left: 0;
+    margin-left: 0;
   }
   .p-prow__chips > span + span::before {
     display: none;
+  }
+  .p-prow__chips,
+  .p-prow__stack,
+  .p-prow__legend {
+    margin-left: 0;
+  }
+}
+/* 四格连 min-content 都放不下时的兜底：两行两列，每格宽度充足，数值完整
+   （2.6），行首格不画左竖线。放不下的档位：中文最窄档（特大字号 + 260
+   窗，容器 ≈211px，中文标签数值都短也放不下四列）；英文特大档 300 窗
+   （容器 ≈244px，「Average」整词宽，四列 min-content 超出可用宽）——
+   用 data-locale 区分（在 .p-toolbar / .panel-foot 上，:has 向上命中），
+   中文特大档 300 窗（244，四格 min-content 放得下）保持一行四格不变 */
+@container panel (max-width: 230px) {
+  .p-sprow__mm {
+    grid-template-columns: repeat(2, minmax(auto, 1fr));
+    row-gap: 8px;
+  }
+  .p-sprow__mm > div:nth-child(odd) {
+    padding-left: 0;
+    border-left: 0;
+  }
+}
+@container panel (max-width: 250px) {
+  .panel-shell:has(.p-toolbar[data-locale="en"]) .p-sprow__mm {
+    grid-template-columns: repeat(2, minmax(auto, 1fr));
+    row-gap: 8px;
+  }
+  .panel-shell:has(.p-toolbar[data-locale="en"]) .p-sprow__mm > div:nth-child(odd) {
+    padding-left: 0;
+    border-left: 0;
   }
 }
 
@@ -823,18 +894,27 @@ body,
   min-width: 0;
   display: -webkit-box;
   -webkit-box-orient: vertical;
-  /* 长路径最多两行（在 - / / 处自然断行），更长的部分省略，完整路径在
-     title（设计稿为单行省略；300 宽下真实路径 + 花费放不下一行，单行
-     省略号会被截断检查命中，改两行钳制保住可读性） */
+  /* 长路径最多两行（在 - 和 PathSplit 插入的 wbr 处自然断行），更长的部分
+     省略，完整路径在 title（设计稿为单行省略；300 宽下真实路径 + 花费放
+     不下一行，单行省略号会被截断检查命中，改两行钳制保住可读性）。
+     anywhere 只在放不下时字内兜底——正常的断点（- / wbr）优先，窄窗不再
+     出现「workspac|e」这种词中掰断（1.4） */
   -webkit-line-clamp: 2;
-  /* 一段路径长过整行宽时（260 窄窗）在字内兜底断行，保证任何一行都
-      放得下（300 宽的正常路径不受影响，仍按 - / / 断行） */
   overflow-wrap: anywhere;
   overflow: hidden;
   font-size: 13px;
   font-weight: 600;
   line-height: 1.35;
   color: var(--p-text);
+}
+/* 窄容器（≤280，须写在本基础规则之后）：项目名的行数钳制放到 3（1.4）
+   ——窄容器名字区只有 ~80px，优先整词断行后「workspace/」+「floating-
+   monitor」要三行才放得下，钳 2 会把第三行裁掉（几何自查的 vclip 命中）。
+   .p-sesshead__name 的同款规则单独写在它自己的基础规则之后（10A 第 1 条） */
+@container panel (max-width: 280px) {
+  .p-prow__name {
+    -webkit-line-clamp: 3;
+  }
 }
 .p-prow__name--unknown {
   color: var(--p-text-2);
@@ -843,18 +923,50 @@ body,
 .p-prow__cost {
   flex: none;
 }
-/* 胶囊行（.row-chips）：Token · 请求 · 会话，细分隔点，从图标块右缘起 */
+/* 最窄档（≤230，特大字号 + 260 窗）：项目行排两行（10A 第 4 条）——图标块
+   + 名字占第一行（名字拿到图标块右边的整行，「workspace/」「floating-
+   monitor」「data-pipeline」各自成行，不再词中掰断 / 被三行钳制裁掉），
+   花费挪到第二行靠右；人民币与美元两个金额并排（不再上下叠，省高度）。
+   须写在 .p-prow__cost 基础规则之后；其它档位不变 */
+@container panel (max-width: 230px) {
+  .p-prow__top {
+    flex-wrap: wrap;
+  }
+  .p-prow__cost {
+    flex: 0 0 100%;
+    display: flex;
+    align-items: baseline;
+    justify-content: flex-end;
+    gap: 4px;
+  }
+  .p-prow__cost > span {
+    display: flex;
+    align-items: baseline;
+    gap: 4px;
+  }
+}
+/* 胶囊行（.row-chips）：Token · 请求 · 会话，细分隔点，从图标块右缘起。
+   放不下时整项折行（span 各自单行）：column-gap 11px 抵掉「+span」的
+   11px 左内边距（同行观感与单行版一致，分隔点落在前项后面的空隙里），
+   折到下一行行首的项带 -11px 外边距，分隔点被容器 overflow:hidden 裁在
+   左缘外——换行的项前面不带分隔点（1.2，英文 300 宽不再硬切尾项） */
 .p-prow__chips {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   margin: 4px 0 0 42px;
   font-size: 11.5px;
   color: var(--p-text-3);
-  white-space: nowrap;
+  column-gap: 11px;
+  row-gap: 2px;
   overflow: hidden;
+}
+.p-prow__chips > span {
+  white-space: nowrap;
 }
 .p-prow__chips > span + span {
   position: relative;
+  margin-left: -11px;
   padding-left: 11px;
 }
 .p-prow__chips > span + span::before {
@@ -877,7 +989,7 @@ body,
   margin: 6px 0 0 42px;
   border-radius: 999px;
   overflow: hidden;
-  background: var(--p-track);
+  background: var(--p-bar-track);
 }
 .p-prow__stack i {
   display: block;
@@ -952,7 +1064,8 @@ body,
   flex: 1;
   min-width: 0;
   /* 长路径最多两行（与项目列表行同款做法）：单行省略号在 300 宽会命中
-     截断检查，两行钳制 + title 全文兼顾可读与完整 */
+     截断检查，两行钳制 + title 全文兼顾可读与完整；anywhere 只在放不下时
+     字内兜底，断点优先级见 .p-prow__name（PathSplit 的 wbr + -） */
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
@@ -962,6 +1075,14 @@ body,
   font-weight: 600;
   line-height: 1.35;
   color: var(--p-text);
+}
+/* 窄容器（≤280，须写在本基础规则之后，10A 第 1 条）：会话页头名的行数
+   钳制放到 3（同 .p-prow__name）——原来这条误写在基础规则之前，同优先级
+   被后面的两行钳制盖掉，窄窗下「pipeline」整行被裁 */
+@container panel (max-width: 280px) {
+  .p-sesshead__name {
+    -webkit-line-clamp: 3;
+  }
 }
 .p-sesshead__nameshort {
   display: none;
@@ -1067,13 +1188,13 @@ body,
   border-radius: 6px;
   background: var(--p-surface-2);
   color: var(--p-text-2);
-  font-size: 10.5px;
+  font-size: 11px;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .p-sessrow__modelmore {
   flex: none;
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--p-text-3);
 }
 /* 指标行：「标签 值」细分隔点隔开，整体可折行、项内不截断（每项 title 保留） */
@@ -1422,14 +1543,15 @@ body.card-resizing * {
 }
 .layout-editor__btn--primary {
   border-color: transparent;
-  background: var(--p-accent);
+  /* 实底 + 白字用 --p-accent-fill（暗色较深，白字可读） */
+  background: var(--p-accent-fill);
   color: #fff;
   font-weight: 600;
   /* 300 宽放不下四个按钮时「完成」随 flex wrap 落到新行并靠右 */
   margin-left: auto;
 }
 .layout-editor__btn--primary:hover {
-  background: color-mix(in srgb, var(--p-accent) 86%, #000);
+  background: color-mix(in srgb, var(--p-accent-fill) 86%, #000);
   color: #fff;
 }
 .layout-editor__btn:focus-visible,
@@ -1516,20 +1638,20 @@ body.card-resizing * {
   min-height: 72px;
 }
 /* 窄容器 / 特大字号档（容器 panel 是面板 #root；.panel-shell 限定只作用
-   悬浮面板）：固定说明块收敛，保住卡片清单的可见高度。260 档各收一行，
-   ≤250 直接隐藏并让「显示方案」标签与分段控件上下排 */
+   悬浮面板）：固定说明块收敛，保住卡片清单的可见高度。≤280（含特大字号
+   档）直接隐藏两段说明——单行钳制只剩半句省略号比隐藏更别扭，完整文字在
+   标题的 title 里；「显示方案」标签与分段控件上下排只在 ≤250 生效 */
 @container panel (max-width: 280px) {
-  .panel-shell .layout-editor__hint {
-    display: -webkit-box;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 1;
-    overflow: hidden;
-  }
-}
-@container panel (max-width: 250px) {
   .panel-shell .layout-editor__hint {
     display: none;
   }
+  /* 按钮会折行的档位里「完成」占满第二行：和取消 / 恢复默认连成一条
+     主操作栏，而不是掉在第二行右端的一个孤立按钮 */
+  .panel-shell .layout-editor__btn--primary {
+    flex: 1 1 100%;
+  }
+}
+@container panel (max-width: 250px) {
   .panel-shell .layout-editor__schemes {
     flex-direction: column;
     align-items: stretch;
@@ -1838,10 +1960,17 @@ html[data-font-tier="xl"] .page-stack {
   --p-surface-2: #f4f4f7;
   --p-seg: #e8e8ee;
   --p-track: #e8e8ee;
+  /* 画在卡片上的进度条 / 环的轨道（10A 第 11 条）：亮色同 --p-track；
+     控件底色（.p-seg / .p-scope / .p-switch）继续用 --p-track */
+  --p-bar-track: #e8e8ee;
   --p-sep: #ececf1;
   --p-thumb: #ffffff;
   --p-thumb-shadow: 0 0 0 1px var(--p-line), 0 1px 2px rgba(22, 22, 32, 0.08);
   --p-accent: #4c63f5;
+  /* 实底主按钮的填充色（.btn-primary 等实底 + 白字组合）：亮色与 --p-accent
+     同值；暗色用较深的强调蓝（同 Tailwind 的 sky/indigo-500 实底），保证
+     白字可读。文字 / 图标 / 选中态继续用 --p-accent */
+  --p-accent-fill: #4c63f5;
   /* 琥珀条色（额度偏低一档的填充 / 图形色） */
   --p-warn: #e0a02a;
   /* 琥珀文字色（小字号百分比等，需要更深保证对比度） */
@@ -1871,10 +2000,17 @@ html[data-font-tier="xl"] .page-stack {
   --p-surface-2: #2c2c31;
   --p-seg: #26262b;
   --p-track: #26262b;
+  /* 暗色下条 / 环的轨道比卡片底亮 ~19 个色阶（--p-track 只差 4 个，4px 高
+     的条看不出终点）；控件底色继续用 --p-track（10A 第 11 条） */
+  --p-bar-track: #35353b;
   --p-sep: rgba(255, 255, 255, 0.062);
   --p-thumb: #2c2c31;
   --p-thumb-shadow: 0 0 0 1px rgba(255, 255, 255, 0.09), 0 1px 2px rgba(0, 0, 0, 0.4);
   --p-accent: #8b9dff;
+  /* 实底主按钮填充：--p-accent 的浅色是给文字/图标/选中态的，配白字对比
+     不足（约 2.5:1），实底 + 白字统一用这个较深的强调蓝（同 Tailwind 的
+     sky/indigo-500 实底 #5470e8） */
+  --p-accent-fill: #5470e8;
   --p-warn: #f0a63a;
   --p-warn-text: #fbbf24;
   --p-danger: #ff5c62;
@@ -1967,12 +2103,14 @@ html[data-font-tier="xl"] .page-stack {
   display: none;
 }
 /* 溢出渐隐：右缘常驻（提示后面还有），滚过之后左缘也渐隐（提示前面还有）。
- * 设计稿 .tabs-scroll / .tabs-scroll.scrolled 的 22px / 18px 渐变 */
+ * 设计稿 22px / 18px 渐变偏窄——一个标签约 60–70px，只遮住不到一半时
+ * 露出「Z.a」「Spee」这类半截词；加宽到 36px / 28px（3.2）让被遮的标签
+ * 只剩一点残影，读起来是「后面还有」而不是断掉的词 */
 .p-tabs--fade {
-  mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent);
   -webkit-mask-image: linear-gradient(
     to right,
-    #000 calc(100% - 22px),
+    #000 calc(100% - 36px),
     transparent
   );
 }
@@ -1980,15 +2118,15 @@ html[data-font-tier="xl"] .page-stack {
   mask-image: linear-gradient(
     to right,
     transparent,
-    #000 18px,
-    #000 calc(100% - 22px),
+    #000 28px,
+    #000 calc(100% - 36px),
     transparent
   );
   -webkit-mask-image: linear-gradient(
     to right,
     transparent,
-    #000 18px,
-    #000 calc(100% - 22px),
+    #000 28px,
+    #000 calc(100% - 36px),
     transparent
   );
 }
@@ -2376,6 +2514,36 @@ html[data-font-tier="xl"] .page-stack {
   background: var(--p-surface-2);
   white-space: nowrap;
 }
+/* 最窄两档（特大字号 300 窗 ≈244 / 特大 + 260 窗 ≈211）：模型名这类长胶囊
+   （deepseek-v4.1）不再被硬切——允许收缩并折成两行（放不下再字内兜底），
+   完整文字在 title（2.3）。来源头 / 账号头是固定高的单行（任务 Q），它们的
+   胶囊单独走单行省略，不参与本规则 */
+@container panel (max-width: 250px) {
+  .p-tag {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+  }
+}
+/* 页内标题行（.p-pagehead）的胶囊豁免上面的收缩折行（10A 第 5 条）：标题
+   和胶囊都能收缩时短词（Pro）会被分到一份收缩量掰成两截——胶囊恢复不收缩
+   不折行，空间不够让标题折行 / 省略。额度分组头（.p-qcard__acchead /
+   .p-qs__*）任务 Q 已单独处理，不经此规则 */
+@container panel (max-width: 250px) {
+  .p-pagehead .p-tag {
+    flex: none;
+    display: inline-block;
+    white-space: nowrap;
+    overflow-wrap: normal;
+    overflow: visible;
+  }
+}
 /* 「当前」等需要从一排中性胶囊里挑出来的项：强调色浅底 */
 .p-tag--accent {
   color: var(--p-accent);
@@ -2442,15 +2610,37 @@ html[data-font-tier="xl"] .page-stack {
 }
 
 /* ===== 额度卡（QuotaCard）===== */
+/* 带环卡头（任务 Q 收紧）：上 12px / 下 4px——下内边距就是「卡头和窗口行
+   之间 4px」（分隔线由 .p-qcard__rows 画）；环 58px，头高 ≈74px */
 .p-qcard__head {
   display: flex;
   align-items: center;
   gap: 14px;
-  padding: 9px 16px;
+  padding: 12px 16px 4px;
 }
-/* 无主行（一行百分比都没有）时卡头只留标题行 */
+/* 无主行（一行百分比都没有）时卡头只留标题行（compact 与 plain 同款紧凑头） */
 .p-qcard__head--plain {
-  gap: 6px;
+  padding: 4px 16px;
+}
+/* compact 变体（任务 Q）：不画环，卡头只是一行标题，高 26px */
+.p-qcard__head--compact {
+  padding: 3px 16px;
+}
+.p-qcard__head--compact .p-qcard__titlerow {
+  line-height: 18px;
+}
+.p-qcard__head--compact .p-chip,
+.p-qcard__head--compact .p-tag {
+  margin-block: -1px;
+}
+/* compact 头右侧 meta（如凭证卡「更新于 …」）：11px、放不下收缩省略，
+   完整文字进 title（string meta 由组件挂 title） */
+.p-qcard__head--compact .p-qcard__headmeta {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 11px;
 }
 .p-qcard__titlerow {
   display: flex;
@@ -2461,10 +2651,16 @@ html[data-font-tier="xl"] .page-stack {
   font-size: 12px;
   font-weight: 500;
   color: var(--p-text-2);
+  line-height: 16px;
   /* 标题 + 套餐/状态胶囊 + 更新时间一行放不下时（如凭证卡的「平台账号 +
      按量计费 + 更新于 …」），更新时间整段掉到第二行靠右，任何一项都不截断 */
   flex-wrap: wrap;
   row-gap: 2px;
+}
+/* 标题行里的胶囊（18.4px 高）比行框高：收进行框内，避免撑高卡头 */
+.p-qcard__titlerow .p-chip,
+.p-qcard__titlerow .p-tag {
+  margin-block: -1.5px;
 }
 .p-qcard__titletext {
   min-width: 0;
@@ -2480,7 +2676,20 @@ html[data-font-tier="xl"] .page-stack {
   gap: 6px;
   font-size: 11.5px;
   font-weight: 400;
+  line-height: 15px;
   color: var(--p-text-3);
+}
+/* 最窄档（特大字号 + 260 窗）：titlerow 折行后的「更新于 …」右端不再伸出
+   卡片 2px——可收缩、放不下省略，完整时间进 title（panelCards 给 string
+   meta 挂了 title）（2.8） */
+@container panel (max-width: 230px) {
+  .p-qcard__headmeta {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
 }
 /* 卡头主行：58px 环（弧长 = 剩余比例，线宽 6 圆头，最少 2.5%）+ 右侧三行 */
 .p-qcard__ring {
@@ -2517,6 +2726,7 @@ html[data-font-tier="xl"] .page-stack {
   margin-top: 2px;
   font-size: 14px;
   font-weight: 600;
+  line-height: 18px;
   color: var(--p-text);
   white-space: nowrap;
   min-width: 0;
@@ -2528,10 +2738,12 @@ html[data-font-tier="xl"] .page-stack {
 }
 .p-qcard__left .p-chip {
   flex: none;
+  margin-block: -1px;
 }
 .p-qcard__meta {
   margin-top: 1px;
   font-size: 12px;
+  line-height: 15px;
   color: var(--p-text-3);
   white-space: nowrap;
   overflow: hidden;
@@ -2583,7 +2795,7 @@ html[data-font-tier="xl"] .page-stack {
   align-items: center;
   gap: 5px;
   min-width: 0;
-  padding: 3px 16px 1px;
+  padding: 1px 16px;
 }
 .p-qcard__accname {
   min-width: 0;
@@ -2595,7 +2807,11 @@ html[data-font-tier="xl"] .page-stack {
   text-overflow: ellipsis;
 }
 .p-qcard__acchead .p-tag {
-  flex: none;
+  /* 账号头固定 22px 单行：胶囊收缩省略（完整文字在 title），不折行 */
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .p-qcard__accswitch {
   margin-left: auto;
@@ -2612,7 +2828,8 @@ html[data-font-tier="xl"] .page-stack {
   margin: 6px 2px 0;
   font-size: 11.5px;
   line-height: 1.5;
-  word-break: break-all;
+  word-break: normal;
+  overflow-wrap: anywhere;
 }
 .p-qcard__switchnotice--ok {
   color: var(--p-ok);
@@ -2637,7 +2854,8 @@ html[data-font-tier="xl"] .page-stack {
   color: var(--p-warn-text);
   font-size: 11.5px;
   line-height: 1.5;
-  word-break: break-all;
+  word-break: normal;
+  overflow-wrap: anywhere;
 }
 /* 空态提示卡（如 Cursor 无 events 数据：出错原因或「暂无数据」） */
 .p-emptynote {
@@ -2646,103 +2864,126 @@ html[data-font-tier="xl"] .page-stack {
   font-size: 11.5px;
   line-height: 1.6;
   color: var(--p-text-3);
-  word-break: break-all;
+  /* 居中说明的末行不留两字孤行（旧内核不认识时自动忽略） */
+  text-wrap: balance;
+  word-break: normal;
+  overflow-wrap: anywhere;
 }
 
-/* ===== 窗口行（QuotaLine，设计稿 .qrow）===== */
+/* ===== 窗口行（QuotaLine，任务 Q 第二版排法）：文字行 + 整宽进度条 =====
+ * 上文字行（高 18px）：左 = 窗口名 + note + 今日增量胶囊，右 = 重置时间 +
+ * 百分比（列宽固定 36px，所有行的百分比右缘对齐）；下 = 占满整行宽度的
+ * 4px 进度条（与文字行间距 3px）——胶囊 / 文字都不会把条挤短，每行条的
+ * 左右缘完全对齐。行高 ≈ 4+18+3+4+4 = 33px。行间不画分隔线。 */
 .p-qrow {
-  position: relative;
-  padding: 4px 16px 5px;
+  padding: 4px 16px;
 }
-.p-qrow::before {
-  content: "";
-  position: absolute;
-  top: 0;
-  left: 16px;
-  right: 16px;
-  border-top: 1px solid var(--p-sep);
-}
-/* 最后一行不画分隔线；row 变体的首行也不画（列表分隔由使用方的
-   卡头 / 行容器负责），home 变体每行都画（设计稿 .qs 块间都有顶线） */
-.p-qrow--last::before,
-.p-qrow:first-child:not(.p-qrow--home)::before {
-  content: none;
-}
-.p-qrow__top {
+.p-qrow__text {
   display: flex;
   align-items: center;
-  gap: 8px;
+  /* 左右两组放不下时折成两行文字（右组掉到第二行仍靠右），进度条不受
+     影响始终占满整行 */
+  flex-wrap: wrap;
+  min-width: 0;
   font-size: 12px;
+  line-height: 18px;
 }
+.p-qrow__grp {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.p-qrow__grp--a {
+  flex: 1 1 auto;
+}
+.p-qrow__grp--b {
+  flex: none;
+  margin-left: auto;
+}
+/* 窗口名：12px/500，放不下收缩省略（完整文字在 title） */
 .p-qrow__lab {
   flex: 0 1 auto;
   min-width: 0;
-  max-width: 58%;
   font-weight: 500;
-  color: var(--p-text);
+  color: var(--p-text-2);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* 窗口名后的灰色小字（如 MCP 的「12/1000」） */
 .p-qrow__note {
   flex: none;
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--p-text-3);
   white-space: nowrap;
 }
-.p-qrow__top .p-chip {
-  flex: none;
+/* 今日增量胶囊：高 18px = 文字行行框，不撑高也不挤到进度条；放不下收缩
+   省略（title 由组件挂完整文案） */
+.p-qrow__chip {
+  flex: 0 1 auto;
+  min-width: 0;
+  height: 18px;
+  padding: 1px 6px;
 }
-/* 重置位的自定义文案（如「已用 $1.35 / $35.00」）：颜色同重置时间 */
+.p-qrow__chiptext {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* 重置位的自定义文案（如「已用 $1.35 / $35.00」）：与重置时间同款灰字 */
 .p-qrow__resettext {
-  margin-left: auto;
-  font-size: 12px;
+  min-width: 0;
+  font-size: 11px;
   color: var(--p-text-3);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.p-qrow__top .p-reset {
-  margin-left: auto;
+/* 重置时间：11px 灰字，空间不够时收缩省略（完整文案在 title） */
+.p-qrow .p-reset {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-size: 11px;
   color: var(--p-text-3);
   white-space: nowrap;
   overflow: hidden;
 }
-.p-qrow__bottom {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-top: 4px;
-}
-.p-qrow__bottom--quiet {
-  margin-top: 2px;
-  font-size: 12px;
-  color: var(--p-text-3);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
+/* 百分比：12.5px/600 等宽数字，右对齐、列宽固定 36px（各行右缘对齐） */
 .p-qrow__pct {
   flex: none;
   width: 36px;
   text-align: right;
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 600;
 }
 /* 条下面再补的一行小字（如「已用 N / 总量」） */
 .p-qrow__below {
-  margin-top: 3px;
-  font-size: 11.5px;
+  margin-top: 2px;
+  font-size: 11px;
   color: var(--p-text-3);
 }
+/* 没有百分比的行（超额消费金额、余额这类）：只有文字行，名字在左、文案
+   靠右；文案放不下时整段折到第二行（名字一行、文案一行），金额不省略 */
+.p-qrow--quiet .p-qrow__grp--b {
+  flex: 0 1 auto;
+  color: var(--p-text-2);
+  font-size: 12px;
+  line-height: 18px;
+  text-align: right;
+  white-space: normal;
+  word-break: normal;
+  overflow-wrap: anywhere;
+}
 
-/* 进度条（设计稿 .qbar）：6px 高、轨道灰、填充三档色 */
+/* 进度条（任务 Q）：占满整行宽度（与文字行间距 3px）、4px 高、2px 圆角、
+   轨道灰、填充三档色 */
 .p-qbar {
-  flex: 1;
-  min-width: 0;
-  height: 6px;
-  border-radius: 999px;
-  background: var(--p-track);
+  display: block;
+  margin-top: 3px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--p-bar-track);
   overflow: hidden;
 }
 .p-qbar i {
@@ -2790,65 +3031,16 @@ html[data-font-tier="xl"] .page-stack {
     display: none;
   }
 }
-
-/* ===== home 变体（汇总页「套餐余量」，设计稿 .qs）：上行 = 名字 + note +
-   增量胶囊 + 靠右百分比；下行 = 条 + 重置时间（靠右），左缩进 32px ===== */
-.p-qrow--home {
-  padding: 8px 16px 10px;
+/* 窗口行单行排法（任务 Q）：两段重置时间都开时，默认宽度只放倒计时一段
+   （完整文案在 title 悬浮提示）；宽窗（容器 ≥380px）两段都放。只作用于
+   .p-qrow 里的行；卡头的 .p-reset 保持上面 ≤280 收起的原行为 */
+.p-qrow .p-reset--both .p-reset__stamp {
+  display: none;
 }
-.p-qrow__hometop {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-.p-qrow__homename {
-  min-width: 0;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--p-text);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.p-qrow__homenote {
-  flex: none;
-  font-size: 12px;
-  color: var(--p-text-3);
-  white-space: nowrap;
-}
-.p-qrow__hometop .p-chip {
-  flex: none;
-}
-.p-qrow__homepct {
-  margin-left: auto;
-  flex: none;
-  font-size: 13px;
-  font-weight: 600;
-}
-.p-qrow__homebottom {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-top: 7px;
-  padding-left: 32px;
-}
-.p-qrow__homebottom .p-qbar {
-  flex: 1;
-}
-.p-qrow__homebottom .p-reset {
-  flex: none;
-  font-size: 11.5px;
-  color: var(--p-text-3);
-}
-.p-qrow__homebottom .p-qrow__quiet {
-  flex: 1;
-  min-width: 0;
-  font-size: 12px;
-  color: var(--p-text-3);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+@container panel (min-width: 380px) {
+  .p-qrow .p-reset--both .p-reset__stamp {
+    display: inline;
+  }
 }
 
 /* ===== 总花费卡（SpendCard，设计稿 .spend）===== */
@@ -2890,9 +3082,10 @@ html[data-font-tier="xl"] .page-stack {
   margin-top: 5px;
   font-size: 12px;
   color: var(--p-text-3);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  /* 允许折行不省略：自定义时间范围下小字变长（日期区间 · Token）放不下
+     时折到第二行（1.10）；默认时间范围的短文案一行放得下，观感不变。
+     不设行高（10A 第 6 条：1.4 会让单行也矮 1px，各来源页卡片整体上移） */
+  white-space: normal;
 }
 /* 宽容器（≥380）大数字提一档 */
 @container panel (min-width: 380px) {
@@ -2909,6 +3102,11 @@ html[data-font-tier="xl"] .page-stack {
   border-top: 1px solid var(--p-sep);
 }
 .p-metric {
+  /* 纵向 flex + 底对齐：同排有格子标签折成两行（英文「Local avg speed」）
+     时，各格数值仍在同一条基线上（标签底部对齐）（1.8） */
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
   padding: 10px 4px 12px;
   min-width: 0;
   text-align: center;
@@ -2933,16 +3131,34 @@ html[data-font-tier="xl"] .page-stack {
 
 /* ===== 单行卡扩展（InlineCard；基础 .p-inline / __label / __value / __meta
    在下方「详情页通用小组件」分节）===== */
-/* 值推到右侧（设计稿 .inline .v 的 margin-left:auto；旧用方不加 --push 保持原排） */
+/* 尾部容器（10A 第 3 条，结构见 panelCards.tsx）：值 + 时间 + 右侧操作。
+   grow:1 吃掉主行剩余空间（取代旧的 margin-left:auto——auto margin 只推盒
+   不加宽，WKWebView 对 wrap 容器的 intrinsic 宽度偏小时尾部盒太窄，本可
+   一行的「值+时间」会被拆行），内容 justify-content:flex-end 靠右——放得下
+   时子元素位置与旧排法逐像素一致。主行空间不够时先让时间（和「其他账号」
+   的按钮组）折到容器第二行靠右，值保持完整；窄到值自己一行都放不下时值才
+   收缩省略（基础 .p-inline__value 的 min-width:0 + ellipsis，完整文字在
+   title） */
+.p-inline__tail {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 0 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+/* 值不再主动收缩让位给时间（旧规则 margin-left:auto 已由 tail 承担）：
+   收缩只在 tail 连值都容不下时发生 */
 .p-inline--push .p-inline__value {
-  flex: 0 0 auto;
-  margin-left: auto;
+  flex: 0 1 auto;
 }
 .p-inline__value--quiet {
   font-weight: 500;
   color: var(--p-text-2);
 }
-/* 整卡按钮态（可展开行）：悬停底色浅一档 */
+/* 整卡按钮态（可展开行）：外层是 div[role=button]（10A 第 3 条，end 里可能
+   嵌真 button），原来靠 <button> 元素默认样式的属性在这里补齐；悬停底色浅一档 */
 .p-inline--btn {
   width: 100%;
   border: 0;
@@ -2953,6 +3169,11 @@ html[data-font-tier="xl"] .page-stack {
 }
 .p-inline--btn:hover {
   background: var(--p-card-hover);
+}
+/* 键盘聚焦环（对齐 card-frame__control；鼠标点击不显环） */
+.p-inline--btn:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--p-accent) 50%, transparent);
+  outline-offset: -2px;
 }
 .p-inline__end {
   flex: none;
@@ -2975,14 +3196,18 @@ html[data-font-tier="xl"] .page-stack {
 .p-inline__arrow--open {
   transform: rotate(-90deg);
 }
-/* 「其他账号」单行卡里的手动刷新图标按钮 */
+/* 「其他账号」单行卡里的手动刷新图标按钮（真 <button>，10A 第 3 条）：
+   原来是 span[role=button]，改成 button 后在这里重置 UA 默认样式 */
 .p-inline__refresh {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 24px;
   height: 24px;
+  padding: 0;
+  border: 0;
   border-radius: 7px;
+  background: transparent;
   color: var(--p-text-3);
   cursor: pointer;
   transition: color 0.14s ease, background 0.14s ease;
@@ -2994,6 +3219,10 @@ html[data-font-tier="xl"] .page-stack {
 .p-inline__refresh:hover {
   color: var(--p-text);
   background: var(--p-hover);
+}
+.p-inline__refresh:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--p-accent) 50%, transparent);
+  outline-offset: 1px;
 }
 .p-inline__refresh.is-disabled {
   opacity: 0.4;
@@ -3013,7 +3242,7 @@ html[data-font-tier="xl"] .page-stack {
   margin: 10px 16px 0;
   border-radius: 999px;
   overflow: hidden;
-  background: var(--p-track);
+  background: var(--p-bar-track);
 }
 .p-stack i {
   display: block;
@@ -3145,6 +3374,19 @@ html[data-font-tier="xl"] .page-stack {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* 最窄档（特大字号 + 260 窗）：「模型用量」行模型名同 .p-sprow__name——
+   最多两行按 - 断行，不再单行省略（2.5） */
+@container panel (max-width: 230px) {
+  .p-mrow__name {
+    white-space: normal;
+  }
+  .p-mrow__nametext {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow-wrap: anywhere;
+  }
+}
 .p-mrow__sub {
   margin-top: 2px;
   font-size: 11.5px;
@@ -3228,6 +3470,18 @@ html[data-font-tier="xl"] .page-stack {
   font-size: 11.5px;
   color: var(--p-text-3);
 }
+/* 最窄两档（特大字号档 / 特大 + 260 窗）：页内标题（来源名 / 账号邮箱这类
+   长度没有上限的标识符）允许两行，两行仍放不下才省略（完整文字在 title）；
+   邮箱这类无断点 token 靠 anywhere 字内兜底分成两行（1.9 / 2.9） */
+@container panel (max-width: 250px) {
+  .p-pagehead__title {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
 
 /* ---------- 来源页卡片的窄容器适配（特大字号档逻辑宽 ≈244px 同样命中）---------- */
 @container panel (max-width: 280px) {
@@ -3240,9 +3494,12 @@ html[data-font-tier="xl"] .page-stack {
   .p-cardhead__end .p-sort__item {
     padding: 0 5px;
   }
-  /* 模型行副行（请求 N · Token N）英文更长，窄容器降到微字下限 */
+  /* 模型行副行（请求 N · Token N）英文更长，窄容器降到微字下限仍差几个
+     像素时直接允许折行（不再省略截断）（1.5）；不设行高（10A 第 6 条：
+     1.35 会让单行矮 1.5–2px），折两行时用继承的行高 */
   .p-mrow__sub {
     font-size: 11px;
+    white-space: normal;
   }
   /* 额度卡卡头（任务 5）：长标题（Coding Plan / 窗口名+增量胶囊）挤时
      收紧间距并给标题降一号；主行「窗口名剩余 + 增量胶囊」放不下折行，
@@ -3324,14 +3581,22 @@ html[data-font-tier="xl"] .page-stack {
 }
 .p-shero__value {
   margin-top: 5px;
-  font-size: 40px;
+  /* 基准字号（各档在下面覆盖 --hero-size）；实际字号 = 基准 × --hero-fit，
+     --hero-fit 由 SummaryTab 量「基准字号文字宽 / 主列可用宽」写入（下限
+     0.6），普通金额量出来就是 1、观感不变（10A 第 7 条） */
+  --hero-size: 40px;
+  font-size: calc(var(--hero-size, 40px) * var(--hero-fit, 1));
   font-weight: 700;
+  /* 紧凑行高（1.04）的字体自然行界会超出行盒几 px（几何自查的 vclip 会
+     命中），不裁纵向（overflow-y: visible）——横向 overflow hidden +
+     ellipsis 是自适应字号失效时的最后一道保险（文字右缘不再压到占比环上），
+     溢出被裁时 scrollWidth 仍是文字完整宽度，量宽逻辑不受影响 */
+  overflow-x: hidden;
+  text-overflow: ellipsis;
   line-height: 1.04;
   letter-spacing: -0.035em;
   color: var(--p-ink);
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 .p-shero__cur {
   margin-right: 1px;
@@ -3344,6 +3609,10 @@ html[data-font-tier="xl"] .page-stack {
   margin-top: 5px;
   font-size: 12px;
   color: var(--p-text-3);
+}
+/* 来源数小字：只出现在最窄档（占比环隐藏时补回这条信息，2.1），见下方容器查询 */
+.p-shero__srcs {
+  display: none;
 }
 .p-shero__ring {
   position: absolute;
@@ -3381,13 +3650,13 @@ html[data-font-tier="xl"] .page-stack {
   --ring: 56px;
 }
 .p-shero--long .p-shero__value {
-  font-size: 34px;
+  --hero-size: 34px;
 }
 .p-shero--long .p-shero__ringcenter b {
   font-size: 14px;
 }
 .p-shero--long .p-shero__ringcenter span {
-  font-size: 10px;
+  font-size: 11px;
 }
 /* 容器 ≤280（260 窗 / 放大字号档）：数字 34、环 68（--long 数字 28） */
 @container panel (max-width: 280px) {
@@ -3396,10 +3665,29 @@ html[data-font-tier="xl"] .page-stack {
     --ring-gap: 8px;
   }
   .p-shero__value {
-    font-size: 34px;
+    --hero-size: 34px;
   }
   .p-shero--long .p-shero__value {
-    font-size: 28px;
+    --hero-size: 28px;
+  }
+}
+/* 最窄档（特大字号 + 260 窗，容器内宽 ≈155px）：占比环藏起来（数字和标题
+   让完 --ring 宽度只剩 ~79px，「¥26.33」放不下被截成省略号串）；右侧留白
+   归零，数字占满整行。环中心的来源数挪到下方小字行末尾补回（2.1）。
+   数字字号保持这一档的 34px（长金额仍走 --long 的 28px），不降字号 */
+@container panel (max-width: 230px) {
+  .p-shero {
+    --ring: 0px;
+  }
+  .p-shero__head,
+  .p-shero__top {
+    padding-right: 0;
+  }
+  .p-shero__ring {
+    display: none;
+  }
+  .p-shero__srcs {
+    display: inline;
   }
 }
 /* 容器 ≥380：数字 46、环 96（--long 40 / 64） */
@@ -3413,13 +3701,13 @@ html[data-font-tier="xl"] .page-stack {
     top: 16px;
   }
   .p-shero__value {
-    font-size: 46px;
+    --hero-size: 46px;
   }
   .p-shero--long {
     --ring: 64px;
   }
   .p-shero--long .p-shero__value {
-    font-size: 40px;
+    --hero-size: 40px;
   }
 }
 /* 花费卡跟随主题：暗色下换成深色墨面（设计稿 .dark .hero），
@@ -3509,6 +3797,13 @@ html[data-font-tier="xl"] .page-stack {
   color: var(--p-text-3);
   white-space: nowrap;
   overflow: hidden;
+}
+/* 最窄档（特大字号 + 260 窗）：「140.0K Toke」不再被硬切——允许折行
+   （「140.0K」/「Token」两行），不再裁切（2.3） */
+@container panel (max-width: 230px) {
+  .p-srow__sub {
+    white-space: normal;
+  }
 }
 .p-srow__end {
   flex: none;
@@ -3612,10 +3907,10 @@ html[data-font-tier="xl"] .page-stack {
   overflow: hidden;
 }
 
-/* ---------- 套餐余量（设计稿 quota_home_card / .qs）----------
- * 每个来源一个块：块头（18px 品牌块 + 名称 + 套餐胶囊 + 当前模型 + 周期
- * 重置）+ 该来源的各窗口行（QuotaLine home 排法，行间顶线由 QuotaLine
- * 自己画）。块与块之间 1px 分隔（首块上方不画）。 */
+/* ---------- 套餐余量（任务 Q 紧凑排法）----------
+ * 每个来源一个块：24px 来源头（18px 品牌块 + 名称 + 套餐胶囊 + 右侧周期
+ * 重置小字）+ 该来源的各窗口行（QuotaLine 单行排法，不缩进、行间不画线）。
+ * 块与块之间 8px 间距 + 一条发丝线（首块上方那条充当卡头下的分隔线）。 */
 .p-qslist {
   padding-bottom: 2px;
 }
@@ -3631,49 +3926,74 @@ html[data-font-tier="xl"] .page-stack {
   right: 16px;
   border-top: 1px solid var(--p-sep);
 }
+/* 来源之间：8px 间距 + 上面的发丝线 */
+.p-qs + .p-qs {
+  margin-top: 8px;
+}
 .p-qs--anchor {
   position: relative;
 }
+/* 来源头：高 24px（18px 品牌块 + 上下各 3px，行框收在 18px） */
 .p-qs__head {
   display: flex;
   align-items: center;
-  /* 放不下时当前模型 / 周期重置折到第二行完整显示（不截断） */
-  flex-wrap: wrap;
   gap: 2px 8px;
   min-width: 0;
-  padding: 8px 16px 2px;
+  padding: 3px 16px;
+  line-height: 18px;
 }
 .p-qs__name {
   flex: none;
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 600;
   color: var(--p-text);
   white-space: nowrap;
 }
 .p-qs__head .p-tag {
-  flex: none;
+  /* 套餐胶囊可收缩省略（完整文字在 title），名称保持完整；margin 收进行框 */
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-block: -1px;
 }
-.p-qs__model {
-  flex: 1 1 auto;
-  min-width: 24px;
-  font-size: 11.5px;
+/* 右侧灰色小字（周期重置「↻ 18d 7h」等）：放不下收缩省略，完整文字进
+   title（组件已挂）；收缩权重高于套餐胶囊——先让位的是辅助信息 */
+.p-qs__meta {
+  margin-left: auto;
+  flex: 0 10 auto;
+  min-width: 0;
+  font-size: 11px;
   color: var(--p-text-3);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-.p-qs__meta {
-  margin-left: auto;
-  flex: none;
-  font-size: 11.5px;
-  color: var(--p-text-3);
-  white-space: nowrap;
 }
 .p-qs__empty {
   margin: 0 16px;
   padding: 1px 0 9px;
   font-size: 11.5px;
   color: var(--p-text-3);
+}
+/* 窄档（容器 ≤280：260 窗 / 特大字号）：来源头放不下时折行——套餐胶囊
+   恢复「折两行完整显示」策略（基线同款，不省略不裁切），极端来源（长名 +
+   长模型胶囊，如 DeepSeek Harness）的头临时变高，其余来源仍为 24px 单行 */
+@container panel (max-width: 280px) {
+  .p-qs__head {
+    flex-wrap: wrap;
+    row-gap: 2px;
+    padding-top: 2px;
+    padding-bottom: 2px;
+  }
+  .p-qs__head .p-tag {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    text-overflow: clip;
+    margin-block: 0;
+  }
 }
 .p-qs__fail {
   margin: 0 16px;
@@ -3686,7 +4006,8 @@ html[data-font-tier="xl"] .page-stack {
   padding-bottom: 6px;
   font-size: 11.5px;
   line-height: 1.5;
-  word-break: break-all;
+  word-break: normal;
+  overflow-wrap: anywhere;
 }
 .p-qs__notice--ok {
   color: var(--p-ok);
@@ -3694,22 +4015,22 @@ html[data-font-tier="xl"] .page-stack {
 .p-qs__notice--fail {
   color: var(--p-danger);
 }
-/* 多账号分组 */
+/* 多账号分组：去包裹缩进（窗口行自带 16px 内边距，账号头也自带），避免
+   任务 Q 前的 32px 双重缩进 */
 .p-qs__accts {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  padding: 0 16px;
 }
 .p-qs__acct + .p-qs__acct {
-  margin-top: 4px;
+  margin-top: 2px;
 }
+/* 账号头：一行（账号名 + 当前 / 等级胶囊 + 右侧「切换」按钮），高 ≈22px */
 .p-qs__acchead {
   display: flex;
   align-items: center;
   gap: 5px;
   min-width: 0;
-  padding: 2px 0 3px;
+  padding: 1px 16px;
 }
 .p-qs__accname {
   min-width: 0;
@@ -3720,12 +4041,19 @@ html[data-font-tier="xl"] .page-stack {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* 账号头固定 22px 单行：胶囊收缩省略（完整文字在 title），不折行 */
+.p-qs__acchead .p-tag {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .p-qs__accswitch {
   margin-left: auto;
   flex: none;
 }
 .p-qs__rows {
-  padding-bottom: 8px;
+  padding-bottom: 0;
 }
 /* Kimi 凭证分组（QuotaEntryCard，任务 6 换成 QuotaCard）：分组在「套餐余量」
  * 白卡内部，去掉嵌套卡的白底与投影，只留卡内容（卡头 / 窗口行 / foot），
@@ -3883,10 +4211,6 @@ html[data-font-tier="xl"] .page-stack {
   .p-sumcard .p-sort__item {
     padding: 0 4px;
   }
-  /* 「套餐余量」块头的胶囊放不下时折行完整显示（与来源行标题同策略） */
-  .p-qs__head .p-tag {
-    max-width: 100%;
-  }
   /* 「当前速度」单行卡的 meta 行（模型名 · 来源 · 速度口径）：窄容器下
      允许折行、隐藏分隔点（折行后行首不再出现「·」），信息完整不截断 */
   .p-speed__meta {
@@ -3898,6 +4222,20 @@ html[data-font-tier="xl"] .page-stack {
   }
   .p-speed__meta i {
     display: none;
+  }
+}
+/* 趋势图卡头最窄档（≤230）折行（10A 第 9 条）：趋势卡不是 .p-sumcard，卡头
+   行原本不换行，「用量趋势」差 0.1px 就被压出省略号——排序控件（含卡片
+   折叠 / 复位钮）折到第二行靠右，与「模型用量」卡头在这一档的表现一致。
+   卡头行没有专属类名（widgets.tsx 是共用文件不改 JSX），用 :has(.p-trend-
+   title) 定位；标题 span 的省略由 .section-title > span 提供，折行后不再触发 */
+@container panel (max-width: 230px) {
+  .card-frame__head:has(.p-trend-title) > div {
+    flex-wrap: wrap;
+    row-gap: 2px;
+  }
+  .card-frame__head:has(.p-trend-title) > div > div:last-child {
+    margin-left: auto;
   }
 }
 /* 英文界面同一行更长（「Local average speed」）：300 逻辑宽也放不下，
@@ -4069,6 +4407,16 @@ html[data-font-tier="xl"] .page-stack {
     display: none;
   }
   .panel-foot[data-locale="en"] .panel-foot__liveshort {
+    display: inline;
+  }
+}
+/* 最窄档（特大字号 + 260 窗，逻辑宽 ≈211）：中文整句「已同步 3 台设备」
+   （86px）也放不下，切到短句「已同步」（完整状态在 title）（2.7） */
+@container panel (max-width: 230px) {
+  .panel-foot .panel-foot__livefull {
+    display: none;
+  }
+  .panel-foot .panel-foot__liveshort {
     display: inline;
   }
 }
@@ -4366,6 +4714,25 @@ html[data-font-tier="xl"] .page-stack {
   border-color: var(--p-accent);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--p-accent) 14%, transparent);
 }
+/* 最窄档（特大字号 300 窗，逻辑宽 ≈244）：自定义时间范围的两个日期触发框
+   各占一整行、箭头隐藏，日期本身不折行（1.11）。默认档和 260 窗（逻辑宽
+   260 不命中本查询）保持一行两个框。RangePicker 是主窗口不用的面板组件，
+   结构 .panel-range > div.p-row + 日期行 div（箭头 span 在其中） */
+@container panel (max-width: 250px) {
+  .panel-range > div:not(.p-row) {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+  }
+  .panel-range > div:not(.p-row) > span {
+    display: none;
+  }
+  .panel-range > div:not(.p-row) .p-cal__trigger {
+    width: 100%;
+    justify-content: flex-start;
+    white-space: nowrap;
+  }
+}
 .p-cal__pop {
   z-index: 50;
   padding: 10px;
@@ -4446,7 +4813,8 @@ html[data-font-tier="xl"] .page-stack {
 }
 .p-cal__day.is-selected,
 .p-cal__day.is-selected:hover {
-  background: var(--p-accent);
+  /* 选中日实底白字：同实底主按钮用 --p-accent-fill（暗色下白字可读） */
+  background: var(--p-accent-fill);
   color: #fff;
   font-weight: 600;
 }
@@ -4586,6 +4954,17 @@ html[data-font-tier="xl"] .page-stack {
   font-weight: 600;
   color: var(--p-text);
 }
+/* 收起态（JS 校准加修饰类）：内容自然高度低于遮罩可用高度时不再撑满，
+   上下放开、在遮罩里垂直居中（滚动区按内容自然高度，超高时仍内部滚动） */
+.p-dialog--fit {
+  bottom: auto;
+  top: 50%;
+  transform: translateY(-50%);
+  max-height: calc(100% - 24px);
+}
+.p-dialog--fit .p-dialog__scroll {
+  flex: 0 1 auto;
+}
 .p-dialog__scroll {
   /* 中间滚动区：basis 0 + grow 1，高度完全由弹层剩余空间决定（与内容
      高度无关），超出部分内部滚动——不写 flex 会被内容高度撑出弹层 */
@@ -4657,7 +5036,8 @@ html[data-font-tier="xl"] .page-stack {
 }
 .p-dialog__err--block {
   margin: 0;
-  word-break: break-all;
+  word-break: normal;
+  overflow-wrap: anywhere;
 }
 .p-dialog__err--warn {
   color: var(--p-warn-text);
@@ -4726,14 +5106,20 @@ html[data-font-tier="xl"] .page-stack {
 }
 .p-dialog__codetext {
   min-width: 0;
-  /* 设备码是标识内容，窄卡/特大字号下折行完整显示而不是省略 */
-  overflow-wrap: anywhere;
+  /* 设备码是标识内容，窄卡/特大字号下折行完整显示而不是省略；断点只由
+     JSX 里连字符后的 <wbr /> 提供（normal 下「XXXX-1234」不会在连字符后
+     自动断），避免 anywhere 把连字符单独挤到行首 */
+  overflow-wrap: normal;
   white-space: normal;
   font-family: ui-monospace, "SF Mono", Menlo, monospace;
   font-size: 17px;
   font-weight: 600;
   letter-spacing: 0.14em;
   color: var(--p-ink);
+}
+/* 无连字符的长码：保留任意断点兜底（渲染处按内容加修饰类） */
+.p-dialog__codetext--anywhere {
+  overflow-wrap: anywhere;
 }
 
 /* ---------- 小确认弹层（删除 / 重置 / 切换账号）：白底填满所在卡片 ---------- */
@@ -4785,7 +5171,7 @@ html[data-font-tier="xl"] .page-stack {
   flex: 1;
 }
 
-/* ---------- 汇总页「所有卡片都隐藏」提示卡（SummaryTab，JSX 不动）---------- */
+/* ---------- 汇总页「所有卡片都隐藏」提示卡（SummaryTab）---------- */
 .panel-shell .card-base.px-4.py-6 {
   border-radius: 16px;
 }
@@ -4799,6 +5185,11 @@ html[data-font-tier="xl"] .page-stack {
 .panel-shell .card-base.px-4.py-6 p .text-\[10px\] {
   font-size: 11.5px;
   color: var(--p-text-3);
+}
+/* 居中说明的末行不留两字孤行（如「…仍在运 / 行。」；旧内核自动忽略）。
+   JSX 里的 p 带这个类名，与上面的结构选择器并存 */
+.p-allhidden__hint {
+  text-wrap: balance;
 }
 /* 「恢复全部」主按钮：胶囊改方角 8px（与 btn-primary 同族观感），白字 */
 .panel-shell .card-base.px-4.py-6 .rounded-full.bg-sky-500 {
@@ -4828,6 +5219,29 @@ html[data-font-tier="xl"] .page-stack {
 }
 .panel-shell .fixed.inset-0.z-\[90\] > .bg-elevated .bg-slate-950\/90 {
   border-radius: 10px;
+}
+/* 头部一行（标题 / 页码说明 / 四个工具按钮）换成面板弹层观感：标题同
+   .p-dialog__title（13px/600）、说明同 .p-dialog__hint（11.5px）、按钮同
+   .btn-secondary（26px 高、8px 圆角、--p-surface-2 实底去描边；文字色走
+   Tailwind 的 slate-600 → --p-text-2 映射，禁用态的半透明照旧）。
+   ModelUsageExport 是主窗口共用组件，主窗口不加载本文件不受影响；
+   图片预览块与底部「保存当前页」主按钮不在此列，保持原样 */
+.panel-shell .fixed.inset-0.z-\[90\] > .bg-elevated > .flex.shrink-0:first-child
+  > .min-w-0 > div:first-child {
+  font-size: 13px;
+}
+.panel-shell .fixed.inset-0.z-\[90\] > .bg-elevated > .flex.shrink-0:first-child
+  > .min-w-0 > div:last-child {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--p-text-3);
+}
+.panel-shell .fixed.inset-0.z-\[90\] > .bg-elevated > .flex.shrink-0:first-child
+  > .flex.items-center > button {
+  min-height: 26px;
+  border: none;
+  border-radius: 8px;
+  background: var(--p-surface-2);
 }
 
 /* 面板内复用 card-frame 交互时的外观微调：新卡片不叠旧 card-base 底 */
@@ -4893,7 +5307,8 @@ html[data-font-tier="xl"] .page-stack {
   font-size: 11.5px;
   line-height: 1.55;
   color: var(--p-danger);
-  word-break: break-all;
+  word-break: normal;
+  overflow-wrap: anywhere;
 }
 .p-quotaerr__hint {
   margin-top: 6px;
@@ -4924,7 +5339,8 @@ html[data-font-tier="xl"] .page-stack {
   min-width: 0;
   font-size: 11px;
   line-height: 1.5;
-  word-break: break-all;
+  word-break: normal;
+  overflow-wrap: anywhere;
 }
 .p-quotaerr__result--ok {
   color: var(--p-ok);
@@ -5064,7 +5480,8 @@ html[data-font-tier="xl"] .page-stack {
   font-size: 11.5px;
   line-height: 1.6;
   color: var(--p-text-3);
-  word-break: break-all;
+  word-break: normal;
+  overflow-wrap: anywhere;
 }
 .p-credempty__title {
   font-size: 11.5px;
@@ -5082,7 +5499,8 @@ html[data-font-tier="xl"] .page-stack {
   font-size: 11px;
   line-height: 1.6;
   color: var(--p-text-3);
-  word-break: break-all;
+  word-break: normal;
+  overflow-wrap: anywhere;
 }
 .p-credempty__toggle {
   margin-top: 4px;
@@ -5101,7 +5519,8 @@ html[data-font-tier="xl"] .page-stack {
   font-size: 11.5px;
   font-weight: 500;
   color: #ffffff;
-  background: var(--p-accent);
+  /* 实底 + 白字：同主按钮用 --p-accent-fill（暗色下白字可读） */
+  background: var(--p-accent-fill);
   transition: filter 0.14s ease;
 }
 .p-credempty__add:hover {
@@ -5211,11 +5630,14 @@ html[data-font-tier="xl"] .page-stack {
 }
 
 /* ---------- 详情页通用小组件（当前模型条）---------- */
-/* 当前模型条（设计稿 .inline）：白卡单行，标签弱化、值加重、时间靠右弱化 */
+/* 当前模型条（设计稿 .inline）：白卡单行，标签弱化、值加重、时间靠右弱化。
+   flex-wrap（10A 第 3 条）：窄容器下标签 / 尾部容器折行（行距 2px）；
+   放得下时单行排布与不折行时逐像素一致 */
 .p-inline {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 2px 8px;
   min-width: 0;
   min-height: 50px;
   padding: 8px 16px;
@@ -5245,6 +5667,15 @@ html[data-font-tier="xl"] .page-stack {
   font-size: 11.5px;
   color: var(--p-text-3);
   white-space: nowrap;
+}
+/* ≤250（特大字号档 / 特大 + 260 窗）：标签独占第一行（basis 100%，须写在
+   本基础规则之后——10A 第 3 条），尾部容器在第二行占满整行（基础 grow:1）、
+   内容 justify-end 靠右——值和时间同行放得下，英文特大字号下
+   「claude-sonnet-5」+「4m ago」也放得下，值不再被截成两三个字母 */
+@container panel (max-width: 250px) {
+  .p-inline__label {
+    flex: 0 0 100%;
+  }
 }
 
 

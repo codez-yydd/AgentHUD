@@ -8,7 +8,6 @@ import type {
   CredentialKind,
   Currency,
   PricingConfig,
-  RangePreset,
   StatsTab,
 } from "./types";
 import { getHudBarState, onHudBarState, setHudBarEnabled } from "./hudBar";
@@ -71,7 +70,7 @@ import logo from "./assets/logo.png";
  *  失败时退化为 window.open，参照 UpdaterCard 的 DOWNLOAD_PAGE） */
 const GITHUB_REPO = "https://github.com/codez-yydd/AgentHUD";
 
-/* ===== 顶栏 / 菜单图标（24 视口、currentColor 描边，与主窗口图标集同款；
+/* ===== 底栏 / 「更多」菜单图标（24 视口、currentColor 描边，与主窗口图标集同款；
         面板窄窗内不再用 emoji 字符，避免不同系统渲染成彩色方块） ===== */
 const ICON_REFRESH = (
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
@@ -699,9 +698,9 @@ export function StatsPanel({
               : t("stats.deviceAll");
           })();
 
-  // ===== 顶栏「更多」菜单 =====
-  // 窄窗放不下的入口（报表 / 同步 / 主窗口 / 皮肤 / 设置）与语言、灵动岛
-  // 开关收在这一层，头部只留 刷新 / 主题 / 更多 三个动作。
+  // ===== 底栏「更多」菜单 =====
+  // 窄窗放不下的入口（报表 / 同步 / 主窗口 / 皮肤 / 设置）与语言、深色
+  // 外观、灵动岛开关收在这一层，底栏右侧只留 刷新 · 时间 · 更多。
   const [moreOpen, setMoreOpen] = useState(false);
   const moreAnchorRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
@@ -1037,17 +1036,22 @@ export function StatsPanel({
           pricing={pricing}
           agentVisibility={agentVisibility}
           rangeLabel={summaryRangeLabel}
-          rangePreset={preset}
-          onRangeChange={(p: RangePreset) => setPreset(p)}
           deviceLabel={summaryDeviceLabel}
         />
       )}
 
-      {/* 底栏：左侧 = 更新胶囊 / 打开失败的轻提示 / 同步状态（三者互斥，
-          只占一个元素位）；右侧 = 刷新 · 时间 · 「更多」。原来的两个文字
-          入口「调整显示 / 价格设置」挪进「更多」菜单 */}
+      {/* 底栏：左侧 = 打开失败的轻提示 / 更新胶囊 / 同步状态（三者互斥，
+          只占一个元素位；失败提示优先——新版本胶囊会把它盖住，点了没任何
+          反馈）；右侧 = 刷新 · 时间 · 「更多」。原来的两个文字入口「调整
+          显示 / 价格设置」挪进「更多」菜单 */}
       <div className="panel-foot" data-locale={locale}>
-        {readyVersion ? (
+        {mainOpenFailed ? (
+          // 打开主窗口失败的红色小胶囊：顶替左侧位，不挤右侧按钮
+          //（2.4s 自动消失，见 openMainWindowWithToast；消失后更新胶囊回来）
+          <span className="panel-foot__fail">
+            {t("dashboard.openMainWindowFailed")}
+          </span>
+        ) : readyVersion ? (
           <button
             type="button"
             className="panel-foot__update"
@@ -1056,12 +1060,6 @@ export function StatsPanel({
           >
             {t("stats.newVersionShort", { v: `v${readyVersion}` })}
           </button>
-        ) : mainOpenFailed ? (
-          // 打开主窗口失败的红色小胶囊：顶替左侧同步状态位，不挤右侧按钮
-          //（2.4s 自动消失，见 openMainWindowWithToast）
-          <span className="panel-foot__fail">
-            {t("dashboard.openMainWindowFailed")}
-          </span>
         ) : (
           <span
             className={`panel-foot__live ${

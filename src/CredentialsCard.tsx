@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import type { MessageKey } from "./i18n";
 import { useI18n } from "./i18n";
@@ -396,13 +396,13 @@ export function CredentialsCard({
       )}
       {loadError && (
         <div className="mt-1">
-          <p className="text-[11.5px] text-red-600 leading-relaxed break-all">
+          <p className="text-[11.5px] text-red-600 leading-relaxed break-words">
             {loadError}
           </p>
           {/* 自愈入口：文件损坏（JSON 解析失败等）时增删改全废，提供
               「重置凭证文件」出口（红色危险样式 + 二次确认弹层） */}
           {actionError && (
-            <p className="mt-1 text-[11.5px] text-red-600 leading-relaxed break-all">
+            <p className="mt-1 text-[11.5px] text-red-600 leading-relaxed break-words">
               {actionError}
             </p>
           )}
@@ -419,7 +419,7 @@ export function CredentialsCard({
         </div>
       )}
       {flash && (
-        <p className="text-[11.5px] text-emerald-500 mt-1.5 leading-relaxed break-all">
+        <p className="text-[11.5px] text-emerald-500 mt-1.5 leading-relaxed break-words">
           {flash}
         </p>
       )}
@@ -780,11 +780,18 @@ export function CredentialFormDialog({
       ? t("credentials.oauthTitle")
       : titleText ?? (isEdit ? t("credentials.edit") : t("credentials.add"));
 
-  // 弹层收起校准：内容自然高度不足保底（280px）时去掉 min-height，按内容
-  // 高度收起（OAuth 设备码等短内容不再底部留一大块空白）；内容超过保底或
-  // 被所在卡片钳制时保持 280px 保底 + 内部滚动（矮卡场景表单仍可用）。
-  // CSS 的 min-height: 280px 是默认值，这里用内联样式覆盖；每次渲染后
-  // 校准（OAuth 阶段、凭证类型切换都会改变内容高度），开销可忽略。
+  // 弹层收起校准：按内容自然高度分三档——
+  // 1) 自然高度不足保底（280px）：去掉 min-height 按内容收起（OAuth 设备码
+  //    等短内容不再底部留一大块空白）；
+  // 2) 自然高度高于保底、又低于遮罩可用高度（遮罩高 − 上下各 12px）：加
+  //    --fit 修饰类收起并在遮罩里垂直居中（盖住整个面板的表单不再在滚动区
+  //    里空一大块）；
+  // 3) 自然高度超过遮罩可用高度（盖住矮卡时可用高度很小）：保持 280px 保底
+  //    撑满 + 内部滚动，按钮区吸底始终可见。
+  // 量自然高度前先临时把滚动区按内容排列：滚动区被 flex 拉伸时
+  // scrollHeight 反映的是拉伸后的高度，量不出真实内容高度。CSS 的
+  // min-height: 280px 是默认值，这里用内联样式覆盖；每次渲染后校准（OAuth
+  // 阶段、凭证类型切换、报错出现 / 消失都会改变内容高度），开销可忽略。
   const dialogRef = useRef<HTMLDivElement | null>(null);
   useLayoutEffect(() => {
     const dlg = dialogRef.current;
@@ -792,15 +799,29 @@ export function CredentialFormDialog({
     const scroll = dlg.querySelector<HTMLElement>(".p-dialog__scroll");
     if (!scroll) {
       dlg.style.minHeight = "";
+      dlg.classList.remove("p-dialog--fit");
       return;
     }
+    const prevFlex = scroll.style.flex;
+    scroll.style.flex = "0 0 auto";
     const natural =
       scroll.scrollHeight +
       32 /* 弹层上下内边距 */ +
       20 /* 两个 gap */ +
       (dlg.querySelector<HTMLElement>(".p-dialog__title")?.offsetHeight ?? 0) +
       (dlg.querySelector<HTMLElement>(".p-dialog__acts")?.offsetHeight ?? 0);
-    dlg.style.minHeight = natural < 280 ? "0" : "";
+    scroll.style.flex = prevFlex;
+    // 遮罩可用高度 = 遮罩高 − 上下各 12px（与 .p-dialog 的 inset 一致）；
+    // 量不到遮罩时按不可收起处理，走撑满分支
+    const scrimH = dlg.parentElement?.clientHeight ?? 0;
+    const avail = scrimH > 0 ? scrimH - 24 : 0;
+    if (natural < avail) {
+      dlg.style.minHeight = "0";
+      dlg.classList.add("p-dialog--fit");
+    } else {
+      dlg.style.minHeight = "";
+      dlg.classList.remove("p-dialog--fit");
+    }
   });
 
   return (
@@ -1044,10 +1065,24 @@ function OAuthDeviceView({
         {t("credentials.oauthRegionCurrent", { region: regionLabel })}
       </p>
 
-      {/* user_code 醒目展示 + 复制（验证页要求输入时用）：等宽字体标识内容 */}
+      {/* user_code 醒目展示 + 复制（验证页要求输入时用）：等宽字体标识内容。
+          断行只允许在连字符之后（每段保留结尾连字符、段后插 <wbr />，连字符
+          后紧跟数字处浏览器默认不断，要显式给断点），特大字号下最多断成
+          「XXXX-」/「1234」两行而不是连字符独占一行；无连字符的长码用
+          --anywhere 修饰类保留任意断点兜底 */}
       <div className="p-dialog__code">
-        <span className="p-dialog__codetext">
-          {info?.userCode ?? "····"}
+        <span
+          className={`p-dialog__codetext${
+            (info?.userCode ?? "").includes("-") ? "" : " p-dialog__codetext--anywhere"
+          }`}
+        >
+          {(info?.userCode ?? "····").split("-").map((seg, i, segs) => (
+            <Fragment key={i}>
+              {seg}
+              {i < segs.length - 1 && "-"}
+              {i < segs.length - 1 && <wbr />}
+            </Fragment>
+          ))}
         </span>
         <button
           type="button"
