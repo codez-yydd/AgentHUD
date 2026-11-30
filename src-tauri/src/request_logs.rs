@@ -1478,6 +1478,19 @@ where
     (totals, merged, failed_sources)
 }
 
+/// 合并后的请求日志排序：时间倒序；同毫秒先按 device（None = 本机恒在前，
+/// 远端行按设备 id 稳定序），再按来源名稳定序，最后按行键（row_key）定序，
+/// 保证同源同设备同毫秒的并发记录在两次查询间顺序确定。
+fn sort_merged_rows(merged: &mut [RequestLogRow]) {
+    merged.sort_by(|a, b| {
+        b.started_at
+            .cmp(&a.started_at)
+            .then_with(|| a.device.cmp(&b.device))
+            .then_with(|| a.source.cmp(&b.source))
+            .then_with(|| b.row_key.cmp(&a.row_key))
+    });
+}
+
 /// 请求日志分页的同步实现：7 个本地来源合并后按时间倒序；scope = "all" 时
 /// 并入同步服务端上其他设备的明细（见模块头「全部设备口径」）；device 非空
 /// 时只查该远端设备（见模块头「具体设备筛选」）。lib.rs 注册的
@@ -1541,13 +1554,9 @@ pub fn collect_request_logs(
     let total: i64 = totals.iter().map(|(_, item)| item.requests).sum();
 
     // 时间倒序；同毫秒先按 device（None = 本机恒在前，远端行按设备 id 稳定序），
-    // 再按来源名稳定序（sort_by 稳定，源内保持库内 / 服务端返回顺序）
-    merged.sort_by(|a, b| {
-        b.started_at
-            .cmp(&a.started_at)
-            .then_with(|| a.device.cmp(&b.device))
-            .then_with(|| a.source.cmp(&b.source))
-    });
+    // 再按来源名稳定序，最后按行键（row_key）定序，保证同源同设备同毫秒的并发记录
+    // 在两次查询间顺序确定
+    sort_merged_rows(&mut merged);
 
     let skip = usize::try_from(page.saturating_mul(page_size)).unwrap_or(usize::MAX);
     let mut rows: Vec<RequestLogRow> = merged
@@ -2717,6 +2726,57 @@ mod tests {
         assert_eq!(merged[2].source, "claude");
         assert_eq!(merged[3].device.as_deref(), Some("dev-b"));
         assert_eq!(merged[3].source, "codex");
+    }
+
+    /// 归并排序的确定性次序键：同源同设备同毫秒的并发记录以不同输入顺序排序
+    /// 两次，输出顺序恒一致且等于按 row_key 倒序。
+    #[test]
+    fn merged_sort_orders_same_ms_same_source_by_row_key_desc() {
+        let make = |row_key: &str| RequestLogRow {
+            source: "codex".to_string(),
+            started_at: 1000,
+            model_id: "m".into(),
+            provider_id: "p".into(),
+            input_tokens: 1,
+            output_tokens: 1,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            total_tokens: 2,
+            cost_usd: 0.0,
+            cost_cny: 0.0,
+            session_id: None,
+            project: None,
+            duration_ms: None,
+            ttft_ms: None,
+            speed_tps: None,
+            speed_quality: None,
+            first_token_estimated_tps: None,
+            device: Some("dev-a".to_string()),
+            row_key: row_key.to_string(),
+            status: None,
+            error_code: None,
+            retry_count: 0,
+            timing_estimated: false,
+        };
+        let mut first = vec![
+            make("codex|dev-a|1"),
+            make("codex|dev-a|3"),
+            make("codex|dev-a|2"),
+        ];
+        let mut second = vec![
+            make("codex|dev-a|2"),
+            make("codex|dev-a|1"),
+            make("codex|dev-a|3"),
+        ];
+        sort_merged_rows(&mut first);
+        sort_merged_rows(&mut second);
+
+        let keys_first: Vec<&str> = first.iter().map(|r| r.row_key.as_str()).collect();
+        let keys_second: Vec<&str> = second.iter().map(|r| r.row_key.as_str()).collect();
+        let expected = vec!["codex|dev-a|3", "codex|dev-a|2", "codex|dev-a|1"];
+        assert_eq!(keys_first, keys_second);
+        assert_eq!(keys_first, expected);
     }
 
     /// 远端行序列化：device 字段带回设备 id；本机行省略该字段（旧前端契约

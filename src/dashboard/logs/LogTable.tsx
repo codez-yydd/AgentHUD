@@ -33,12 +33,14 @@
  *
  * 行身份与刷新动画：行的 React key 用后端下发的稳定行键 `row_key`（本机行
  * 「来源|行 id」、远端行「来源|设备|行 id」，同一行刷新前后不变），并在
- * `<tr>` 上输出 `data-row-key` 供动画读取。每次提交后记录各行位置，同一
- * 查询（viewKey = 表内这批行生效时的筛选 + 页码，未变）的第 1 页刷新时：
- * 新出现的行淡入并带单元格底色高亮渐隐，原有行从原位置平移到新位置（像素
- * 差，远端行带设备徽标、行高不等）；首次加载、切筛选、翻页（viewKey 随新
- * 数据一起变化）与取数等待期（busy）不播；reduced-motion 用户只保留底色
- * 高亮；不支持 Web Animations API 的环境整体跳过。
+ * `<tr>` 上输出 `data-row-key` 供动画读取。每次提交后记录各行布局位置与进行中
+ * 的位移动画，同一查询（viewKey = 表内这批行生效时的筛选 + 页码，未变）的
+ * 第 1 页刷新时：原有行从原位置平移到新位置（320ms，按像素差算，远端行带
+ * 设备徽标、行高不等；若上一轮位移尚未播完则取消旧位移动画并从当时视觉位置
+ * 衔接，避免基线受 transform 污染），新出现的行待老行让位完毕后（延迟
+ * 320ms）再淡入并带单元格底色高亮渐隐（延迟 460ms 开始渐隐）；首次加载、
+ * 切筛选、翻页（viewKey 随新数据一起变化）与取数等待期（busy）不播；
+ * reduced-motion 用户只保留底色高亮；不支持 Web Animations API 的环境整体跳过。
  */
 import type { ReactNode } from "react";
 import { useLayoutEffect, useRef } from "react";
@@ -178,6 +180,13 @@ function LogTableHead() {
   );
 }
 
+/** 老行位移动画时长（ms） */
+const SHIFT_MS = 320;
+/** 新行淡入延迟（ms）：与老行位移时长对齐，等老行完全让位后再淡入，避免并发插多行时重叠穿插 */
+const ENTER_DELAY_MS = SHIFT_MS;
+/** 新行单元格高亮相对淡入的额外延迟（ms），保持原有 140ms 间隔 */
+const HIGHLIGHT_EXTRA_DELAY_MS = 140;
+
 export function LogTable({
   rows,
   nowMs,
@@ -214,15 +223,17 @@ export function LogTable({
   const { locale, t } = useI18n();
 
   // ===== 刷新行动画 =====
-  // 上一次提交的视图状态：视图键 + 行键集合 + 各行在表体内容里的位置。数据
-  // 刷新提交时对比：「本次有、上次没有」= 新行（淡入 + 单元格底色高亮渐隐）；
-  // 「两次都在但 top 变了」= 位移行（从原位置平移到新位置）。无论是否播动画
-  // 都写回本次状态，作为下一帧的对比基线——同一批行因 busy 等原因重复触发
-  // effect 时 keys 已收录全部行，自然不会重播。
+  // 上一次提交的视图状态：视图键 + 行键集合 + 各行在表体内容里的布局位置 +
+  // 正在播放的老行位移动画。数据刷新提交时对比：「本次有、上次没有」= 新行
+  // （延迟 320ms 等老行让位后再淡入 + 延迟 460ms 单元格底色高亮渐隐）；
+  // 「两次都在且起点与新布局位置不同」= 位移行（从原位置或上一轮中断时的视觉
+  // 位置平移到新位置）。无论是否播动画都写回本次状态，作为下一帧的对比基线——
+  // 同一批行因 busy 等原因重复触发 effect 时 keys 已收录全部行，自然不会重播。
   const prevStateRef = useRef<{
     viewKey: string;
     keys: Set<string>;
     tops: Map<string, number>;
+    shiftAnims: Map<string, Animation>;
   } | null>(null);
   const tableRef = useRef<HTMLTableElement | null>(null);
   const tbodyRef = useRef<HTMLTableSectionElement | null>(null);
@@ -234,21 +245,44 @@ export function LogTable({
     const tbody = tbodyRef.current;
     const wrap = wrapRef.current;
     if (!table || !tbody || !wrap) return;
-    // 提交后先记录本次的行身份与位置（DOM 已更新、尚未绘制，位置即最终值）
     const trs = Array.from(
       tbody.querySelectorAll<HTMLTableRowElement>("tr[data-row-key]")
     );
+    const prev = prevStateRef.current;
+
+    // 1. 先读各行当前的视觉位置（DOM 已更新、尚未绘制，含上一轮尚未播完的 transform）
     const keys = new Set<string>();
-    const tops = new Map<string, number>();
+    const visualTops = new Map<string, number>();
     for (const tr of trs) {
       const key = tr.dataset.rowKey;
       if (!key) continue;
       keys.add(key);
       // 表体内容坐标（视口坐标 + 当前滚动量）：用户在两次刷新之间滚过表体
       // 时视口坐标整体漂移，直接相减会把滚动距离错算成行位移
+      visualTops.set(key, tr.getBoundingClientRect().top + wrap.scrollTop);
+    }
+
+    // 2. 取消上一轮仍在运行的位移动画（只取消 tr 的 transform 动画，不动新行
+    //    的 opacity 淡入与 td 的 boxShadow 高亮），让各行落回本轮真实布局位置
+    const shiftingKeys = new Set<string>();
+    if (prev) {
+      for (const [key, anim] of prev.shiftAnims) {
+        if (anim.playState === "running") {
+          shiftingKeys.add(key);
+          anim.cancel();
+        }
+      }
+    }
+
+    // 3. 再读各行无 transform 污染的布局位置，作为本轮终点与下一轮基线
+    const tops = new Map<string, number>();
+    for (const tr of trs) {
+      const key = tr.dataset.rowKey;
+      if (!key) continue;
       tops.set(key, tr.getBoundingClientRect().top + wrap.scrollTop);
     }
-    const prev = prevStateRef.current;
+
+    const shiftAnims = new Map<string, Animation>();
     // 播放条件：浏览器支持 Web Animations API、第 1 页、同一视图（viewKey
     // 未变）、不是取数等待期（busy 时表内是旧行，动画等数据到达那次提交再播）
     const canAnimate =
@@ -270,13 +304,14 @@ export function LogTable({
         const key = tr.dataset.rowKey;
         if (!key) continue;
         if (!prev.keys.has(key)) {
-          // 新行：整行淡入（延迟 160ms，让位移动画先走）+ 每个单元格底色
-          // 高亮后 1.2s 渐隐（inset boxShadow 铺满单元格，fill backwards
-          // 让延迟期就保持满格高亮）
+          // 新行：整行淡入（延迟 320ms，等老行位移动画让开后再淡入）+ 每个
+          // 单元格底色高亮（再延迟 140ms、即 460ms 后开始 1.2s 渐隐；inset
+          // boxShadow 铺满单元格，fill backwards 让延迟期保持满格高亮，淡入
+          // 前随整行 opacity 0 不可见）
           if (!reduceMotion) {
             tr.animate([{ opacity: 0 }, { opacity: 1 }], {
               duration: 240,
-              delay: 160,
+              delay: ENTER_DELAY_MS,
               easing: "ease-out",
               fill: "backwards",
             });
@@ -288,27 +323,41 @@ export function LogTable({
                   { boxShadow: `inset 0 0 0 100vmax ${highlight}` },
                   { boxShadow: "inset 0 0 0 100vmax transparent" },
                 ],
-                { duration: 1200, delay: 300, easing: "ease-in", fill: "backwards" }
+                {
+                  duration: 1200,
+                  delay: ENTER_DELAY_MS + HIGHLIGHT_EXTRA_DELAY_MS,
+                  easing: "ease-in",
+                  fill: "backwards",
+                }
               );
             }
           }
         } else if (!reduceMotion) {
-          // 老行：两次都在但位置变了 → 从原位置平移到新位置。按记录的像素
-          // 差算（远端行带设备徽标、行高不等，不能按行高倍数位移）；记录的
-          // 是表体内容坐标，位移不受两次刷新之间的滚动影响
+          // 老行：若上一轮位移动画在 step 1 时仍在运行，用 visualTop - top
+          // 还原上一轮动画的残留 translateY，叠加到上一轮布局位置 prevTop 得
+          // 到上一帧的真实视觉位置（本轮布局不变时即等于 visualTop）；否则沿
+          // 用上一轮布局位置 prevTop。按像素差算（远端行带设备徽标、行高不等，
+          // 不能按行高倍数位移）；记录的是表体内容坐标，不受刷新间滚动影响
           const prevTop = prev.tops.get(key);
           const top = tops.get(key);
-          if (prevTop != null && top != null && prevTop !== top) {
-            const delta = prevTop - top;
-            tr.animate(
+          const visualTop = visualTops.get(key);
+          const wasShifting = shiftingKeys.has(key);
+          const fromTop =
+            wasShifting && prevTop != null && visualTop != null && top != null
+              ? prevTop + (visualTop - top)
+              : prevTop;
+          if (fromTop != null && top != null && fromTop !== top) {
+            const delta = fromTop - top;
+            const anim = tr.animate(
               [{ transform: `translateY(${delta}px)` }, { transform: "none" }],
-              { duration: 320, easing: "cubic-bezier(0.2, 0, 0, 1)" }
+              { duration: SHIFT_MS, easing: "cubic-bezier(0.2, 0, 0, 1)" }
             );
+            shiftAnims.set(key, anim);
           }
         }
       }
     }
-    prevStateRef.current = { viewKey, keys, tops };
+    prevStateRef.current = { viewKey, keys, tops, shiftAnims };
     // rows 引用变化（新一批数据）、busy / viewKey / page 变化都可能触发本
     // effect；同一 rows 引用重复触发时 keys 已收录全部行，不会重播动画
   }, [rows, viewKey, page, busy]);
