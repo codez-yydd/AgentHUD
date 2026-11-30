@@ -30,6 +30,8 @@ export const agentAssets = {
     "无法连接服务端，请检查同步服务配置与网络后重试。",
   "dashboard.agentAssets.server.unknown": "服务端状态未知，远端功能暂不可用。",
   "dashboard.agentAssets.server.detail": "详情：{detail}",
+  "dashboard.agentAssets.server.showDetail": "详情",
+  "dashboard.agentAssets.server.hideDetail": "收起详情",
   "dashboard.agentAssets.server.localOnly": "本地功能可用",
   "dashboard.agentAssets.server.retry": "重试",
   "dashboard.agentAssets.server.insecureTransport":
@@ -53,6 +55,7 @@ export const agentAssets = {
   "dashboard.agentAssets.select.scan": "扫描",
   "dashboard.agentAssets.select.scanning": "扫描中…",
   "dashboard.agentAssets.select.pending": "待验证",
+  "dashboard.agentAssets.select.adapterPending": "待发行版验证后开放",
   "dashboard.agentAssets.select.pendingHint":
     "该工具首期仅占位，待发行版验证后开放。",
   "dashboard.agentAssets.select.unsupported":
@@ -71,6 +74,11 @@ export const agentAssets = {
   // ===== 本机资源 =====
   "dashboard.agentAssets.local.title": "本机资源",
   "dashboard.agentAssets.local.sub": "共 {n} 项",
+  "dashboard.agentAssets.local.subFiltered": "显示 {shown} / 共 {total} 项",
+  "dashboard.agentAssets.local.searchPlaceholder": "搜索名称、ID 或描述",
+  "dashboard.agentAssets.local.searchEmpty": "没有匹配的本机资源。",
+  "dashboard.agentAssets.local.uploadAll": "全部上传",
+  "dashboard.agentAssets.local.uploadAllCount": "全部上传（{n}）",
   "dashboard.agentAssets.local.empty": "未发现资源。",
   "dashboard.agentAssets.local.emptyHint":
     "确认工具与作用域后重试；也可能该工具尚未安装或未配置资源。",
@@ -104,13 +112,14 @@ export const agentAssets = {
   "dashboard.agentAssets.local.warningsTitle": "警告",
   "dashboard.agentAssets.local.actionPlan": "打包预览",
   "dashboard.agentAssets.local.actionUpload": "上传",
-  "dashboard.agentAssets.local.actionExport": "导出到本机目录",
+  "dashboard.agentAssets.local.actionExport": "导出",
   "dashboard.agentAssets.local.actionPlanBusy": "生成预览…",
   "dashboard.agentAssets.local.actionUploadBusy": "准备上传…",
   "dashboard.agentAssets.local.actionExportBusy": "准备导出…",
 
   // ===== 手选原生文件/目录导入（契约 §7.3）=====
-  "dashboard.agentAssets.import.action": "手选文件/目录导入",
+  "dashboard.agentAssets.import.action": "导入",
+  "dashboard.agentAssets.import.actionTitle": "手选原生文件/目录导入",
   "dashboard.agentAssets.import.pickAgentTitle": "选择子代理文件",
   "dashboard.agentAssets.import.pickSkillTitle": "选择 Skill 目录",
   "dashboard.agentAssets.import.agentFilter": "子代理文件",
@@ -193,11 +202,14 @@ export const agentAssets = {
   "dashboard.agentAssets.remote.allTools": "全部工具",
   "dashboard.agentAssets.remote.allKinds": "全部类型",
   "dashboard.agentAssets.remote.allScopes": "全部作用域",
-  "dashboard.agentAssets.remote.searchPlaceholder":
-    "搜索 native_id 或显示名",
+  "dashboard.agentAssets.remote.searchPlaceholder": "搜索名称或 ID",
+  "dashboard.agentAssets.remote.search": "搜索",
   "dashboard.agentAssets.remote.refresh": "刷新列表",
+  "dashboard.agentAssets.remote.loadingHint": "列表加载中…",
+  "dashboard.agentAssets.remote.downloadAll": "全部下载",
+  "dashboard.agentAssets.remote.installAll": "全部安装",
   "dashboard.agentAssets.remote.updateHint":
-    "更新已有资源：在上方选择同工具/类型/作用域的本机资源后点「上传」，在预览中选择要更新的远端资源。",
+    "更新已有资源：在上方选择同工具/类型/作用域的本机资源，点「上传」后，可在确认弹层中选择要更新的远端资源。",
   "dashboard.agentAssets.remote.loading": "正在加载远端资源…",
   "dashboard.agentAssets.remote.empty": "没有匹配的资源。",
   "dashboard.agentAssets.remote.error": "加载失败：{error}",
@@ -275,6 +287,93 @@ export const agentAssets = {
   "dashboard.agentAssets.error.retry": "重试",
   "dashboard.agentAssets.error.code": "错误码：{code}",
 
+  // ===== 批量操作弹层 =====
+  "dashboard.agentAssets.batch.uploadTitle": "全部上传",
+  "dashboard.agentAssets.batch.downloadTitle": "全部下载",
+  "dashboard.agentAssets.batch.installTitle": "全部安装",
+  "dashboard.agentAssets.batch.preparingUpload":
+    "正在检查资源清单（{current} / {total}）…",
+  "dashboard.agentAssets.batch.preparingRemote":
+    "正在获取全部远端资源（已获取 {count} 项）…",
+  "dashboard.agentAssets.batch.prepareFailed": "准备阶段失败：{error}",
+  "dashboard.agentAssets.batch.retryPrepare": "重试",
+  "dashboard.agentAssets.batch.scopeLabel": "范围：{scope}",
+  "dashboard.agentAssets.batch.scopeLocalFiltered":
+    "仅当前搜索可见项（关键词「{q}」）",
+  "dashboard.agentAssets.batch.scopeRemoteAllPages":
+    "当前筛选下的全部结果（含全部分页）",
+  "dashboard.agentAssets.batch.scopeKeyword": "关键词「{q}」",
+  "dashboard.agentAssets.batch.summaryCount": "待处理资源：{n} 项",
+  "dashboard.agentAssets.batch.summaryTools": "涉及工具：{tools}",
+  "dashboard.agentAssets.batch.summaryFiles": "总文件数：{n} 个",
+  "dashboard.agentAssets.batch.listSeparator": "、",
+  "dashboard.agentAssets.batch.uploadActionSummary":
+    "预计处理：更新 {update} · 新建 {create} · 同名多个将跳过 {multi}",
+  "dashboard.agentAssets.batch.uploadUpdateNote":
+    "同名远端资源将被更新为新版本；存在多个同名远端资源时将跳过。",
+  "dashboard.agentAssets.batch.excludedExport":
+    "已排除 {n} 项不支持原生导出的资源。",
+  "dashboard.agentAssets.batch.excludedInstall":
+    "已排除 {n} 项不支持自动安装的资源。",
+  "dashboard.agentAssets.batch.scopeSkipHint":
+    "其中 {n} 项不支持安装到所选作用域，执行时将自动跳过。",
+  "dashboard.agentAssets.batch.planFailedHint":
+    "{n} 项在预检时失败，执行时将记为失败。",
+  "dashboard.agentAssets.batch.precheckFailedTitle":
+    "预检失败 {n} 项（将不处理）：",
+  "dashboard.agentAssets.batch.largeCountWarning":
+    "本次共匹配 {count} 项资源（超过 {n} 项），逐个处理可能需要较长时间，请确认后继续。",
+  "dashboard.agentAssets.batch.sensitiveWarningTitle":
+    "以下资源检测到敏感字段，可能包含凭据或私密配置：",
+  "dashboard.agentAssets.batch.sensitiveConfirm":
+    "我已检查以上敏感字段，确认继续上传",
+  "dashboard.agentAssets.batch.downloadSkipExistingHint":
+    "目标目录中已存在的文件将跳过。",
+  "dashboard.agentAssets.batch.absolutePathRequired":
+    "请填写绝对路径（如 C:\\path、\\\\server\\share 或 /path）。",
+  "dashboard.agentAssets.batch.noEligibleItems":
+    "当前条件下没有可处理的资源。",
+  "dashboard.agentAssets.batch.startUpload": "开始上传（{n}）",
+  "dashboard.agentAssets.batch.startDownload": "开始下载（{n}）",
+  "dashboard.agentAssets.batch.startInstall": "开始安装（{n}）",
+  "dashboard.agentAssets.batch.progress": "第 {current} / {total} 项：{name}",
+  "dashboard.agentAssets.batch.cancel": "取消",
+  "dashboard.agentAssets.batch.cancelling": "正在停止（等待当前项完成）…",
+  "dashboard.agentAssets.batch.cancelledReason": "已取消",
+  "dashboard.agentAssets.batch.summaryResult":
+    "成功 {success} · 跳过 {skipped} · 失败 {failed}",
+  "dashboard.agentAssets.batch.statusSuccess": "成功",
+  "dashboard.agentAssets.batch.statusSkipped": "跳过",
+  "dashboard.agentAssets.batch.statusFailed": "失败",
+  "dashboard.agentAssets.batch.retryFailed": "仅重试失败项（{n}）",
+  "dashboard.agentAssets.batch.close": "关闭",
+  "dashboard.agentAssets.batch.conflictSkipped":
+    "版本冲突（服务端 v{current}），已跳过",
+  "dashboard.agentAssets.batch.conflictFailed":
+    "版本冲突（服务端当前 v{current}），可重试",
+  "dashboard.agentAssets.batch.contentChanged":
+    "内容在确认后被修改，未上传，请重新发起",
+  "dashboard.agentAssets.batch.multipleMatchesSkipped":
+    "存在多个同名远端资源，请单项上传并选择更新目标",
+  "dashboard.agentAssets.batch.uploadedDetail": "已上传 v{version}",
+  "dashboard.agentAssets.batch.uploadedDetailWithTag":
+    "已上传 v{version}（{tags}）",
+  "dashboard.agentAssets.batch.downloadSkippedExisting":
+    "目标已存在，跳过 {n} 个文件",
+  "dashboard.agentAssets.batch.downloadWritten": "已写入 {n} 个文件",
+  "dashboard.agentAssets.batch.downloadWrittenWithSkipped":
+    "已写入 {written} 个文件，跳过 {skipped} 个",
+  "dashboard.agentAssets.batch.installSkippedExisting":
+    "目标已存在，跳过 {n} 个文件",
+  "dashboard.agentAssets.batch.installWritten": "已安装 {n} 个文件",
+  "dashboard.agentAssets.batch.installWrittenWithSkipped":
+    "已安装 {installed} 个文件，跳过 {skipped} 个",
+  "dashboard.agentAssets.batch.installSkippedScope":
+    "该资源不支持安装到「{scope}」作用域",
+  "dashboard.agentAssets.batch.installSkippedFormat":
+    "该原生格式不支持自动安装",
+  "dashboard.agentAssets.batch.runningHint": "批量任务执行中",
+
   // ===== 页脚安全说明 =====
   "dashboard.agentAssets.footnote":
     "安全说明：上传前会展示实际文件清单与敏感字段；凭据/私钥、路径穿越、软链接等风险在预览与打包时拦截；安装默认跳过冲突，覆盖前会备份。",
@@ -303,6 +402,8 @@ export const agentAssetsEn: { [K in keyof typeof agentAssets]: string } = {
   "dashboard.agentAssets.server.unknown":
     "Server status is unknown; remote features are unavailable.",
   "dashboard.agentAssets.server.detail": "Details: {detail}",
+  "dashboard.agentAssets.server.showDetail": "Details",
+  "dashboard.agentAssets.server.hideDetail": "Hide details",
   "dashboard.agentAssets.server.localOnly": "Local features available",
   "dashboard.agentAssets.server.retry": "Retry",
   "dashboard.agentAssets.server.insecureTransport":
@@ -325,6 +426,8 @@ export const agentAssetsEn: { [K in keyof typeof agentAssets]: string } = {
   "dashboard.agentAssets.select.scan": "Scan",
   "dashboard.agentAssets.select.scanning": "Scanning…",
   "dashboard.agentAssets.select.pending": "Pending",
+  "dashboard.agentAssets.select.adapterPending":
+    "Available after release verification",
   "dashboard.agentAssets.select.pendingHint":
     "This tool is a placeholder until its release build is verified.",
   "dashboard.agentAssets.select.unsupported":
@@ -344,6 +447,12 @@ export const agentAssetsEn: { [K in keyof typeof agentAssets]: string } = {
 
   "dashboard.agentAssets.local.title": "Local assets",
   "dashboard.agentAssets.local.sub": "{n} found",
+  "dashboard.agentAssets.local.subFiltered": "Showing {shown} of {total}",
+  "dashboard.agentAssets.local.searchPlaceholder":
+    "Search name, ID or description",
+  "dashboard.agentAssets.local.searchEmpty": "No matching local assets.",
+  "dashboard.agentAssets.local.uploadAll": "Upload all",
+  "dashboard.agentAssets.local.uploadAllCount": "Upload all ({n})",
   "dashboard.agentAssets.local.empty": "No assets found.",
   "dashboard.agentAssets.local.emptyHint":
     "Check the tool and scope, then retry. The tool may not be installed or may have no assets configured.",
@@ -379,12 +488,13 @@ export const agentAssetsEn: { [K in keyof typeof agentAssets]: string } = {
   "dashboard.agentAssets.local.warningsTitle": "Warnings",
   "dashboard.agentAssets.local.actionPlan": "Preview package",
   "dashboard.agentAssets.local.actionUpload": "Upload",
-  "dashboard.agentAssets.local.actionExport": "Export to folder",
+  "dashboard.agentAssets.local.actionExport": "Export",
   "dashboard.agentAssets.local.actionPlanBusy": "Building preview…",
   "dashboard.agentAssets.local.actionUploadBusy": "Preparing upload…",
   "dashboard.agentAssets.local.actionExportBusy": "Preparing export…",
 
-  "dashboard.agentAssets.import.action": "Import files/folders",
+  "dashboard.agentAssets.import.action": "Import",
+  "dashboard.agentAssets.import.actionTitle": "Import native files or folders",
   "dashboard.agentAssets.import.pickAgentTitle": "Select subagent files",
   "dashboard.agentAssets.import.pickSkillTitle": "Select skill folders",
   "dashboard.agentAssets.import.agentFilter": "Subagent files",
@@ -466,11 +576,14 @@ export const agentAssetsEn: { [K in keyof typeof agentAssets]: string } = {
   "dashboard.agentAssets.remote.allTools": "All tools",
   "dashboard.agentAssets.remote.allKinds": "All types",
   "dashboard.agentAssets.remote.allScopes": "All scopes",
-  "dashboard.agentAssets.remote.searchPlaceholder":
-    "Search native_id or display name",
+  "dashboard.agentAssets.remote.searchPlaceholder": "Search name or ID",
+  "dashboard.agentAssets.remote.search": "Search",
   "dashboard.agentAssets.remote.refresh": "Refresh list",
+  "dashboard.agentAssets.remote.loadingHint": "Loading list…",
+  "dashboard.agentAssets.remote.downloadAll": "Download all",
+  "dashboard.agentAssets.remote.installAll": "Install all",
   "dashboard.agentAssets.remote.updateHint":
-    "To update an existing asset, select the local asset with the same tool/type/scope above and click Upload, then choose the remote target in the preview.",
+    "To update an existing asset, select the local asset with the same tool/type/scope above, click Upload, then choose the remote target in the confirmation dialog.",
   "dashboard.agentAssets.remote.loading": "Loading remote assets…",
   "dashboard.agentAssets.remote.empty": "No matching assets.",
   "dashboard.agentAssets.remote.error": "Failed to load: {error}",
@@ -547,6 +660,92 @@ export const agentAssetsEn: { [K in keyof typeof agentAssets]: string } = {
     "The adapter for this tool is not merged yet (work packages C/D/E). Only ZCode is available now.",
   "dashboard.agentAssets.error.retry": "Retry",
   "dashboard.agentAssets.error.code": "Error code: {code}",
+
+  "dashboard.agentAssets.batch.uploadTitle": "Upload all",
+  "dashboard.agentAssets.batch.downloadTitle": "Download all",
+  "dashboard.agentAssets.batch.installTitle": "Install all",
+  "dashboard.agentAssets.batch.preparingUpload":
+    "Checking export plans ({current} / {total})…",
+  "dashboard.agentAssets.batch.preparingRemote":
+    "Fetching all remote assets ({count} loaded)…",
+  "dashboard.agentAssets.batch.prepareFailed": "Preparation failed: {error}",
+  "dashboard.agentAssets.batch.retryPrepare": "Retry",
+  "dashboard.agentAssets.batch.scopeLabel": "Scope: {scope}",
+  "dashboard.agentAssets.batch.scopeLocalFiltered":
+    "visible search results only (query \"{q}\")",
+  "dashboard.agentAssets.batch.scopeRemoteAllPages":
+    "all matching results across all pages",
+  "dashboard.agentAssets.batch.scopeKeyword": "query \"{q}\"",
+  "dashboard.agentAssets.batch.summaryCount": "Assets to process: {n}",
+  "dashboard.agentAssets.batch.summaryTools": "Tools: {tools}",
+  "dashboard.agentAssets.batch.summaryFiles": "Total files: {n}",
+  "dashboard.agentAssets.batch.listSeparator": ", ",
+  "dashboard.agentAssets.batch.uploadActionSummary":
+    "Planned: update {update} · create {create} · skip multiple matches {multi}",
+  "dashboard.agentAssets.batch.uploadUpdateNote":
+    "Matching remote assets will be updated to a new version; assets with multiple remote matches will be skipped.",
+  "dashboard.agentAssets.batch.excludedExport":
+    "{n} assets excluded (native export unsupported).",
+  "dashboard.agentAssets.batch.excludedInstall":
+    "{n} assets excluded (automatic install unsupported).",
+  "dashboard.agentAssets.batch.scopeSkipHint":
+    "{n} assets do not support the selected scope and will be skipped.",
+  "dashboard.agentAssets.batch.planFailedHint":
+    "{n} assets failed pre-check and will be marked failed.",
+  "dashboard.agentAssets.batch.precheckFailedTitle":
+    "{n} items failed pre-check (will not be processed):",
+  "dashboard.agentAssets.batch.largeCountWarning":
+    "{count} assets matched (over {n}). Processing items one by one may take a while; please confirm before continuing.",
+  "dashboard.agentAssets.batch.sensitiveWarningTitle":
+    "Sensitive fields detected in the following assets (may contain credentials or private settings):",
+  "dashboard.agentAssets.batch.sensitiveConfirm":
+    "I have reviewed the sensitive fields above and confirm upload",
+  "dashboard.agentAssets.batch.downloadSkipExistingHint":
+    "Files that already exist in the target folder will be skipped.",
+  "dashboard.agentAssets.batch.absolutePathRequired":
+    "Enter an absolute path (e.g. C:\\path, \\\\server\\share, or /path).",
+  "dashboard.agentAssets.batch.noEligibleItems":
+    "No eligible assets under the current filter.",
+  "dashboard.agentAssets.batch.startUpload": "Start upload ({n})",
+  "dashboard.agentAssets.batch.startDownload": "Start download ({n})",
+  "dashboard.agentAssets.batch.startInstall": "Start install ({n})",
+  "dashboard.agentAssets.batch.progress": "Item {current} / {total}: {name}",
+  "dashboard.agentAssets.batch.cancel": "Cancel",
+  "dashboard.agentAssets.batch.cancelling": "Stopping after current item…",
+  "dashboard.agentAssets.batch.cancelledReason": "Cancelled",
+  "dashboard.agentAssets.batch.summaryResult":
+    "Succeeded {success} · Skipped {skipped} · Failed {failed}",
+  "dashboard.agentAssets.batch.statusSuccess": "Succeeded",
+  "dashboard.agentAssets.batch.statusSkipped": "Skipped",
+  "dashboard.agentAssets.batch.statusFailed": "Failed",
+  "dashboard.agentAssets.batch.retryFailed": "Retry failed ({n})",
+  "dashboard.agentAssets.batch.close": "Close",
+  "dashboard.agentAssets.batch.conflictSkipped":
+    "Version conflict (server v{current}), skipped",
+  "dashboard.agentAssets.batch.conflictFailed":
+    "Version conflict (server is at v{current}); retryable",
+  "dashboard.agentAssets.batch.contentChanged":
+    "Content changed after confirmation and was not uploaded; please start again",
+  "dashboard.agentAssets.batch.multipleMatchesSkipped":
+    "Multiple remote assets share this name; upload individually to pick a target",
+  "dashboard.agentAssets.batch.uploadedDetail": "Uploaded v{version}",
+  "dashboard.agentAssets.batch.uploadedDetailWithTag":
+    "Uploaded v{version} ({tags})",
+  "dashboard.agentAssets.batch.downloadSkippedExisting":
+    "Target exists, {n} files skipped",
+  "dashboard.agentAssets.batch.downloadWritten": "{n} files written",
+  "dashboard.agentAssets.batch.downloadWrittenWithSkipped":
+    "{written} files written, {skipped} skipped",
+  "dashboard.agentAssets.batch.installSkippedExisting":
+    "Target exists, {n} files skipped",
+  "dashboard.agentAssets.batch.installWritten": "{n} files installed",
+  "dashboard.agentAssets.batch.installWrittenWithSkipped":
+    "{installed} files installed, {skipped} skipped",
+  "dashboard.agentAssets.batch.installSkippedScope":
+    "This asset cannot be installed to {scope} scope",
+  "dashboard.agentAssets.batch.installSkippedFormat":
+    "Automatic install is not supported for this native format",
+  "dashboard.agentAssets.batch.runningHint": "Batch task in progress",
 
   "dashboard.agentAssets.footnote":
     "Safety: the actual file list and sensitive fields are shown before upload. Credentials/private keys, path traversal and symlink risks are checked during preview and packing. Install skips conflicts by default and backs up before overwrite.",

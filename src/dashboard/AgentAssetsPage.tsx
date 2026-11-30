@@ -25,9 +25,8 @@
  * --db-* 变量，保证亮暗主题与窄窗口自动适配；不新增 CSS 文件。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { CSSProperties, ReactNode } from "react";
 import { open as openNativeDialog } from "@tauri-apps/plugin-dialog";
-import { useI18n, type TFn } from "../i18n";
+import { useI18n } from "../i18n";
 import { AlertBanner } from "../layout";
 import { Card, PageTitleWithDesc, Skeleton } from "./primitives";
 import { RefreshIcon } from "./icons";
@@ -66,168 +65,49 @@ import type {
   RemoteRevision,
   ServerAssetStatus,
 } from "../api";
+import { BatchDialog, type BatchMode } from "./agentAssets/BatchDialog";
+import { Modal } from "./agentAssets/Modal";
+import { ToolTabs } from "./agentAssets/ToolTabs";
+import {
+  actionErrorText,
+  assetKey,
+  capsForRemote as capsForRemoteByCaps,
+  dimText,
+  errorText,
+  findRemoteMatches,
+  formatBytes,
+  formatDateTime,
+  inputClass,
+  installableScopes as installableScopesByCaps,
+  installBlockedByFormat,
+  isRemoteExportable as isRemoteExportableByCaps,
+  KIND_DEFS,
+  kindLabel,
+  newRequestId,
+  numberDetail,
+  PROJECT_DATALIST_ID,
+  remoteKindLabel,
+  remoteScopeLabel,
+  SCOPE_ORDER,
+  scopeLabel,
+  selectClass,
+  shortHash,
+  toAssetError,
+  TOOL_ORDER,
+  toolDisplayName,
+  toolUnverified as toolUnverifiedByCaps,
+} from "./agentAssets/shared";
 
 // ===== 常量 =====
 
-/** 工具展示顺序与品牌名（契约 §2.1；品牌名不翻译，与全站口径一致）。 */
-const TOOL_ORDER: { id: string; name: string }[] = [
-  { id: "zcode", name: "ZCode" },
-  { id: "codex", name: "Codex" },
-  { id: "claude", name: "Claude Code" },
-  { id: "kimi", name: "Kimi Code" },
-  { id: "opencode", name: "OpenCode" },
-  { id: "dsh", name: "DeepSeek Harness" },
-  { id: "minimax", name: "MiniMax Code" },
-];
-
-const KIND_ORDER: AssetKind[] = ["agent", "skill"];
-const SCOPE_ORDER: AssetScope[] = ["user", "project"];
 /** 远端列表每页条数（契约 §8.2：page_size ≤ 100） */
 const REMOTE_PAGE_SIZE = 20;
 /** 项目根补全候选的取数窗口：近 90 天用过的项目 */
 const PROJECT_LOOKBACK_MS = 90 * 24 * 60 * 60 * 1000;
-/** 项目根候选下拉的 id（<datalist>） */
-const PROJECT_DATALIST_ID = "agenthud-agent-assets-projects";
+/** 稳定空数组常量，避免向子组件传递临时 [] 字面量 */
+const EMPTY_ASSETS: DiscoveredAsset[] = [];
 
 // ===== 通用小工具 =====
-
-/** 字节数展示（契约容量一律按二进制单位 KiB/MiB/GiB）。 */
-function formatBytes(n: number): string {
-  if (!Number.isFinite(n) || n < 0) return "—";
-  if (n < 1024) return `${Math.round(n)} B`;
-  const units = ["KiB", "MiB", "GiB", "TiB"];
-  let value = n;
-  let idx = -1;
-  do {
-    value /= 1024;
-    idx += 1;
-  } while (value >= 1024 && idx < units.length - 1);
-  return `${value >= 100 ? value.toFixed(0) : value.toFixed(1)} ${units[idx]}`;
-}
-
-/** 本地时区绝对时间（YYYY-MM-DD HH:mm:ss），资源版本/更新时间展示用。 */
-function formatDateTime(ms: number): string {
-  if (!Number.isFinite(ms) || ms <= 0) return "—";
-  const d = new Date(ms);
-  const p = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(
-    d.getHours()
-  )}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
-}
-
-/** 哈希缩写（完整值放 title）。 */
-function shortHash(hash: string): string {
-  if (!hash) return "—";
-  return hash.length > 16 ? `${hash.slice(0, 16)}…` : hash;
-}
-
-/**
- * Tauri 错误归一：契约命令的 Err 是 `{code,message,details?}` 对象；
- * 命令未注册 / ACL 拒绝等宿主错误是字符串。两类都折成统一形状，
- * 前端只按 code 分支（字符串错误归 UNKNOWN，保留原文供展示）。
- */
-function toAssetError(e: unknown): AssetErrorInfo {
-  if (e && typeof e === "object" && "code" in e) {
-    const obj = e as {
-      code?: unknown;
-      message?: unknown;
-      details?: unknown;
-    };
-    return {
-      code: typeof obj.code === "string" ? obj.code : "INTERNAL",
-      message: typeof obj.message === "string" ? obj.message : "",
-      details:
-        obj.details && typeof obj.details === "object"
-          ? (obj.details as Record<string, unknown>)
-          : undefined,
-    };
-  }
-  return {
-    code: "UNKNOWN",
-    message: typeof e === "string" ? e : String(e),
-  };
-}
-
-/** 错误提示正文：在通用错误码上追加本地化引导，后端 message 原样保留。 */
-function errorText(t: TFn, err: AssetErrorInfo): string {
-  const base = err.message;
-  switch (err.code) {
-    case "UNAUTHORIZED":
-      return `${t("dashboard.agentAssets.error.unauthorized")} ${base}`;
-    case "OLD_SERVER_UNSUPPORTED":
-      return `${t("dashboard.agentAssets.error.oldServer")} ${base}`;
-    case "NETWORK_ERROR":
-      return `${t("dashboard.agentAssets.error.network")} ${base}`;
-    case "ADAPTER_NOT_FOUND":
-      return `${t("dashboard.agentAssets.error.adapter")} ${base}`;
-    default:
-      return base || t("dashboard.agentAssets.server.unknown");
-  }
-}
-
-/** 命令未提供（C/D 未合并 / ACL 拒绝）时给出人读引导，其余错误保持原样。 */
-function actionErrorText(t: TFn, err: AssetErrorInfo): string {
-  const lower = err.message.toLowerCase();
-  if (
-    err.code === "NOT_IMPLEMENTED" ||
-    (err.code === "UNKNOWN" &&
-      (lower.includes("not found") ||
-        lower.includes("not allowed") ||
-        lower.includes("not registered")))
-  ) {
-    return t("dashboard.agentAssets.transfer.commandUnavailable", {
-      error: err.message,
-    });
-  }
-  return errorText(t, err);
-}
-
-/** 从 details 读数值（409 的 current_version 等）。 */
-function numberDetail(err: AssetErrorInfo, key: string): number | null {
-  const raw = err.details?.[key];
-  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
-  if (typeof raw === "string" && raw.trim() !== "") {
-    const n = Number(raw);
-    if (Number.isFinite(n)) return n;
-  }
-  return null;
-}
-
-/** UUIDv4：创建资源的幂等键（断网重试必须复用；仅在重新预览/另存为新资源时换新）。 */
-function newRequestId(): string {
-  try {
-    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-      return crypto.randomUUID();
-    }
-  } catch {
-    /* 极老 WebView 无 randomUUID：走下方手工生成 */
-  }
-  const bytes = new Uint8Array(16);
-  try {
-    if (typeof crypto !== "undefined" && crypto.getRandomValues) {
-      crypto.getRandomValues(bytes);
-    } else {
-      throw new Error("no crypto");
-    }
-  } catch {
-    for (let i = 0; i < bytes.length; i += 1) {
-      bytes[i] = Math.floor(Math.random() * 256);
-    }
-  }
-  // RFC 4122 version 4 variant
-  bytes[6] = (bytes[6] & 0x0f) | 0x40;
-  bytes[8] = (bytes[8] & 0x3f) | 0x80;
-  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(
-    16,
-    20
-  )}-${hex.slice(20)}`;
-}
-
-/** 资源唯一键（发现列表 / inspect 展开态共用）。 */
-function assetKey(asset: DiscoveredAsset): string {
-  return `${asset.tool}\u0000${asset.kind}\u0000${asset.scope}\u0000${asset.native_id}`;
-}
 
 /** 导出预览时的文件清单基线（path+size 集合，用于上传前发现内容变化）。 */
 interface PreviewFileEntry {
@@ -243,18 +123,6 @@ function sameFileList(
   if (preview.length !== packed.length) return false;
   const expected = new Set(preview.map((f) => `${f.path}\u0000${f.size}`));
   return packed.every((f) => expected.has(`${f.path}\u0000${f.size}`));
-}
-
-/** Escape 关闭弹层（与 AccountsPage 的 ConfirmDialog 同款）。 */
-function useEscape(active: boolean, onClose: () => void) {
-  useEffect(() => {
-    if (!active) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [active, onClose]);
 }
 
 // ===== 页面 =====
@@ -292,6 +160,7 @@ export function AgentAssetsPage() {
 
   // ---- 本机资源 ----
   const [assets, setAssets] = useState<DiscoveredAsset[] | null>(null);
+  const [localQuery, setLocalQuery] = useState("");
   const [localLoading, setLocalLoading] = useState(false);
   const [localError, setLocalError] = useState<AssetErrorInfo | null>(null);
   const [localActionError, setLocalActionError] = useState<AssetErrorInfo | null>(
@@ -302,6 +171,9 @@ export function AgentAssetsPage() {
     action: "plan" | "upload" | "export";
   } | null>(null);
   const localReq = useRef(0);
+
+  // ---- 批量操作弹层 ----
+  const [batchMode, setBatchMode] = useState<BatchMode | null>(null);
 
   // ---- 手选原生文件/目录导入（契约 §7.3）----
   // 手选候选与 discover 项分开存放：候选自带完整 inspect 预览，且后续
@@ -340,8 +212,11 @@ export function AgentAssetsPage() {
   const [dirPickerHint, setDirPickerHint] = useState<string | null>(null);
 
   // ---- 远端资源库 ----
-  const [remoteFilterTool, setRemoteFilterTool] = useState("");
-  const [remoteFilterKind, setRemoteFilterKind] = useState<"" | AssetKind>("");
+  // 默认跟随顶部当前工具与类型；仅在顶部切换时同步，用户手动切回「全部」后不强制拉回
+  const [remoteFilterTool, setRemoteFilterTool] = useState("zcode");
+  const [remoteFilterKind, setRemoteFilterKind] = useState<"" | AssetKind>(
+    "agent"
+  );
   const [remoteFilterScope, setRemoteFilterScope] = useState<"" | AssetScope>(
     ""
   );
@@ -543,6 +418,38 @@ export function AgentAssetsPage() {
 
   // ===== 本机资源操作 =====
 
+  /** 顶部工具/类型切换：同步远端筛选并回到第 1 页；用户后续手动改远端下拉不再强制拉回。 */
+  const handleSelectTool = useCallback((nextTool: string) => {
+    setTool(nextTool);
+    setLocalQuery("");
+    setRemoteFilterTool(nextTool);
+    setRemotePage(1);
+  }, []);
+
+  const handleSelectKind = useCallback((nextKind: AssetKind) => {
+    setKind(nextKind);
+    setLocalQuery("");
+    setRemoteFilterKind(nextKind);
+    setRemotePage(1);
+  }, []);
+
+  const handleSelectScope = useCallback((nextScope: AssetScope) => {
+    setScope(nextScope);
+    setLocalQuery("");
+  }, []);
+
+  const filteredAssets = useMemo(() => {
+    if (!assets) return null;
+    const q = localQuery.trim().toLowerCase();
+    if (!q) return assets;
+    return assets.filter((item) => {
+      const name = item.display_name.toLowerCase();
+      const id = item.native_id.toLowerCase();
+      const desc = (item.description ?? "").toLowerCase();
+      return name.includes(q) || id.includes(q) || desc.includes(q);
+    });
+  }, [assets, localQuery]);
+
   const handleScan = useCallback(() => {
     setExpandedKey(null);
     setInspect(null);
@@ -670,27 +577,6 @@ export function AgentAssetsPage() {
     }
   }, [expandedKey]);
 
-  /** 查同名远端资源（上传时判断走 POST 新建还是 PUT 更新）。 */
-  const findRemoteMatches = useCallback(
-    async (asset: DiscoveredAsset): Promise<RemoteAsset[]> => {
-      const page = await listRemoteAgentAssets({
-        tool: asset.tool,
-        kind: asset.kind,
-        scope: asset.scope,
-        q: asset.native_id,
-        pageSize: 100,
-      });
-      return page.items.filter(
-        (item) =>
-          item.tool === asset.tool &&
-          item.kind === asset.kind &&
-          item.native_id === asset.native_id &&
-          item.origin_scope === asset.scope
-      );
-    },
-    []
-  );
-
   /** 生成导出计划并打开对应弹层（预览 / 上传确认 / 导出）。 */
   const openPlanFlow = useCallback(
     async (
@@ -780,7 +666,7 @@ export function AgentAssetsPage() {
         setActionBusy(null);
       }
     },
-    [findRemoteMatches, t]
+    [t]
   );
 
   /** 上传确认：pack（最新内容）→ POST 新建 / PUT 更新，409 单独处理。 */
@@ -946,7 +832,7 @@ export function AgentAssetsPage() {
         });
       }
     },
-    [findRemoteMatches, t]
+    [t]
   );
 
   /** 409 后另存为新资源：改走 POST + 新请求 ID，并重新预览最新文件。 */
@@ -1160,54 +1046,25 @@ export function AgentAssetsPage() {
     [historyAssetId]
   );
 
-  /** 远端行可用性：下载看 native_exportable；安装看目标作用域 installable。
-   *
-   * 能力条目同时按 `native_format` 过滤：同一 工具×类型 下可能有
-   * `markdown-frontmatter` 与 `yaml-legacy` / `jsonc-inline` 多条，后者
-   * installable=false，不能因为同工具同 kind 的 Markdown 条目可安装就误放行。
-   */
+  /** 远端行可用性：复用 shared.ts 能力判断（同时按 native_format 过滤）。 */
   const capsForRemote = useCallback(
     (asset: RemoteAsset): CapabilityEntry[] =>
-      capabilities?.filter(
-        (c) =>
-          c.tool === asset.tool &&
-          c.kind === asset.kind &&
-          c.native_format === asset.native_format
-      ) ?? [],
+      capsForRemoteByCaps(capabilities, asset),
     [capabilities]
   );
   const isRemoteExportable = useCallback(
-    (asset: RemoteAsset): boolean => {
-      if (!capabilities) return true; // 能力未加载：先允许，命令失败会报错
-      const caps = capsForRemote(asset);
-      if (caps.length === 0) return true; // 未知 tool/kind/format 容忍（契约 §2.3）
-      return caps.some((c) => c.status === "verified" && c.native_exportable);
-    },
-    [capabilities, capsForRemote]
-  );
-  /** 内联/旧 YAML 只能下载后手动合并/加载，前端直接置灰（不等后端拒绝）。 */
-  const installBlockedByFormat = useCallback(
     (asset: RemoteAsset): boolean =>
-      asset.native_format === "jsonc-inline" ||
-      asset.native_format === "yaml-legacy",
-    []
+      isRemoteExportableByCaps(capabilities, asset),
+    [capabilities]
   );
   const installableScopes = useCallback(
-    (asset: RemoteAsset): AssetScope[] => {
-      if (!capabilities || installBlockedByFormat(asset)) return [];
-      return capsForRemote(asset)
-        .filter((c) => c.status === "verified" && c.installable)
-        .map((c) => c.scope);
-    },
-    [capabilities, capsForRemote, installBlockedByFormat]
+    (asset: RemoteAsset): AssetScope[] =>
+      installableScopesByCaps(capabilities, asset),
+    [capabilities]
   );
-  /** 该工具未在本机实测（verified_versions 全空）：安装弹层展示知情提示。 */
   const toolUnverified = useCallback(
-    (asset: RemoteAsset): boolean => {
-      const caps = capsForRemote(asset);
-      return caps.length > 0 && caps.every((c) => c.verified_versions.length === 0);
-    },
-    [capsForRemote]
+    (asset: RemoteAsset): boolean => toolUnverifiedByCaps(capabilities, asset),
+    [capabilities]
   );
 
   /** 打开远端下载/安装弹层并取回资源包（指纹与文件清单展示的数据源）。 */
@@ -1392,6 +1249,41 @@ export function AgentAssetsPage() {
       ? Math.max(1, Math.ceil(remotePageData.total / remotePageData.page_size))
       : 1;
 
+  const visibleLocalAssets = filteredAssets ?? EMPTY_ASSETS;
+  const batchUploadDisabled =
+    !canArchive ||
+    !serverSupported ||
+    visibleLocalAssets.length === 0 ||
+    batchMode != null ||
+    actionBusy != null;
+  const batchUploadTitle = !serverSupported
+    ? uploadBlockedReason ?? undefined
+    : !canArchive
+      ? t("dashboard.agentAssets.select.capOffHint")
+      : !assets || assets.length === 0
+        ? t("dashboard.agentAssets.local.empty")
+        : visibleLocalAssets.length === 0
+          ? t("dashboard.agentAssets.local.searchEmpty")
+          : batchMode != null
+            ? t("dashboard.agentAssets.batch.runningHint")
+            : undefined;
+
+  const batchRemoteDisabled =
+    !serverSupported ||
+    remoteLoading ||
+    !remotePageData ||
+    remotePageData.total === 0 ||
+    batchMode != null;
+  const batchRemoteTitle = !serverSupported
+    ? uploadBlockedReason ?? undefined
+    : batchMode != null
+      ? t("dashboard.agentAssets.batch.runningHint")
+      : remoteLoading
+        ? t("dashboard.agentAssets.remote.loadingHint")
+        : !remotePageData || remotePageData.total === 0
+          ? t("dashboard.agentAssets.remote.empty")
+          : undefined;
+
   return (
     <div className="db-page">
       <header className="db-page__header">
@@ -1432,216 +1324,85 @@ export function AgentAssetsPage() {
         </AlertBanner>
       )}
 
-      {/* ---------- ② 工具与作用域 ---------- */}
-      <Card
-        title={t("dashboard.agentAssets.select.title")}
-        sub={
-          entry
-            ? `${entry.display_name} · ${kindLabel(t, entry.kind)} · ${scopeLabel(
-                t,
-                entry.scope
-              )}`
-            : undefined
+      {/* ---------- ② 工具页签与作用域 ---------- */}
+      <ToolTabs
+        capabilities={capabilities}
+        entry={entry}
+        tool={tool}
+        kind={kind}
+        scope={scope}
+        projectRoot={projectRoot}
+        knownProjects={knownProjects}
+        canScan={canScan}
+        localLoading={localLoading}
+        scanBlockedReason={scanBlockedReason}
+        dirPickerHint={dirPickerHint}
+        onSelectTool={handleSelectTool}
+        onSelectKind={handleSelectKind}
+        onSelectScope={handleSelectScope}
+        onProjectRootChange={setProjectRoot}
+        onPickProjectRoot={() =>
+          void pickDirectory((dir) => setProjectRoot(dir))
         }
-        action={
-          <button
-            type="button"
-            className="db-btn db-btn--sm db-btn--primary"
-            onClick={handleScan}
-            disabled={!canScan || localLoading}
-          >
-            {localLoading
-              ? t("dashboard.agentAssets.select.scanning")
-              : t("dashboard.agentAssets.select.scan")}
-          </button>
-        }
-      >
-        <div className="flex flex-wrap items-end gap-3">
-          <label className="flex flex-col gap-1">
-            <span style={dimText}>{t("dashboard.agentAssets.select.tool")}</span>
-            <select
-              className={selectClass}
-              value={tool}
-              onChange={(event) => setTool(event.target.value)}
-            >
-              {TOOL_ORDER.map((item) => {
-                const pending = isToolPending(capabilities, item.id);
-                return (
-                  <option key={item.id} value={item.id} disabled={pending}>
-                    {item.name}
-                    {pending
-                      ? ` (${t("dashboard.agentAssets.select.pending")})`
-                      : ""}
-                  </option>
-                );
-              })}
-            </select>
-          </label>
-
-          <div className="flex flex-col gap-1">
-            <span style={dimText}>
-              {t("dashboard.agentAssets.select.kind")}
-            </span>
-            <div
-              className="db-seg db-seg--sm"
-              role="group"
-              aria-label={t("dashboard.agentAssets.select.kind")}
-            >
-              {KIND_ORDER.map((value) => (
-                <button
-                  key={value}
-                  type="button"
-                  className={`db-seg__btn ${
-                    kind === value ? "db-seg__btn--active" : ""
-                  }`}
-                  onClick={() => setKind(value)}
-                  aria-pressed={kind === value}
-                >
-                  {kindLabel(t, value)}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="flex flex-col gap-1">
-            <span style={dimText}>
-              {t("dashboard.agentAssets.select.scope")}
-            </span>
-            <div
-              className="db-seg db-seg--sm"
-              role="group"
-              aria-label={t("dashboard.agentAssets.select.scope")}
-            >
-              {SCOPE_ORDER.map((value) => (
-                <button
-                  key={value}
-                  type="button"
-                  className={`db-seg__btn ${
-                    scope === value ? "db-seg__btn--active" : ""
-                  }`}
-                  onClick={() => setScope(value)}
-                  aria-pressed={scope === value}
-                >
-                  {scopeLabel(t, value)}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {scope === "project" && (
-            <label className="flex min-w-[240px] flex-1 flex-col gap-1">
-              <span style={dimText}>
-                {t("dashboard.agentAssets.select.projectRoot")}
-              </span>
-              <div className="flex items-center gap-2">
-                <input
-                  type="text"
-                  className={`${inputClass} flex-1`}
-                  value={projectRoot}
-                  list={PROJECT_DATALIST_ID}
-                  placeholder={t(
-                    "dashboard.agentAssets.select.projectRootPlaceholder"
-                  )}
-                  onChange={(event) => setProjectRoot(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter") handleScan();
-                  }}
-                />
-                <button
-                  type="button"
-                  className="db-btn db-btn--sm"
-                  onClick={() =>
-                    void pickDirectory((dir) => setProjectRoot(dir))
-                  }
-                >
-                  {t("dashboard.agentAssets.select.chooseDir")}
-                </button>
-              </div>
-            </label>
-          )}
-        </div>
-
-        {/* 项目根候选（datalist 常驻：安装弹层选项目级时同样可用） */}
-        <datalist id={PROJECT_DATALIST_ID}>
-          {(knownProjects ?? []).map((path) => (
-            <option key={path} value={path} />
-          ))}
-        </datalist>
-
-        {/* 能力四档（按当前 工具 × 类型 × 作用域） */}
-        <div className="mt-3 flex flex-wrap items-center gap-2">
-          <span style={dimText}>
-            {t("dashboard.agentAssets.select.capabilities")}:
-          </span>
-          {entry ? (
-            <>
-              <CapChip
-                on={entry.scannable}
-                label={t("dashboard.agentAssets.select.capScannable")}
-              />
-              <CapChip
-                on={entry.archivable}
-                label={t("dashboard.agentAssets.select.capArchivable")}
-              />
-              <CapChip
-                on={entry.native_exportable}
-                label={t("dashboard.agentAssets.select.capNativeExportable")}
-              />
-              <CapChip
-                on={entry.installable}
-                label={t("dashboard.agentAssets.select.capInstallable")}
-              />
-              {entry.status !== "verified" && (
-                <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-700">
-                  {t("dashboard.agentAssets.select.pending")}
-                </span>
-              )}
-            </>
-          ) : (
-            <span className="text-[11px]" style={dimText}>
-              {capabilities
-                ? t("dashboard.agentAssets.select.unsupported")
-                : t("common.loading")}
-            </span>
-          )}
-        </div>
-        {entry?.notes && (
-          <p className="mt-2 text-[11px] leading-relaxed" style={dimText}>
-            {t("dashboard.agentAssets.select.notes")}: {entry.notes}
-          </p>
-        )}
-        {scanBlockedReason && capabilities && (
-          <p className="mt-1 text-[11px]" style={dimText}>
-            {scanBlockedReason}
-          </p>
-        )}
-        {dirPickerHint && (
-          <p className="mt-1 text-[11px]" style={dimText}>
-            {dirPickerHint}
-          </p>
-        )}
-      </Card>
+        onScan={handleScan}
+      />
 
       {/* ---------- ③ 本机资源 ---------- */}
       <Card
         title={t("dashboard.agentAssets.local.title")}
         sub={
           assets != null
-            ? t("dashboard.agentAssets.local.sub", { n: assets.length })
+            ? localQuery.trim()
+              ? t("dashboard.agentAssets.local.subFiltered", {
+                  shown: filteredAssets?.length ?? 0,
+                  total: assets.length,
+                })
+              : t("dashboard.agentAssets.local.sub", { n: assets.length })
             : undefined
         }
         action={
-          <button
-            type="button"
-            className="db-btn db-btn--sm"
-            onClick={() => void handleImportPick()}
-            disabled={!importCanArchive || importBusy || actionBusy != null}
-            title={importBlockedReason ?? undefined}
-          >
-            {importBusy
-              ? t("dashboard.agentAssets.import.busy")
-              : t("dashboard.agentAssets.import.action")}
-          </button>
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <input
+              type="search"
+              className="db-search"
+              value={localQuery}
+              onChange={(event) => setLocalQuery(event.target.value)}
+              placeholder={t("dashboard.agentAssets.local.searchPlaceholder")}
+              aria-label={t("dashboard.agentAssets.local.searchPlaceholder")}
+            />
+            <button
+              type="button"
+              className="db-btn db-btn--sm db-btn--accent"
+              onClick={() => setBatchMode("upload")}
+              disabled={batchUploadDisabled}
+              title={batchUploadTitle}
+            >
+              {visibleLocalAssets.length > 0
+                ? t("dashboard.agentAssets.local.uploadAllCount", {
+                    n: visibleLocalAssets.length,
+                  })
+                : t("dashboard.agentAssets.local.uploadAll")}
+            </button>
+            <button
+              type="button"
+              className="db-btn db-btn--sm"
+              onClick={() => void handleImportPick()}
+              disabled={
+                !importCanArchive ||
+                importBusy ||
+                actionBusy != null ||
+                batchMode != null
+              }
+              title={
+                importBlockedReason ??
+                t("dashboard.agentAssets.import.actionTitle")
+              }
+            >
+              {importBusy
+                ? t("dashboard.agentAssets.import.busy")
+                : t("dashboard.agentAssets.import.action")}
+            </button>
+          </div>
         }
       >
         {importOpen && (
@@ -1695,22 +1456,53 @@ export function AgentAssetsPage() {
               {t("dashboard.agentAssets.local.emptyHint")}
             </div>
           </div>
+        ) : !filteredAssets || filteredAssets.length === 0 ? (
+          <p className="db-empty">
+            {t("dashboard.agentAssets.local.searchEmpty")}
+          </p>
         ) : (
           <div>
-            {assets.map((asset) => {
+            {filteredAssets.map((asset) => {
               const key = assetKey(asset);
               const busy = actionBusy?.key === key;
-              const anyBusy = actionBusy != null;
+              const anyBusy = actionBusy != null || batchMode != null;
               const open = expandedKey === key;
               return (
                 <div
                   key={key}
-                  className="border-b py-3 last:border-b-0"
+                  className="border-b py-2.5 last:border-b-0"
                   style={{ borderColor: "var(--db-row-border)" }}
                 >
-                  <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div
+                    className="-mx-1.5 flex cursor-pointer flex-wrap items-start justify-between gap-3 rounded-lg px-1.5 py-1 transition-colors hover:bg-[var(--db-hover)]"
+                    onClick={() => {
+                      if (window.getSelection()?.toString()) return;
+                      void toggleInspect(asset);
+                    }}
+                  >
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[12px] text-[var(--db-text-dim)] transition-colors hover:bg-[var(--db-track)] hover:text-[var(--db-text)]"
+                          aria-expanded={open}
+                          aria-label={
+                            open
+                              ? t("dashboard.agentAssets.local.collapse")
+                              : t("dashboard.agentAssets.local.expand")
+                          }
+                          title={
+                            open
+                              ? t("dashboard.agentAssets.local.collapse")
+                              : t("dashboard.agentAssets.local.expand")
+                          }
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            void toggleInspect(asset);
+                          }}
+                        >
+                          {open ? "▾" : "▸"}
+                        </button>
                         <span
                           className="text-[13px] font-semibold"
                           style={{ color: "var(--db-text)" }}
@@ -1751,16 +1543,11 @@ export function AgentAssetsPage() {
                         {asset.source_root}
                       </p>
                     </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        className="db-linkbtn"
-                        onClick={() => void toggleInspect(asset)}
-                      >
-                        {open
-                          ? t("dashboard.agentAssets.local.collapse")
-                          : t("dashboard.agentAssets.local.expand")}
-                      </button>
+                    <div
+                      className="flex flex-wrap items-center gap-2"
+                      onClick={(event) => event.stopPropagation()}
+                      onKeyDown={(event) => event.stopPropagation()}
+                    >
                       <button
                         type="button"
                         className="db-btn db-btn--sm"
@@ -1796,6 +1583,7 @@ export function AgentAssetsPage() {
                         type="button"
                         className="db-btn db-btn--sm"
                         disabled={!canArchive || anyBusy}
+                        title={t("dashboard.agentAssets.plan.exportTitle")}
                         onClick={() =>
                           void openPlanFlow(
                             { asset, sourceOverride: null, key },
@@ -1843,17 +1631,37 @@ export function AgentAssetsPage() {
             : undefined
         }
         action={
-          <button
-            type="button"
-            className="db-btn db-btn--sm"
-            onClick={() => void loadRemote()}
-            disabled={!serverSupported || remoteLoading}
-          >
-            <RefreshIcon
-              className={`h-3 w-3 ${remoteLoading ? "db-spin" : ""}`}
-            />
-            {t("dashboard.agentAssets.remote.refresh")}
-          </button>
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <button
+              type="button"
+              className="db-btn db-btn--sm"
+              onClick={() => setBatchMode("download")}
+              disabled={batchRemoteDisabled}
+              title={batchRemoteTitle}
+            >
+              {t("dashboard.agentAssets.remote.downloadAll")}
+            </button>
+            <button
+              type="button"
+              className="db-btn db-btn--sm"
+              onClick={() => setBatchMode("install")}
+              disabled={batchRemoteDisabled}
+              title={batchRemoteTitle}
+            >
+              {t("dashboard.agentAssets.remote.installAll")}
+            </button>
+            <button
+              type="button"
+              className="db-btn db-btn--sm"
+              onClick={() => void loadRemote()}
+              disabled={!serverSupported || remoteLoading}
+            >
+              <RefreshIcon
+                className={`h-3 w-3 ${remoteLoading ? "db-spin" : ""}`}
+              />
+              {t("dashboard.agentAssets.remote.refresh")}
+            </button>
+          </div>
         }
       >
         {!serverSupported ? (
@@ -1901,9 +1709,9 @@ export function AgentAssetsPage() {
                 <option value="">
                   {t("dashboard.agentAssets.remote.allKinds")}
                 </option>
-                {KIND_ORDER.map((value) => (
-                  <option key={value} value={value}>
-                    {kindLabel(t, value)}
+                {KIND_DEFS.map((def) => (
+                  <option key={def.id} value={def.id}>
+                    {t(def.labelKey)}
                   </option>
                 ))}
               </select>
@@ -1948,7 +1756,7 @@ export function AgentAssetsPage() {
                   setRemotePage(1);
                 }}
               >
-                {t("dashboard.agentAssets.remote.refresh")}
+                {t("dashboard.agentAssets.remote.search")}
               </button>
             </div>
 
@@ -2006,14 +1814,16 @@ export function AgentAssetsPage() {
                             <span className="num db-mono text-[11px]" style={dimText}>
                               {asset.native_id}
                             </span>
-                            <span className="db-tag db-tag--manual">
-                              {toolDisplayName(asset.tool)}
-                            </span>
-                            <span className="db-tag db-tag--configured">
-                              {remoteKindLabel(t, asset.kind)}
-                            </span>
-                            <span className="db-tag db-tag--configured">
-                              {remoteScopeLabel(t, asset.origin_scope)}
+                            <span className="inline-flex items-center gap-1">
+                              <span className="db-tag db-tag--manual px-1.5!">
+                                {toolDisplayName(asset.tool)}
+                              </span>
+                              <span className="db-tag db-tag--configured px-1.5!">
+                                {remoteKindLabel(t, asset.kind)}
+                              </span>
+                              <span className="db-tag db-tag--configured px-1.5!">
+                                {remoteScopeLabel(t, asset.origin_scope)}
+                              </span>
                             </span>
                             <span className="db-tag db-tag--new num db-mono">
                               {t("dashboard.agentAssets.remote.version", {
@@ -2411,6 +2221,38 @@ export function AgentAssetsPage() {
           }}
         />
       )}
+
+      {batchMode && (
+        <BatchDialog
+          mode={batchMode}
+          localAssets={visibleLocalAssets}
+          localProjectRoot={effectiveProjectRoot}
+          localScopeContext={{
+            tool,
+            kind,
+            scope,
+            query: localQuery.trim(),
+          }}
+          remoteFilter={{
+            tool: remoteFilterTool || undefined,
+            kind: remoteFilterKind || undefined,
+            scope: remoteFilterScope || undefined,
+            q: remoteQuery.trim() || undefined,
+          }}
+          capabilities={capabilities}
+          defaultDestDir={lastDestDirRef.current}
+          defaultProjectRoot={scope === "project" ? projectRoot : ""}
+          dirHint={dirPickerHint}
+          pickDirectory={pickDirectory}
+          onDestDirUsed={(dir) => {
+            lastDestDirRef.current = dir;
+          }}
+          onUploadCompleted={() => {
+            loadRemoteRef.current?.();
+          }}
+          onClose={() => setBatchMode(null)}
+        />
+      )}
     </div>
   );
 }
@@ -2484,77 +2326,11 @@ interface RemoteDialogState {
 
 // ===== 通用展示组件 =====
 
-const dimText: CSSProperties = { color: "var(--db-text-dim)" };
-
-/** 表单控件统一外观（复用 --db-* 变量，亮暗自动翻转）。 */
-const selectClass =
-  "h-[30px] rounded-[9px] border border-[var(--db-control-border)] bg-[var(--db-control-bg)] px-2 text-[12px] text-[var(--db-text)] outline-none transition-colors hover:bg-[var(--db-control-bg-hover)] focus:border-[var(--db-cal-accent-border)] focus:bg-[var(--db-card-bg)]";
-const inputClass =
-  "h-[30px] rounded-[9px] border border-[var(--db-control-border)] bg-[var(--db-control-bg)] px-2 text-[12px] text-[var(--db-text)] outline-none transition-colors hover:bg-[var(--db-control-bg-hover)] focus:border-[var(--db-cal-accent-border)] focus:bg-[var(--db-card-bg)]";
-
-/** 能力四档小徽标：开 = 绿色实义；关 = 灰底删除线（title 说明不可用）。 */
-function CapChip({ on, label }: { on: boolean; label: string }) {
-  const { t } = useI18n();
-  return (
-    <span
-      className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-        on
-          ? "bg-emerald-500/12 text-emerald-700"
-          : "bg-[var(--db-track)] text-[var(--db-text-dim)] line-through"
-      }`}
-      title={on ? undefined : t("dashboard.agentAssets.select.capOffHint")}
-    >
-      {on ? "✓" : "✕"} {label}
-    </span>
-  );
-}
-
-/** 是否整款工具的占位条目（DSH / MiniMax pending）。 */
-function isToolPending(
-  capabilities: CapabilityEntry[] | null,
-  toolId: string
-): boolean {
-  if (!capabilities) return false;
-  const caps = capabilities.filter((c) => c.tool === toolId);
-  return caps.length > 0 && caps.every((c) => c.status !== "verified");
-}
-
 /** 手选 agent 文件的扩展名（与各适配器 ensure_agent_file 的允许列表一致）。 */
 function agentImportExtensions(toolId: string): string[] {
   if (toolId === "codex") return ["toml"];
   if (toolId === "kimi") return ["md", "yaml", "yml"];
   return ["md"];
-}
-
-function kindLabel(t: TFn, kind: AssetKind): string {
-  return kind === "agent"
-    ? t("dashboard.agentAssets.select.kindAgent")
-    : t("dashboard.agentAssets.select.kindSkill");
-}
-
-function scopeLabel(t: TFn, scope: AssetScope): string {
-  return scope === "user"
-    ? t("dashboard.agentAssets.select.scopeUser")
-    : t("dashboard.agentAssets.select.scopeProject");
-}
-
-/** 远端返回的 kind/scope 是字符串透传（未知值原样显示，不报错）。 */
-function remoteKindLabel(t: TFn, kind: string): string {
-  if (kind === "agent") return t("dashboard.agentAssets.select.kindAgent");
-  if (kind === "skill") return t("dashboard.agentAssets.select.kindSkill");
-  return kind;
-}
-
-function remoteScopeLabel(t: TFn, scope: string): string {
-  if (scope === "user") return t("dashboard.agentAssets.select.scopeUser");
-  if (scope === "project") {
-    return t("dashboard.agentAssets.select.scopeProject");
-  }
-  return scope;
-}
-
-function toolDisplayName(toolId: string): string {
-  return TOOL_ORDER.find((item) => item.id === toolId)?.name ?? toolId;
 }
 
 /** 文件标记徽标（可执行 / 二进制）。 */
@@ -2582,7 +2358,7 @@ function FileFlags({
   );
 }
 
-// ===== 服务端状态卡 =====
+// ===== 服务端状态条（紧凑一行，完整信息通过详情展开或 title 可见） =====
 
 function ServerStatusCard({
   server,
@@ -2596,96 +2372,160 @@ function ServerStatusCard({
   onRetry: () => void;
 }) {
   const { t } = useI18n();
+  const [expanded, setExpanded] = useState(false);
   const limits = server?.limits;
 
+  const limitsText = limits
+    ? t("dashboard.agentAssets.server.limits", {
+        file: formatBytes(limits.max_file_bytes),
+        bundle: formatBytes(limits.max_bundle_bytes),
+        request: formatBytes(limits.max_request_bytes),
+        entries: limits.max_entries_per_bundle,
+        revisions: limits.max_revisions_per_asset,
+        quota: formatBytes(limits.library_quota_bytes),
+      })
+    : null;
+
+  const detailText = server?.detail
+    ? t("dashboard.agentAssets.server.detail", { detail: server.detail })
+    : null;
+
+  const insecureText = server?.insecure_transport
+    ? t("dashboard.agentAssets.server.insecureTransport")
+    : null;
+
+  let dotClass = "bg-slate-400";
+  let statusText = busy
+    ? t("dashboard.agentAssets.server.checking")
+    : t("dashboard.agentAssets.server.unknown");
+
+  if (error) {
+    dotClass = "bg-rose-500";
+    statusText = error;
+  } else if (server?.supported) {
+    dotClass = "bg-emerald-500";
+    statusText = t("dashboard.agentAssets.server.supported", {
+      version: server.api_version ?? "—",
+    });
+  } else if (server) {
+    const isWarn =
+      server.reason === "OLD_SERVER_UNSUPPORTED" ||
+      server.reason === "CONFIG_MISSING";
+    dotClass = isWarn ? "bg-amber-500" : "bg-rose-500";
+    statusText =
+      server.reason === "CONFIG_MISSING"
+        ? t("dashboard.agentAssets.server.configMissing")
+        : server.reason === "OLD_SERVER_UNSUPPORTED"
+          ? t("dashboard.agentAssets.server.oldServer")
+          : server.reason === "UNAUTHORIZED"
+            ? t("dashboard.agentAssets.server.unauthorized")
+            : server.reason === "NETWORK_ERROR"
+              ? t("dashboard.agentAssets.server.network")
+              : t("dashboard.agentAssets.server.unknown");
+  }
+
+  const extraLines = [limitsText, detailText, insecureText].filter(
+    (line): line is string => Boolean(line)
+  );
+  const hasUnsupportedText = !error && server != null && !server.supported;
+  const hasDetails = extraLines.length > 0 || hasUnsupportedText;
+  const hoverSummary =
+    extraLines.length > 0
+      ? [statusText, ...extraLines].join("\n")
+      : statusText;
+
   return (
-    <Card title={t("dashboard.agentAssets.server.title")}>
-      {server?.insecure_transport && (
-        <div className="mb-2">
-          <AlertBanner type="warning">
-            {t("dashboard.agentAssets.server.insecureTransport")}
-          </AlertBanner>
-        </div>
-      )}
-      {error ? (
-        <AlertBanner type="error">
-          {error}
-          <button type="button" className="db-linkbtn ml-2" onClick={onRetry}>
-            {t("dashboard.agentAssets.server.retry")}
-          </button>
-        </AlertBanner>
-      ) : !server ? (
-        <p className="db-empty">
-          {busy
-            ? t("dashboard.agentAssets.server.checking")
-            : t("dashboard.agentAssets.server.unknown")}
-        </p>
-      ) : server.supported ? (
-        <>
-          <div className="flex flex-wrap items-center gap-2 text-[12px]">
-            <span className="inline-block h-2 w-2 rounded-full bg-emerald-500" />
-            <span style={{ color: "var(--db-text)" }}>
-              {t("dashboard.agentAssets.server.supported", {
-                version: server.api_version ?? "—",
-              })}
-            </span>
-          </div>
-          {limits && (
-            <p className="mt-1 text-[11px] leading-relaxed" style={dimText}>
-              {t("dashboard.agentAssets.server.limits", {
-                file: formatBytes(limits.max_file_bytes),
-                bundle: formatBytes(limits.max_bundle_bytes),
-                request: formatBytes(limits.max_request_bytes),
-                entries: limits.max_entries_per_bundle,
-                revisions: limits.max_revisions_per_asset,
-                quota: formatBytes(limits.library_quota_bytes),
-              })}
-            </p>
-          )}
-        </>
-      ) : (
-        <>
-          <AlertBanner
-            type={
-              server.reason === "OLD_SERVER_UNSUPPORTED" ||
-              server.reason === "CONFIG_MISSING"
-                ? "warning"
-                : "error"
-            }
+    <div
+      className="rounded-xl border px-5 py-2"
+      style={{
+        borderColor: "var(--db-card-border)",
+        background: "var(--db-card-bg)",
+      }}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div
+          className="flex min-w-0 flex-1 items-center gap-2 text-[12px]"
+          title={hoverSummary || statusText}
+        >
+          <span
+            className={`inline-block h-2 w-2 shrink-0 rounded-full ${dotClass}`}
+            aria-hidden="true"
+          />
+          <span
+            className="shrink-0 font-medium"
+            style={{ color: "var(--db-text)" }}
           >
-            {server.reason === "CONFIG_MISSING"
-              ? t("dashboard.agentAssets.server.configMissing")
-              : server.reason === "OLD_SERVER_UNSUPPORTED"
-                ? t("dashboard.agentAssets.server.oldServer")
-                : server.reason === "UNAUTHORIZED"
-                  ? t("dashboard.agentAssets.server.unauthorized")
-                  : server.reason === "NETWORK_ERROR"
-                    ? t("dashboard.agentAssets.server.network")
-                    : t("dashboard.agentAssets.server.unknown")}
-          </AlertBanner>
-          <div className="flex flex-wrap items-center gap-3">
-            {server.detail && (
-              <span className="text-[11px]" style={dimText}>
-                {t("dashboard.agentAssets.server.detail", {
-                  detail: server.detail,
-                })}
-              </span>
-            )}
-            <span className="text-[11px]" style={dimText}>
+            {t("dashboard.agentAssets.server.title")}
+          </span>
+          <span
+            className="min-w-0 flex-1 truncate"
+            style={{ color: "var(--db-text-dim)" }}
+            title={statusText}
+          >
+            {statusText}
+          </span>
+          {!error && server && !server.supported && (
+            <span className="db-tag db-tag--configured shrink-0">
               {t("dashboard.agentAssets.server.localOnly")}
             </span>
+          )}
+          {insecureText && (
+            <span
+              className="shrink-0 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700"
+              title={insecureText}
+            >
+              ⚠ HTTP
+            </span>
+          )}
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          {hasDetails && (
             <button
               type="button"
-              className="db-btn db-btn--sm"
-              onClick={onRetry}
-              disabled={busy}
+              className="db-linkbtn text-[11px]"
+              aria-expanded={expanded}
+              title={hoverSummary}
+              onClick={() => setExpanded((v) => !v)}
             >
-              {t("dashboard.agentAssets.server.retry")}
+              {expanded ? "▾" : "▸"}{" "}
+              {expanded
+                ? t("dashboard.agentAssets.server.hideDetail")
+                : t("dashboard.agentAssets.server.showDetail")}
             </button>
-          </div>
-        </>
+          )}
+          <button
+            type="button"
+            className="db-btn db-btn--sm"
+            onClick={onRetry}
+            disabled={busy}
+          >
+            {t("dashboard.agentAssets.server.retry")}
+          </button>
+        </div>
+      </div>
+
+      {insecureText && !expanded && (
+        <div className="mt-2">
+          <AlertBanner type="warning">{insecureText}</AlertBanner>
+        </div>
       )}
-    </Card>
+
+      {expanded && hasDetails && (
+        <div
+          className="mt-2 space-y-1 border-t pt-2 text-[11px] leading-relaxed"
+          style={{ borderColor: "var(--db-row-border)", color: "var(--db-text-dim)" }}
+        >
+          {!error && server && !server.supported && (
+            <p style={{ color: "var(--db-text)" }}>{statusText}</p>
+          )}
+          {limitsText && <p>{limitsText}</p>}
+          {detailText && <p className="break-words">{detailText}</p>}
+          {insecureText && (
+            <AlertBanner type="warning">{insecureText}</AlertBanner>
+          )}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -3119,6 +2959,7 @@ function ImportResultsPanel({
                       type="button"
                       className="db-btn db-btn--sm"
                       disabled={!canArchive || anyBusy}
+                      title={t("dashboard.agentAssets.plan.exportTitle")}
                       onClick={() =>
                         onAction(
                           { asset: candidateAsset, sourceOverride: override, key },
@@ -3256,72 +3097,6 @@ function PlanDetails({
             </tbody>
           </table>
         </div>
-      </div>
-    </div>
-  );
-}
-
-// ===== 通用弹层 =====
-
-function Modal({
-  title,
-  onClose,
-  children,
-  footer,
-}: {
-  title: string;
-  onClose: () => void;
-  children: ReactNode;
-  footer?: ReactNode;
-}) {
-  const { t } = useI18n();
-  useEscape(true, onClose);
-  return (
-    <div
-      className="db-confirm-mask"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
-      }}
-    >
-      <div
-        className="db-confirm"
-        role="dialog"
-        aria-modal="true"
-        style={{
-          width: 760,
-          maxWidth: "calc(100vw - 32px)",
-          maxHeight: "calc(100vh - 96px)",
-          padding: 0,
-          display: "flex",
-          flexDirection: "column",
-        }}
-      >
-        <header
-          className="flex items-center justify-between gap-3 border-b px-4 py-3"
-          style={{ borderColor: "var(--db-border)" }}
-        >
-          <h2 className="text-[13px] font-semibold" style={{ color: "var(--db-text)" }}>
-            {title}
-          </h2>
-          <button
-            type="button"
-            className="db-linkbtn"
-            onClick={onClose}
-            aria-label={t("dashboard.agentAssets.plan.close")}
-            title={t("dashboard.agentAssets.plan.close")}
-          >
-            ✕
-          </button>
-        </header>
-        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">{children}</div>
-        {footer && (
-          <footer
-            className="flex flex-wrap items-center justify-end gap-2 border-t px-4 py-3"
-            style={{ borderColor: "var(--db-border)" }}
-          >
-            {footer}
-          </footer>
-        )}
       </div>
     </div>
   );
