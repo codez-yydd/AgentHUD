@@ -28,6 +28,7 @@ interface LauncherEntry {
 
 const ISLAND_TABS: { key: TabKey; label: string; icon: IconName; keywords: string }[] = [
   { key: "home", label: "主页", icon: "home", keywords: "home zhuye" },
+  { key: "usage", label: "用量", icon: "gauge", keywords: "usage yongliang model token cost" },
   { key: "msg", label: "消息", icon: "message", keywords: "message xiaoxi notify" },
   { key: "stock", label: "股票", icon: "chart", keywords: "stock gupiao" },
   { key: "weather", label: "天气", icon: "weather", keywords: "weather tianqi" },
@@ -168,13 +169,15 @@ export function LauncherPanel({
 
   const keyword = query.trim().toLowerCase();
   const visible = useMemo(() => {
-    if (!keyword) return entries.slice(0, 24);
+    // 上限 30：默认列表（动作 + 项目 + 主窗口页 + 岛内页）已超过 24 项，
+    // 24 会把末尾的「工具」等岛内页截掉；30 能兜住当前全集并留少量余量
+    if (!keyword) return entries.slice(0, 30);
     const hits = entries.filter(
       (entry) =>
         entry.label.toLowerCase().includes(keyword) ||
         entry.keywords.toLowerCase().includes(keyword)
     );
-    return hits.slice(0, 24);
+    return hits.slice(0, 30);
   }, [entries, keyword]);
 
   // 搜索词变了就回到第一项，避免回车执行到上一次高亮的东西

@@ -109,7 +109,8 @@ export type IconName =
   | "image"
   | "edit"
   | "mic"
-  | "toolbox";
+  | "toolbox"
+  | "gauge";
 
 const PATHS: Record<IconName, ReactNode> = {
   translate: <path d="M3 6h11M8.5 3v3m3 0C10 12 7 15 3.5 17m2-8c1.4 3 3.4 5.3 6 7m.5 5 4.5-10 4.5 10m-7.5-3.5h6" />,
@@ -373,6 +374,13 @@ const PATHS: Record<IconName, ReactNode> = {
       <path d="M6.3 11.2v.5a5.7 5.7 0 0 0 11.4 0v-.5M12 17.4v3.4M8.8 20.8h6.4" />
     </>
   ),
+  /* 用量：仪表盘（上半圆弧 + 指向右上的指针），与 chart / clock / timer 同线条语言 */
+  gauge: (
+    <>
+      <path d="M4.5 17.5a7.5 7.5 0 0 1 15 0" />
+      <path d="M12 17.5 15.5 12" />
+    </>
+  ),
 };
 
 interface IconProps {
@@ -562,6 +570,7 @@ const BRAND_NAMES: Record<string, BrandIconName> = {
 
 const AGENT_LABELS: Record<string, string> = {
   zai: "ZCode",
+  zcode: "ZCode",
   codex: "Codex",
   claude: "Claude",
   cursor: "Cursor",
@@ -570,8 +579,10 @@ const AGENT_LABELS: Record<string, string> = {
   gemini: "Gemini",
   grok: "Grok",
   qoder: "Qoder",
+  opencode: "OpenCode",
   opencodego: "OpenCode",
   minimax: "MiniMax",
+  minimaxcode: "MiniMax",
   moonshot: "Moonshot",
   deepseek: "DeepSeek",
   longcat: "LongCat",
@@ -584,6 +595,7 @@ const AGENT_LABELS: Record<string, string> = {
 
 const AGENT_COLORS: Record<string, string> = {
   zai: "#5f8bff",
+  zcode: "#5f8bff",
   codex: "#19c37d",
   claude: "#e8866b",
   cursor: "#e6e8ef",
@@ -592,6 +604,7 @@ const AGENT_COLORS: Record<string, string> = {
   gemini: "#6f9bff",
   grok: "#f2f4f8",
   qoder: "#5dd4ff",
+  opencode: "#f2b35d",
   opencodego: "#f2b35d",
   minimax: "#ff6d9a",
   minimaxcode: "#ff6d9a",
@@ -721,6 +734,19 @@ export function fmtMoney(amount: number, currency: string): string {
   const symbol =
     currency === "CNY" || currency === "¥" ? "¥" : currency === "USD" || currency === "$" ? "$" : currency;
   return `${symbol}${amount.toFixed(2)}`;
+}
+
+export function fmtTokens(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return "0";
+  // 顶部横排同样要自动升级单位，否则 1.3B 会一直显示成 1341.4M
+  if (value >= 1_000_000_000) {
+    const billions = value / 1_000_000_000;
+    // 和竖排 fmtTokensSide 保持同样的精度（1.33B，而不是 1.3B）
+    return `${billions >= 100 ? Math.round(billions) : Number(billions.toFixed(2))}B`;
+  }
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
+  if (value >= 1_000) return `${(value / 1_000).toFixed(value >= 10_000 ? 0 : 1)}K`;
+  return String(Math.round(value));
 }
 
 // ============================================================

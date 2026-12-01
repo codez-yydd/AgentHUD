@@ -2644,6 +2644,939 @@ html.island-preview .island::after {
   background: var(--panel-strong);
 }
 
+/* ===== 用量页（多视图版：顶部统计带 + 总览 / 明细 / 时段三视图） =====
+   布局复用 .page 默认结构；分段控件复用 .tool-seg / .head-actions；
+   全部静态绘制，严禁常驻动效。 */
+
+.usage-page {
+  height: 100%;
+  min-height: 0;
+  gap: 6px;
+}
+
+.usage-page .head-actions .tool-seg button {
+  font-size: calc(10.5px * var(--fs-scale, 1));
+}
+
+.usage-page .page-footnote {
+  font-size: calc(9.5px * var(--fs-scale, 1));
+}
+
+/* ---- 顶部统计带：大数值在上，标签与环比在下，项间细线分隔 ---- */
+.usage-stats {
+  display: flex;
+  align-items: stretch;
+  flex: none;
+  padding: 2px 0;
+}
+
+.usage-stat {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+  padding: 0 8px;
+}
+
+.usage-stat:first-child {
+  padding-left: 2px;
+}
+
+.usage-stat:last-child {
+  padding-right: 2px;
+}
+
+.usage-stat + .usage-stat {
+  border-left: 1px solid var(--hairline);
+}
+
+.usage-stat-value {
+  font-size: clamp(15px, calc(18px * var(--fs-scale, 1)), 25px);
+  font-weight: 600;
+  line-height: 1.15;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.usage-stat-bottom {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+}
+
+.usage-stat-label {
+  font-size: calc(10px * var(--fs-scale, 1));
+  color: var(--faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.usage-stat-delta {
+  font-size: calc(10px * var(--fs-scale, 1));
+  color: var(--faint);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+
+/* 切档 / 刷新期间的数据过渡态：随状态出现消失 */
+.usage-stats.is-refreshing,
+.usage-overview.is-refreshing,
+.usage-table-view.is-refreshing {
+  opacity: 0.55;
+  transition: opacity 140ms ease;
+}
+
+/* ---- 视图页签行（固定）：左 [总览 | 明细 | 时段]，右 当前视图控制项 ---- */
+.usage-viewbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex: none;
+}
+
+.usage-page .tool-seg.usage-view-seg button {
+  min-width: 0;
+  padding: 2px 9px;
+  font-size: calc(11.5px * var(--fs-scale, 1));
+}
+
+.usage-page .tool-seg.usage-view-seg button.active {
+  font-weight: 600;
+}
+
+.usage-page .tool-seg.usage-metric-seg button {
+  min-width: 0;
+  padding: 2px 7px;
+  font-size: calc(10.5px * var(--fs-scale, 1));
+}
+
+.usage-viewbar-note {
+  font-size: calc(10px * var(--fs-scale, 1));
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* ---- 视图一：总览（视图区内部滚动） ---- */
+.usage-overview {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 2px;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll-thumb, var(--hairline)) transparent;
+}
+
+.usage-overview::-webkit-scrollbar {
+  width: 4px;
+}
+
+.usage-overview::-webkit-scrollbar-thumb {
+  background: var(--scroll-thumb, var(--hairline));
+  border-radius: 4px;
+}
+
+.usage-chart-block {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: none;
+}
+
+.usage-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 20px;
+}
+
+.usage-sec-title {
+  font-size: calc(10px * var(--fs-scale, 1));
+  color: var(--faint);
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-sec-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.usage-sec-link {
+  flex: none;
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  font-size: calc(10px * var(--fs-scale, 1));
+  color: var(--muted);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.usage-sec-link:hover {
+  color: var(--text);
+}
+
+/* 柱状趋势图（纯静态柱；随字号缩放反向收敛，保证大字号首屏可读） */
+.usage-trend-bars {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: clamp(56px, calc(188px - 100px * var(--fs-scale, 1)), 88px);
+}
+
+.usage-trend-col {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  align-items: flex-end;
+}
+
+.usage-trend-stack {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+
+.usage-trend-seg {
+  position: absolute;
+  left: 0;
+  right: 0;
+  display: block;
+  width: 100%;
+}
+
+.usage-trend-zero {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  display: block;
+  width: 100%;
+  height: 1px;
+  background: var(--ring-track);
+}
+
+.usage-trend-labels {
+  display: flex;
+  justify-content: space-between;
+  font-size: calc(9.5px * var(--fs-scale, 1));
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-trend-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  font-size: calc(10px * var(--fs-scale, 1));
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.usage-legend-item i {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+}
+
+.usage-legend-name {
+  white-space: nowrap;
+}
+
+.usage-legend-pct {
+  color: var(--faint);
+}
+
+.usage-legend-more {
+  color: var(--faint);
+}
+
+/* 时段分布热力图（静态格子，颜色深浅用 --accent-rgb 透明度分级） */
+.usage-heat {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 2px;
+}
+
+.usage-heat-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.usage-heat-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.usage-heat-day,
+.usage-heat-day-spacer {
+  width: clamp(32px, calc(36px * var(--fs-scale, 1)), 48px);
+  flex: none;
+  font-size: calc(9.5px * var(--fs-scale, 1));
+  color: var(--faint);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.usage-heat-cells {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(24, minmax(0, 1fr));
+  gap: 2px;
+}
+
+.usage-heat-cell {
+  display: block;
+  height: clamp(7px, calc(21px - 10px * var(--fs-scale, 1)), 11px);
+  border-radius: 2px;
+}
+
+.usage-heat-cell.is-single {
+  height: clamp(14px, calc(36px - 16px * var(--fs-scale, 1)), 20px);
+}
+
+.usage-heat-ticks {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.usage-heat-tick-row {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  justify-content: space-between;
+  font-size: calc(9.5px * var(--fs-scale, 1));
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-heat-scale {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  margin-left: 4px;
+  font-size: calc(9px * var(--fs-scale, 1));
+  color: var(--faint);
+  white-space: nowrap;
+}
+
+.usage-heat-scale i {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 1.5px;
+  flex: none;
+}
+
+/* 排行区块（按模型 Top 5） */
+.usage-rank-section {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: none;
+  padding-top: 5px;
+  border-top: 1px solid var(--hairline);
+}
+
+.usage-rank-section .usage-sec-head {
+  min-height: 0;
+}
+
+.usage-rank-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.usage-rank-row {
+  display: grid;
+  grid-template-columns:
+    minmax(calc(132px * var(--fs-scale, 1)), 1.25fr)
+    minmax(70px, 1fr)
+    clamp(48px, calc(58px * var(--fs-scale, 1)), 74px)
+    clamp(38px, calc(44px * var(--fs-scale, 1)), 54px);
+  align-items: center;
+  gap: 8px;
+  min-height: clamp(24px, calc(24px * var(--fs-scale, 1)), 38px);
+  padding: 0 6px;
+  border-radius: 6px;
+  font-size: calc(11.5px * var(--fs-scale, 1));
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.usage-rank-row:hover {
+  background: var(--panel);
+}
+
+.usage-rank-name {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.usage-rank-track {
+  display: block;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--ring-track);
+  overflow: hidden;
+}
+
+.usage-rank-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  min-width: 2px;
+}
+
+.usage-rank-val {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--text);
+}
+
+.usage-rank-val.is-unpriced {
+  color: var(--faint);
+  font-size: calc(10px * var(--fs-scale, 1));
+}
+
+.usage-rank-pct {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--faint);
+  font-size: calc(10.5px * var(--fs-scale, 1));
+}
+
+/* ---- 视图二 & 视图三共用表格容器（固定表头 + 内部滚动行区 + 可选固定合计行） ---- */
+.usage-table-view {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+/* 表头、行区、底部合计行保持完全一致的滚动条槽声明，保证列严丝合缝 */
+.usage-head,
+.usage-foot {
+  flex: none;
+  overflow: hidden;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll-thumb, var(--hairline)) transparent;
+}
+
+.usage-head::-webkit-scrollbar,
+.usage-foot::-webkit-scrollbar {
+  width: 4px;
+}
+
+.usage-tbl-grid {
+  display: grid;
+  align-items: center;
+  gap: 5px;
+  padding: 0 8px 0 6px;
+}
+
+/* 模型 7 列（右侧留 16px 给展开指示箭头） */
+.usage-tbl-models {
+  padding-right: 16px;
+  gap: 6px;
+  grid-template-columns:
+    minmax(88px, 1fr)
+    clamp(38px, calc(46px * var(--fs-scale, 1)), 54px)
+    clamp(42px, calc(52px * var(--fs-scale, 1)), 60px)
+    clamp(40px, calc(48px * var(--fs-scale, 1)), 56px)
+    clamp(42px, calc(52px * var(--fs-scale, 1)), 60px)
+    clamp(46px, calc(54px * var(--fs-scale, 1)), 64px)
+    clamp(48px, calc(58px * var(--fs-scale, 1)), 68px);
+}
+
+/* 来源 8 列 */
+.usage-tbl-sources {
+  grid-template-columns:
+    minmax(72px, 1fr)
+    clamp(36px, calc(42px * var(--fs-scale, 1)), 50px)
+    clamp(40px, calc(48px * var(--fs-scale, 1)), 56px)
+    clamp(38px, calc(46px * var(--fs-scale, 1)), 54px)
+    clamp(40px, calc(48px * var(--fs-scale, 1)), 56px)
+    clamp(44px, calc(52px * var(--fs-scale, 1)), 60px)
+    clamp(46px, calc(54px * var(--fs-scale, 1)), 64px)
+    clamp(46px, calc(56px * var(--fs-scale, 1)), 64px);
+}
+
+/* 项目 8 列 */
+.usage-tbl-projects {
+  grid-template-columns:
+    minmax(72px, 1fr)
+    clamp(36px, calc(42px * var(--fs-scale, 1)), 48px)
+    clamp(40px, calc(48px * var(--fs-scale, 1)), 54px)
+    clamp(38px, calc(46px * var(--fs-scale, 1)), 52px)
+    clamp(40px, calc(48px * var(--fs-scale, 1)), 54px)
+    clamp(44px, calc(50px * var(--fs-scale, 1)), 58px)
+    clamp(46px, calc(54px * var(--fs-scale, 1)), 62px)
+    clamp(58px, calc(74px * var(--fs-scale, 1)), 82px);
+}
+
+/* 会话 8 列 */
+.usage-tbl-sessions {
+  grid-template-columns:
+    minmax(82px, 1fr)
+    clamp(38px, calc(44px * var(--fs-scale, 1)), 50px)
+    clamp(36px, calc(42px * var(--fs-scale, 1)), 48px)
+    clamp(40px, calc(48px * var(--fs-scale, 1)), 54px)
+    clamp(38px, calc(46px * var(--fs-scale, 1)), 52px)
+    clamp(44px, calc(50px * var(--fs-scale, 1)), 58px)
+    clamp(46px, calc(54px * var(--fs-scale, 1)), 62px)
+    clamp(58px, calc(74px * var(--fs-scale, 1)), 82px);
+}
+
+/* 时段 8 列：时间 | 内嵌条 | 请求 | 输入 | 输出 | 缓存 | 合计 | 花费 */
+.usage-tbl-daily {
+  grid-template-columns:
+    clamp(44px, calc(56px * var(--fs-scale, 1)), 68px)
+    minmax(48px, 1fr)
+    clamp(38px, calc(46px * var(--fs-scale, 1)), 54px)
+    clamp(42px, calc(52px * var(--fs-scale, 1)), 60px)
+    clamp(40px, calc(48px * var(--fs-scale, 1)), 56px)
+    clamp(42px, calc(52px * var(--fs-scale, 1)), 60px)
+    clamp(46px, calc(54px * var(--fs-scale, 1)), 62px)
+    clamp(48px, calc(58px * var(--fs-scale, 1)), 66px);
+}
+
+.usage-cols {
+  font-size: calc(10px * var(--fs-scale, 1));
+  color: var(--faint);
+  flex: none;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.usage-tbl-grid.usage-head {
+  padding-top: 3px;
+  padding-bottom: 4px;
+}
+
+.usage-col-model {
+  min-width: 0;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.usage-col-bar {
+  min-width: 0;
+}
+
+.usage-col-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.usage-col-sort {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  padding: 5px 0;
+  margin: -5px 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  color: var(--faint);
+  text-align: right;
+  cursor: pointer;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.usage-col-sort:hover {
+  color: var(--muted);
+}
+
+.usage-col-sort.active {
+  color: var(--text);
+}
+
+.usage-sort-arrow {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  opacity: 0.4;
+}
+
+.usage-col-sort:hover .usage-sort-arrow,
+.usage-col-sort:focus-visible .usage-sort-arrow {
+  display: inline-flex;
+}
+
+.usage-col-sort.active .usage-sort-arrow {
+  display: inline-flex;
+  opacity: 1;
+}
+
+.usage-sort-arrow .is-asc {
+  transform: rotate(180deg);
+}
+
+.usage-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll-thumb, var(--hairline)) transparent;
+}
+
+.usage-list::-webkit-scrollbar {
+  width: 4px;
+}
+
+.usage-list::-webkit-scrollbar-thumb {
+  background: var(--scroll-thumb, var(--hairline));
+  border-radius: 4px;
+}
+
+.usage-item {
+  position: relative;
+  border-radius: 6px;
+}
+
+.usage-item:hover .usage-row {
+  background: var(--panel);
+}
+
+/* 仅模型维度行可展开：行尾指示箭头 */
+.usage-row.is-expandable {
+  cursor: pointer;
+}
+
+.usage-row.is-expandable::after {
+  content: "";
+  position: absolute;
+  right: 5px;
+  top: 50%;
+  width: 5px;
+  height: 5px;
+  border-right: 1.5px solid var(--faint);
+  border-bottom: 1.5px solid var(--faint);
+  transform: translateY(-70%) rotate(-45deg);
+  opacity: 0.4;
+  transition: opacity 120ms ease, transform 120ms ease;
+  pointer-events: none;
+}
+
+.usage-item:hover .usage-row.is-expandable::after,
+.usage-row.is-expandable:focus-visible::after {
+  opacity: 0.9;
+}
+
+.usage-item.expanded .usage-row.is-expandable::after {
+  opacity: 0.9;
+  transform: translateY(-70%) rotate(45deg);
+}
+
+.usage-item.expanded {
+  background: var(--panel-strong);
+  border-radius: 6px;
+}
+
+.usage-item.expanded .usage-row,
+.usage-item.expanded:hover .usage-row {
+  background: transparent;
+  border-radius: 6px 6px 0 0;
+}
+
+.usage-item.expanded .usage-row-bar {
+  display: none;
+}
+
+.usage-row {
+  position: relative;
+  min-height: clamp(30px, calc(30px * var(--fs-scale, 1)), 44px);
+  width: 100%;
+  text-align: left;
+  font-size: calc(11.5px * var(--fs-scale, 1));
+  color: var(--text);
+  border-radius: 6px;
+  padding-bottom: 2px;
+}
+
+.usage-row-session {
+  min-height: clamp(34px, calc(34px * var(--fs-scale, 1)), 48px);
+  padding-top: 3px;
+  padding-bottom: 5px;
+}
+
+.usage-row-model {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.usage-session-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.usage-session-id {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-session-sub {
+  font-size: calc(10px * var(--fs-scale, 1));
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 来源文字小标签 */
+.usage-tag {
+  font-size: clamp(8px, calc(8.5px * var(--fs-scale, 1)), 12px);
+  background: var(--panel);
+  border-radius: 3px;
+  padding: 0 4px;
+  flex: none;
+  max-width: calc(64px * var(--fs-scale, 1));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 1.55;
+}
+
+.usage-model-name {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.usage-model-name.is-muted {
+  color: var(--faint);
+}
+
+.usage-cell {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.usage-cell-dim {
+  color: var(--muted);
+  font-size: calc(10.5px * var(--fs-scale, 1));
+}
+
+.usage-cell.is-unpriced {
+  color: var(--faint);
+  font-size: calc(10px * var(--fs-scale, 1));
+}
+
+/* 2px 行底占比条：贴行底 1px 处，随行高缩放自适应 */
+.usage-row-bar {
+  position: absolute;
+  bottom: 1px;
+  left: 6px;
+  right: 8px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--ring-track);
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.usage-row-bar span {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+}
+
+/* ---- 时段视图行与固定合计行 ---- */
+.usage-daily-row {
+  padding-bottom: 0;
+}
+
+.usage-daily-row:hover {
+  background: var(--panel);
+}
+
+.usage-daily-time {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.usage-daily-track {
+  display: block;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--ring-track);
+  overflow: hidden;
+}
+
+.usage-daily-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  min-width: 2px;
+}
+
+.usage-foot {
+  min-height: clamp(30px, calc(30px * var(--fs-scale, 1)), 42px);
+  font-size: calc(11.5px * var(--fs-scale, 1));
+  font-weight: 600;
+  color: var(--text);
+  border-top: 1px solid var(--hairline);
+}
+
+/* ---- 模型展开明细：token 构成条 + 图例 + 三列网格 ---- */
+.usage-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 5px 8px 8px;
+  font-size: calc(10px * var(--fs-scale, 1));
+  color: var(--text-soft);
+}
+
+.usage-compose {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.usage-compose-bar {
+  display: flex;
+  height: 5px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--ring-track);
+}
+
+.usage-compose-bar span {
+  display: block;
+  min-width: 2px;
+}
+
+.usage-compose-empty {
+  flex: 1;
+}
+
+.usage-compose-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 12px;
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-compose-legend i {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  margin-right: 4px;
+}
+
+.usage-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-detail-label {
+  color: var(--faint);
+  margin-right: 4px;
+}
+
+/* 切档待加载态：被点的目标档按钮降不透明度（静态） */
+.usage-page .tool-seg button.is-pending {
+  opacity: 0.45;
+}
+
+/* ---- 首帧加载占位（数据到达后整块卸载） ---- */
+.usage-loading {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 1;
+  min-height: 0;
+}
+
+.usage-skeleton-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 10px;
+  background: var(--panel);
+}
+
+.usage-skeleton-row {
+  height: 30px;
+  border-radius: 8px;
+  background: var(--panel);
+  opacity: 0.65;
+  display: flex;
+  align-items: center;
+  padding: 0 8px;
+}
+
 .page-footnote {
   display: flex;
   justify-content: space-between;

@@ -4095,6 +4095,8 @@ pub fn run() {
             island::stocks::island_stocks_refresh,
             island::stocks::island_stock_search,
             island::stocks::island_stock_minute,
+            // 模型用量（本机 7 个请求来源聚合）
+            island::island_model_usage,
             // 媒体（Windows SMTC）
             island::media::island_media,
             island::media::island_media_action,

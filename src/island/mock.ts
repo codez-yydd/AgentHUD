@@ -9,6 +9,7 @@ import type {
   MediaState,
   MeetingAudioDevice,
   MeetingItem,
+  ModelUsageOverview,
   NotifyState,
   Snippet,
   StockMinute,
@@ -673,3 +674,785 @@ export const mockMeetings: MeetingItem[] = [
     marks: [{ ms: 480_000, label: "行动项" }],
   },
 ];
+
+/**
+ * 「用量」页预览数据（详细版）：长模型名、≥ 10 万的大数值、一个未定价模型、
+ * 非空 failedSources、档位粒度趋势、环比 prevSummary、来源维度行，
+ * 模型行同时覆盖 avgTps 有值与 null 两种形态；按传入的 range 回显档位与
+ * 对应趋势粒度（today → hour、7d/30d → day、all → month）。
+ */
+export function mockModelUsage(range?: string): ModelUsageOverview {
+  const fromMs = new Date().setHours(0, 0, 0, 0);
+  const normRange =
+    range === "7d" || range === "30d" || range === "all" ? range : "today";
+  const bucketKey =
+    normRange === "7d" || normRange === "30d" ? "day" : normRange === "all" ? "month" : "hour";
+  const DAY = 86_400_000;
+  const pad2 = (n: number) => String(n).padStart(2, "0");
+  const fmtDayKey = (ms: number) => {
+    const d = new Date(ms);
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  };
+
+  /** 按权重做精确整数拆分（最大余数法），保证返回数组之和严格等于 total */
+  const splitExact = (total: number, weights: number[]): number[] => {
+    const n = weights.length;
+    if (n === 0 || total <= 0) return Array.from({ length: n }, () => 0);
+    const safe = weights.map((w) => (Number.isFinite(w) && w > 0 ? w : 0));
+    const sumW = safe.reduce((s, w) => s + w, 0);
+    if (sumW <= 0) return Array.from({ length: n }, () => 0);
+    const exact = safe.map((w) => (total * w) / sumW);
+    const floors = exact.map((v) => Math.floor(v));
+    let rem = total - floors.reduce((s, v) => s + v, 0);
+    const order = exact
+      .map((v, idx) => ({ idx, frac: v - floors[idx] }))
+      .sort((a, b) => b.frac - a.frac || a.idx - b.idx);
+    for (let i = 0; i < rem && i < order.length; i++) {
+      floors[order[i].idx] += 1;
+    }
+    return floors;
+  };
+
+  // 9 个基础模型，覆盖 6 个来源（claude / zcode / codex / dsh / opencode / minimaxcode）
+  const baseModels: ModelUsageOverview["models"] = [
+    {
+      source: "claude",
+      modelId: "anthropic/claude-sonnet-4-5-20261108-preview-with-long-slug",
+      requests: 54,
+      inputTokens: 1_920_000,
+      outputTokens: 148_000,
+      cacheReadTokens: 1_540_000,
+      cacheWriteTokens: 185_000,
+      totalTokens: 3_793_000,
+      costUsd: 1.64,
+      costCny: 11.81,
+      hasPrice: true,
+      cacheHitRate: 0.724,
+      failedRequests: 1,
+      cancelledRequests: 0,
+      firstSeenMs: fromMs + 8 * HOUR,
+      lastSeenMs: now - 12 * 60_000,
+      avgDurationMs: 21_480.0,
+      avgTtftMs: 1_830.0,
+      avgTps: 68.9,
+    },
+    {
+      source: "zcode",
+      modelId: "zhipuai-coding-plan/glm-5.3-flash",
+      requests: 47,
+      inputTokens: 2_380_000,
+      outputTokens: 164_000,
+      cacheReadTokens: 1_820_000,
+      cacheWriteTokens: 0,
+      totalTokens: 2_544_000,
+      costUsd: 0.56,
+      costCny: 4.03,
+      hasPrice: true,
+      cacheHitRate: 0.765,
+      failedRequests: 0,
+      cancelledRequests: 2,
+      firstSeenMs: fromMs + 1 * HOUR,
+      lastSeenMs: now - 3 * 60_000,
+      avgDurationMs: 9_120.0,
+      avgTtftMs: 640.0,
+      avgTps: 142.5,
+    },
+    {
+      source: "codex",
+      modelId: "openai/gpt-5.3-codex",
+      requests: 34,
+      inputTokens: 1_760_000,
+      outputTokens: 112_000,
+      cacheReadTokens: 1_390_000,
+      cacheWriteTokens: 0,
+      totalTokens: 1_872_000,
+      costUsd: 1.18,
+      costCny: 8.5,
+      hasPrice: true,
+      cacheHitRate: 0.79,
+      failedRequests: 0,
+      cancelledRequests: 0,
+      firstSeenMs: fromMs + 10 * HOUR,
+      lastSeenMs: now - 25 * 60_000,
+      avgDurationMs: null,
+      avgTtftMs: null,
+      avgTps: null,
+    },
+    {
+      source: "claude",
+      modelId: "anthropic/claude-opus-4-5",
+      requests: 19,
+      inputTokens: 640_000,
+      outputTokens: 68_000,
+      cacheReadTokens: 480_000,
+      cacheWriteTokens: 92_000,
+      totalTokens: 1_280_000,
+      costUsd: 2.15,
+      costCny: 15.48,
+      hasPrice: true,
+      cacheHitRate: 0.696,
+      failedRequests: 0,
+      cancelledRequests: 1,
+      firstSeenMs: fromMs + 9 * HOUR,
+      lastSeenMs: now - 48 * 60_000,
+      avgDurationMs: 28_600.0,
+      avgTtftMs: 2_310.0,
+      avgTps: 45.2,
+    },
+    {
+      source: "opencode",
+      modelId: "qwen/qwen3-coder-480b",
+      requests: 29,
+      inputTokens: 980_000,
+      outputTokens: 74_000,
+      cacheReadTokens: 620_000,
+      cacheWriteTokens: 0,
+      totalTokens: 1_054_000,
+      costUsd: 0.34,
+      costCny: 2.45,
+      hasPrice: true,
+      cacheHitRate: 0.633,
+      failedRequests: 0,
+      cancelledRequests: 0,
+      firstSeenMs: fromMs + 10 * HOUR,
+      lastSeenMs: now - 35 * 60_000,
+      avgDurationMs: 11_800.0,
+      avgTtftMs: 790.0,
+      avgTps: 94.1,
+    },
+    {
+      source: "dsh",
+      modelId: "deepseek-reasoner",
+      requests: 18,
+      inputTokens: 680_000,
+      outputTokens: 56_000,
+      cacheReadTokens: 390_000,
+      cacheWriteTokens: 0,
+      totalTokens: 736_000,
+      costUsd: 0.24,
+      costCny: 1.73,
+      hasPrice: true,
+      cacheHitRate: 0.574,
+      failedRequests: 2,
+      cancelledRequests: 1,
+      firstSeenMs: fromMs + 11 * HOUR,
+      lastSeenMs: now - 2 * HOUR,
+      avgDurationMs: 34_700.0,
+      avgTtftMs: 4_210.0,
+      avgTps: 18.4,
+    },
+    {
+      source: "zcode",
+      modelId: "zhipuai-coding-plan/glm-5-plus",
+      requests: 16,
+      inputTokens: 510_000,
+      outputTokens: 39_000,
+      cacheReadTokens: 310_000,
+      cacheWriteTokens: 0,
+      totalTokens: 549_000,
+      costUsd: 0.29,
+      costCny: 2.09,
+      hasPrice: true,
+      cacheHitRate: 0.608,
+      failedRequests: 0,
+      cancelledRequests: 0,
+      firstSeenMs: fromMs + 14 * HOUR,
+      lastSeenMs: now - 70 * 60_000,
+      avgDurationMs: 14_200.0,
+      avgTtftMs: 1_050.0,
+      avgTps: 81.0,
+    },
+    {
+      source: "minimaxcode",
+      modelId: "abab7-series/minimax-m3-coder-128b-instruct-extended-context",
+      requests: 11,
+      inputTokens: 320_000,
+      outputTokens: 22_000,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 68_000,
+      totalTokens: 410_000,
+      costUsd: 0,
+      costCny: 0,
+      hasPrice: false,
+      cacheHitRate: null,
+      failedRequests: 0,
+      cancelledRequests: 0,
+      firstSeenMs: fromMs + 16 * HOUR,
+      lastSeenMs: now - 50 * 60_000,
+      avgDurationMs: 12_300.0,
+      avgTtftMs: null,
+      avgTps: null,
+    },
+    {
+      source: "codex",
+      modelId: "openai/o4-mini-high",
+      requests: 9,
+      inputTokens: 240_000,
+      outputTokens: 31_000,
+      cacheReadTokens: 150_000,
+      cacheWriteTokens: 0,
+      totalTokens: 271_000,
+      costUsd: 0.19,
+      costCny: 1.37,
+      hasPrice: true,
+      cacheHitRate: 0.625,
+      failedRequests: 0,
+      cancelledRequests: 0,
+      firstSeenMs: fromMs + 11 * HOUR,
+      lastSeenMs: now - 95 * 60_000,
+      avgDurationMs: 18_400.0,
+      avgTtftMs: 2_100.0,
+      avgTps: 62.3,
+    },
+  ];
+
+  // 7d/30d/all 按档位放大倍率并派生 5 个不同短模型名（避免在超长 slug 尾部拼后缀导致截断重名）
+  const extraModelIds = [
+    "anthropic/claude-haiku-4-5",
+    "zhipuai-coding-plan/glm-4.7-air",
+    "openai/gpt-5.1-codex-mini",
+    "anthropic/claude-sonnet-4-0",
+    "qwen/qwen3-32b-fast",
+  ];
+  const rangeScale =
+    normRange === "today" ? 1 : normRange === "7d" ? 3.6 : normRange === "30d" ? 11.4 : 38.0;
+  const scaleRow = (
+    row: (typeof baseModels)[number],
+    overrideModelId: string | null,
+    scale: number
+  ): (typeof baseModels)[number] => ({
+    ...row,
+    modelId: overrideModelId ?? row.modelId,
+    requests: Math.max(1, Math.round(row.requests * scale)),
+    inputTokens: Math.round(row.inputTokens * scale),
+    outputTokens: Math.round(row.outputTokens * scale),
+    cacheReadTokens: Math.round(row.cacheReadTokens * scale),
+    cacheWriteTokens: Math.round(row.cacheWriteTokens * scale),
+    totalTokens: Math.round(row.totalTokens * scale),
+    costUsd: Math.round(row.costUsd * scale * 100) / 100,
+    costCny: Math.round(row.costCny * scale * 100) / 100,
+    failedRequests: Math.round(row.failedRequests * Math.min(scale, 4)),
+    cancelledRequests: Math.round(row.cancelledRequests * Math.min(scale, 4)),
+  });
+  const models: ModelUsageOverview["models"] =
+    normRange === "today"
+      ? baseModels
+      : [
+          ...baseModels.map((row) => scaleRow(row, null, rangeScale)),
+          ...baseModels
+            .slice(0, extraModelIds.length)
+            .map((row, idx) => scaleRow(row, extraModelIds[idx], rangeScale * 0.42)),
+        ];
+
+  // 由 models 精确合并生成 6 个来源行（含活跃天数），保证 bySource 各字段之和与 summary 完全一致
+  const sourceOrder = ["claude", "zcode", "codex", "opencode", "dsh", "minimaxcode"];
+  const sourceActiveDaysMap: Record<string, Record<string, number>> = {
+    today: { claude: 1, zcode: 1, codex: 1, opencode: 1, dsh: 1, minimaxcode: 1 },
+    "7d": { claude: 7, zcode: 7, codex: 6, opencode: 5, dsh: 4, minimaxcode: 3 },
+    "30d": { claude: 26, zcode: 24, codex: 21, opencode: 17, dsh: 12, minimaxcode: 8 },
+    all: { claude: 128, zcode: 112, codex: 94, opencode: 62, dsh: 45, minimaxcode: 29 },
+  };
+  const bySource: ModelUsageOverview["bySource"] = sourceOrder.map((source) => {
+    const group = models.filter((row) => row.source === source);
+    const inputTokens = group.reduce((s, r) => s + r.inputTokens, 0);
+    const outputTokens = group.reduce((s, r) => s + r.outputTokens, 0);
+    const cacheReadTokens = group.reduce((s, r) => s + r.cacheReadTokens, 0);
+    const cacheWriteTokens = group.reduce((s, r) => s + r.cacheWriteTokens, 0);
+    const separate = source === "claude" || source === "kimi";
+    const denom = separate ? inputTokens + cacheReadTokens + cacheWriteTokens : inputTokens;
+    const costUsdCents = group.reduce((s, r) => s + Math.round(r.costUsd * 100), 0);
+    const costCnyCents = group.reduce((s, r) => s + Math.round(r.costCny * 100), 0);
+    return {
+      source,
+      requests: group.reduce((s, r) => s + r.requests, 0),
+      inputTokens,
+      outputTokens,
+      cacheReadTokens,
+      cacheWriteTokens,
+      totalTokens: group.reduce((s, r) => s + r.totalTokens, 0),
+      costUsd: costUsdCents / 100,
+      costCny: costCnyCents / 100,
+      cacheHitRate: denom > 0 ? cacheReadTokens / denom : null,
+      failedRequests: group.reduce((s, r) => s + r.failedRequests, 0),
+      cancelledRequests: group.reduce((s, r) => s + r.cancelledRequests, 0),
+      activeDays: sourceActiveDaysMap[normRange][source] ?? 1,
+    };
+  });
+
+  // 从 bySource 精确汇总 summary，保证 models / bySource / summary / trendBuckets 四者完全自洽
+  const totalRequestsSum = bySource.reduce((s, r) => s + r.requests, 0);
+  const totalInputSum = bySource.reduce((s, r) => s + r.inputTokens, 0);
+  const totalOutputSum = bySource.reduce((s, r) => s + r.outputTokens, 0);
+  const totalCacheReadSum = bySource.reduce((s, r) => s + r.cacheReadTokens, 0);
+  const totalCacheWriteSum = bySource.reduce((s, r) => s + r.cacheWriteTokens, 0);
+  const totalTokensSum = bySource.reduce((s, r) => s + r.totalTokens, 0);
+  const totalCostUsdCents = bySource.reduce((s, r) => s + Math.round(r.costUsd * 100), 0);
+  const totalCostCnyCents = bySource.reduce((s, r) => s + Math.round(r.costCny * 100), 0);
+  const totalCostUsd = totalCostUsdCents / 100;
+  const totalCostCny = totalCostCnyCents / 100;
+  const totalFailed = bySource.reduce((s, r) => s + r.failedRequests, 0);
+  const totalCancelled = bySource.reduce((s, r) => s + r.cancelledRequests, 0);
+  const totalCacheDenom = bySource.reduce((s, r) => {
+    const separate = r.source === "claude" || r.source === "kimi";
+    return s + (separate ? r.inputTokens + r.cacheReadTokens + r.cacheWriteTokens : r.inputTokens);
+  }, 0);
+
+  // 构建各档位趋势桶骨架，并将 bySource 按权重精确拆入活跃桶，保证桶之和与 summary 零误差一致
+  const currentHour = new Date(now).getHours();
+  const buildBucketSlots = (): { fromMs: number; toMs: number; label: string; active: boolean }[] => {
+    if (bucketKey === "hour") {
+      const preferredHours = [1, 8, 10, 11, 14, 16, 19, 21];
+      let activeHours = preferredHours.filter((h) => h <= currentHour);
+      if (activeHours.length === 0) {
+        activeHours = Array.from({ length: currentHour + 1 }, (_, i) => i);
+      } else if (activeHours.length < 3 && currentHour >= 2) {
+        const set = new Set(activeHours);
+        for (let h = 0; h <= currentHour; h += Math.max(1, Math.floor(currentHour / 3))) {
+          set.add(h);
+        }
+        set.add(currentHour);
+        activeHours = [...set].sort((a, b) => a - b);
+      }
+      const activeSet = new Set(activeHours);
+      return Array.from({ length: 24 }, (_, hour) => ({
+        fromMs: fromMs + hour * HOUR,
+        toMs: fromMs + (hour + 1) * HOUR,
+        label: `${pad2(hour)}:00`,
+        active: activeSet.has(hour),
+      }));
+    }
+    if (bucketKey === "day") {
+      const count = normRange === "7d" ? 7 : 30;
+      const zeroStep = count === 7 ? 5 : 4;
+      return Array.from({ length: count }, (_, i) => {
+        const dayStart = fromMs - (count - 1 - i) * DAY;
+        const d = new Date(dayStart);
+        return {
+          fromMs: dayStart,
+          toMs: dayStart + DAY,
+          label: `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`,
+          active: i % zeroStep !== 2,
+        };
+      });
+    }
+    const base = new Date();
+    return Array.from({ length: 24 }, (_, i) => {
+      const offset = 23 - i;
+      const monthStart = new Date(base.getFullYear(), base.getMonth() - offset, 1);
+      const monthEnd = new Date(base.getFullYear(), base.getMonth() - offset + 1, 1);
+      return {
+        fromMs: monthStart.getTime(),
+        toMs: monthEnd.getTime(),
+        label: `${monthStart.getFullYear()}-${pad2(monthStart.getMonth() + 1)}`,
+        active: i % 5 !== 2,
+      };
+    });
+  };
+
+  const slots = buildBucketSlots();
+  const activeIndices = slots.map((s, idx) => (s.active ? idx : -1)).filter((idx) => idx >= 0);
+  const bucketAcc = slots.map((slot) => ({
+    fromMs: slot.fromMs,
+    toMs: slot.toMs,
+    label: slot.label,
+    requests: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    totalTokens: 0,
+    costUsdCents: 0,
+    costCnyCents: 0,
+    bySource: [] as { source: string; requests: number; totalTokens: number }[],
+  }));
+
+  // 逐来源按起伏权重拆入活跃桶：先拆请求数，再按实际请求权重拆 Token 四拆与花费
+  bySource.forEach((srcRow, srcIdx) => {
+    if (activeIndices.length === 0) return;
+    const rawWeights = activeIndices.map((slotIdx, k) => {
+      // 制造自然的高低峰起伏（上午/中段较高，部分次要来源只在部分桶出现）
+      const wave = 1.4 + Math.sin((k + 1) * 0.95 + srcIdx * 1.15) * 0.85;
+      const sparse = srcIdx >= 3 && (slotIdx + srcIdx) % 3 === 1 ? 0 : 1;
+      return Math.max(0, wave * sparse);
+    });
+    const weights = rawWeights.some((w) => w > 0) ? rawWeights : activeIndices.map(() => 1);
+    const reqParts = splitExact(srcRow.requests, weights);
+    const tokWeights = reqParts.map((req, k) =>
+      req > 0 ? req * (0.82 + ((k * 7 + srcIdx * 5) % 9) * 0.045) : 0
+    );
+    const inputParts = splitExact(srcRow.inputTokens, tokWeights);
+    const outputParts = splitExact(srcRow.outputTokens, tokWeights);
+    const cacheReadParts = splitExact(srcRow.cacheReadTokens, tokWeights);
+    const cacheWriteParts = splitExact(srcRow.cacheWriteTokens, tokWeights);
+    const totalParts = splitExact(srcRow.totalTokens, tokWeights);
+    const usdParts = splitExact(Math.round(srcRow.costUsd * 100), tokWeights);
+    const cnyParts = splitExact(Math.round(srcRow.costCny * 100), tokWeights);
+
+    activeIndices.forEach((slotIdx, k) => {
+      const req = reqParts[k];
+      const tot = totalParts[k];
+      if (req <= 0 && tot <= 0) return;
+      const acc = bucketAcc[slotIdx];
+      acc.requests += req;
+      acc.inputTokens += inputParts[k];
+      acc.outputTokens += outputParts[k];
+      acc.cacheReadTokens += cacheReadParts[k];
+      acc.cacheWriteTokens += cacheWriteParts[k];
+      acc.totalTokens += tot;
+      acc.costUsdCents += usdParts[k];
+      acc.costCnyCents += cnyParts[k];
+      acc.bySource.push({ source: srcRow.source, requests: req, totalTokens: tot });
+    });
+  });
+
+  const trendBuckets: ModelUsageOverview["trend"]["buckets"] = bucketAcc.map((acc) => ({
+    fromMs: acc.fromMs,
+    toMs: acc.toMs,
+    label: acc.label,
+    requests: acc.requests,
+    inputTokens: acc.inputTokens,
+    outputTokens: acc.outputTokens,
+    cacheReadTokens: acc.cacheReadTokens,
+    cacheWriteTokens: acc.cacheWriteTokens,
+    totalTokens: acc.totalTokens,
+    costUsd: acc.costUsdCents / 100,
+    costCny: acc.costCnyCents / 100,
+    bySource: acc.bySource.sort((a, b) => b.totalTokens - a.totalTokens),
+  }));
+
+  // 项目分组（含 1 个「未归类」组，按 totalTokens 降序）
+  const baseProjects: ModelUsageOverview["projects"]["rows"] = [
+    {
+      key: "d:/code/AgentHUD",
+      label: "AgentHUD",
+      subtitle: null,
+      modelsCount: 5,
+      requests: Math.round(92 * rangeScale),
+      inputTokens: Math.round(3_640_000 * rangeScale),
+      outputTokens: Math.round(284_000 * rangeScale),
+      cacheReadTokens: Math.round(2_710_000 * rangeScale),
+      cacheWriteTokens: Math.round(198_000 * rangeScale),
+      totalTokens: Math.round(4_820_000 * rangeScale),
+      costUsd: Math.round(2.94 * rangeScale * 100) / 100,
+      costCny: Math.round(21.17 * rangeScale * 100) / 100,
+      failedRequests: 1,
+      firstSeenMs: fromMs + 8 * HOUR,
+      lastSeenMs: now - 3 * 60_000,
+      avgDurationMs: 16_420,
+    },
+    {
+      key: "",
+      label: "未归类",
+      subtitle: null,
+      modelsCount: 3,
+      requests: Math.round(63 * rangeScale),
+      inputTokens: Math.round(2_890_000 * rangeScale),
+      outputTokens: Math.round(203_000 * rangeScale),
+      cacheReadTokens: Math.round(2_130_000 * rangeScale),
+      cacheWriteTokens: 0,
+      totalTokens: Math.round(3_093_000 * rangeScale),
+      costUsd: Math.round(0.85 * rangeScale * 100) / 100,
+      costCny: Math.round(6.12 * rangeScale * 100) / 100,
+      failedRequests: 0,
+      firstSeenMs: fromMs + 1 * HOUR,
+      lastSeenMs: now - 5 * 60_000,
+      avgDurationMs: 10_400,
+    },
+    {
+      key: "d:/code/token-monitor",
+      label: "token-monitor",
+      subtitle: null,
+      modelsCount: 4,
+      requests: Math.round(38 * rangeScale),
+      inputTokens: Math.round(1_580_000 * rangeScale),
+      outputTokens: Math.round(126_000 * rangeScale),
+      cacheReadTokens: Math.round(1_120_000 * rangeScale),
+      cacheWriteTokens: Math.round(82_000 * rangeScale),
+      totalTokens: Math.round(2_190_000 * rangeScale),
+      costUsd: Math.round(1.62 * rangeScale * 100) / 100,
+      costCny: Math.round(11.66 * rangeScale * 100) / 100,
+      failedRequests: 0,
+      firstSeenMs: fromMs + 9 * HOUR,
+      lastSeenMs: now - 25 * 60_000,
+      avgDurationMs: 19_200,
+    },
+    {
+      key: "d:/code/zcode-cli",
+      label: "zcode-cli",
+      subtitle: null,
+      modelsCount: 3,
+      requests: Math.round(25 * rangeScale),
+      inputTokens: Math.round(890_000 * rangeScale),
+      outputTokens: Math.round(68_000 * rangeScale),
+      cacheReadTokens: Math.round(540_000 * rangeScale),
+      cacheWriteTokens: Math.round(45_000 * rangeScale),
+      totalTokens: Math.round(1_260_000 * rangeScale),
+      costUsd: Math.round(0.76 * rangeScale * 100) / 100,
+      costCny: Math.round(5.47 * rangeScale * 100) / 100,
+      failedRequests: 1,
+      firstSeenMs: fromMs + 10 * HOUR,
+      lastSeenMs: now - 48 * 60_000,
+      avgDurationMs: 14_800,
+    },
+    {
+      key: "d:/code/docs-site",
+      label: "docs-site",
+      subtitle: null,
+      modelsCount: 2,
+      requests: Math.round(14 * rangeScale),
+      inputTokens: Math.round(390_000 * rangeScale),
+      outputTokens: Math.round(31_000 * rangeScale),
+      cacheReadTokens: Math.round(210_000 * rangeScale),
+      cacheWriteTokens: Math.round(20_000 * rangeScale),
+      totalTokens: Math.round(680_000 * rangeScale),
+      costUsd: Math.round(0.31 * rangeScale * 100) / 100,
+      costCny: Math.round(2.23 * rangeScale * 100) / 100,
+      failedRequests: 1,
+      firstSeenMs: fromMs + 11 * HOUR,
+      lastSeenMs: now - 2 * HOUR,
+      avgDurationMs: 22_100,
+    },
+    {
+      key: "d:/code/lab-scripts",
+      label: "lab-scripts",
+      subtitle: null,
+      modelsCount: 2,
+      requests: Math.round(11 * rangeScale),
+      inputTokens: Math.round(250_000 * rangeScale),
+      outputTokens: Math.round(22_000 * rangeScale),
+      cacheReadTokens: Math.round(110_000 * rangeScale),
+      cacheWriteTokens: 0,
+      totalTokens: Math.round(466_000 * rangeScale),
+      costUsd: Math.round(0.11 * rangeScale * 100) / 100,
+      costCny: Math.round(0.79 * rangeScale * 100) / 100,
+      failedRequests: 0,
+      firstSeenMs: fromMs + 16 * HOUR,
+      lastSeenMs: now - 3 * HOUR,
+      avgDurationMs: 11_300,
+    },
+  ];
+
+  // 会话分组（按 lastSeenMs 降序）
+  const baseSessions: ModelUsageOverview["sessions"]["rows"] = [
+    {
+      key: "0196e8c4-7f2a-7b80-9a1c-4d2e5f6a7b8c",
+      label: "0196e8c4…",
+      subtitle: "d:/code/AgentHUD",
+      modelsCount: 2,
+      requests: 31,
+      inputTokens: 1_240_000,
+      outputTokens: 96_000,
+      cacheReadTokens: 940_000,
+      cacheWriteTokens: 74_000,
+      totalTokens: 1_650_000,
+      costUsd: 1.08,
+      costCny: 7.78,
+      failedRequests: 0,
+      firstSeenMs: fromMs + 9 * HOUR,
+      lastSeenMs: now - 3 * 60_000,
+      avgDurationMs: 13_400,
+    },
+    {
+      key: "sess_20261201_ui_redesign_01",
+      label: "sess_202…",
+      subtitle: "d:/code/AgentHUD",
+      modelsCount: 3,
+      requests: 28,
+      inputTokens: 1_120_000,
+      outputTokens: 84_000,
+      cacheReadTokens: 860_000,
+      cacheWriteTokens: 68_000,
+      totalTokens: 1_480_000,
+      costUsd: 1.32,
+      costCny: 9.5,
+      failedRequests: 1,
+      firstSeenMs: fromMs + 8 * HOUR,
+      lastSeenMs: now - 12 * 60_000,
+      avgDurationMs: 20_600,
+    },
+    {
+      key: "0196e89b-31d0-73a1-8c04-a9b8c7d6e5f4",
+      label: "0196e89b…",
+      subtitle: "d:/code/token-monitor",
+      modelsCount: 2,
+      requests: 24,
+      inputTokens: 980_000,
+      outputTokens: 72_000,
+      cacheReadTokens: 730_000,
+      cacheWriteTokens: 0,
+      totalTokens: 1_052_000,
+      costUsd: 0.74,
+      costCny: 5.33,
+      failedRequests: 0,
+      firstSeenMs: fromMs + 10 * HOUR,
+      lastSeenMs: now - 25 * 60_000,
+      avgDurationMs: null,
+    },
+    {
+      key: "oc-9a4e1b2c",
+      label: "oc-9a4e1b2c",
+      subtitle: "d:/code/zcode-cli",
+      modelsCount: 1,
+      requests: 19,
+      inputTokens: 640_000,
+      outputTokens: 51_000,
+      cacheReadTokens: 410_000,
+      cacheWriteTokens: 0,
+      totalTokens: 691_000,
+      costUsd: 0.23,
+      costCny: 1.66,
+      failedRequests: 0,
+      firstSeenMs: fromMs + 10 * HOUR,
+      lastSeenMs: now - 38 * 60_000,
+      avgDurationMs: 11_800,
+    },
+    {
+      key: "zc-7710a9f2e4c190",
+      label: "zc-7710a…",
+      subtitle: null,
+      modelsCount: 2,
+      requests: 22,
+      inputTokens: 820_000,
+      outputTokens: 61_000,
+      cacheReadTokens: 590_000,
+      cacheWriteTokens: 0,
+      totalTokens: 881_000,
+      costUsd: 0.21,
+      costCny: 1.51,
+      failedRequests: 0,
+      firstSeenMs: fromMs + 1 * HOUR,
+      lastSeenMs: now - 54 * 60_000,
+      avgDurationMs: 9_800,
+    },
+    {
+      key: "dsh-20261201-reasoner-8821",
+      label: "dsh-2026…",
+      subtitle: "d:/code/docs-site",
+      modelsCount: 1,
+      requests: 13,
+      inputTokens: 490_000,
+      outputTokens: 41_000,
+      cacheReadTokens: 280_000,
+      cacheWriteTokens: 0,
+      totalTokens: 531_000,
+      costUsd: 0.17,
+      costCny: 1.22,
+      failedRequests: 2,
+      firstSeenMs: fromMs + 11 * HOUR,
+      lastSeenMs: now - 2 * HOUR,
+      avgDurationMs: 34_700,
+    },
+    {
+      key: "mm-coder-44a812",
+      label: "mm-coder…",
+      subtitle: "d:/code/lab-scripts",
+      modelsCount: 1,
+      requests: 11,
+      inputTokens: 320_000,
+      outputTokens: 22_000,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 68_000,
+      totalTokens: 410_000,
+      costUsd: 0,
+      costCny: 0,
+      failedRequests: 0,
+      firstSeenMs: fromMs + 16 * HOUR,
+      lastSeenMs: now - 3 * HOUR,
+      avgDurationMs: 12_300,
+    },
+  ];
+
+  // 时段热力图：仅今日（1×24）与近 7 天（7×24）提供，且每日之和与对应趋势桶一致；30d / all 为 null
+  let heat: ModelUsageOverview["heat"] = null;
+  if (normRange === "today") {
+    heat = {
+      days: [fmtDayKey(fromMs)],
+      cols: 24,
+      tokens: trendBuckets.map((b) => b.totalTokens),
+    };
+  } else if (normRange === "7d") {
+    const days = Array.from({ length: 7 }, (_, i) => fmtDayKey(fromMs - (6 - i) * DAY));
+    const tokens: number[] = [];
+    for (let d = 0; d < 7; d++) {
+      const dayTotal = trendBuckets[d]?.totalTokens ?? 0;
+      const maxHour = d === 6 ? currentHour : 23;
+      const hourWeights = Array.from({ length: 24 }, (_, h) => {
+        if (h > maxHour) return 0;
+        const seed = (d * 17 + h * 13) % 19;
+        const workHour = (h >= 9 && h <= 12) || (h >= 14 && h <= 18) || (h >= 20 && h <= 22);
+        const lateNight = h === 0 || h === 1 || h === 23;
+        if (workHour && seed > 3) return seed + d + 2;
+        if (lateNight && seed > 12) return seed * 0.35;
+        return 0;
+      });
+      const safeWeights = hourWeights.some((w) => w > 0)
+        ? hourWeights
+        : Array.from({ length: 24 }, (_, h) => (h <= maxHour ? 1 : 0));
+      tokens.push(...splitExact(dayTotal, safeWeights));
+    }
+    heat = { days, cols: 24, tokens };
+  }
+
+  const summary: ModelUsageOverview["summary"] = {
+    requests: totalRequestsSum,
+    // 含空模型名历史失败行（失败率分母口径），必须 ≥ requests
+    totalRequests: totalRequestsSum + 2,
+    inputTokens: totalInputSum,
+    outputTokens: totalOutputSum,
+    cacheReadTokens: totalCacheReadSum,
+    cacheWriteTokens: totalCacheWriteSum,
+    totalTokens: totalTokensSum,
+    costUsd: totalCostUsd,
+    costCny: totalCostCny,
+    cacheHitRate: totalCacheDenom > 0 ? totalCacheReadSum / totalCacheDenom : null,
+    failedRequests: totalFailed,
+    cancelledRequests: totalCancelled,
+    modelsCount: models.length,
+    sourcesCount: bySource.length,
+    activeDays: normRange === "today" ? 1 : normRange === "7d" ? 7 : normRange === "30d" ? 26 : 128,
+    streakDays: 14,
+  };
+
+  return {
+    range: normRange,
+    fromMs:
+      normRange === "7d"
+        ? fromMs - 6 * DAY
+        : normRange === "30d"
+          ? fromMs - 29 * DAY
+          : normRange === "all"
+            ? 0
+            : fromMs,
+    toMs: now,
+    currency: "cny",
+    summary,
+    models,
+    truncated: false,
+    failedSources: [],
+    generatedAt: now,
+    prevSummary:
+      normRange === "all"
+        ? null
+        : {
+            requests: Math.round(totalRequestsSum * 0.86),
+            totalTokens: Math.round(totalTokensSum * 0.62),
+            costUsd: Math.round(totalCostUsd * 0.72 * 100) / 100,
+            costCny: Math.round(totalCostCny * 0.72 * 100) / 100,
+          },
+    trend: {
+      bucket: bucketKey,
+      buckets: trendBuckets,
+      trendTruncated: false,
+    },
+    bySource,
+    projects: {
+      rows: baseProjects,
+      truncated: false,
+    },
+    sessions: {
+      rows: baseSessions,
+      truncated: false,
+    },
+    heat,
+  };
+}

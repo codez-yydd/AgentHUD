@@ -36,6 +36,7 @@ import {
   getIslandState,
   getLyrics,
   getMedia,
+  getModelUsage,
   getNotify,
   getQuotaSnapshot,
   getStocks,
@@ -111,12 +112,15 @@ const LIQUID_IDLE_POLL_MS = 500;
  *   ctl 464、clip 424、shot 448、translate 492、tool 440。
  * translate 取到上限 492：翻译页多了一块「实时字幕」（状态 + 电平条 + 历史列表），
  * 412 装不下，会把整页顶出滚动条。
+ * usage 同为上限 492：用量页详细版（概览统计 + 趋势柱 + 双视图列表）内容
+ * 超过一屏，靠列表内部滚动消化，整页不再缩短。
  * 不做「一律 492」的固定高度：页面短就长得短，切页时高度由 440ms 接近
- * Spring(440, 0.6) 的曲线补间。设置已迁到独立窗口，岛内有 9 个标签
- *（与 Rust ISLAND_TAB_KEYS 一致，不含 settings）。
+ * Spring(440, 0.6) 的曲线补间。设置已迁到独立窗口，岛内有 10 个标签
+（与 Rust ISLAND_TAB_KEYS 一致，不含 settings）。
  */
 const PANEL_HEIGHT: Record<TabKey, number> = {
   home: 492,
+  usage: 492,
   msg: 380,
   stock: 440,
   weather: 440,
@@ -193,6 +197,7 @@ const EXPAND_MODES: { key: ExpandMode; label: string }[] = [
 
 /** 「显示板块」可勾选的板块（只有主页固定显示，不在此列）。 */
 const SECTION_TABS: { key: TabKey; label: string; icon: IconName }[] = [
+  { key: "usage", label: "用量", icon: "gauge" },
   { key: "msg", label: "消息", icon: "message" },
   { key: "stock", label: "股票", icon: "chart" },
   { key: "weather", label: "天气", icon: "weather" },
@@ -329,6 +334,8 @@ import type {
   SystemState,
   TabKey,
   TodayUsageTotals,
+  ModelUsageOverview,
+  ModelUsageRange,
   WeatherState,
 } from "./types";
 import { LIVE_CAPTION_HOLD_MS, LIVE_CAPTION_LIMIT, tempUnitSuffix } from "./types";
@@ -338,6 +345,7 @@ import {
   currentLyricLine,
   fmtClock,
   fmtMoney,
+  fmtTokens,
   Icon,
   type IconName,
   NowProvider,
@@ -347,6 +355,7 @@ import {
   Slider,
   WeatherGlyph,
 } from "./ui";
+import { ModelUsagePage } from "./ModelUsagePage";
 import {
   COMPACT_HEIGHT,
   LIVE_CAPTION_HEIGHT,
@@ -443,6 +452,7 @@ const PANEL_UNMOUNT_DELAY_MS = 10 * 60_000;
 
 const TABS: { key: TabKey; label: string; icon: IconName }[] = [
   { key: "home", label: "主页", icon: "home" },
+  { key: "usage", label: "用量", icon: "gauge" },
   { key: "msg", label: "消息", icon: "message" },
   { key: "stock", label: "股票", icon: "chart" },
   { key: "weather", label: "天气", icon: "weather" },
@@ -536,6 +546,12 @@ export default function IslandApp() {
   const [tab, setTab] = useState<TabKey>("home");
   const [usage, setUsage] = useState<HudBarUsage | null>(null);
   const [todayUsage, setTodayUsage] = useState<TodayUsageTotals | null>(null);
+  const [modelUsage, setModelUsage] = useState<ModelUsageOverview | null>(null);
+  const [modelUsageRange, setModelUsageRange] = useState<ModelUsageRange>("today");
+  const [modelUsageLoading, setModelUsageLoading] = useState(false);
+  const [modelUsageError, setModelUsageError] = useState<string | null>(null);
+  const modelUsageReqId = useRef(0);
+  const modelUsageCacheRef = useRef<{ range: ModelUsageRange; at: number } | null>(null);
   const [weather, setWeather] = useState<WeatherState | null>(null);
   const [stocks, setStocks] = useState<StocksState | null>(null);
   const [media, setMedia] = useState<MediaState>(EMPTY_MEDIA);
@@ -567,6 +583,39 @@ export default function IslandApp() {
   /** 新消息计数器：pet 收到 +1 就惊讶 1.4s */
   const [surpriseToken, setSurpriseToken] = useState(0);
   const [pageVisible, setPageVisible] = useState(() => !document.hidden);
+
+  // 「用量」页按需拉取：仅在面板展开、位于 usage 标签且页面可见时触发；
+  // 同档位 30 秒内复用内存缓存，切换档位或手动刷新强制重拉，无常驻定时器。
+  const loadModelUsage = useCallback(
+    async (targetRange: ModelUsageRange, force = false) => {
+      const cached = modelUsageCacheRef.current;
+      if (!force && cached && cached.range === targetRange && Date.now() - cached.at < 30_000) {
+        return;
+      }
+      const reqId = ++modelUsageReqId.current;
+      setModelUsageLoading(true);
+      setModelUsageError(null);
+      try {
+        const res = await getModelUsage(targetRange);
+        if (reqId !== modelUsageReqId.current) return;
+        setModelUsage(res);
+        modelUsageCacheRef.current = { range: targetRange, at: Date.now() };
+      } catch (err) {
+        if (reqId !== modelUsageReqId.current) return;
+        setModelUsageError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (reqId === modelUsageReqId.current) {
+          setModelUsageLoading(false);
+        }
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (!open || tab !== "usage" || !pageVisible) return;
+    void loadModelUsage(modelUsageRange, false);
+  }, [open, tab, pageVisible, modelUsageRange, loadModelUsage]);
   /** 交互计数：滚轮 / 点击后重置 autoCycle 计时 */
   const [interactSeq, setInteractSeq] = useState(0);
   // ===== 实时字幕（收起态字幕层 + 翻译页历史）=====
@@ -3259,6 +3308,19 @@ export default function IslandApp() {
             onToast={showToast}
           />
         );
+      case "usage":
+        return (
+          <ModelUsagePage
+            data={modelUsage}
+            range={modelUsageRange}
+            loading={modelUsageLoading}
+            error={modelUsageError}
+            // 切档只改 state：effect 依赖 modelUsageRange，由它统一发起拉取
+            //（缓存按档位键控，换档必然 miss，不会出现切档发两次请求）
+            onRangeChange={(next) => setModelUsageRange(next)}
+            onRefresh={() => void loadModelUsage(modelUsageRange, true)}
+          />
+        );
       case "stock":
         return (
           <StocksPage
@@ -4156,19 +4218,6 @@ export default function IslandApp() {
       </div>
     </NowProvider>
   );
-}
-
-function fmtTokens(value: number): string {
-  if (!Number.isFinite(value) || value <= 0) return "0";
-  // 顶部横排同样要自动升级单位，否则 1.3B 会一直显示成 1341.4M
-  if (value >= 1_000_000_000) {
-    const billions = value / 1_000_000_000;
-    // 和竖排 fmtTokensSide 保持同样的精度（1.33B，而不是 1.3B）
-    return `${billions >= 100 ? Math.round(billions) : Number(billions.toFixed(2))}B`;
-  }
-  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
-  if (value >= 1_000) return `${(value / 1_000).toFixed(value >= 10_000 ? 0 : 1)}K`;
-  return String(Math.round(value));
 }
 
 /** 竖排花费：减少小数位，把字号让出来；百元/千元级直接取整。 */

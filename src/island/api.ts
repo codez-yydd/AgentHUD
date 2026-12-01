@@ -34,6 +34,8 @@ import type {
   MeetingSessionInfo,
   MeetingSettings,
   MeetingStopResult,
+  ModelUsageOverview,
+  ModelUsageRange,
   NotifyItem,
   NotifyModules,
   NotifyState,
@@ -1726,4 +1728,13 @@ export async function meetingOpenFolder(id: string): Promise<void> {
     return delay(undefined, 20);
   }
   return invoke("meeting_open_folder", { id });
+}
+
+/** 灵动岛「用量」页：按时间档获取本机 7 个来源的模型用量汇总 */
+export async function getModelUsage(range?: ModelUsageRange): Promise<ModelUsageOverview> {
+  if (!IS_TAURI) {
+    const m = await mocks();
+    return delay({ ...m.mockModelUsage(range), generatedAt: Date.now() });
+  }
+  return invoke<ModelUsageOverview>("island_model_usage", { range: range ?? "today" });
 }

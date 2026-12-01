@@ -922,7 +922,8 @@ fn query_source_totals(
     Ok(totals)
 }
 
-/// 趋势分桶的本地时间表达式：小时桶 `YYYY-MM-DDTHH`，日桶 `YYYY-MM-DD`。
+/// 趋势分桶的本地时间表达式：小时桶 `YYYY-MM-DDTHH`，日桶 `YYYY-MM-DD`，
+/// 月桶 `YYYY-MM`（灵动岛「用量」页「全部」档用；托盘总览不传 month，行为不变）。
 /// 只接受代码内常量，非法值返回 None（调用方按空趋势处理）。
 fn trend_bucket_expr(bucket: &str) -> Option<&'static str> {
     match bucket {
@@ -930,6 +931,7 @@ fn trend_bucket_expr(bucket: &str) -> Option<&'static str> {
             "strftime('%Y-%m-%dT%H', started_at / 1000, 'unixepoch', 'localtime')",
         ),
         "day" => Some("strftime('%Y-%m-%d', started_at / 1000, 'unixepoch', 'localtime')"),
+        "month" => Some("strftime('%Y-%m', started_at / 1000, 'unixepoch', 'localtime')"),
         _ => None,
     }
 }
@@ -1093,6 +1095,1554 @@ pub fn collect_usage_overview(from_ms: i64, to_ms: i64, bucket: &str) -> UsageOv
         summary,
         trend,
         failed_sources,
+    }
+}
+
+/// 灵动岛「用量」页汇总指标（等于全量 models 截断前的逐行之和）。
+/// failed/cancelled 是例外：它们统计区间内**全部**请求行（含模型名为空的
+/// 失败行——Claude 历史失败行三级回退全部失败时模型名为空，被模型聚合的
+/// `COALESCE(model_id,'') != ''` 过滤掉，若按模型行求和会漏计这些失败），
+/// 由 query_source_status_counts 单独统计。
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelUsageSummary {
+    pub requests: i64,
+    /// 窗口内全部请求行数（含空模型名行），仅作失败率分母：requests 只含
+    /// 非空模型名行，failedRequests 却含空模型名历史失败行，直接相除在
+    /// 窄窗口可能超过 100%
+    #[serde(default)]
+    pub total_requests: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub total_tokens: i64,
+    pub cost_usd: f64,
+    pub cost_cny: f64,
+    pub cache_hit_rate: Option<f64>,
+    pub failed_requests: i64,
+    pub cancelled_requests: i64,
+    /// 区间内出现过的模型数（截断前）
+    pub models_count: usize,
+    /// 有数据的来源数（与 bySource 一致，含仅失败/中断的来源；截断前）
+    pub sources_count: usize,
+    /// 区间内有请求的本地自然日数
+    pub active_days: i64,
+    /// 从今天往前连续有请求的本地自然日数（今天无请求则从昨天起算）
+    #[serde(default)]
+    pub streak_days: i64,
+}
+
+/// 上一等长周期的汇总（环比用）。today 对比昨日全天、7d 对比前 7 天、
+/// 30d 对比前 30 天；「全部」无环比（None）。只带四项核心指标，不保留模型明细。
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelUsagePrevSummary {
+    pub requests: i64,
+    pub total_tokens: i64,
+    pub cost_usd: f64,
+    pub cost_cny: f64,
+}
+
+/// 趋势桶内的单来源用量（柱状堆叠段）。
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelUsageTrendSource {
+    pub source: String,
+    pub requests: i64,
+    pub total_tokens: i64,
+}
+
+/// 灵动岛「用量」页趋势单桶。from/to 为本地时区毫秒；label 为显示用短标签
+///（小时桶 "HH:00"、日桶 "MM-DD"、月桶 "YYYY-MM"）。空桶照常占位（补零），
+/// 保证柱子等距。
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelUsageTrendBucket {
+    pub from_ms: i64,
+    pub to_ms: i64,
+    pub label: String,
+    pub requests: i64,
+    #[serde(default)]
+    pub input_tokens: i64,
+    #[serde(default)]
+    pub output_tokens: i64,
+    #[serde(default)]
+    pub cache_read_tokens: i64,
+    #[serde(default)]
+    pub cache_write_tokens: i64,
+    pub total_tokens: i64,
+    pub cost_usd: f64,
+    pub cost_cny: f64,
+    pub by_source: Vec<ModelUsageTrendSource>,
+}
+
+/// 灵动岛「用量」页趋势（桶粒度：today → hour、7d/30d → day、all → month）。
+/// trend_truncated：月桶只保留最近 24 个月，更早的月份被丢弃时置真
+///（此时各桶 total_tokens 之和小于 summary.totalTokens，前端在脚注提示）。
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelUsageTrend {
+    pub bucket: String,
+    pub buckets: Vec<ModelUsageTrendBucket>,
+    pub trend_truncated: bool,
+}
+
+/// 灵动岛「用量」页来源维度行（按 source 合并全部模型行）。
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelUsageSourceRow {
+    pub source: String,
+    pub requests: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub total_tokens: i64,
+    pub cost_usd: f64,
+    pub cost_cny: f64,
+    /// 口径同 cache_denominator：separate 源（claude / kimi）分母含缓存读写
+    pub cache_hit_rate: Option<f64>,
+    /// 区间内该来源全部请求行（含空模型名行）的失败 / 中断计数
+    pub failed_requests: i64,
+    pub cancelled_requests: i64,
+    /// 该来源在窗口内的活跃本地自然日数（去重日期键集合长度）
+    #[serde(default)]
+    pub active_days: i64,
+}
+
+/// 灵动岛「用量」页分组维度行（项目 / 会话）。
+#[derive(Debug, Default, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelUsageGroupRow {
+    /// 项目路径 / 会话 id（未归类为空串）
+    pub key: String,
+    /// 展示名：项目取路径末段（空串为「未归类」）、会话取短 id
+    pub label: String,
+    /// 会话所属项目路径（拿不到或项目维度自身为 None）
+    pub subtitle: Option<String>,
+    pub models_count: i64,
+    pub requests: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub total_tokens: i64,
+    pub cost_usd: f64,
+    pub cost_cny: f64,
+    pub failed_requests: i64,
+    pub first_seen_ms: i64,
+    pub last_seen_ms: i64,
+    pub avg_duration_ms: Option<f64>,
+}
+
+/// 分组维度列表（最多返回 200 行，超出置 truncated）。
+#[derive(Debug, Default, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelUsageGroupList {
+    pub rows: Vec<ModelUsageGroupRow>,
+    pub truncated: bool,
+}
+
+/// 灵动岛「用量」页时段热力图（本地自然日 × 24 小时）。
+/// 仅窗口跨度 ≤ 8 天时提供（「今日」1 行、「近 7 天」7 行），其余档位为 None。
+#[derive(Debug, Default, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelUsageHeat {
+    /// 每行的本地日期 "YYYY-MM-DD"，旧→新
+    pub days: Vec<String>,
+    /// 固定 24（本地 00–23 点）
+    pub cols: usize,
+    /// days.len() * 24，行优先，每小时的合计 Token
+    pub tokens: Vec<i64>,
+}
+
+/// 灵动岛「用量」页单行（按 source × model_id 合并）。
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelUsageRow {
+    pub source: String,
+    pub model_id: String,
+    pub requests: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub total_tokens: i64,
+    pub cost_usd: f64,
+    pub cost_cny: f64,
+    pub has_price: bool,
+    /// 行内命中率（分母口径同 cache_denominator；分母 0 → None）
+    pub cache_hit_rate: Option<f64>,
+    pub failed_requests: i64,
+    pub cancelled_requests: i64,
+    pub first_seen_ms: i64,
+    pub last_seen_ms: i64,
+    /// 平均耗时（只计 duration_ms > 0 的行，多 provider 组按行数加权合并）
+    pub avg_duration_ms: Option<f64>,
+    /// 平均首字延迟（只计 time_to_first_token_ms > 0 的行）
+    pub avg_ttft_ms: Option<f64>,
+    /// 平均输出速度（tok/s）：复用 model_speed::collect_source_speed_with_remote
+    /// 的组级 avg_tps，按请求数加权合并到 (source, model_id)；无可信样本 → None
+    pub avg_tps: Option<f64>,
+}
+
+/// 灵动岛「用量」页一次取数的完整响应。
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelUsageOverview {
+    pub range: String,
+    pub from_ms: i64,
+    pub to_ms: i64,
+    pub currency: String,
+    pub summary: ModelUsageSummary,
+    pub models: Vec<ModelUsageRow>,
+    pub truncated: bool,
+    pub failed_sources: Vec<String>,
+    pub generated_at: i64,
+    /// 上一等长周期汇总（all 档 / 上一周期查询失败时为 None）
+    pub prev_summary: Option<ModelUsagePrevSummary>,
+    pub trend: ModelUsageTrend,
+    pub by_source: Vec<ModelUsageSourceRow>,
+    pub projects: ModelUsageGroupList,
+    pub sessions: ModelUsageGroupList,
+    pub heat: Option<ModelUsageHeat>,
+}
+
+/// 与 `cost_for_source` 同口径的价格查找：按 `pricing::model_id_candidates`
+/// 候选顺序先精确匹配，再按「小写 + 点号归一」兜底。返回 `Option` 以便区分
+/// 「有价格但为 0」与「未定价」。
+fn lookup_model_price<'a>(
+    model_id: &str,
+    map: &'a BTreeMap<String, crate::pricing::ModelPrice>,
+) -> Option<&'a crate::pricing::ModelPrice> {
+    for cand in crate::pricing::model_id_candidates(model_id) {
+        if let Some(p) = map.get(cand) {
+            return Some(p);
+        }
+        let target = crate::pricing::normalize_dots(&cand.to_lowercase());
+        if let Some((_, p)) = map
+            .iter()
+            .find(|(k, _)| crate::pricing::normalize_dots(&k.to_lowercase()) == target)
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// model_usage 表 token 各列的取值表达式（列缺失按 0，与既有聚合同口径）。
+/// 抽出来供模型聚合与趋势聚合两条 SQL 复用，避免两处列探测漂移。
+fn model_usage_token_exprs(conn: &Connection) -> (String, String, String, String, String) {
+    let col = |name: &str| -> String {
+        if crate::db::has_column(conn, "model_usage", name) {
+            format!("COALESCE({name}, 0)")
+        } else {
+            "0".to_string()
+        }
+    };
+    (
+        col("input_tokens"),
+        col("output_tokens"),
+        col("cache_read_input_tokens"),
+        col("cache_creation_input_tokens"),
+        col("computed_total_tokens"),
+    )
+}
+
+/// 首字延迟取值表达式：列存在且 > 0 才计入（AVG/SUM/COUNT 自动忽略 NULL）。
+fn ttft_expr(conn: &Connection) -> String {
+    if crate::db::has_column(conn, "model_usage", "time_to_first_token_ms") {
+        "CASE WHEN time_to_first_token_ms > 0 THEN time_to_first_token_ms END".to_string()
+    } else {
+        "NULL".to_string()
+    }
+}
+
+/// 状态取值表达式：列缺失按 NULL（`NULL = 'error'` 恒假，计数自然为 0）。
+fn status_expr(conn: &Connection) -> String {
+    if crate::db::has_column(conn, "model_usage", "status") {
+        "status".to_string()
+    } else {
+        "NULL".to_string()
+    }
+}
+
+/// 单来源按 `(provider_id, model_id)` 聚合后计算成本，再按 `(source, model_id)` 合并。
+/// 返回 `(本源模型行列表, 缓存命中分子, 缓存命中分母)`。行上同时带上
+/// 首次 / 最近使用时间、失败 / 中断数、平均耗时 / 首字（只计真实值行）与
+/// 行内命中率；avg_tps 由调用方注入（复用 model_speed 的组级速度）。
+fn query_source_model_usage(
+    conn: &Connection,
+    source: &str,
+    from_ms: i64,
+    to_ms: i64,
+    pricing: &BTreeMap<String, crate::pricing::ModelPrice>,
+    fx: f64,
+) -> Result<(Vec<ModelUsageRow>, i64, i64), rusqlite::Error> {
+    let provider_expr = if crate::db::has_column(conn, "model_usage", "provider_id") {
+        "COALESCE(provider_id, '')"
+    } else {
+        "''"
+    };
+    let (input_expr, output_expr, cache_read_expr, cache_write_expr, total_expr) =
+        model_usage_token_exprs(conn);
+    let duration_sql = duration_expr(conn);
+    let ttft_sql = ttft_expr(conn);
+    let status_sql = status_expr(conn);
+
+    let sql = format!(
+        "SELECT {provider_expr}, COALESCE(model_id, ''), \
+                COUNT(*), \
+                MIN(started_at), MAX(started_at), \
+                COALESCE(SUM({input_expr}), 0), \
+                COALESCE(SUM({output_expr}), 0), \
+                COALESCE(SUM({cache_read_expr}), 0), \
+                COALESCE(SUM({cache_write_expr}), 0), \
+                COALESCE(SUM({total_expr}), 0), \
+                COALESCE(SUM({duration_sql}), 0), COUNT({duration_sql}), \
+                COALESCE(SUM({ttft_sql}), 0), COUNT({ttft_sql}), \
+                COALESCE(SUM(CASE WHEN {status_sql} = 'error' THEN 1 ELSE 0 END), 0), \
+                COALESCE(SUM(CASE WHEN {status_sql} = 'cancelled' THEN 1 ELSE 0 END), 0) \
+         FROM model_usage \
+         WHERE started_at >= ?1 AND started_at < ?2 AND COALESCE(model_id, '') != '' \
+         GROUP BY {provider_expr}, COALESCE(model_id, '')"
+    );
+
+    let separate = matches!(source, "claude" | "kimi");
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(rusqlite::params![from_ms, to_ms])?;
+    let mut merged: BTreeMap<String, ModelUsageRow> = BTreeMap::new();
+    // 耗时 / 首字的 (Σ值, 样本数)，按 model_id 并行累加：跨 provider 组先加总
+    // 再相除，等价于全部有效样本直接平均
+    let mut duration_acc: BTreeMap<String, (f64, i64)> = BTreeMap::new();
+    let mut ttft_acc: BTreeMap<String, (f64, i64)> = BTreeMap::new();
+    let mut hit_numerator = 0i64;
+    let mut hit_denominator = 0i64;
+
+    while let Some(r) = rows.next()? {
+        let _provider_id: String = r.get(0)?;
+        let model_id: String = r.get(1)?;
+        if model_id.is_empty() {
+            continue;
+        }
+        let requests: i64 = r.get(2)?;
+        let first_seen_ms: i64 = r.get(3)?;
+        let last_seen_ms: i64 = r.get(4)?;
+        let input_tokens: i64 = r.get(5)?;
+        let output_tokens: i64 = r.get(6)?;
+        let cache_read_tokens: i64 = r.get(7)?;
+        let cache_write_tokens: i64 = r.get(8)?;
+        let total_tokens: i64 = r.get(9)?;
+        let duration_sum: f64 = r.get(10)?;
+        let duration_count: i64 = r.get(11)?;
+        let ttft_sum: f64 = r.get(12)?;
+        let ttft_count: i64 = r.get(13)?;
+        let failed: i64 = r.get(14)?;
+        let cancelled: i64 = r.get(15)?;
+
+        let (cost_usd, has_price) = match lookup_model_price(&model_id, pricing) {
+            Some(p) => (
+                crate::pricing::price_cost(
+                    separate,
+                    p,
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens,
+                    cache_write_tokens,
+                    total_tokens,
+                ),
+                true,
+            ),
+            None => (0.0, false),
+        };
+        let cost_cny = cost_usd * fx;
+
+        hit_numerator = hit_numerator.saturating_add(cache_read_tokens);
+        hit_denominator = hit_denominator.saturating_add(if separate {
+            input_tokens
+                .saturating_add(cache_read_tokens)
+                .saturating_add(cache_write_tokens)
+        } else {
+            input_tokens
+        });
+
+        let entry = merged
+            .entry(model_id.clone())
+            .or_insert_with(|| ModelUsageRow {
+                source: source.to_string(),
+                model_id: model_id.clone(),
+                ..Default::default()
+            });
+        entry.requests = entry.requests.saturating_add(requests);
+        entry.first_seen_ms = if entry.first_seen_ms == 0 {
+            first_seen_ms
+        } else {
+            entry.first_seen_ms.min(first_seen_ms)
+        };
+        entry.last_seen_ms = entry.last_seen_ms.max(last_seen_ms);
+        entry.input_tokens = entry.input_tokens.saturating_add(input_tokens);
+        entry.output_tokens = entry.output_tokens.saturating_add(output_tokens);
+        entry.cache_read_tokens = entry.cache_read_tokens.saturating_add(cache_read_tokens);
+        entry.cache_write_tokens = entry.cache_write_tokens.saturating_add(cache_write_tokens);
+        entry.total_tokens = entry.total_tokens.saturating_add(total_tokens);
+        entry.cost_usd += cost_usd;
+        entry.cost_cny += cost_cny;
+        entry.has_price = entry.has_price || has_price;
+        entry.failed_requests = entry.failed_requests.saturating_add(failed);
+        entry.cancelled_requests = entry.cancelled_requests.saturating_add(cancelled);
+        let duration_slot = duration_acc.entry(model_id.clone()).or_insert((0.0, 0));
+        duration_slot.0 += duration_sum;
+        duration_slot.1 += duration_count;
+        let ttft_slot = ttft_acc.entry(model_id.clone()).or_insert((0.0, 0));
+        ttft_slot.0 += ttft_sum;
+        ttft_slot.1 += ttft_count;
+    }
+
+    let mut rows_out: Vec<ModelUsageRow> = merged.into_values().collect();
+    // 回填均值：样本数为 0（列缺失 / 窗口内无有效样本）→ None
+    for row in &mut rows_out {
+        if let Some((sum, count)) = duration_acc.get(&row.model_id) {
+            if *count > 0 {
+                row.avg_duration_ms = Some(sum / *count as f64);
+            }
+        }
+        if let Some((sum, count)) = ttft_acc.get(&row.model_id) {
+            if *count > 0 {
+                row.avg_ttft_ms = Some(sum / *count as f64);
+            }
+        }
+        // 行内命中率：口径同 cache_denominator（separate 源分母含缓存读写）
+        let denominator = if separate {
+            row.input_tokens
+                .saturating_add(row.cache_read_tokens)
+                .saturating_add(row.cache_write_tokens)
+        } else {
+            row.input_tokens
+        };
+        row.cache_hit_rate = (denominator > 0)
+            .then(|| row.cache_read_tokens as f64 / denominator as f64);
+    }
+    Ok((rows_out, hit_numerator, hit_denominator))
+}
+
+/// 单来源区间内的状态计数与活跃日期键：(全部行数, 失败数, 中断数, 去重后的
+/// 本地日期键列表)。全部行数含空模型名行，仅作 summary.total_requests（失败率
+/// 分母）的跨来源累加输入。
+/// 日期键返回**列表**而不是计数：天数必须跨来源取并集（同一自然日 5 个来源
+/// 各自活跃只算 1 天，直接相加会把并集算成 5），并集只能在聚合所有来源后做。
+/// 注意这里**不过滤**空模型名：summary.failed / cancelled 必须覆盖 Claude
+/// 历史失败行（模型名三级回退全部失败时为空，被模型聚合过滤）。
+/// status 列缺失 → 表达式为 NULL，计数自然为 0；started_at 参与 WHERE 比较，
+/// NULL 行不会进入日期键查询。
+fn query_source_status_counts(
+    conn: &Connection,
+    from_ms: i64,
+    to_ms: i64,
+) -> rusqlite::Result<(i64, i64, i64, Vec<String>)> {
+    let status_sql = status_expr(conn);
+    let (total, failed, cancelled) = conn.query_row(
+        &format!(
+            "SELECT \
+                COUNT(*), \
+                COALESCE(SUM(CASE WHEN {status_sql} = 'error' THEN 1 ELSE 0 END), 0), \
+                COALESCE(SUM(CASE WHEN {status_sql} = 'cancelled' THEN 1 ELSE 0 END), 0) \
+             FROM model_usage WHERE started_at >= ?1 AND started_at < ?2"
+        ),
+        params![from_ms, to_ms],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT DISTINCT strftime('%Y-%m-%d', started_at / 1000, 'unixepoch', 'localtime') \
+         FROM model_usage WHERE started_at >= ?1 AND started_at < ?2"
+    ))?;
+    let days = stmt
+        .query_map(params![from_ms, to_ms], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok((total, failed, cancelled, days))
+}
+
+/// 趋势桶聚合的中间态（成本折算在查询循环内逐桶逐模型完成）。
+#[derive(Debug, Clone, Default)]
+struct TrendAcc {
+    requests: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
+    total_tokens: i64,
+    cost_usd: f64,
+}
+
+/// 单来源的「桶 × 模型」聚合：成本沿用列表口径——按 (桶, model_id) 分组后
+/// 逐组乘价再累加（不同模型单价不同，不能拿桶内 token 总量乘单一价格），
+/// 与 query_source_model_usage 的逐行计价完全一致。返回按桶键归并的累加表。
+fn query_source_model_usage_trend(
+    conn: &Connection,
+    source: &str,
+    from_ms: i64,
+    to_ms: i64,
+    bucket_expr: &str,
+    pricing: &BTreeMap<String, crate::pricing::ModelPrice>,
+) -> rusqlite::Result<BTreeMap<String, TrendAcc>> {
+    let (input_expr, output_expr, cache_read_expr, cache_write_expr, total_expr) =
+        model_usage_token_exprs(conn);
+    let separate = matches!(source, "claude" | "kimi");
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {bucket_expr} AS bucket, COALESCE(model_id, ''), COUNT(*), \
+                COALESCE(SUM({input_expr}), 0), \
+                COALESCE(SUM({output_expr}), 0), \
+                COALESCE(SUM({cache_read_expr}), 0), \
+                COALESCE(SUM({cache_write_expr}), 0), \
+                COALESCE(SUM({total_expr}), 0) \
+         FROM model_usage \
+         WHERE started_at >= ?1 AND started_at < ?2 AND COALESCE(model_id, '') != '' \
+         GROUP BY bucket, COALESCE(model_id, '')"
+    ))?;
+    let rows = stmt.query_map(params![from_ms, to_ms], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, i64>(4)?,
+            row.get::<_, i64>(5)?,
+            row.get::<_, i64>(6)?,
+            row.get::<_, i64>(7)?,
+        ))
+    })?;
+
+    let mut merged: BTreeMap<String, TrendAcc> = BTreeMap::new();
+    for row in rows {
+        let (
+            bucket,
+            model_id,
+            requests,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            total_tokens,
+        ) = row?;
+        if model_id.is_empty() {
+            continue;
+        }
+        let cost_usd = match lookup_model_price(&model_id, pricing) {
+            Some(p) => crate::pricing::price_cost(
+                separate,
+                p,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                total_tokens,
+            ),
+            None => 0.0,
+        };
+        let entry = merged.entry(bucket).or_default();
+        entry.requests = entry.requests.saturating_add(requests);
+        entry.input_tokens = entry.input_tokens.saturating_add(input_tokens);
+        entry.output_tokens = entry.output_tokens.saturating_add(output_tokens);
+        entry.cache_read_tokens = entry.cache_read_tokens.saturating_add(cache_read_tokens);
+        entry.cache_write_tokens = entry.cache_write_tokens.saturating_add(cache_write_tokens);
+        entry.total_tokens = entry.total_tokens.saturating_add(total_tokens);
+        entry.cost_usd += cost_usd;
+    }
+    Ok(merged)
+}
+
+/// 预期桶列表 (桶键, from_ms, to_ms)：today → 当天 24 个小时桶；
+/// 7d / 30d → 区间内每个自然日；all → 最近 24 个月（含当月）。
+/// 时区转换失败（极罕见 DST 跳变）按区间起点 + 倍数时长兜底，桶键不变。
+fn expected_usage_buckets(bucket: &str, from_ms: i64, to_ms: i64) -> Vec<(String, i64, i64)> {
+    use chrono::TimeZone;
+    let Some(from_dt) = chrono::Local.timestamp_millis_opt(from_ms).single() else {
+        return Vec::new();
+    };
+    match bucket {
+        "hour" => {
+            let day = from_dt.date_naive();
+            let day_start = from_dt.timestamp_millis();
+            (0..24)
+                .map(|hour| {
+                    let key = format!("{}T{hour:02}", day.format("%Y-%m-%d"));
+                    let precise = day
+                        .and_hms_opt(hour, 0, 0)
+                        .and_then(|naive| naive.and_local_timezone(chrono::Local).earliest())
+                        .map(|dt| dt.timestamp_millis());
+                    let start = precise.unwrap_or_else(|| day_start + hour as i64 * 3_600_000);
+                    (key, start, start + 3_600_000)
+                })
+                .collect()
+        }
+        "day" => {
+            let Some(to_dt) = chrono::Local.timestamp_millis_opt(to_ms).single() else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            let mut date = from_dt.date_naive();
+            let last = to_dt.date_naive();
+            let mut index = 0i64;
+            while date <= last && out.len() < 400 {
+                let key = date.format("%Y-%m-%d").to_string();
+                let precise = date
+                    .and_hms_opt(0, 0, 0)
+                    .and_then(|naive| naive.and_local_timezone(chrono::Local).earliest())
+                    .map(|dt| dt.timestamp_millis());
+                let start = precise.unwrap_or_else(|| from_ms + index * 86_400_000);
+                out.push((key, start, start + 86_400_000));
+                match date.succ_opt() {
+                    Some(next) => date = next,
+                    None => break,
+                }
+                index += 1;
+            }
+            out
+        }
+        "month" => {
+            let Some(to_dt) = chrono::Local.timestamp_millis_opt(to_ms).single() else {
+                return Vec::new();
+            };
+            // 从 to 所在月倒推共 24 个月（含当月）；更早的月份不占位，
+            // 由 assemble 的 trend_truncated 标记丢弃
+            let mut months: Vec<(i32, u32)> = Vec::with_capacity(24);
+            let (mut year, mut month) = (to_dt.year(), to_dt.month());
+            for _ in 0..24 {
+                months.push((year, month));
+                if month == 1 {
+                    year -= 1;
+                    month = 12;
+                } else {
+                    month -= 1;
+                }
+            }
+            months.reverse();
+            months
+                .into_iter()
+                .filter_map(|(y, m)| {
+                    let first =
+                        chrono::NaiveDate::from_ymd_opt(y, m, 1)?.and_hms_opt(0, 0, 0)?;
+                    let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+                    let next_first =
+                        chrono::NaiveDate::from_ymd_opt(ny, nm, 1)?.and_hms_opt(0, 0, 0)?;
+                    let start = first
+                        .and_local_timezone(chrono::Local)
+                        .earliest()
+                        .map(|dt| dt.timestamp_millis())
+                        .unwrap_or_else(|| to_ms - 86_400_000 * 30);
+                    let end = next_first
+                        .and_local_timezone(chrono::Local)
+                        .earliest()
+                        .map(|dt| dt.timestamp_millis())
+                        .unwrap_or(start + 86_400_000 * 30);
+                    Some((format!("{y}-{m:02}"), start, end))
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// 把各来源的桶聚合装配成最终趋势：按预期桶列表补零（今天未来的小时、
+/// 没有用量的日子 / 月份都占位，保证柱子等距），bySource 按 SOURCES 顺序
+/// 挂载非零段；月粒度丢弃早于最近 24 个月的数据时置 trend_truncated。
+/// 纯函数（输入全是已聚合数据），供单元测试直接构造。
+fn assemble_model_usage_trend(
+    per_source: &[(&'static str, BTreeMap<String, TrendAcc>)],
+    bucket: &str,
+    from_ms: i64,
+    to_ms: i64,
+    fx: f64,
+) -> (ModelUsageTrend, bool) {
+    let expected = expected_usage_buckets(bucket, from_ms, to_ms);
+    // 只有月粒度会丢数据（预期桶只覆盖最近 24 个月）；小时 / 日粒度的
+    // 预期桶与查询窗口严格对齐，不存在窗口外的桶键
+    let mut trend_truncated = false;
+    if bucket == "month" {
+        let known: std::collections::HashSet<&str> =
+            expected.iter().map(|(key, _, _)| key.as_str()).collect();
+        for (_, map) in per_source {
+            if map.keys().any(|key| !known.contains(key.as_str())) {
+                trend_truncated = true;
+            }
+        }
+    }
+    let buckets = expected
+        .into_iter()
+        .map(|(key, from, to)| {
+            // 显示标签：小时桶 "HH:00"、日桶 "MM-DD"、月桶原样 "YYYY-MM"
+            let label = match bucket {
+                "hour" => key
+                    .split('T')
+                    .nth(1)
+                    .map(|hour| format!("{hour}:00"))
+                    .unwrap_or_else(|| key.clone()),
+                "day" => {
+                    let parts: Vec<&str> = key.split('-').collect();
+                    match (parts.get(1), parts.get(2)) {
+                        (Some(m), Some(d)) => format!("{m}-{d}"),
+                        _ => key.clone(),
+                    }
+                }
+                _ => key.clone(),
+            };
+            let mut item = ModelUsageTrendBucket {
+                from_ms: from,
+                to_ms: to,
+                label,
+                ..Default::default()
+            };
+            for (source, map) in per_source {
+                if let Some(acc) = map.get(&key) {
+                    item.requests = item.requests.saturating_add(acc.requests);
+                    item.input_tokens = item.input_tokens.saturating_add(acc.input_tokens);
+                    item.output_tokens = item.output_tokens.saturating_add(acc.output_tokens);
+                    item.cache_read_tokens = item
+                        .cache_read_tokens
+                        .saturating_add(acc.cache_read_tokens);
+                    item.cache_write_tokens = item
+                        .cache_write_tokens
+                        .saturating_add(acc.cache_write_tokens);
+                    item.total_tokens = item.total_tokens.saturating_add(acc.total_tokens);
+                    item.cost_usd += acc.cost_usd;
+                    item.by_source.push(ModelUsageTrendSource {
+                        source: (*source).to_string(),
+                        requests: acc.requests,
+                        total_tokens: acc.total_tokens,
+                    });
+                }
+            }
+            item.cost_cny = item.cost_usd * fx;
+            item
+        })
+        .collect();
+    (
+        ModelUsageTrend {
+            bucket: bucket.to_string(),
+            buckets,
+            trend_truncated,
+        },
+        trend_truncated,
+    )
+}
+
+/// 分组维度（项目 / 会话）的跨来源累加器。
+#[derive(Debug, Default)]
+struct GroupAcc {
+    subtitle: Option<String>,
+    models: std::collections::HashSet<String>,
+    requests: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
+    total_tokens: i64,
+    cost_usd: f64,
+    cost_cny: f64,
+    failed_requests: i64,
+    first_seen_ms: i64,
+    last_seen_ms: i64,
+    duration_sum: f64,
+    duration_count: i64,
+}
+
+/// 从项目路径取末段作展示名；空串显示为「未归类」。
+fn project_label(key: &str) -> String {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return "未归类".to_string();
+    }
+    let stripped = trimmed.trim_end_matches(|c| c == '/' || c == '\\');
+    if stripped.is_empty() {
+        return trimmed.to_string();
+    }
+    stripped
+        .rsplit(|c| c == '/' || c == '\\')
+        .find(|seg| !seg.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| trimmed.to_string())
+}
+
+/// 会话短 id：超过 12 字符截前 8 字符加省略号，完整 id 保留在 key。
+fn session_short_label(session_id: &str) -> String {
+    let trimmed = session_id.trim();
+    if trimmed.chars().count() <= 12 {
+        trimmed.to_string()
+    } else {
+        let prefix: String = trimmed.chars().take(8).collect();
+        format!("{prefix}…")
+    }
+}
+
+/// 单来源按项目分组聚合：SQL 按 (项目键, provider_id, model_id) 分组，
+/// Rust 侧逐子组用现有 lookup_model_price + price_cost 计价后再汇总进 acc。
+/// project_expr 返回 None（如 zcode）或表达式为 NULL 时全部归入 key = ""（「未归类」）。
+fn query_source_project_usage(
+    conn: &Connection,
+    source: &str,
+    from_ms: i64,
+    to_ms: i64,
+    pricing: &BTreeMap<String, crate::pricing::ModelPrice>,
+    fx: f64,
+    acc: &mut BTreeMap<String, GroupAcc>,
+) -> rusqlite::Result<()> {
+    let provider_expr = if crate::db::has_column(conn, "model_usage", "provider_id") {
+        "COALESCE(provider_id, '')"
+    } else {
+        "''"
+    };
+    let (input_expr, output_expr, cache_read_expr, cache_write_expr, total_expr) =
+        model_usage_token_exprs(conn);
+    let duration_sql = duration_expr(conn);
+    let status_sql = status_expr(conn);
+    let group_sql = match project_expr(conn, source) {
+        Some(expr) => format!("COALESCE({expr}, '')"),
+        None => "''".to_string(),
+    };
+    let sql = format!(
+        "SELECT {group_sql} AS grp, {provider_expr}, COALESCE(model_id, ''), \
+                COUNT(*), \
+                MIN(started_at), MAX(started_at), \
+                COALESCE(SUM({input_expr}), 0), \
+                COALESCE(SUM({output_expr}), 0), \
+                COALESCE(SUM({cache_read_expr}), 0), \
+                COALESCE(SUM({cache_write_expr}), 0), \
+                COALESCE(SUM({total_expr}), 0), \
+                COALESCE(SUM({duration_sql}), 0), COUNT({duration_sql}), \
+                COALESCE(SUM(CASE WHEN {status_sql} = 'error' THEN 1 ELSE 0 END), 0) \
+         FROM model_usage \
+         WHERE started_at >= ?1 AND started_at < ?2 AND COALESCE(model_id, '') != '' \
+         GROUP BY grp, {provider_expr}, COALESCE(model_id, '')"
+    );
+    let separate = matches!(source, "claude" | "kimi");
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(params![from_ms, to_ms])?;
+    while let Some(r) = rows.next()? {
+        let raw_key: String = r.get(0)?;
+        let _provider_id: String = r.get(1)?;
+        let model_id: String = r.get(2)?;
+        if model_id.is_empty() {
+            continue;
+        }
+        let requests: i64 = r.get(3)?;
+        let first_seen_ms: i64 = r.get(4)?;
+        let last_seen_ms: i64 = r.get(5)?;
+        let input_tokens: i64 = r.get(6)?;
+        let output_tokens: i64 = r.get(7)?;
+        let cache_read_tokens: i64 = r.get(8)?;
+        let cache_write_tokens: i64 = r.get(9)?;
+        let total_tokens: i64 = r.get(10)?;
+        let duration_sum: f64 = r.get(11)?;
+        let duration_count: i64 = r.get(12)?;
+        let failed: i64 = r.get(13)?;
+
+        let cost_usd = match lookup_model_price(&model_id, pricing) {
+            Some(p) => crate::pricing::price_cost(
+                separate,
+                p,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                total_tokens,
+            ),
+            None => 0.0,
+        };
+        let cost_cny = cost_usd * fx;
+
+        let key = raw_key.trim().to_string();
+        let entry = acc.entry(key).or_default();
+        entry.models.insert(model_id);
+        entry.requests = entry.requests.saturating_add(requests);
+        entry.input_tokens = entry.input_tokens.saturating_add(input_tokens);
+        entry.output_tokens = entry.output_tokens.saturating_add(output_tokens);
+        entry.cache_read_tokens = entry.cache_read_tokens.saturating_add(cache_read_tokens);
+        entry.cache_write_tokens = entry.cache_write_tokens.saturating_add(cache_write_tokens);
+        entry.total_tokens = entry.total_tokens.saturating_add(total_tokens);
+        entry.cost_usd += cost_usd;
+        entry.cost_cny += cost_cny;
+        entry.failed_requests = entry.failed_requests.saturating_add(failed);
+        entry.first_seen_ms = if entry.first_seen_ms == 0 {
+            first_seen_ms
+        } else {
+            entry.first_seen_ms.min(first_seen_ms)
+        };
+        entry.last_seen_ms = entry.last_seen_ms.max(last_seen_ms);
+        entry.duration_sum += duration_sum;
+        entry.duration_count = entry.duration_count.saturating_add(duration_count);
+    }
+    Ok(())
+}
+
+/// 单来源按会话分组聚合：仅当 model_usage 有 session_id 列时查询，否则直接返回 Ok(())。
+/// SQL 按 (session_id, provider_id, model_id) 分组，subtitle 沿用 project_expr 取同会话任意非空项目。
+fn query_source_session_usage(
+    conn: &Connection,
+    source: &str,
+    from_ms: i64,
+    to_ms: i64,
+    pricing: &BTreeMap<String, crate::pricing::ModelPrice>,
+    fx: f64,
+    acc: &mut BTreeMap<String, GroupAcc>,
+) -> rusqlite::Result<()> {
+    if !crate::db::has_column(conn, "model_usage", "session_id") {
+        return Ok(());
+    }
+    let provider_expr = if crate::db::has_column(conn, "model_usage", "provider_id") {
+        "COALESCE(provider_id, '')"
+    } else {
+        "''"
+    };
+    let (input_expr, output_expr, cache_read_expr, cache_write_expr, total_expr) =
+        model_usage_token_exprs(conn);
+    let duration_sql = duration_expr(conn);
+    let status_sql = status_expr(conn);
+    let subtitle_sql = match project_expr(conn, source) {
+        Some(expr) => format!("MAX({expr})"),
+        None => "NULL".to_string(),
+    };
+    let sql = format!(
+        "SELECT session_id, {subtitle_sql}, {provider_expr}, COALESCE(model_id, ''), \
+                COUNT(*), \
+                MIN(started_at), MAX(started_at), \
+                COALESCE(SUM({input_expr}), 0), \
+                COALESCE(SUM({output_expr}), 0), \
+                COALESCE(SUM({cache_read_expr}), 0), \
+                COALESCE(SUM({cache_write_expr}), 0), \
+                COALESCE(SUM({total_expr}), 0), \
+                COALESCE(SUM({duration_sql}), 0), COUNT({duration_sql}), \
+                COALESCE(SUM(CASE WHEN {status_sql} = 'error' THEN 1 ELSE 0 END), 0) \
+         FROM model_usage \
+         WHERE started_at >= ?1 AND started_at < ?2 \
+           AND COALESCE(model_id, '') != '' \
+           AND COALESCE(session_id, '') != '' \
+         GROUP BY session_id, {provider_expr}, COALESCE(model_id, '')"
+    );
+    let separate = matches!(source, "claude" | "kimi");
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(params![from_ms, to_ms])?;
+    while let Some(r) = rows.next()? {
+        let session_id: String = r.get(0)?;
+        let raw_subtitle: Option<String> = r.get(1)?;
+        let _provider_id: String = r.get(2)?;
+        let model_id: String = r.get(3)?;
+        if session_id.trim().is_empty() || model_id.is_empty() {
+            continue;
+        }
+        let requests: i64 = r.get(4)?;
+        let first_seen_ms: i64 = r.get(5)?;
+        let last_seen_ms: i64 = r.get(6)?;
+        let input_tokens: i64 = r.get(7)?;
+        let output_tokens: i64 = r.get(8)?;
+        let cache_read_tokens: i64 = r.get(9)?;
+        let cache_write_tokens: i64 = r.get(10)?;
+        let total_tokens: i64 = r.get(11)?;
+        let duration_sum: f64 = r.get(12)?;
+        let duration_count: i64 = r.get(13)?;
+        let failed: i64 = r.get(14)?;
+
+        let cost_usd = match lookup_model_price(&model_id, pricing) {
+            Some(p) => crate::pricing::price_cost(
+                separate,
+                p,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                total_tokens,
+            ),
+            None => 0.0,
+        };
+        let cost_cny = cost_usd * fx;
+
+        let key = session_id.trim().to_string();
+        let entry = acc.entry(key).or_default();
+        if entry.subtitle.is_none() {
+            if let Some(sub) = raw_subtitle {
+                let trimmed = sub.trim();
+                if !trimmed.is_empty() {
+                    entry.subtitle = Some(trimmed.to_string());
+                }
+            }
+        }
+        entry.models.insert(model_id);
+        entry.requests = entry.requests.saturating_add(requests);
+        entry.input_tokens = entry.input_tokens.saturating_add(input_tokens);
+        entry.output_tokens = entry.output_tokens.saturating_add(output_tokens);
+        entry.cache_read_tokens = entry.cache_read_tokens.saturating_add(cache_read_tokens);
+        entry.cache_write_tokens = entry.cache_write_tokens.saturating_add(cache_write_tokens);
+        entry.total_tokens = entry.total_tokens.saturating_add(total_tokens);
+        entry.cost_usd += cost_usd;
+        entry.cost_cny += cost_cny;
+        entry.failed_requests = entry.failed_requests.saturating_add(failed);
+        entry.first_seen_ms = if entry.first_seen_ms == 0 {
+            first_seen_ms
+        } else {
+            entry.first_seen_ms.min(first_seen_ms)
+        };
+        entry.last_seen_ms = entry.last_seen_ms.max(last_seen_ms);
+        entry.duration_sum += duration_sum;
+        entry.duration_count = entry.duration_count.saturating_add(duration_count);
+    }
+    Ok(())
+}
+
+/// 将累加后的分组 map 转为排序截断后的 ModelUsageGroupList。
+/// 项目维度按 total_tokens 降序；会话维度按 last_seen_ms 降序；最多保留 max_rows 行。
+fn finalize_group_rows(
+    acc: BTreeMap<String, GroupAcc>,
+    is_session: bool,
+    max_rows: usize,
+) -> ModelUsageGroupList {
+    let mut rows: Vec<ModelUsageGroupRow> = acc
+        .into_iter()
+        .map(|(key, item)| {
+            let label = if is_session {
+                session_short_label(&key)
+            } else {
+                project_label(&key)
+            };
+            let avg_duration_ms = (item.duration_count > 0)
+                .then(|| item.duration_sum / item.duration_count as f64);
+            ModelUsageGroupRow {
+                key,
+                label,
+                subtitle: if is_session { item.subtitle } else { None },
+                models_count: item.models.len() as i64,
+                requests: item.requests,
+                input_tokens: item.input_tokens,
+                output_tokens: item.output_tokens,
+                cache_read_tokens: item.cache_read_tokens,
+                cache_write_tokens: item.cache_write_tokens,
+                total_tokens: item.total_tokens,
+                cost_usd: item.cost_usd,
+                cost_cny: item.cost_cny,
+                failed_requests: item.failed_requests,
+                first_seen_ms: item.first_seen_ms,
+                last_seen_ms: item.last_seen_ms,
+                avg_duration_ms,
+            }
+        })
+        .collect();
+    if is_session {
+        rows.sort_by(|a, b| {
+            b.last_seen_ms
+                .cmp(&a.last_seen_ms)
+                .then_with(|| b.total_tokens.cmp(&a.total_tokens))
+                .then_with(|| a.key.cmp(&b.key))
+        });
+    } else {
+        rows.sort_by(|a, b| {
+            b.total_tokens
+                .cmp(&a.total_tokens)
+                .then_with(|| b.requests.cmp(&a.requests))
+                .then_with(|| a.key.cmp(&b.key))
+        });
+    }
+    let truncated = rows.len() > max_rows;
+    if truncated {
+        rows.truncate(max_rows);
+    }
+    ModelUsageGroupList { rows, truncated }
+}
+
+/// 窗口跨度不超过 8 天时才提供时段热力图（「今日」1 行、「近 7 天」7 行；
+/// 「近 30 天」与「全部」返回 false → heat 为 None）。
+fn should_include_heat(from_ms: i64, to_ms: i64) -> bool {
+    to_ms >= from_ms && (to_ms - from_ms) <= 8 * 86_400_000
+}
+
+/// 窗口覆盖的本地自然日列表 "YYYY-MM-DD"（旧→新）。
+/// 半开区间 [from_ms, to_ms) 用 to_ms - 1 落定末日，避免次日 00:00 多算一天。
+fn heat_days_for_window(from_ms: i64, to_ms: i64) -> Vec<String> {
+    let Some(from_dt) = chrono::Local.timestamp_millis_opt(from_ms).single() else {
+        return Vec::new();
+    };
+    let end_ms = if to_ms > from_ms { to_ms - 1 } else { from_ms };
+    let Some(to_dt) = chrono::Local.timestamp_millis_opt(end_ms).single() else {
+        return Vec::new();
+    };
+    let mut days = Vec::new();
+    let mut date = from_dt.date_naive();
+    let last = to_dt.date_naive();
+    while date <= last && days.len() < 10 {
+        days.push(date.format("%Y-%m-%d").to_string());
+        match date.succ_opt() {
+            Some(next) => date = next,
+            None => break,
+        }
+    }
+    days
+}
+
+/// 单来源按（本地日期, 本地小时）聚合的合计 Token，供跨来源热力图相加。
+fn query_source_heat(
+    conn: &Connection,
+    from_ms: i64,
+    to_ms: i64,
+) -> rusqlite::Result<Vec<(String, usize, i64)>> {
+    let (_, _, _, _, total_expr) = model_usage_token_exprs(conn);
+    let sql = format!(
+        "SELECT strftime('%Y-%m-%d', started_at / 1000, 'unixepoch', 'localtime') AS d, \
+                CAST(strftime('%H', started_at / 1000, 'unixepoch', 'localtime') AS INTEGER) AS h, \
+                COALESCE(SUM({total_expr}), 0) \
+         FROM model_usage \
+         WHERE started_at >= ?1 AND started_at < ?2 AND COALESCE(model_id, '') != '' \
+         GROUP BY d, h"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![from_ms, to_ms], |row| {
+        Ok((
+            row.get::<_, Option<String>>(0)?,
+            row.get::<_, Option<i64>>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (day_opt, hour_opt, tokens) = row?;
+        if let (Some(day), Some(hour)) = (day_opt, hour_opt) {
+            if (0..24).contains(&hour) {
+                out.push((day, hour as usize, tokens));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 将多个来源的 (日期, 小时, token) 单元跨来源相加为行优先矩阵（days.len() × 24）。
+fn assemble_model_usage_heat(
+    days: Vec<String>,
+    per_source_cells: &[Vec<(String, usize, i64)>],
+) -> ModelUsageHeat {
+    let day_index: BTreeMap<&str, usize> = days
+        .iter()
+        .enumerate()
+        .map(|(idx, day)| (day.as_str(), idx))
+        .collect();
+    let mut tokens = vec![0i64; days.len() * 24];
+    for cells in per_source_cells {
+        for (day, hour, value) in cells {
+            if *hour < 24 {
+                if let Some(&row_idx) = day_index.get(day.as_str()) {
+                    let idx = row_idx * 24 + *hour;
+                    tokens[idx] = tokens[idx].saturating_add(*value);
+                }
+            }
+        }
+    }
+    ModelUsageHeat {
+        days,
+        cols: 24,
+        tokens,
+    }
+}
+
+/// 单来源截至 up_to_ms 的全部活跃本地自然日键（供跨来源计算 streak_days）。
+fn query_source_active_dates(
+    conn: &Connection,
+    up_to_ms: i64,
+) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT strftime('%Y-%m-%d', started_at / 1000, 'unixepoch', 'localtime') \
+         FROM model_usage \
+         WHERE started_at > 0 AND started_at <= ?1",
+    )?;
+    let rows = stmt.query_map(params![up_to_ms], |row| row.get::<_, Option<String>>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        if let Some(day) = row? {
+            out.push(day);
+        }
+    }
+    Ok(out)
+}
+
+/// 计算从 today 往前连续有请求的本地自然日数：
+/// 今天有请求从 today 往前数；今天无请求则从昨天往前数；都无则为 0。
+fn compute_streak_days(
+    active_dates: &std::collections::HashSet<String>,
+    today: chrono::NaiveDate,
+) -> i64 {
+    let today_key = today.format("%Y-%m-%d").to_string();
+    let mut cursor = if active_dates.contains(&today_key) {
+        today
+    } else {
+        match today.pred_opt() {
+            Some(yesterday) => yesterday,
+            None => return 0,
+        }
+    };
+    let mut streak = 0i64;
+    while active_dates.contains(&cursor.format("%Y-%m-%d").to_string()) {
+        streak += 1;
+        match cursor.pred_opt() {
+            Some(prev) => cursor = prev,
+            None => break,
+        }
+    }
+    streak
+}
+
+/// 把单来源的组级速度（model_speed 聚合，按 (model_id, provider_id) 分组）
+/// 合并成 (source, model_id) 粒度的平均输出速度：各组 avg_tps 按**速度样本数**
+/// （speed_sample_count）加权——avg_tps 只由速度样本算出，按 requests 加权会
+/// 让未产生速度样本的请求错误稀释 / 放大各组贡献；样本数缺失（None）或
+/// ≤ 0 的组跳过。不自建速度公式——样本筛选与口径全部沿用 model_speed 的行级判定。
+fn merge_model_avg_tps(stats: &[crate::model_speed::ModelSpeedStat]) -> Option<f64> {
+    let mut weighted = 0.0f64;
+    let mut weight = 0i64;
+    for stat in stats {
+        if let Some(tps) = stat.avg_tps {
+            let samples = stat.speed_sample_count.unwrap_or(0);
+            if samples > 0 && tps.is_finite() {
+                weighted += tps * samples as f64;
+                weight += samples;
+            }
+        }
+    }
+    (weight > 0).then(|| weighted / weight as f64)
+}
+
+/// 把 model_speed 的组级速度按 (source, model_id) 注入本源模型行的 avg_tps。
+/// 复用 get_model_speed 背后的 collect_source_speed_with_remote（仅本机：
+/// remote_rows 传空；显式时间范围：to_ms = Some，与用量窗口同一半开区间），
+/// 不另写速度公式。收集失败只记日志（avg_tps 留 None），不影响用量主数据。
+fn attach_model_avg_tps(
+    conn: &Connection,
+    source: &str,
+    from_ms: i64,
+    to_ms: i64,
+    rows: &mut [ModelUsageRow],
+) {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    match crate::model_speed::collect_source_speed_with_remote(
+        conn,
+        source,
+        from_ms,
+        Some(to_ms),
+        now_ms,
+        &[],
+    ) {
+        Ok(stats) => {
+            for row in rows.iter_mut() {
+                let for_model: Vec<crate::model_speed::ModelSpeedStat> = stats
+                    .iter()
+                    .filter(|stat| stat.model_id == row.model_id)
+                    .cloned()
+                    .collect();
+                row.avg_tps = merge_model_avg_tps(&for_model);
+            }
+        }
+        Err(e) => {
+            eprintln!("[agenthud-request-logs] 来源 {source} 速度收集失败，avg_tps 留空: {e}");
+        }
+    }
+}
+
+/// 由全量（截断前）模型行汇总出 `ModelUsageSummary`，保证列表占比之和为 100%。
+fn summarize_model_usage(
+    rows: &[ModelUsageRow],
+    hit_numerator: i64,
+    hit_denominator: i64,
+) -> ModelUsageSummary {
+    let mut summary = ModelUsageSummary::default();
+    for row in rows {
+        summary.requests = summary.requests.saturating_add(row.requests);
+        summary.input_tokens = summary.input_tokens.saturating_add(row.input_tokens);
+        summary.output_tokens = summary.output_tokens.saturating_add(row.output_tokens);
+        summary.cache_read_tokens = summary
+            .cache_read_tokens
+            .saturating_add(row.cache_read_tokens);
+        summary.cache_write_tokens = summary
+            .cache_write_tokens
+            .saturating_add(row.cache_write_tokens);
+        summary.total_tokens = summary.total_tokens.saturating_add(row.total_tokens);
+        summary.cost_usd += row.cost_usd;
+        summary.cost_cny += row.cost_cny;
+    }
+    summary.cache_hit_rate =
+        (hit_denominator > 0).then(|| hit_numerator as f64 / hit_denominator as f64);
+    summary
+}
+
+/// 灵动岛「用量」页一次取数：本机 7 个请求来源按 `(source, model_id)` 聚合。
+/// - `bucket`：趋势粒度（"hour" | "day" | "month"，由调用方按时间档决定）；
+/// - `prev_window`：上一等长周期的窗口（None = 该档无环比，「全部」档）。
+///
+/// 当前窗口查询前触发 5 秒节流增量导入；**上一周期只做纯查询、不触发导入**
+///（导入有自己的 5 秒节流与后台线程节奏，环比不应搅动它，且失败时直接
+/// 置 prev_summary = None，前端环比显示「—」而不是拿不完整数据算假环比）。
+/// 单来源打开或查询失败只记 `failed_sources`，其余照常返回。
+/// 结果按 `total_tokens` 降序，最多返回 200 行（summary 为截断前逐行之和）。
+pub fn collect_model_usage(
+    from_ms: i64,
+    to_ms: i64,
+    bucket: &str,
+    prev_window: Option<(i64, i64)>,
+) -> ModelUsageOverview {
+    const MAX_MODEL_ROWS: usize = 200;
+    const MAX_GROUP_ROWS: usize = 200;
+
+    for source in SOURCES {
+        if let Some(import) = import_fn_for_source(source) {
+            if let Err(e) = import() {
+                eprintln!(
+                    "[agenthud-request-logs] 来源 {source} 查询前增量导入失败，已跳过: {e}"
+                );
+            }
+        }
+    }
+
+    let pricing = crate::load_pricing().unwrap_or_default();
+    let fx = crate::load_fx_rate();
+    let Some(bucket_expr) = trend_bucket_expr(bucket) else {
+        return ModelUsageOverview {
+            range: String::new(),
+            from_ms,
+            to_ms,
+            currency: crate::pricing::load_currency(),
+            generated_at: chrono::Utc::now().timestamp_millis(),
+            ..Default::default()
+        };
+    };
+    let include_heat = should_include_heat(from_ms, to_ms);
+    let mut models: Vec<ModelUsageRow> = Vec::new();
+    let mut failed_sources: Vec<String> = Vec::new();
+    let mut hit_numerator = 0i64;
+    let mut hit_denominator = 0i64;
+    let mut failed_requests = 0i64;
+    let mut cancelled_requests = 0i64;
+    // 失败率分母：窗口内全部请求行数（含空模型名行），跨来源累加
+    let mut total_requests = 0i64;
+    // 活跃天数 = 各来源窗口内日期键的跨来源并集长度（同一天多来源只算 1 天）
+    let mut active_dates: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // 连续天数 = 截至今天的跨来源全历史日期键并集
+    let mut streak_dates: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut trend_maps: Vec<(&'static str, BTreeMap<String, TrendAcc>)> = Vec::new();
+    let mut project_acc: BTreeMap<String, GroupAcc> = BTreeMap::new();
+    let mut session_acc: BTreeMap<String, GroupAcc> = BTreeMap::new();
+    let mut heat_cells: Vec<Vec<(String, usize, i64)>> = Vec::new();
+    // 逐源状态计数与窗口内活跃天数：(failed, cancelled, active_days)
+    let mut status_by_source: BTreeMap<&'static str, (i64, i64, i64)> = BTreeMap::new();
+
+    for source in SOURCES {
+        let conn = match open_source(source) {
+            Ok(Some(conn)) => conn,
+            Ok(None) => continue,
+            Err(e) => {
+                eprintln!("[agenthud-request-logs] 来源 {source} 打开失败，已跳过: {e}");
+                failed_sources.push(source.to_string());
+                continue;
+            }
+        };
+        match query_source_model_usage(&conn, source, from_ms, to_ms, &pricing.usd, fx) {
+            Ok((mut rows, num, den)) => {
+                // 窗口跨度超过 31 天（只有「全部」档命中：from_ms = 0）时跳过
+                // 速度注入——collect_source_speed_with_remote 会把窗口内每一行
+                // 读进内存，全表反复载入太重，且 zcode 源读日志时持有进程级
+                // 互斥量会阻塞速度页；页面每 30 秒刷新一次，代价不可接受，
+                // avg_tps 保持 None（前端显示为空）
+                if to_ms - from_ms <= 31 * 86_400_000 {
+                    attach_model_avg_tps(&conn, source, from_ms, to_ms, &mut rows);
+                }
+                models.extend(rows);
+                hit_numerator = hit_numerator.saturating_add(num);
+                hit_denominator = hit_denominator.saturating_add(den);
+            }
+            Err(e) => {
+                eprintln!("[agenthud-request-logs] 来源 {source} 模型用量查询失败，已跳过: {e}");
+                failed_sources.push(source.to_string());
+            }
+        }
+        let mut streak_covered_by_status = false;
+        match query_source_status_counts(&conn, from_ms, to_ms) {
+            Ok((total, failed, cancelled, day_keys)) => {
+                total_requests = total_requests.saturating_add(total);
+                failed_requests = failed_requests.saturating_add(failed);
+                cancelled_requests = cancelled_requests.saturating_add(cancelled);
+                let source_active_days = day_keys.len() as i64;
+                if from_ms <= 0 {
+                    streak_dates.extend(day_keys.iter().cloned());
+                    streak_covered_by_status = true;
+                }
+                active_dates.extend(day_keys);
+                status_by_source.insert(source, (failed, cancelled, source_active_days));
+            }
+            Err(e) => {
+                eprintln!(
+                    "[agenthud-request-logs] 来源 {source} 状态计数查询失败，已跳过: {e}"
+                );
+                failed_sources.push(source.to_string());
+            }
+        }
+        if !streak_covered_by_status {
+            match query_source_active_dates(&conn, to_ms) {
+                Ok(all_days) => streak_dates.extend(all_days),
+                Err(e) => {
+                    eprintln!(
+                        "[agenthud-request-logs] 来源 {source} 活跃日期查询失败，已跳过: {e}"
+                    );
+                    failed_sources.push(source.to_string());
+                }
+            }
+        }
+        match query_source_model_usage_trend(&conn, source, from_ms, to_ms, bucket_expr, &pricing.usd) {
+            Ok(map) => trend_maps.push((source, map)),
+            Err(e) => {
+                eprintln!("[agenthud-request-logs] 来源 {source} 趋势查询失败，已跳过: {e}");
+                failed_sources.push(source.to_string());
+            }
+        }
+        if let Err(e) =
+            query_source_project_usage(&conn, source, from_ms, to_ms, &pricing.usd, fx, &mut project_acc)
+        {
+            eprintln!("[agenthud-request-logs] 来源 {source} 项目分组查询失败，已跳过: {e}");
+            failed_sources.push(source.to_string());
+        }
+        if let Err(e) =
+            query_source_session_usage(&conn, source, from_ms, to_ms, &pricing.usd, fx, &mut session_acc)
+        {
+            eprintln!("[agenthud-request-logs] 来源 {source} 会话分组查询失败，已跳过: {e}");
+            failed_sources.push(source.to_string());
+        }
+        if include_heat {
+            match query_source_heat(&conn, from_ms, to_ms) {
+                Ok(cells) => heat_cells.push(cells),
+                Err(e) => {
+                    eprintln!("[agenthud-request-logs] 来源 {source} 时段热力图查询失败，已跳过: {e}");
+                    failed_sources.push(source.to_string());
+                }
+            }
+        }
+    }
+
+    let mut summary = summarize_model_usage(&models, hit_numerator, hit_denominator);
+    summary.total_requests = total_requests;
+    summary.failed_requests = failed_requests;
+    summary.cancelled_requests = cancelled_requests;
+    summary.active_days = active_dates.len() as i64;
+    summary.streak_days = compute_streak_days(&streak_dates, chrono::Local::now().date_naive());
+    summary.models_count = models.len();
+
+    // 来源维度行：在截断前装配（截断只影响列表展示，bySource 要覆盖全部数据）
+    let mut by_source: Vec<ModelUsageSourceRow> = Vec::new();
+    for source in SOURCES {
+        let (failed, cancelled, source_active_days) =
+            status_by_source.get(source).copied().unwrap_or((0, 0, 0));
+        let rows: Vec<&ModelUsageRow> =
+            models.iter().filter(|row| row.source == source).collect();
+        if rows.is_empty() && failed == 0 && cancelled == 0 {
+            continue;
+        }
+        let mut item = ModelUsageSourceRow {
+            source: source.to_string(),
+            ..Default::default()
+        };
+        // 命中率分子分母逐行累加（分母口径与 query_source_model_usage 一致：
+        // separate 源 = 输入 + 缓存读 + 缓存写，included 源 = 输入），不混算
+        let separate_source = matches!(source, "claude" | "kimi");
+        let mut denominator = 0i64;
+        for row in rows {
+            item.requests = item.requests.saturating_add(row.requests);
+            item.input_tokens = item.input_tokens.saturating_add(row.input_tokens);
+            item.output_tokens = item.output_tokens.saturating_add(row.output_tokens);
+            item.cache_read_tokens = item.cache_read_tokens.saturating_add(row.cache_read_tokens);
+            item.cache_write_tokens =
+                item.cache_write_tokens.saturating_add(row.cache_write_tokens);
+            item.total_tokens = item.total_tokens.saturating_add(row.total_tokens);
+            item.cost_usd += row.cost_usd;
+            item.cost_cny += row.cost_cny;
+            denominator = denominator.saturating_add(if separate_source {
+                row.input_tokens
+                    .saturating_add(row.cache_read_tokens)
+                    .saturating_add(row.cache_write_tokens)
+            } else {
+                row.input_tokens
+            });
+        }
+        item.cache_hit_rate = (denominator > 0)
+            .then(|| item.cache_read_tokens as f64 / denominator as f64);
+        item.failed_requests = failed;
+        item.cancelled_requests = cancelled;
+        item.active_days = source_active_days;
+        by_source.push(item);
+    }
+    // sources_count 与 bySource 保持一致：只出现在空模型名失败行里的来源
+    // 也计入（原按模型行来源集合计算会漏掉它们）
+    summary.sources_count = by_source.len();
+
+    models.sort_by(|a, b| {
+        b.total_tokens
+            .cmp(&a.total_tokens)
+            .then_with(|| b.requests.cmp(&a.requests))
+            .then_with(|| a.source.cmp(&b.source))
+            .then_with(|| a.model_id.cmp(&b.model_id))
+    });
+    let truncated = models.len() > MAX_MODEL_ROWS;
+    if truncated {
+        models.truncate(MAX_MODEL_ROWS);
+    }
+    failed_sources.sort();
+    failed_sources.dedup();
+
+    // 上一等长周期：纯查询、不触发导入、不保留模型明细；任一来源查询失败
+    // 视为「上一周期数据不可信」，整体置 None（前端环比显示「—」）
+    let prev_summary = prev_window.and_then(|(prev_from, prev_to)| {
+        let mut prev = ModelUsagePrevSummary::default();
+        let mut prev_ok = true;
+        for source in SOURCES {
+            let conn = match open_source(source) {
+                Ok(Some(conn)) => conn,
+                Ok(None) => continue,
+                Err(_) => {
+                    prev_ok = false;
+                    break;
+                }
+            };
+            match query_source_model_usage(&conn, source, prev_from, prev_to, &pricing.usd, fx) {
+                Ok((rows, _, _)) => {
+                    let totals = summarize_model_usage(&rows, 0, 0);
+                    prev.requests = prev.requests.saturating_add(totals.requests);
+                    prev.total_tokens = prev.total_tokens.saturating_add(totals.total_tokens);
+                    prev.cost_usd += totals.cost_usd;
+                    prev.cost_cny += totals.cost_cny;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[agenthud-request-logs] 来源 {source} 上一周期查询失败，环比不可用: {e}"
+                    );
+                    prev_ok = false;
+                    break;
+                }
+            }
+        }
+        prev_ok.then_some(prev)
+    });
+
+    let (trend, _) = assemble_model_usage_trend(&trend_maps, bucket, from_ms, to_ms, fx);
+    let projects = finalize_group_rows(project_acc, false, MAX_GROUP_ROWS);
+    let sessions = finalize_group_rows(session_acc, true, MAX_GROUP_ROWS);
+    let heat = include_heat
+        .then(|| assemble_model_usage_heat(heat_days_for_window(from_ms, to_ms), &heat_cells));
+
+    ModelUsageOverview {
+        // range 由调用方（island_model_usage）按时间档覆写
+        range: String::new(),
+        from_ms,
+        to_ms,
+        currency: crate::pricing::load_currency(),
+        summary,
+        models,
+        truncated,
+        failed_sources,
+        generated_at: chrono::Utc::now().timestamp_millis(),
+        prev_summary,
+        trend,
+        by_source,
+        projects,
+        sessions,
+        heat,
     }
 }
 
@@ -3146,5 +4696,555 @@ mod tests {
                 "来源 {source} 应有查询前导入路"
             );
         }
+    }
+
+    /// 灵动岛模型用量聚合：内存表插入 3 条数据（两个模型、其中一条 provider_id 不同），
+    /// 断言聚合后行数、请求数、token 求和，以及 summary 严格等于逐行之和。
+    #[test]
+    fn model_usage_aggregates_by_provider_and_matches_summary() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE model_usage (
+                started_at INTEGER NOT NULL,
+                provider_id TEXT,
+                model_id TEXT,
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                cache_read_input_tokens INTEGER,
+                cache_creation_input_tokens INTEGER,
+                computed_total_tokens INTEGER
+            );
+            INSERT INTO model_usage VALUES
+                (1000, 'prov-a', 'glm-5', 1000, 200, 300, 0, 1200),
+                (2000, 'prov-b', 'glm-5', 2000, 500, 600, 100, 2500),
+                (3000, 'prov-a', 'deepseek-r1', 800, 400, 0, 0, 1200);",
+        )
+        .unwrap();
+
+        let mut pricing = BTreeMap::new();
+        pricing.insert(
+            "glm-5".to_string(),
+            crate::pricing::ModelPrice {
+                input: 1.0,
+                output: 2.0,
+                cache_read: 0.1,
+                cache_write: None,
+            },
+        );
+        let fx = 7.2;
+
+        let (mut rows, hit_num, hit_den) =
+            query_source_model_usage(&conn, "zcode", 0, 5000, &pricing, fx).unwrap();
+        rows.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens));
+
+        assert_eq!(rows.len(), 2, "同源同模型不同 provider_id 应合并为 1 行");
+        assert_eq!(rows[0].model_id, "glm-5");
+        assert_eq!(rows[0].requests, 2);
+        assert_eq!(rows[0].input_tokens, 3000);
+        assert_eq!(rows[0].output_tokens, 700);
+        assert_eq!(rows[0].cache_read_tokens, 900);
+        assert_eq!(rows[0].cache_write_tokens, 100);
+        assert_eq!(rows[0].total_tokens, 3700);
+        assert!(rows[0].has_price);
+        assert!(rows[0].cost_usd > 0.0);
+
+        assert_eq!(rows[1].model_id, "deepseek-r1");
+        assert_eq!(rows[1].requests, 1);
+        assert_eq!(rows[1].total_tokens, 1200);
+        assert!(!rows[1].has_price);
+        assert_eq!(rows[1].cost_usd, 0.0);
+
+        let summary = summarize_model_usage(&rows, hit_num, hit_den);
+        assert_eq!(summary.requests, rows.iter().map(|r| r.requests).sum::<i64>());
+        assert_eq!(
+            summary.input_tokens,
+            rows.iter().map(|r| r.input_tokens).sum::<i64>()
+        );
+        assert_eq!(
+            summary.output_tokens,
+            rows.iter().map(|r| r.output_tokens).sum::<i64>()
+        );
+        assert_eq!(
+            summary.cache_read_tokens,
+            rows.iter().map(|r| r.cache_read_tokens).sum::<i64>()
+        );
+        assert_eq!(
+            summary.cache_write_tokens,
+            rows.iter().map(|r| r.cache_write_tokens).sum::<i64>()
+        );
+        assert_eq!(
+            summary.total_tokens,
+            rows.iter().map(|r| r.total_tokens).sum::<i64>()
+        );
+        let sum_usd: f64 = rows.iter().map(|r| r.cost_usd).sum();
+        let sum_cny: f64 = rows.iter().map(|r| r.cost_cny).sum();
+        assert!((summary.cost_usd - sum_usd).abs() < 1e-12);
+        assert!((summary.cost_cny - sum_cny).abs() < 1e-12);
+        assert_eq!(hit_num, 900);
+        assert_eq!(hit_den, 3800);
+        assert!((summary.cache_hit_rate.unwrap() - 900.0 / 3800.0).abs() < 1e-12);
+        // 新增行级字段：首末时间跨 provider 组取 min/max；无耗时 / 首字列 → None
+        assert_eq!(rows[0].first_seen_ms, 1000);
+        assert_eq!(rows[0].last_seen_ms, 2000);
+        assert!(rows[0].avg_duration_ms.is_none());
+        assert!(rows[0].avg_ttft_ms.is_none());
+        assert!(rows[0].avg_tps.is_none());
+        assert_eq!(rows[0].failed_requests, 0);
+        assert_eq!(rows[0].cancelled_requests, 0);
+        // 行内命中率（zcode = included 源，分母 = input）：glm-5 = 900 / 3000
+        let rate = rows[0].cache_hit_rate.expect("有输入应有命中率");
+        assert!((rate - 900.0 / 3000.0).abs() < 1e-12);
+    }
+
+    /// 灵动岛趋势：小时桶按当天 24 小时补零（未来小时也占位），各桶
+    /// total_tokens 之和与查询窗口内的总量一致；桶起止时间单调递增。
+    #[test]
+    fn model_usage_trend_pads_hour_buckets_to_full_day() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE model_usage (started_at INTEGER, model_id TEXT, \
+             input_tokens INTEGER, output_tokens INTEGER, \
+             cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER, \
+             computed_total_tokens INTEGER);",
+        )
+        .unwrap();
+        let day = chrono::Local::now().date_naive();
+        let at = |h: u32, m: u32| {
+            day.and_hms_opt(h, m, 0)
+                .unwrap()
+                .and_local_timezone(chrono::Local)
+                .earliest()
+                .unwrap()
+                .timestamp_millis()
+        };
+        // 当天只有 2 个小时有数据（03:10 与 21:05，其余 22 个桶应为零值占位）
+        let (t1, t2) = (at(3, 10), at(21, 5));
+        conn.execute(
+            "INSERT INTO model_usage VALUES
+             (?1,'m-a',1000000,0,250000,50000,1000000),
+             (?2,'m-b',1200000,7000000,400000,0,8200000)",
+            params![t1, t2],
+        )
+        .unwrap();
+        let (model_rows, _, _) =
+            query_source_model_usage(&conn, "zcode", at(0, 0), at(23, 59), &BTreeMap::new(), 7.0)
+                .unwrap();
+        let map = query_source_model_usage_trend(
+            &conn,
+            "zcode",
+            at(0, 0),
+            at(23, 59),
+            trend_bucket_expr("hour").unwrap(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let per_source = vec![("zcode", map)];
+        let (trend, truncated) =
+            assemble_model_usage_trend(&per_source, "hour", at(0, 0), at(23, 59), 7.0);
+        assert!(!truncated);
+        assert_eq!(trend.bucket, "hour");
+        assert_eq!(trend.buckets.len(), 24, "当天 24 个小时桶应全部补零占位");
+        let total: i64 = trend.buckets.iter().map(|b| b.total_tokens).sum();
+        assert_eq!(total, 9_200_000, "补零后总和必须等于窗口内实际总量");
+        // 四拆之和与模型行口径严格一致（缓存列与合计列沿用既有口径）
+        let sum_in: i64 = trend.buckets.iter().map(|b| b.input_tokens).sum();
+        let sum_out: i64 = trend.buckets.iter().map(|b| b.output_tokens).sum();
+        let sum_read: i64 = trend.buckets.iter().map(|b| b.cache_read_tokens).sum();
+        let sum_write: i64 = trend.buckets.iter().map(|b| b.cache_write_tokens).sum();
+        assert_eq!(sum_in, model_rows.iter().map(|r| r.input_tokens).sum::<i64>());
+        assert_eq!(sum_out, model_rows.iter().map(|r| r.output_tokens).sum::<i64>());
+        assert_eq!(sum_read, model_rows.iter().map(|r| r.cache_read_tokens).sum::<i64>());
+        assert_eq!(sum_write, model_rows.iter().map(|r| r.cache_write_tokens).sum::<i64>());
+        assert_eq!(trend.buckets[3].input_tokens, 1_000_000);
+        assert_eq!(trend.buckets[3].cache_read_tokens, 250_000);
+        assert_eq!(trend.buckets[3].cache_write_tokens, 50_000);
+        assert_eq!(trend.buckets[21].output_tokens, 7_000_000);
+        assert_eq!(trend.buckets[5].input_tokens, 0);
+        assert_eq!(trend.buckets[5].output_tokens, 0);
+        assert_eq!(trend.buckets[5].cache_read_tokens, 0);
+        assert_eq!(trend.buckets[5].cache_write_tokens, 0);
+        let non_empty: Vec<_> = trend
+            .buckets
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.total_tokens > 0)
+            .collect();
+        assert_eq!(non_empty.len(), 2);
+        assert_eq!(non_empty[0].0, 3, "03 点桶");
+        assert_eq!(non_empty[1].0, 21, "21 点桶");
+        // 桶起止时间单调递增且等距（补零桶才有等距柱）
+        for pair in trend.buckets.windows(2) {
+            assert!(pair[1].from_ms > pair[0].from_ms);
+            assert_eq!(pair[1].from_ms - pair[0].from_ms, pair[0].to_ms - pair[0].from_ms);
+        }
+        // 带数据的桶要挂 bySource 堆叠段；零值桶 bySource 为空
+        assert_eq!(trend.buckets[3].by_source.len(), 1);
+        assert_eq!(trend.buckets[3].by_source[0].source, "zcode");
+        assert_eq!(trend.buckets[5].by_source.len(), 0);
+        // 峰值桶 label 是小时短标签 "HH:00"
+        assert_eq!(trend.buckets[21].label, "21:00");
+    }
+
+    /// 失败 / 中断计数与活跃日期键：按 status 精确统计（不过滤空模型名）；
+    /// 日期键返回去重列表，同一天多条记录只产生 1 个键、跨两天产生 2 个键；
+    /// status 列缺失的旧库按 0 / 空列表降级、不报错。
+    #[test]
+    fn source_status_counts_by_status_and_active_days() {
+        let conn = Connection::open_in_memory().unwrap();
+        let day = chrono::Local::now().date_naive();
+        let at = |h: u32| {
+            day.and_hms_opt(h, 0, 0)
+                .unwrap()
+                .and_local_timezone(chrono::Local)
+                .earliest()
+                .unwrap()
+                .timestamp_millis()
+        };
+        conn.execute_batch(
+            "CREATE TABLE model_usage (started_at INTEGER, model_id TEXT, status TEXT);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO model_usage VALUES
+             (?1,'m-a','error'),      -- 失败
+             (?2,'','error'),         -- 空模型名的失败行（Claude 历史形态）也必须计入
+             (?3,'m-a','cancelled'),  -- 中断
+             (?4,'m-b','completed'),
+             (?5,'m-b',NULL),         -- 未知状态不计入失败 / 中断
+             (?6,'m-c','error'),      -- 与第一行同一天：活跃天数仍是 2 不是 3
+             (?7,'m-d','cancelled')",
+            params![at(1), at(2), at(3), at(4), at(5), at(23), at(1)],
+        )
+        .unwrap();
+        // 上面第 7 行放在昨天：验证跨天去重
+        let yesterday = (day - chrono::Duration::days(1))
+            .and_hms_opt(10, 0, 0)
+            .unwrap()
+            .and_local_timezone(chrono::Local)
+            .earliest()
+            .unwrap()
+            .timestamp_millis();
+        conn.execute(
+            "UPDATE model_usage SET started_at = ?1 WHERE model_id = 'm-d'",
+            params![yesterday],
+        )
+        .unwrap();
+
+        let (total, failed, cancelled, day_keys) =
+            query_source_status_counts(&conn, 0, i64::MAX).unwrap();
+        assert_eq!(failed, 3, "error 计 3 条（含空模型名行）");
+        assert_eq!(cancelled, 2);
+        // 总行数（失败率分母）= 窗口内全部 7 行：含第 2 行空模型名失败行，
+        // 而非空模型名行只有 6 行——总行数必须大于非空模型名行数
+        assert_eq!(total, 7, "总行数含空模型名失败行");
+        assert!(total > 6, "空模型名失败行只计入总行数、不计入非空模型名行数");
+        assert_eq!(day_keys.len(), 2, "同一天 6 条只产生 1 个日期键，跨两天共 2 个键");
+        let today_key = day.format("%Y-%m-%d").to_string();
+        let yesterday_key = (day - chrono::Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
+        assert!(
+            day_keys.contains(&today_key) && day_keys.contains(&yesterday_key),
+            "日期键应恰好是今天与昨天：{day_keys:?}"
+        );
+
+        // 窗口过滤生效：只看今天 02:00 以后（01:00 的失败行落在窗外）
+        let today_end = day
+            .and_hms_opt(23, 59, 59)
+            .unwrap()
+            .and_local_timezone(chrono::Local)
+            .earliest()
+            .unwrap()
+            .timestamp_millis();
+        let (total_window, failed_window, cancelled_window, day_keys_window) =
+            query_source_status_counts(&conn, at(2), today_end).unwrap();
+        assert_eq!(total_window, 5, "窗口内共 5 行（含 02:00 空模型名失败行）");
+        assert_eq!(failed_window, 2, "02:00 空名行 + 23:00 m-c");
+        assert_eq!(cancelled_window, 1, "03:00 m-a");
+        assert_eq!(day_keys_window, vec![today_key.clone()], "窗口内只剩今天 1 个日期键");
+
+        // status 列缺失的旧库：0 失败 / 0 中断 / 空日期键列表，不报错
+        let legacy = Connection::open_in_memory().unwrap();
+        legacy
+            .execute_batch(
+                "CREATE TABLE model_usage (started_at INTEGER, model_id TEXT);",
+            )
+            .unwrap();
+        let (total, failed, cancelled, day_keys) =
+            query_source_status_counts(&legacy, 0, i64::MAX).unwrap();
+        assert_eq!((total, failed, cancelled), (0, 0, 0));
+        assert!(day_keys.is_empty(), "旧库无 status 列时日期键应为空列表");
+    }
+
+    /// B2 项目分组：含行内项目列（claude）、session_meta 子查询（codex）与无项目列（zcode→未归类），
+    /// 断言未归类 key 为空串、跨来源同一项目合并、按 total_tokens 降序且花费走既有计价口径。
+    #[test]
+    fn model_usage_projects_group_includes_unclassified_and_sorts_by_tokens() {
+        let claude = Connection::open_in_memory().unwrap();
+        claude
+            .execute_batch(
+                "CREATE TABLE model_usage (
+                    started_at INTEGER NOT NULL,
+                    provider_id TEXT,
+                    model_id TEXT,
+                    project_key TEXT,
+                    cwd TEXT,
+                    input_tokens INTEGER,
+                    output_tokens INTEGER,
+                    cache_read_input_tokens INTEGER,
+                    cache_creation_input_tokens INTEGER,
+                    computed_total_tokens INTEGER,
+                    duration_ms INTEGER,
+                    status TEXT
+                );
+                INSERT INTO model_usage VALUES
+                    (1000, 'p1', 'claude-sonnet', 'd:/code/AgentHUD', NULL, 1000, 200, 300, 100, 1600, 2000, 'completed'),
+                    (2000, 'p2', 'claude-sonnet', NULL, 'd:/code/SmallApp', 500, 100, 0, 0, 600, 1000, 'error'),
+                    (3000, 'p1', 'claude-haiku', NULL, NULL, 400, 100, 0, 0, 500, 0, 'completed');",
+            )
+            .unwrap();
+
+        let codex = Connection::open_in_memory().unwrap();
+        codex
+            .execute_batch(
+                "CREATE TABLE session_meta (session_id TEXT PRIMARY KEY, project_key TEXT, cwd TEXT);
+                 CREATE TABLE model_usage (
+                    started_at INTEGER NOT NULL,
+                    session_id TEXT,
+                    model_id TEXT,
+                    input_tokens INTEGER,
+                    output_tokens INTEGER,
+                    cache_read_input_tokens INTEGER,
+                    cache_creation_input_tokens INTEGER,
+                    computed_total_tokens INTEGER
+                );
+                INSERT INTO session_meta VALUES ('s1', 'd:/code/AgentHUD', 'D:\\code\\AgentHUD');
+                INSERT INTO model_usage VALUES
+                    (4000, 's1', 'gpt-5.3-codex', 2000, 400, 500, 0, 2400);",
+            )
+            .unwrap();
+
+        let zcode = Connection::open_in_memory().unwrap();
+        zcode
+            .execute_batch(
+                "CREATE TABLE model_usage (
+                    started_at INTEGER NOT NULL,
+                    model_id TEXT,
+                    input_tokens INTEGER,
+                    output_tokens INTEGER,
+                    cache_read_input_tokens INTEGER,
+                    cache_creation_input_tokens INTEGER,
+                    computed_total_tokens INTEGER
+                );
+                INSERT INTO model_usage VALUES
+                    (5000, 'glm-5', 2500, 500, 0, 0, 3000);",
+            )
+            .unwrap();
+
+        let mut pricing = BTreeMap::new();
+        pricing.insert(
+            "claude-sonnet".to_string(),
+            crate::pricing::ModelPrice {
+                input: 3.0,
+                output: 15.0,
+                cache_read: 0.3,
+                cache_write: Some(3.75),
+            },
+        );
+        let fx = 7.2;
+
+        let mut acc = BTreeMap::new();
+        query_source_project_usage(&claude, "claude", 0, 10_000, &pricing, fx, &mut acc).unwrap();
+        query_source_project_usage(&codex, "codex", 0, 10_000, &pricing, fx, &mut acc).unwrap();
+        query_source_project_usage(&zcode, "zcode", 0, 10_000, &pricing, fx, &mut acc).unwrap();
+
+        let list = finalize_group_rows(acc, false, 200);
+        assert!(!list.truncated);
+        assert_eq!(list.rows.len(), 3);
+        // 排序：AgentHUD (1600+2400=4000) > 未归类 (500+3000=3500) > SmallApp (600)
+        assert_eq!(list.rows[0].key, "d:/code/AgentHUD");
+        assert_eq!(list.rows[0].label, "AgentHUD");
+        assert_eq!(list.rows[0].subtitle, None);
+        assert_eq!(list.rows[0].models_count, 2, "跨源两个不同模型");
+        assert_eq!(list.rows[0].total_tokens, 4000);
+        assert!(list.rows[0].cost_usd > 0.0);
+        assert!((list.rows[0].cost_cny - list.rows[0].cost_usd * fx).abs() < 1e-12);
+        assert_eq!(list.rows[0].avg_duration_ms, Some(2000.0));
+
+        assert_eq!(list.rows[1].key, "");
+        assert_eq!(list.rows[1].label, "未归类");
+        assert_eq!(list.rows[1].total_tokens, 3500);
+        assert_eq!(list.rows[1].requests, 2);
+
+        assert_eq!(list.rows[2].key, "d:/code/SmallApp");
+        assert_eq!(list.rows[2].label, "SmallApp");
+        assert_eq!(list.rows[2].failed_requests, 1);
+    }
+
+    /// B2 会话分组：无 session_id 列返回空；有列时按 last_seen_ms 降序，
+    /// 行内项目列与 session_meta 子查询都能正确带出 subtitle。
+    #[test]
+    fn model_usage_sessions_group_handles_missing_column_and_sorts_by_last_seen() {
+        let legacy = Connection::open_in_memory().unwrap();
+        legacy
+            .execute_batch(
+                "CREATE TABLE model_usage (started_at INTEGER, model_id TEXT, computed_total_tokens INTEGER);
+                 INSERT INTO model_usage VALUES (1000, 'm-a', 500);",
+            )
+            .unwrap();
+        let mut empty_acc = BTreeMap::new();
+        query_source_session_usage(&legacy, "claude", 0, 10_000, &BTreeMap::new(), 7.2, &mut empty_acc)
+            .unwrap();
+        let empty_list = finalize_group_rows(empty_acc, true, 200);
+        assert!(empty_list.rows.is_empty(), "无 session_id 列时 sessions 应为空");
+
+        let claude = Connection::open_in_memory().unwrap();
+        claude
+            .execute_batch(
+                "CREATE TABLE model_usage (
+                    started_at INTEGER,
+                    session_id TEXT,
+                    model_id TEXT,
+                    project_key TEXT,
+                    input_tokens INTEGER,
+                    output_tokens INTEGER,
+                    cache_read_input_tokens INTEGER,
+                    cache_creation_input_tokens INTEGER,
+                    computed_total_tokens INTEGER
+                );
+                INSERT INTO model_usage VALUES
+                    (1000, 'sess-older-1234567890', 'claude-sonnet', 'd:/code/ProjA', 100, 50, 0, 0, 150),
+                    (2000, 'sess-older-1234567890', 'claude-haiku', NULL, 200, 50, 0, 0, 250);",
+            )
+            .unwrap();
+
+        let codex = Connection::open_in_memory().unwrap();
+        codex
+            .execute_batch(
+                "CREATE TABLE session_meta (session_id TEXT PRIMARY KEY, project_key TEXT);
+                 CREATE TABLE model_usage (
+                    started_at INTEGER,
+                    session_id TEXT,
+                    model_id TEXT,
+                    input_tokens INTEGER,
+                    output_tokens INTEGER,
+                    cache_read_input_tokens INTEGER,
+                    cache_creation_input_tokens INTEGER,
+                    computed_total_tokens INTEGER
+                );
+                INSERT INTO session_meta VALUES ('s-newest', 'd:/code/ProjB');
+                INSERT INTO model_usage VALUES
+                    (5000, 's-newest', 'gpt-5.3-codex', 300, 100, 0, 0, 400);",
+            )
+            .unwrap();
+
+        let mut acc = BTreeMap::new();
+        query_source_session_usage(&claude, "claude", 0, 10_000, &BTreeMap::new(), 7.2, &mut acc)
+            .unwrap();
+        query_source_session_usage(&codex, "codex", 0, 10_000, &BTreeMap::new(), 7.2, &mut acc)
+            .unwrap();
+        let list = finalize_group_rows(acc, true, 200);
+        assert_eq!(list.rows.len(), 2);
+        // 按 last_seen_ms 降序：s-newest (5000) 在前，sess-older (2000) 在后
+        assert_eq!(list.rows[0].key, "s-newest");
+        assert_eq!(list.rows[0].label, "s-newest");
+        assert_eq!(list.rows[0].subtitle.as_deref(), Some("d:/code/ProjB"));
+        assert_eq!(list.rows[0].last_seen_ms, 5000);
+
+        assert_eq!(list.rows[1].key, "sess-older-1234567890");
+        assert_eq!(list.rows[1].label, "sess-old…");
+        assert_eq!(list.rows[1].subtitle.as_deref(), Some("d:/code/ProjA"));
+        assert_eq!(list.rows[1].models_count, 2);
+        assert_eq!(list.rows[1].total_tokens, 400);
+    }
+
+    /// B3 时段热力图：窗口 ≤ 8 天提供（今日 1×24、近 7 天 7×24），> 8 天关闭，
+    /// 跨来源同日同时段 Token 正确相加。
+    #[test]
+    fn model_usage_heat_matrix_shape_and_cross_source_sum() {
+        let day = chrono::Local::now().date_naive();
+        let day_ms = |offset_days: i64, hour: u32| {
+            (day - chrono::Duration::days(offset_days))
+                .and_hms_opt(hour, 15, 0)
+                .unwrap()
+                .and_local_timezone(chrono::Local)
+                .earliest()
+                .unwrap()
+                .timestamp_millis()
+        };
+        let from_7d = day_ms(6, 0) - 15 * 60_000;
+        let to_now = day_ms(0, 23);
+        assert!(should_include_heat(from_7d, to_now));
+        assert!(!should_include_heat(day_ms(29, 0), to_now), "30 天档不应提供热力图");
+        assert!(!should_include_heat(0, to_now), "全部档不应提供热力图");
+
+        let days_1d = heat_days_for_window(day_ms(0, 0) - 15 * 60_000, to_now);
+        assert_eq!(days_1d.len(), 1);
+        let days_7d = heat_days_for_window(from_7d, to_now);
+        assert_eq!(days_7d.len(), 7);
+
+        let src_a = Connection::open_in_memory().unwrap();
+        src_a
+            .execute_batch(
+                "CREATE TABLE model_usage (started_at INTEGER, model_id TEXT, computed_total_tokens INTEGER);",
+            )
+            .unwrap();
+        src_a
+            .execute(
+                "INSERT INTO model_usage VALUES (?1, 'm-a', 1000), (?2, 'm-a', 2500)",
+                params![day_ms(6, 9), day_ms(0, 14)],
+            )
+            .unwrap();
+
+        let src_b = Connection::open_in_memory().unwrap();
+        src_b
+            .execute_batch(
+                "CREATE TABLE model_usage (started_at INTEGER, model_id TEXT, computed_total_tokens INTEGER);",
+            )
+            .unwrap();
+        src_b
+            .execute(
+                "INSERT INTO model_usage VALUES (?1, 'm-b', 700)",
+                params![day_ms(0, 14)],
+            )
+            .unwrap();
+
+        let cells_a = query_source_heat(&src_a, from_7d, to_now + 1).unwrap();
+        let cells_b = query_source_heat(&src_b, from_7d, to_now + 1).unwrap();
+        let heat = assemble_model_usage_heat(days_7d, &[cells_a, cells_b]);
+        assert_eq!(heat.cols, 24);
+        assert_eq!(heat.days.len(), 7);
+        assert_eq!(heat.tokens.len(), 7 * 24);
+        assert_eq!(heat.tokens[0 * 24 + 9], 1000, "最旧一天 09:00");
+        assert_eq!(heat.tokens[6 * 24 + 14], 3200, "今天 14:00 跨来源相加 2500 + 700");
+        assert_eq!(heat.tokens[3 * 24 + 10], 0, "无数据时段为 0");
+    }
+
+    /// B4 连续活跃天数：覆盖「今天有请求」与「今天无请求但昨天起连续」两种情形。
+    #[test]
+    fn model_usage_streak_days_today_present_and_absent() {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let key = |d: i64| (today - chrono::Duration::days(d)).format("%Y-%m-%d").to_string();
+
+        // 今天有请求：今天 + 昨天 + 前天，再往前断一天 → 连续 3 天
+        let mut with_today = std::collections::HashSet::new();
+        with_today.insert(key(0));
+        with_today.insert(key(1));
+        with_today.insert(key(2));
+        with_today.insert(key(4));
+        assert_eq!(compute_streak_days(&with_today, today), 3);
+
+        // 今天无请求：从昨天起算，昨天 + 前天 → 连续 2 天
+        let mut without_today = std::collections::HashSet::new();
+        without_today.insert(key(1));
+        without_today.insert(key(2));
+        without_today.insert(key(5));
+        assert_eq!(compute_streak_days(&without_today, today), 2);
+
+        // 今天和昨天都无请求 → 0 天
+        let mut broken = std::collections::HashSet::new();
+        broken.insert(key(2));
+        broken.insert(key(3));
+        assert_eq!(compute_streak_days(&broken, today), 0);
     }
 }

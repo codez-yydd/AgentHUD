@@ -99,6 +99,7 @@ export const PAGES: PageMeta[] = [
 
 /** 「板块」可显隐项：配置里存 hidden_tabs，控件显示的是「已显示」 */
 export const HIDDEN_TAB_OPTIONS = [
+  { value: "usage", label: "用量" },
   { value: "msg", label: "消息" },
   { value: "stock", label: "股票" },
   { value: "weather", label: "天气" },

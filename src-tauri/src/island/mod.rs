@@ -1996,9 +1996,75 @@ fn default_notify_body_preview() -> Vec<String> {
 
 /// 灵动岛标签页 key 全集（与前端 `TabKey` 保持一致；`settings` 已迁到
 /// 独立设置窗口，不再占用岛内标签位）。
-pub const ISLAND_TAB_KEYS: [&str; 9] = [
-    "home", "msg", "stock", "weather", "ctl", "clip", "shot", "translate", "tool",
+pub const ISLAND_TAB_KEYS: [&str; 10] = [
+    "home", "usage", "msg", "stock", "weather", "ctl", "clip", "shot", "translate", "tool",
 ];
+
+/// 本地自然日零点（days_ago = 0 即今天），与托盘菜单 `tray_menu::local_day_start` 同口径。
+fn local_day_start(days_ago: i64) -> i64 {
+    let now = chrono::Local::now();
+    let date = (now - chrono::Duration::days(days_ago)).date_naive();
+    date.and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_local_timezone(chrono::Local)
+        .earliest()
+        .map(|dt| dt.timestamp_millis())
+        .unwrap_or_else(|| now.timestamp_millis() - days_ago * 86_400_000)
+}
+
+/// 灵动岛「用量」页时间档解析（None 或非法值按 `today`）。
+/// 第四个返回值是上一等长周期的窗口（None = 该档无环比）：
+/// 今日对比昨日全天、近 7 天对比前 7 天、近 30 天对比前 30 天、全部无环比。
+/// 注意不是 [from − (to − from), from) 的滑动窗口——「今日」档 to = now
+/// 随时间漂移，滑动窗口的对比基准每天都在变；按自然日对齐才能保证
+/// 「昨天 vs 今天」「前 7 天 vs 近 7 天」语义稳定。
+fn resolve_model_usage_range(range: Option<&str>) -> (&'static str, i64, i64, Option<(i64, i64)>) {
+    let now = chrono::Local::now().timestamp_millis();
+    match range.unwrap_or("today") {
+        "7d" => (
+            "7d",
+            local_day_start(6),
+            now,
+            Some((local_day_start(13), local_day_start(6))),
+        ),
+        "30d" => (
+            "30d",
+            local_day_start(29),
+            now,
+            Some((local_day_start(59), local_day_start(29))),
+        ),
+        "all" => ("all", 0, now, None),
+        _ => (
+            "today",
+            local_day_start(0),
+            now,
+            Some((local_day_start(1), local_day_start(0))),
+        ),
+    }
+}
+
+/// 灵动岛「用量」页一次取数（SQLite 与价格文件读卸载到阻塞线程池）。
+#[tauri::command]
+pub async fn island_model_usage(
+    range: Option<String>,
+) -> Result<crate::request_logs::ModelUsageOverview, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (norm_range, from_ms, to_ms, prev_window) =
+            resolve_model_usage_range(range.as_deref());
+        // 趋势粒度按时间档：今日 → 小时桶、7d / 30d → 日桶、全部 → 月桶
+        let bucket = match norm_range {
+            "today" => "hour",
+            "all" => "month",
+            _ => "day",
+        };
+        let mut overview =
+            crate::request_logs::collect_model_usage(from_ms, to_ms, bucket, prev_window);
+        overview.range = norm_range.to_string();
+        Ok(overview)
+    })
+    .await
+    .map_err(|e| format!("灵动岛模型用量查询任务失败: {e}"))?
+}
 
 /// 合法标签页 key（lastTab / defaultTab 共用）。
 fn valid_tab_key(key: &str) -> bool {
@@ -4186,6 +4252,48 @@ mod tests {
         assert!(cfg.monitor.is_none());
     }
 
+    /// 「用量」页时间档 →（档位, 窗口, 上一周期窗口, 趋势粒度）：
+    /// 今日对比昨日全天、7d 对比前 7 天、30d 对比前 30 天、全部无环比；
+    /// 上一周期窗口 = (前一周期的自然日零点, 当前窗口起点)，与当前窗口
+    /// 严格不重叠、等长对齐。
+    #[test]
+    fn model_usage_range_resolves_prev_window_and_bucket() {
+        let day_start = |days_ago: i64| {
+            let date = (chrono::Local::now() - chrono::Duration::days(days_ago)).date_naive();
+            date.and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_local_timezone(chrono::Local)
+                .earliest()
+                .unwrap()
+                .timestamp_millis()
+        };
+
+        let (range, from, _to, prev) = resolve_model_usage_range(Some("today"));
+        assert_eq!(range, "today");
+        assert_eq!(from, day_start(0));
+        assert_eq!(prev, Some((day_start(1), day_start(0))), "今日对比昨日全天");
+
+        let (range, from, _to, prev) = resolve_model_usage_range(Some("7d"));
+        assert_eq!(range, "7d");
+        assert_eq!(from, day_start(6));
+        assert_eq!(prev, Some((day_start(13), day_start(6))), "近 7 天对比前 7 天");
+
+        let (range, from, _to, prev) = resolve_model_usage_range(Some("30d"));
+        assert_eq!(range, "30d");
+        assert_eq!(from, day_start(29));
+        assert_eq!(prev, Some((day_start(59), day_start(29))), "近 30 天对比前 30 天");
+
+        let (range, from, _to, prev) = resolve_model_usage_range(Some("all"));
+        assert_eq!(range, "all");
+        assert_eq!(from, 0);
+        assert_eq!(prev, None, "全部档无环比");
+
+        // 非法值回落 today
+        let (range, _from, _to, prev) = resolve_model_usage_range(Some("nonsense"));
+        assert_eq!(range, "today");
+        assert_eq!(prev, Some((day_start(1), day_start(0))));
+    }
+
     #[test]
     fn drag_spring_converges_without_blowing_up() {
         let mut axis = MotionSpring::new(0.0, 900.0, 0.78);
@@ -4406,7 +4514,7 @@ mod tests {
     #[test]
     fn last_tab_and_default_tab_validate_tab_keys() {
         // 合法 key 全部接受（含 trim / 大小写归一）。
-        assert_eq!(ISLAND_TAB_KEYS.len(), 9, "与前端 TabKey 一致");
+        assert_eq!(ISLAND_TAB_KEYS.len(), 10, "与前端 TabKey 一致");
         assert!(
             !ISLAND_TAB_KEYS.contains(&"settings"),
             "settings 已迁到独立窗口，不再是岛内标签"

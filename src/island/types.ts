@@ -33,6 +33,7 @@ export type IslandEdge = "top" | "bottom" | "left" | "right";
  */
 export type TabKey =
   | "home"
+  | "usage"
   | "msg"
   | "stock"
   | "weather"
@@ -668,4 +669,179 @@ export interface LiveCaption {
 export interface LiveDevices {
   loopback: string[];
   mic: string[];
+}
+
+/** 灵动岛「用量」页时间档 */
+export type ModelUsageRange = "today" | "7d" | "30d" | "all";
+
+/** 灵动岛「用量」页汇总指标（与 Rust ModelUsageSummary 对齐）。
+ *  failed/cancelled 覆盖区间内全部请求行（含模型名为空的历史失败行）。 */
+export interface ModelUsageSummary {
+  requests: number;
+  /** 窗口内全部请求行数（含空模型名行），仅作失败率分母：requests 只含
+   *  非空模型名行，failedRequests 却含空模型名历史失败行，直接相除在窄
+   *  窗口可能超过 100% */
+  totalRequests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  totalTokens: number;
+  costUsd: number;
+  costCny: number;
+  cacheHitRate: number | null;
+  failedRequests: number;
+  cancelledRequests: number;
+  /** 区间内出现过的模型数（截断前） */
+  modelsCount: number;
+  /** 有数据的来源数（截断前） */
+  sourcesCount: number;
+  /** 区间内有请求的本地自然日数 */
+  activeDays: number;
+  /** 从今天往前连续有请求的本地自然日数（今天无请求则从昨天起算） */
+  streakDays: number;
+}
+
+/** 上一等长周期汇总（环比用；「全部」档 / 上一周期查询失败时为 null） */
+export interface ModelUsagePrevSummary {
+  requests: number;
+  totalTokens: number;
+  costUsd: number;
+  costCny: number;
+}
+
+/** 趋势柱内的单来源堆叠段（颜色用 agentColor(source)） */
+export interface ModelUsageTrendSource {
+  source: string;
+  requests: number;
+  totalTokens: number;
+}
+
+/** 趋势单桶（空桶照常占位补零，保证柱子等距；四拆口径与模型行一致） */
+export interface ModelUsageTrendBucket {
+  fromMs: number;
+  toMs: number;
+  /** 显示标签：小时桶 "HH:00"、日桶 "MM-DD"、月桶 "YYYY-MM" */
+  label: string;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  totalTokens: number;
+  costUsd: number;
+  costCny: number;
+  bySource: ModelUsageTrendSource[];
+}
+
+/** 趋势整体（粒度：today → hour、7d/30d → day、all → month） */
+export interface ModelUsageTrend {
+  bucket: "hour" | "day" | "month" | string;
+  buckets: ModelUsageTrendBucket[];
+  /** 月粒度丢弃早于最近 24 个月的数据时为 true（脚注提示） */
+  trendTruncated: boolean;
+}
+
+/** 来源维度行（「来源」子视图；按 source 合并全部模型行） */
+export interface ModelUsageSourceRow {
+  source: string;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  totalTokens: number;
+  costUsd: number;
+  costCny: number;
+  cacheHitRate: number | null;
+  failedRequests: number;
+  cancelledRequests: number;
+  /** 该来源在窗口内的活跃本地自然日数（去重日期键集合长度） */
+  activeDays: number;
+}
+
+/** 分组维度行（项目 / 会话；与 Rust ModelUsageGroupRow 对齐） */
+export interface ModelUsageGroupRow {
+  /** 项目路径 / 会话 id（未归类为空串） */
+  key: string;
+  /** 展示名：项目取路径末段（空串为「未归类」）、会话取短 id */
+  label: string;
+  /** 会话所属项目路径（拿不到或项目维度自身为 null） */
+  subtitle: string | null;
+  /** 该分组内去重后的模型数量 */
+  modelsCount: number;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  totalTokens: number;
+  costUsd: number;
+  costCny: number;
+  failedRequests: number;
+  firstSeenMs: number;
+  lastSeenMs: number;
+  avgDurationMs: number | null;
+}
+
+/** 分组维度列表（最多返回 200 行，超出置 truncated） */
+export interface ModelUsageGroupList {
+  rows: ModelUsageGroupRow[];
+  truncated: boolean;
+}
+
+/** 时段热力图矩阵（本地自然日 × 24 小时；仅窗口 ≤ 8 天时提供，其余档为 null） */
+export interface ModelUsageHeat {
+  /** 每行的本地日期 "YYYY-MM-DD"，旧→新 */
+  days: string[];
+  /** 固定 24（本地 00–23 点） */
+  cols: number;
+  /** days.length * 24，行优先，每小时的合计 Token */
+  tokens: number[];
+}
+
+/** 灵动岛「用量」页单模型行（与 Rust ModelUsageRow 对齐） */
+export interface ModelUsageRow {
+  source: string;
+  modelId: string;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  totalTokens: number;
+  costUsd: number;
+  costCny: number;
+  hasPrice: boolean;
+  /** 行内命中率（分母口径随来源；分母为 0 时为 null） */
+  cacheHitRate: number | null;
+  failedRequests: number;
+  cancelledRequests: number;
+  firstSeenMs: number;
+  lastSeenMs: number;
+  /** 平均耗时（毫秒；窗口内无有效样本为 null） */
+  avgDurationMs: number | null;
+  /** 平均首字延迟（毫秒；无有效样本为 null） */
+  avgTtftMs: number | null;
+  /** 平均输出速度（tok/s；复用 model_speed 口径，无可信样本为 null） */
+  avgTps: number | null;
+}
+
+/** 灵动岛「用量」页完整响应（与 Rust ModelUsageOverview 对齐） */
+export interface ModelUsageOverview {
+  range: ModelUsageRange | string;
+  fromMs: number;
+  toMs: number;
+  currency: "usd" | "cny" | string;
+  summary: ModelUsageSummary;
+  models: ModelUsageRow[];
+  truncated: boolean;
+  failedSources: string[];
+  generatedAt: number;
+  prevSummary: ModelUsagePrevSummary | null;
+  trend: ModelUsageTrend;
+  bySource: ModelUsageSourceRow[];
+  projects: ModelUsageGroupList;
+  sessions: ModelUsageGroupList;
+  heat: ModelUsageHeat | null;
 }
