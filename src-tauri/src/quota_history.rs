@@ -636,14 +636,7 @@ fn build_period(
 /// 借用遍历缓存 Arc，只克隆今日子集（量级为一天，而非 90 天全量）。
 fn today_snapshots() -> Result<Vec<QuotaSnapshot>, String> {
     let all = load_all()?;
-    let today_start = chrono::Local::now()
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_local_timezone(chrono::Local)
-        .single()
-        .map(|d| d.timestamp_millis())
-        .unwrap_or(0);
+    let today_start = today_start_ms();
     Ok(all
         .iter()
         .filter(|s| s.ts >= today_start)
@@ -657,6 +650,25 @@ fn today_snapshots() -> Result<Vec<QuotaSnapshot>, String> {
 /// 5 已宽裕；前端 DataCache.tsx::loadAccountTodayDeltas 有同名同值常量
 /// （前端还要合并远端设备采样），两侧勿单独改动。
 const MAX_DROP_SEGMENTS: usize = 5;
+
+/// 锚点最大年龄：今日首条采样与零点前锚点的时间差超过此值即不使用锚点——
+/// 好几天没开机时无法区分空档内的消耗归属，宁可漏算也不把多日消耗外推堆到
+/// 恢复采样的那一天。前端 DataCache.tsx 引用的 agentQuota::ANCHOR_MAX_AGE_MS
+/// 有同名同值常量（前端还要合并远端设备采样），前后端勿单独改动。
+const ANCHOR_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// 本地今日 0 点的毫秒时间戳。时区折叠等极端情况（DST 切换瞬间无唯一定位）
+/// 取 0 兜底，与原 today_snapshots 内联计算一致。
+fn today_start_ms() -> i64 {
+    chrono::Local::now()
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_local_timezone(chrono::Local)
+        .single()
+        .map(|d| d.timestamp_millis())
+        .unwrap_or(0)
+}
 
 /// 一批账号的今日增量（多账号一次文件读取算完，避免逐账号重复解析全量历史）。
 /// 单账号增量 = 按时间升序逐条遍历今日快照、遇 weekly_pct 回落即切段，
@@ -684,23 +696,55 @@ const MAX_DROP_SEGMENTS: usize = 5;
 /// 账号严格匹配：快照 account 为 None（旧版本写入、归属无法分辨）的行
 /// 不参与任何账号——切号当日的旧混合序列一旦被计入，峰值与首条分属不同
 /// 账号，增量会跨账号失真（历史上"今日xx%像多账号总和"的根因）。
+///
+/// 锚点（零点空档归属修复）：增量基线从"今日首条采样"提前到"今日 0 点前的
+/// 最后一条采样"（锚点 anchor）。此前今天 0 点到首条采样之间的消耗两边都不算
+/// （今天不算，昨天也不算）：未随开机自启、重启、休眠恢复采样的当天，徽标
+/// 系统性偏小甚至为 0（实测：周额度 +17 只显示 +4 的量级；+13 显示 0）。
+/// 锚点 = 该账号今日 0 点前的最后一条采样（与今日序列同源读取 load_all，
+/// 进程内缓存命中，零额外解析成本），仅当 今日首条.ts − 锚点.ts <=
+/// ANCHOR_MAX_AGE_MS 时前置到今日序列开头再原封不动走分段算法；超过 24 小时
+/// （好几天没开机）不外推，避免把多日消耗堆到恢复采样的那一天。已知取舍：
+/// 跨零点的空档无法区分消耗发生在零点前还是零点后，统一归到恢复采样的那一天。
 pub fn today_deltas(
     accounts: &[String],
 ) -> Result<std::collections::HashMap<String, (u32, u32)>, String> {
     let today = today_snapshots()?;
-    Ok(today_deltas_from(&today, accounts))
+    // 锚点候选：每账号今日 0 点前的最后一条采样。load_all 返回按 ts 升序，
+    // 遇到今日快照即可停止；升序遍历 map 覆盖写 = 该账号 0 点前最后一条。
+    let all = load_all()?;
+    let today_start = today_start_ms();
+    let wanted: std::collections::HashSet<&str> = accounts.iter().map(|s| s.as_str()).collect();
+    let mut anchor_map: std::collections::HashMap<&str, &QuotaSnapshot> =
+        std::collections::HashMap::new();
+    for s in all.iter() {
+        if s.ts >= today_start {
+            break; // 此后全是今日快照，不再有锚点候选
+        }
+        if let Some(acc) = s.account.as_deref() {
+            if wanted.contains(acc) {
+                anchor_map.insert(acc, s);
+            }
+        }
+    }
+    let anchors: Vec<QuotaSnapshot> = anchor_map.into_values().map(|s| s.clone()).collect();
+    Ok(today_deltas_from(&today, accounts, &anchors))
 }
 
 /// today_deltas 的纯计算部分（已过滤为"今日"的快照，便于单测注入）。
-/// 分段累计与"回落次数超限回退旧公式"语义见 today_deltas 文档注释。
-fn today_deltas_from(
-    today: &[QuotaSnapshot],
+/// anchors：锚点候选（每账号至多一条、ts 严格早于今日 0 点、与 today 同源）；
+/// 满足 ANCHOR_MAX_AGE_MS 年龄上限的账号把锚点前置到序列开头再走现有算法
+/// （规则与取舍见 today_deltas 文档）。分段累计与"回落次数超限回退旧公式"
+/// 语义见 today_deltas 文档注释。
+fn today_deltas_from<'a>(
+    today: &'a [QuotaSnapshot],
     accounts: &[String],
+    anchors: &'a [QuotaSnapshot],
 ) -> std::collections::HashMap<String, (u32, u32)> {
     let mut out = std::collections::HashMap::new();
     let wanted: std::collections::HashSet<&str> = accounts.iter().map(|s| s.as_str()).collect();
     // 按账号分组（保持传入顺序即时间升序）
-    let mut grouped: std::collections::HashMap<&str, Vec<&QuotaSnapshot>> =
+    let mut grouped: std::collections::HashMap<&str, Vec<&'a QuotaSnapshot>> =
         std::collections::HashMap::new();
     for snap in today {
         if let Some(acc) = snap.account.as_deref() {
@@ -710,20 +754,39 @@ fn today_deltas_from(
         }
     }
     for (acc, snaps) in grouped {
+        // 锚点前置：仅当锚点属于该账号、严格早于今日首条、且 今日首条.ts −
+        // 锚点.ts <= ANCHOR_MAX_AGE_MS 时前置；前置后原封不动走下方现有算法
+        // （回落计数、MAX_DROP_SEGMENTS 上限、超限回退"峰值 − 首条"、分段累计）。
+        // 若空档内发生过重置（首条值 < 锚点值），回落切段天然把锚点单独成段、
+        // 贡献 0，不会算错。返回的采样数为含锚点后的序列长度。
+        let ext: Vec<&'a QuotaSnapshot> = match (
+            snaps.first(),
+            anchors.iter().find(|a| a.account.as_deref() == Some(acc)),
+        ) {
+            (Some(first), Some(anchor))
+                if anchor.ts < first.ts && first.ts - anchor.ts <= ANCHOR_MAX_AGE_MS =>
+            {
+                let mut v = Vec::with_capacity(snaps.len() + 1);
+                v.push(anchor);
+                v.extend(snaps);
+                v
+            }
+            _ => snaps,
+        };
         // 数据源异常防护：先数一次回落次数（cur < prev），超上限该账号整体
         // 回退旧公式。必须在分段累计之前判定：振荡序列一旦进入分段累计，
         // 每对"回落又上涨"都会被结算成一段消耗，结果不可控（见函数文档）。
-        let drops = snaps
+        let drops = ext
             .windows(2)
             .filter(|w| w[1].weekly_pct < w[0].weekly_pct)
             .count();
         if drops > MAX_DROP_SEGMENTS {
-            let start = snaps.first().map(|s| s.weekly_pct).unwrap_or(0);
-            let peak = snaps.iter().map(|s| s.weekly_pct).max().unwrap_or(0);
+            let start = ext.first().map(|s| s.weekly_pct).unwrap_or(0);
+            let peak = ext.iter().map(|s| s.weekly_pct).max().unwrap_or(0);
             // peak 恒 >= start（peak 是全集最大值），差值有界 ≤100
             out.insert(
                 acc.to_string(),
-                (peak.saturating_sub(start), snaps.len() as u32),
+                (peak.saturating_sub(start), ext.len() as u32),
             );
             continue;
         }
@@ -732,12 +795,12 @@ fn today_deltas_from(
         // 已由上方上限校验过滤掉数据源异常场景），先结算上一段 (last − seg_start)
         // 再从此条开新段；段内单调不减，差值恒非负，无需再取 max。
         // 遍历结束后单独结算最后一段。
-        let mut seg_start = snaps.first().map(|s| s.weekly_pct).unwrap_or(0);
+        let mut seg_start = ext.first().map(|s| s.weekly_pct).unwrap_or(0);
         let mut last = seg_start;
         // u64 累计：多段求和理论上可超出 u32 上限，先放宽再夹回 u32
         // （实际一天内的重置次数远不足以逼近），对现有返回类型无影响
         let mut total: u64 = 0;
-        for snap in snaps.iter().skip(1) {
+        for snap in ext.iter().skip(1) {
             let pct = snap.weekly_pct;
             if pct < last {
                 total += u64::from(last - seg_start);
@@ -748,10 +811,11 @@ fn today_deltas_from(
         total += u64::from(last - seg_start);
         out.insert(
             acc.to_string(),
-            (total.min(u64::from(u32::MAX)) as u32, snaps.len() as u32),
+            (total.min(u64::from(u32::MAX)) as u32, ext.len() as u32),
         );
     }
     // 请求了但今日无采样的账号给 (0, 0)，前端按采样数<2 自然不显示
+    // （此时即使有锚点也不算增量：没有今日序列就没有可比的终点）
     for acc in accounts {
         out.entry(acc.clone()).or_insert((0, 0));
     }
@@ -1110,7 +1174,7 @@ mod tests {
             snap_of(6_000, "B", 85),
         ];
         let accounts = vec!["A".to_string(), "B".to_string(), "C".to_string()];
-        let deltas = today_deltas_from(&snaps, &accounts);
+        let deltas = today_deltas_from(&snaps, &accounts, &[]);
         assert_eq!(deltas["A"], (20, 2), "A：峰值40-起始20=20，2条采样");
         assert_eq!(deltas["B"], (35, 2), "B：峰值85-起始50=35，2条采样");
         assert_eq!(deltas["C"], (0, 0), "今日无采样的账号给(0,0)");
@@ -1130,7 +1194,7 @@ mod tests {
             snap_of(4_000, "A", 0), // 重置券：回落切段
             snap_of(5_000, "A", 30),
         ];
-        let deltas = today_deltas_from(&snaps, &["A".to_string()]);
+        let deltas = today_deltas_from(&snaps, &["A".to_string()], &[]);
         assert_eq!(deltas["A"], (120, 5), "分段累计 (100-10)+(30-0)=120，不截断");
     }
 
@@ -1145,7 +1209,7 @@ mod tests {
             snap_of(3_000, "A", 0), // 周重置
             snap_of(4_000, "A", 40),
         ];
-        let deltas = today_deltas_from(&snaps, &["A".to_string()]);
+        let deltas = today_deltas_from(&snaps, &["A".to_string()], &[]);
         assert_eq!(deltas["A"], (87, 4), "(50-3)+(40-0)=87");
     }
 
@@ -1158,7 +1222,7 @@ mod tests {
             snap_of(2_000, "A", 20),
             snap_of(3_000, "A", 35),
         ];
-        let deltas = today_deltas_from(&snaps, &["A".to_string()]);
+        let deltas = today_deltas_from(&snaps, &["A".to_string()], &[]);
         assert_eq!(deltas["A"], (30, 3), "无回落时等价于峰值35-起始5=30");
     }
 
@@ -1171,7 +1235,7 @@ mod tests {
             snap_of(2_000, "A", 49),
             snap_of(3_000, "A", 48),
         ];
-        let deltas = today_deltas_from(&snaps, &["A".to_string()]);
+        let deltas = today_deltas_from(&snaps, &["A".to_string()], &[]);
         assert_eq!(deltas["A"], (0, 3), "每段段末−段首均为 0，累计 0");
     }
 
@@ -1187,7 +1251,7 @@ mod tests {
             let pct = if i % 2 == 0 { 13 } else { 87 };
             snaps.push(snap_of(1_000 + i as i64 * 1_000, "A", pct));
         }
-        let deltas = today_deltas_from(&snaps, &["A".to_string()]);
+        let deltas = today_deltas_from(&snaps, &["A".to_string()], &[]);
         assert_eq!(
             deltas["A"],
             (74, (MAX_DROP_SEGMENTS * 4) as u32),
@@ -1208,7 +1272,7 @@ mod tests {
             .enumerate()
             .map(|(i, pct)| snap_of(1_000 + i as i64 * 1_000, "A", *pct))
             .collect();
-        let deltas = today_deltas_from(&snaps, &["A".to_string()]);
+        let deltas = today_deltas_from(&snaps, &["A".to_string()], &[]);
         assert_eq!(
             deltas["A"],
             (10 + 15 * MAX_DROP_SEGMENTS as u32, snaps.len() as u32),
@@ -1229,12 +1293,83 @@ mod tests {
             .enumerate()
             .map(|(i, pct)| snap_of(1_000 + i as i64 * 1_000, "A", *pct))
             .collect();
-        let deltas = today_deltas_from(&snaps, &["A".to_string()]);
+        let deltas = today_deltas_from(&snaps, &["A".to_string()], &[]);
         assert_eq!(
             deltas["A"],
             (10, snaps.len() as u32),
             "回落超上限一次即回退峰值20−首条10=10"
         );
+    }
+
+    /// 锚点修复：锚点在 24h 内 → 零点空档的消耗归入今天。锚点 40（0 点前 1h），
+    /// 今日 57→100→重置→5：前置锚点后 ext = 40→57→100→0→5，分段累计
+    /// (100−40)+(5−0) = 65，其中空档段 40→57 的 17 也被计入（旧算法漏掉这段，
+    /// 只得 (100−57)+(5−0)=48）
+    #[test]
+    fn today_deltas_anchor_within_24h_covers_gap() {
+        let day_start = 10_000_000_000_i64;
+        let anchor = snap_of(day_start - 3600_000, "A", 40);
+        let snaps = vec![
+            snap_of(day_start + 1_000, "A", 57),
+            snap_of(day_start + 2_000, "A", 100),
+            snap_of(day_start + 3_000, "A", 0), // 重置
+            snap_of(day_start + 4_000, "A", 5),
+        ];
+        let deltas = today_deltas_from(&snaps, &["A".to_string()], &[anchor]);
+        assert_eq!(deltas["A"], (65, 5), "(100-40)+(5-0)=65，空档 40→57 计入今天");
+    }
+
+    /// 锚点超过 24h：不外推，结果与无锚点完全相同（含采样数，锚点不前置）
+    #[test]
+    fn today_deltas_anchor_too_old_is_ignored() {
+        let day_start = 10_000_000_000_i64;
+        let anchor = snap_of(day_start - ANCHOR_MAX_AGE_MS - 3600_000, "A", 0);
+        let snaps = vec![
+            snap_of(day_start + 1_000, "A", 50),
+            snap_of(day_start + 2_000, "A", 60),
+        ];
+        let with = today_deltas_from(&snaps, &["A".to_string()], &[anchor]);
+        let without = today_deltas_from(&snaps, &["A".to_string()], &[]);
+        assert_eq!(with, without, "过期锚点应被忽略，结果与无锚点一致");
+        assert_eq!(with["A"], (10, 2), "60-50=10，采样数不含锚点");
+    }
+
+    /// 空档内发生过重置（锚点值 > 今日首条）：回落切段把锚点单独成段、
+    /// 该段差 0（空档消耗无法归属、不外推），今日首条起照常分段累计
+    #[test]
+    fn today_deltas_anchor_reset_in_gap_contributes_zero() {
+        let day_start = 10_000_000_000_i64;
+        let anchor = snap_of(day_start - 3600_000, "A", 80);
+        let snaps = vec![
+            snap_of(day_start + 1_000, "A", 30),
+            snap_of(day_start + 2_000, "A", 50),
+        ];
+        let deltas = today_deltas_from(&snaps, &["A".to_string()], &[anchor]);
+        assert_eq!(deltas["A"], (20, 3), "80→30 段差 0（空档内已重置），50−30=20");
+    }
+
+    /// 今日仅 1 条采样 + 锚点：也能算出增量，采样数为含锚点后的 2
+    /// （满足前端 samples >= 2 的显示条件）
+    #[test]
+    fn today_deltas_single_today_sample_with_anchor() {
+        let day_start = 10_000_000_000_i64;
+        let anchor = snap_of(day_start - 3600_000, "A", 40);
+        let snaps = vec![snap_of(day_start + 1_000, "A", 57)];
+        let deltas = today_deltas_from(&snaps, &["A".to_string()], &[anchor]);
+        assert_eq!(deltas["A"], (17, 2), "57−40=17，采样数含锚点为 2");
+    }
+
+    /// 锚点属于别的账号：不被使用（账号严格匹配，防止跨账号混算）
+    #[test]
+    fn today_deltas_anchor_of_other_account_not_used() {
+        let day_start = 10_000_000_000_i64;
+        let anchor = snap_of(day_start - 3600_000, "B", 0);
+        let snaps = vec![
+            snap_of(day_start + 1_000, "A", 50),
+            snap_of(day_start + 2_000, "A", 60),
+        ];
+        let deltas = today_deltas_from(&snaps, &["A".to_string()], &[anchor]);
+        assert_eq!(deltas["A"], (10, 2), "B 的锚点不参与 A 的计算");
     }
 
     /// 防抖联合判断：同秒不同账号的采样不得互相吞掉（多账号并行查询

@@ -11,6 +11,7 @@ import type { ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
 import type {
   AgentQuotaDeltaMap,
+  AgentQuotaSnapshot,
   AccountQuotaEntry,
   ClaudeSnapshot,
   CostResult,
@@ -82,6 +83,7 @@ import { loadCache, saveCache, removeCache, loadCacheByPrefix } from "./cache";
 import { useI18n } from "./i18n";
 import { CREDENTIALS_CHANGED_EVENT } from "./agentVisibility";
 import {
+  ANCHOR_MAX_AGE_MS,
   calculateAgentQuotaDeltas,
   filterInflatedRemoteCursorSnapshots,
   mergeAgentQuotaSnapshots,
@@ -2054,6 +2056,21 @@ export function DataProvider({ pricing, credentialPresence, children }: Provider
   );
   maybeAutoSwitchRef.current = maybeAutoSwitch;
 
+  /** 账号锚点缓存：每个本地日只取一次"今日 0 点前 ANCHOR_MAX_AGE_MS 窗口"的
+   *  采样作为锚点候选（60s 轮询主查询只查今日，锚点窗口若每轮都拉，晚间一天
+   *  数千条采样再多拉一整天的量不可接受；跨天运行时 dayStart 变化自然触发
+   *  重取）。scope 绑定同步身份，同步开关/设备变化时自动失效重取。
+   *  anchors 供合并序列使用、localAnchors 供"换本机源"分支使用——锚点必须与
+   *  所在序列同源（合并锚点含远端设备、本机锚点仅本机），口径才不混。 */
+  const accountAnchorsRef = useRef<{
+    dayStart: number;
+    scope: string;
+    promise: Promise<{
+      anchors: Map<string, QuotaSnapshot & { account: string }>;
+      localAnchors: Map<string, QuotaSnapshot & { account: string }>;
+    }>;
+  } | null>(null);
+
   /** 各账号今日增量（多端合并）：本机全部账号快照 + 远端其他设备的快照
    *  （排除本机设备防重复），按账号指纹分组、时间升序分段累计今日增量——
    *  遇 weekly_pct 回落（周重置/重置券/补差价等重置事件）即结算当前段并开
@@ -2069,6 +2086,12 @@ export function DataProvider({ pricing, credentialPresence, children }: Provider
    *  脏峰值却给出 87%），所以正确做法是换数据源而不是换公式——本机是用户
    *  当前查看的设备、凭证链路已在 1.5.5 收紧，可信度高于来源不明的远端
    *  批量数据；本机恰是脏源时不完美，属可接受取舍（详见循环内说明）。
+   *  锚点：每个本地日取一次"今日 0 点前 24h 窗口"的采样（合并序列与仅本机
+   *  序列各有各的锚点，同源才不混口径），满足 24h 年龄上限的账号把锚点前置
+   *  到今日序列开头再走上述算法，修复"零点 ~ 今日首条采样"空档消耗两边都
+   *  不算的漏账（与后端 quota_history::ANCHOR_MAX_AGE_MS 同值，两端勿单独改动；
+   *  已知取舍：跨零点空档内的消耗无法区分发生在零点前还是零点后，统一归到
+   *  恢复采样的这一天）。
    *  与后端 quota_history::today_deltas_from 同口径（同一分段算法、同一
    *  回落上限）；差异：后端只读本机 quota_history、没有远端合并，前端在
    *  异常路径多了"换回本机源"这一步，两端算法本身勿单独改动。
@@ -2083,8 +2106,72 @@ export function DataProvider({ pricing, credentialPresence, children }: Provider
           excludeDevice: syncConfig!.device_id,
         }).catch(() => [])
       : Promise.resolve([]);
-    Promise.all([localPromise, remotePromise])
-      .then(([local, remote]) => {
+    // 锚点候选：每个本地日只取一次"今日 0 点前 ANCHOR_MAX_AGE_MS 窗口"的采样，
+    // dayStart 变化（跨天运行）或同步身份变化（scope）时重新获取
+    const scope = `${syncEnabled ? "1" : "0"}|${syncConfig?.device_id ?? ""}`;
+    const cachedAnchors = accountAnchorsRef.current;
+    let anchorsPromise: Promise<{
+      anchors: Map<string, QuotaSnapshot & { account: string }>;
+      localAnchors: Map<string, QuotaSnapshot & { account: string }>;
+    }>;
+    if (cachedAnchors && cachedAnchors.dayStart === from && cachedAnchors.scope === scope) {
+      anchorsPromise = cachedAnchors.promise;
+    } else {
+      const anchorFrom = from - ANCHOR_MAX_AGE_MS;
+      const anchorLocalPromise = getQuotaHistory(true, anchorFrom);
+      const anchorRemotePromise = wantRemote
+        ? remoteSnapshots(anchorFrom, from - 1, {
+            excludeDevice: syncConfig!.device_id,
+          }).catch(() => [])
+        : Promise.resolve([]);
+      anchorsPromise = Promise.all([anchorLocalPromise, anchorRemotePromise])
+        .then(([local, remote]) => {
+          // 锚点必须严格早于今日 0 点（本机查询窗口含今日数据，需过滤掉）
+          const isAnchorOfAccount = (
+            s: QuotaSnapshot
+          ): s is QuotaSnapshot & { account: string } =>
+            typeof s.account === "string" && !!s.account && s.ts < from;
+          // 本机锚点：后端 load_all 按 ts 升序返回，遍历覆盖写 = 每账号 0 点前最后一条
+          const localAnchors = new Map<
+            string,
+            QuotaSnapshot & { account: string }
+          >();
+          for (const s of local) {
+            if (isAnchorOfAccount(s)) localAnchors.set(s.account, s);
+          }
+          // 合并锚点：本机 + 远端其他设备，按 (ts, account) 去重、时间升序后
+          // 覆盖写 = 每账号最后一条（去重/排序/本机优先口径与主查询的合并序列一致）
+          const seen = new Set<string>();
+          const anchors = new Map<
+            string,
+            QuotaSnapshot & { account: string }
+          >();
+          for (const s of [...local, ...remote]
+            .filter(isAnchorOfAccount)
+            .sort((a, b) => a.ts - b.ts)) {
+            const key = `${s.ts}|${s.account}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            anchors.set(s.account, s);
+          }
+          return { anchors, localAnchors };
+        })
+        // 锚点获取失败按空处理：增量退回"今日首条起算"的旧口径，不影响主查询；
+        // 同时把锚点缓存重置回 null（仅当缓存仍指向本轮 promise），空结果
+        // 不按 {dayStart, scope} 键控缓存一整天，下一轮轮询可以重试
+        .catch(() => {
+          if (accountAnchorsRef.current?.promise === anchorsPromise) {
+            accountAnchorsRef.current = null;
+          }
+          return {
+            anchors: new Map<string, QuotaSnapshot & { account: string }>(),
+            localAnchors: new Map<string, QuotaSnapshot & { account: string }>(),
+          };
+        });
+      accountAnchorsRef.current = { dayStart: from, scope, promise: anchorsPromise };
+    }
+    Promise.all([localPromise, remotePromise, anchorsPromise])
+      .then(([local, remote, { anchors, localAnchors }]) => {
         // 只取今日 + 带账号指纹的采样（无指纹的旧版快照归属不明，不参与）
         const isTodayOfAccount = (
           s: QuotaSnapshot
@@ -2155,41 +2242,69 @@ export function DataProvider({ pricing, credentialPresence, children }: Provider
           total += Math.max(0, last - segStart);
           return [Math.max(0, total), snaps.length];
         };
+        // 锚点前置：构造扩展序列。仅当锚点属于该账号且 今日首条.ts − 锚点.ts
+        // <= ANCHOR_MAX_AGE_MS 时前置（锚点 ts 已保证早于今日 0 点）；前置后
+        // 原封不动走上方现有算法（回落统计、MAX_DROP_SEGMENTS 上限、分段累计）
+        // ——若空档内发生过重置（首条值 < 锚点值），回落切段天然把锚点单独成段、
+        // 贡献 0。与后端 quota_history::today_deltas_from 同口径，两端勿单独改动。
+        const extOf = (
+          snaps: (QuotaSnapshot & { account: string })[],
+          anchorMap: Map<string, QuotaSnapshot & { account: string }>
+        ) => {
+          const anchor = anchorMap.get(snaps[0].account);
+          if (!anchor || snaps[0].ts - anchor.ts > ANCHOR_MAX_AGE_MS) return snaps;
+          return [anchor, ...snaps];
+        };
         const out: Record<string, [number, number]> = {};
         for (const [acc, snaps] of mergedGroups) {
-          // 合并序列可信（回落次数是真实重置量级）→ 用合并结果，
+          // 合并序列可信（回落次数是真实重置量级）→ 用合并结果（含合并锚点），
           // 多设备互补语义不变
-          const ms = statsOf(snaps);
+          const ext = extOf(snaps, anchors);
+          const ms = statsOf(ext);
           if (ms.drops <= MAX_DROP_SEGMENTS) {
-            out[acc] = segmentedOf(snaps);
+            out[acc] = segmentedOf(ext);
             continue;
           }
           // 数据源打架：合并序列不可信。有界 ≠ 正确——回退公式的峰值同样
           // 取自脏值（线上实测：本机实际已用 43%，合并序列的脏峰值给出 87%），
-          // 正确做法是**换数据源**：改用仅本机序列重算，同样走"回落统计 +
-          // 分段累计/超限回退"完整算法。
+          // 正确做法是**换数据源**：改用仅本机序列重算（含该账号的本机锚点，
+          // 与序列同源），同样走"回落统计 + 分段累计/超限回退"完整算法。
           // 取舍：本机是用户当前查看的设备、凭证链路已在 1.5.5 收紧，
           // 可信度高于来源不明的远端批量数据；本机恰是脏源时不完美，
           // 属可接受取舍（详见函数文档注释）
           const localSnaps = localGroups.get(acc);
-          if (localSnaps && localSnaps.length >= 2) {
-            const ls = statsOf(localSnaps);
+          const extLocal = localSnaps ? extOf(localSnaps, localAnchors) : null;
+          if (extLocal && extLocal.length >= 2) {
+            const ls = statsOf(extLocal);
             if (ls.drops <= MAX_DROP_SEGMENTS) {
-              out[acc] = segmentedOf(localSnaps);
+              out[acc] = segmentedOf(extLocal);
             } else {
               // 本机序列自己也异常：无更可信的源可用，只能取有界值
-              out[acc] = [Math.max(0, ls.peak - ls.first), localSnaps.length];
+              out[acc] = [Math.max(0, ls.peak - ls.first), extLocal.length];
             }
             continue;
           }
-          // 本机今天没采样该账号（非当前账号且 5 分钟轮询未覆盖等）：
-          // 退回合并序列"峰值 − 首条"有界兜底（≤100，宁可少算不显示爆炸值）
-          out[acc] = [Math.max(0, ms.peak - ms.first), snaps.length];
+          // 本机今天没采样该账号（非当前账号且 5 分钟轮询未覆盖等；或仅 1 条
+          // 且无锚点可凑足 2 条）：退回合并序列"峰值 − 首条"有界兜底
+          // （≤100，宁可少算不显示爆炸值）
+          out[acc] = [Math.max(0, ms.peak - ms.first), ext.length];
         }
         setAccountTodayDeltas(out);
       })
       .catch(() => {});
   }, [syncEnabled, syncConfig]);
+
+  /** Agent 额度锚点缓存：每个本地日只取一次"今日 0 点前 ANCHOR_MAX_AGE_MS
+   *  窗口"的本机 + 远端快照（已走 mergeAgentQuotaSnapshots 多端合并口径去重），
+   *  供 calculateAgentQuotaDeltas 前置锚点修复"零点 ~ 今日首条采样"空档漏账。
+   *  30s 轮询主查询只查今日，锚点窗口若每轮都拉成本不可接受；跨天运行时
+   *  dayStart 变化自然触发重取。scope 绑定设备筛选与同步身份，变化时自动失效
+   *  重取（与下方 effect 的"设备切换作废上一轮结果"语义一致）。 */
+  const agentQuotaAnchorsRef = useRef<{
+    dayStart: number;
+    scope: string;
+    promise: Promise<AgentQuotaSnapshot[]>;
+  } | null>(null);
 
   /** 读取并合并今日 Agent 额度快照，供详情页与汇总页共用。 */
   const loadAgentQuotaDeltas = useCallback(() => {
@@ -2204,11 +2319,51 @@ export function DataProvider({ pricing, credentialPresence, children }: Provider
           : { devices: deviceFilter })
       : Promise.resolve([]);
 
+    // 锚点：每个本地日只取一次 0 点前 24h 窗口的快照，窗口口径、多端合并
+    // （同源同秒去重、取较高值）与主查询一致；本机分支遵循主查询
+    // localSelected 的规则（仅 local / all 档含本机快照，指定远端设备时
+    // 排除本机——本机可能是另一个账号，混进来会把远端设备序列的基线抬高），
+    // 远端分支与主查询一致（all 档排除本机设备，指定设备档只拉该设备）
+    const scope = `${deviceFilter}|${syncEnabled ? "1" : "0"}|${syncConfig?.device_id ?? ""}`;
+    const cachedAnchors = agentQuotaAnchorsRef.current;
+    let anchorsPromise: Promise<AgentQuotaSnapshot[]>;
+    if (cachedAnchors && cachedAnchors.dayStart === from && cachedAnchors.scope === scope) {
+      anchorsPromise = cachedAnchors.promise;
+    } else {
+      const anchorFrom = from - ANCHOR_MAX_AGE_MS;
+      const anchorRemotePromise = wantRemote
+        ? remoteAgentQuotaSnapshots(anchorFrom, from - 1, deviceFilter === "all"
+            ? { excludeDevice: syncConfig!.device_id }
+            : { devices: deviceFilter })
+        : Promise.resolve([]);
+      const anchorLocalPromise = deviceFilter === "local" || deviceFilter === "all"
+        ? getAgentQuotaHistory(anchorFrom, from - 1)
+        : Promise.resolve<AgentQuotaSnapshot[]>([]);
+      anchorsPromise = Promise.all([
+        anchorLocalPromise,
+        anchorRemotePromise.catch(() => []),
+      ])
+        // 锚点先走同一套多端合并：窗口内远端本机同秒采样合并且升序，
+        // calculateAgentQuotaDeltas 按 ts < dayStartMs 自行筛选锚点候选
+        .then(([local, remote]) => mergeAgentQuotaSnapshots(local, remote))
+        // 整体失败按空处理：增量退回"今日首条起算"的旧口径；同时把锚点缓存
+        // 重置回 null（仅当缓存仍指向本轮 promise），空结果不缓存一整天、
+        // 下一轮可重试（远端分支单独失败不重置——此时本机锚点仍可用，属合理降级）
+        .catch(() => {
+          if (agentQuotaAnchorsRef.current?.promise === anchorsPromise) {
+            agentQuotaAnchorsRef.current = null;
+          }
+          return [];
+        });
+      agentQuotaAnchorsRef.current = { dayStart: from, scope, promise: anchorsPromise };
+    }
+
     Promise.all([
       localPromise,
       remotePromise.catch(() => []),
+      anchorsPromise,
     ])
-      .then(([local, remote]) => {
+      .then(([local, remote, anchors]) => {
         if (reqId !== agentQuotaReqId.current) return;
         const localSelected = deviceFilter === "local" || deviceFilter === "all"
           ? local
@@ -2223,7 +2378,10 @@ export function DataProvider({ pricing, credentialPresence, children }: Provider
             )
           : remote;
         const merged = mergeAgentQuotaSnapshots(localSelected, filteredRemote);
-        setAgentQuotaDeltas(calculateAgentQuotaDeltas(merged, from, to));
+        // 锚点快照（0 点前 24h 窗口）与今日序列同一数组传入：
+        // calculateAgentQuotaDeltas 把 ts < dayStartMs 的条目按分组键各取
+        // 最后一条作锚点前置，今日条目不受影响（请求序号守卫不变）
+        setAgentQuotaDeltas(calculateAgentQuotaDeltas([...anchors, ...merged], from, to));
       })
       .catch(() => {
         if (reqId === agentQuotaReqId.current) setAgentQuotaDeltas({});

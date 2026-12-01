@@ -14,6 +14,11 @@ export function todayStartMs(nowMs = Date.now()): number {
   return date.getTime();
 }
 
+/** 锚点最大年龄：今日首条采样与零点前锚点的时间差超过此值即不外推——好几天
+ *  没采样时无法区分空档内的消耗归属，宁可漏算也不把多日消耗堆到恢复采样的
+ *  那一天。与 Rust 端 quota_history::ANCHOR_MAX_AGE_MS 同值，前后端勿单独改动。 */
+export const ANCHOR_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
 const AGENT_QUOTA_WINDOWS: Record<AgentQuotaSource, ReadonlySet<AgentQuotaWindowKey>> = {
   codex: new Set(["hour5", "weekly"]),
   claude: new Set(["hour5", "weekly"]),
@@ -138,6 +143,18 @@ export function filterInflatedRemoteCursorSnapshots(
 /**
  * 计算“今日首个快照到今日峰值”的增量。
  * 每个来源/窗口独立处理；reset_at 变化时分段重新起算，并汇总当天各段的正增量。
+ * 锚点（零点空档归属修复）：ts < dayStartMs 的快照按分组键（source:windowKey）
+ * 各取 ts 最大的一条作锚点候选，仅当 今日首条.ts − 锚点.ts <= ANCHOR_MAX_AGE_MS
+ * 时前置到该组序列开头再走现有切段逻辑，把“零点 ~ 今日首条采样”空档的消耗
+ * 归入今天；超过 24 小时不外推，避免把多日消耗堆到恢复采样的那一天。若空档内
+ * 发生过重置（锚点与首条 reset_at 不同），sameResetAt 会把锚点单独成段、
+ * 段长 < 2 贡献 0，天然正确。另一个守卫：锚点 used_pct 高于今日首条（空档内
+ * 发生过重置但两端 reset_at 同值，例如双方都是 null）时不前置——前置会让首段
+ * 从更高的锚点值起算，结果比不前置还少；不前置则与无锚点完全一致（Rust 端
+ * 同场景下锚点单独成段贡献 0，两端结果仍同口径）。samples 为含锚点后的条数。
+ * 已知取舍：跨零点空档内的消耗无法区分发生在零点前还是零点后，统一归到恢复
+ * 采样的这一天。
+ * 与 Rust 端 quota_history::today_deltas_from 的锚点规则同口径，两端勿单独改动。
  */
 export function calculateAgentQuotaDeltas(
   snapshots: AgentQuotaSnapshot[],
@@ -145,14 +162,31 @@ export function calculateAgentQuotaDeltas(
   nowMs = Date.now()
 ): AgentQuotaDeltaMap {
   const grouped = new Map<string, AgentQuotaSnapshot[]>();
+  // 锚点候选：0 点前的快照按分组键各保留 ts 最大的一条（快照 windows 需按
+  // 分组键拆开包装成单项，与今日条目的结构一致，保证取到对应窗口的值）
+  const anchors = new Map<string, AgentQuotaSnapshot>();
   for (const snapshot of snapshots) {
-    if (
-      snapshot.ts < dayStartMs ||
-      snapshot.ts > nowMs ||
-      !isAgentQuotaSource(snapshot.source)
-    ) continue;
-    for (const window of snapshot.windows) {
-      if (!isValidWindow(snapshot.source, window)) continue;
+    if (snapshot.ts > nowMs || !isAgentQuotaSource(snapshot.source)) continue;
+    const validWindows = snapshot.windows.filter((window) =>
+      isValidWindow(snapshot.source, window)
+    );
+    if (validWindows.length === 0) continue;
+    if (snapshot.ts < dayStartMs) {
+      for (const window of validWindows) {
+        const key = `${snapshot.source}:${window.key}`;
+        const previous = anchors.get(key);
+        if (!previous || snapshot.ts > previous.ts) {
+          anchors.set(key, {
+            source: snapshot.source,
+            ts: snapshot.ts,
+            plan_type: snapshot.plan_type,
+            windows: [{ ...window }],
+          });
+        }
+      }
+      continue;
+    }
+    for (const window of validWindows) {
       const key = `${snapshot.source}:${window.key}`;
       const item = grouped.get(key) ?? [];
       item.push({
@@ -168,6 +202,21 @@ export function calculateAgentQuotaDeltas(
   const result: AgentQuotaDeltaMap = {};
   for (const [key, items] of grouped) {
     items.sort((a, b) => a.ts - b.ts);
+    // 锚点前置：锚点 ts 已保证早于今日 0 点（必然早于今日首条），
+    // 只需再校验 24h 年龄上限；samples 取含锚点后的 items.length。
+    // 值守卫：锚点 used_pct 高于今日首条（空档内重置过但 reset_at 同值，
+    // 含双方都是 null）时不前置——前置会让首段从更高值起算、结果偏少；
+    // 不前置与无锚点时完全一致。
+    const anchor = anchors.get(key);
+    const anchorPct = anchor?.windows[0]?.used_pct ?? 0;
+    const firstPct = items[0].windows[0]?.used_pct ?? 0;
+    if (
+      anchor &&
+      anchorPct <= firstPct &&
+      items[0].ts - anchor.ts <= ANCHOR_MAX_AGE_MS
+    ) {
+      items.unshift(anchor);
+    }
     const [, windowKey] = key.split(":") as [string, AgentQuotaWindowKey];
     let segment: AgentQuotaSnapshot[] = [];
     let deltaPct = 0;
