@@ -166,17 +166,14 @@ jobs:
         run: |
           # 重跑幂等：上次失败可能留下残缺 release，先清理（tag 保留）
           gh release view "v$VERSION" >/dev/null 2>&1 && gh release delete "v$VERSION" --yes || true
-          # Release 说明（Markdown 分类条目版，与线上已更新的说明保持一致，防止重跑回退）
-          NOTES="## ✨ 新增
-          - **灵动岛新增用量页**:总览/明细/时段三视图,按模型、来源、项目、会话统计请求与 Token 四拆及花费,含来源堆叠趋势柱、时段热力图与逐时逐日逐月明细
-          - **Agent 与 Skill 页改版**:工具改为一级品牌页签,新增全部上传/下载/安装与批量操作弹层,远端筛选跟随顶部工具,批量上传按预览指纹校验
-          ## 🐛 修复
-          - 修复额度今日增量漏算零点到首条采样之间的消耗:基线提前到零点前最后一条采样并限制 24 小时,托盘徽标与前端账号及 Agent 额度三端同口径;指定远端设备时锚点不混入本机快照,锚点拉取失败不再缓存整天
-          - 修复请求日志并发写入时新增行重叠错乱:新行待老行让位后再淡入,位移基线排除进行中动画
-          - 修复同步配置损坏问题,并支持页面恢复"
+          NOTES_FILE=".github/release-notes/v$VERSION.md"
+          NOTES_ARGS=(--generate-notes)
+          if [[ -s "$NOTES_FILE" ]]; then
+            NOTES_ARGS=(--notes-file "$NOTES_FILE")
+          fi
           gh release create "v$VERSION" out/* \
             --title "AgentHUD v$VERSION" \
-            --notes "$NOTES" \
+            "${NOTES_ARGS[@]}" \
             --latest
 
       # Gitee 更新源由本地 scripts/publish_gitee.sh 发布，见脚本头说明
