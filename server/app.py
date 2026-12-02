@@ -1105,6 +1105,7 @@ def health():
 # §4.2 统一错误体。
 
 AGENT_ASSET_API_VERSION = 1
+AGENT_ASSET_SUPPORTED_KINDS = ("agent", "skill", "prompt")
 
 # §8.7 默认限额；可由 config 表 key=agent_asset_limits 的同名正整数项覆盖，
 # 并通过 GET /agent-assets/capabilities 如实返回（读取即时生效）。
@@ -1265,8 +1266,10 @@ def _validate_asset_manifest(manifest, limits):
             "manifest.tool 必须是 §2.1 规定的小写工具 ID"
         )
     kind = manifest.get("kind")
-    if kind not in ("agent", "skill"):
-        return None, _asset_validation_error("manifest.kind 必须是 agent 或 skill")
+    if kind not in AGENT_ASSET_SUPPORTED_KINDS:
+        return None, _asset_validation_error(
+            "manifest.kind 必须是 agent、skill 或 prompt"
+        )
     origin_scope = manifest.get("origin_scope")
     if origin_scope not in ("user", "project"):
         return None, _asset_validation_error(
@@ -1598,7 +1601,11 @@ def agent_asset_capabilities():
     if err:
         return err
     return jsonify(
-        {"api_version": AGENT_ASSET_API_VERSION, "limits": _agent_asset_limits()}
+        {
+            "api_version": AGENT_ASSET_API_VERSION,
+            "limits": _agent_asset_limits(),
+            "supported_kinds": list(AGENT_ASSET_SUPPORTED_KINDS),
+        }
     )
 
 

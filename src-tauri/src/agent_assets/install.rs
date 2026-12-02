@@ -68,6 +68,7 @@ pub struct InstallResult {
 // ===== 格式与能力 =====
 
 const FM: &str = "markdown-frontmatter";
+const MD_PROMPT: &str = "markdown";
 const TOML_FMT: &str = "toml";
 const SKILL_DIR: &str = "skill-dir";
 const YAML_LEGACY: &str = "yaml-legacy";
@@ -82,6 +83,7 @@ fn format_native_exportable(tool: &str, kind: AssetKind, native_format: &str) ->
         (KIMI, AssetKind::Agent) => native_format == FM || native_format == YAML_LEGACY,
         (OPENCODE, AssetKind::Agent) => native_format == FM || native_format == JSONC_INLINE,
         (ZCODE | CODEX | CLAUDE | KIMI | OPENCODE, AssetKind::Skill) => native_format == SKILL_DIR,
+        (ZCODE | CODEX | CLAUDE | KIMI | OPENCODE, AssetKind::Prompt) => native_format == MD_PROMPT,
         _ => false,
     }
 }
@@ -98,6 +100,7 @@ fn format_installable(tool: &str, kind: AssetKind, native_format: &str) -> bool 
         (KIMI, AssetKind::Agent) => native_format == FM,
         (OPENCODE, AssetKind::Agent) => native_format == FM,
         (ZCODE | CODEX | CLAUDE | KIMI | OPENCODE, AssetKind::Skill) => native_format == SKILL_DIR,
+        (ZCODE | CODEX | CLAUDE | KIMI | OPENCODE, AssetKind::Prompt) => native_format == MD_PROMPT,
         _ => false,
     }
 }
@@ -270,11 +273,163 @@ pub(crate) fn resolve_layout_with(
     Ok(layout)
 }
 
-// ===== 安装目标（文件型 agent / 目录型 skill）=====
+/// 提示词文件（`AssetKind::Prompt`）的严格白名单安装目标解析。
+///
+/// 全局提示词直接写入工具配置根目录（如 `~/.claude/`、`~/.codex/`、`~/.zcode/`），
+/// 绝不信任远端包中的任意 `entry_path` 拼接目标文件名；只按 `(tool, scope, native_id)`
+/// 精确映射到官方约定的提示词文件名，避免恶意或自定义文件覆盖 `config.toml`/`settings.json`。
+pub(crate) fn resolve_prompt_layout_with(
+    env: &LayoutEnv,
+    tool: &str,
+    scope: Scope,
+    native_id: &str,
+    project_root: Option<&Path>,
+) -> Result<(InstallLayout, &'static str), AssetError> {
+    if scope == Scope::Project {
+        match project_root {
+            None => {
+                return Err(AssetError::validation(
+                    "project 作用域必须提供 project_root（项目根绝对路径）",
+                ))
+            }
+            Some(p) if !p.is_absolute() => {
+                return Err(AssetError::validation(format!(
+                    "project_root 必须是绝对路径: {}",
+                    p.display()
+                )))
+            }
+            _ => {}
+        }
+    }
+    let project = project_root.unwrap_or_else(|| Path::new(""));
+    let resolved = match (tool, scope, native_id) {
+        (ZCODE, Scope::User, "AGENTS") => (
+            InstallLayout {
+                root: env.home.join(".zcode"),
+                shared: false,
+            },
+            "AGENTS.md",
+        ),
+        (ZCODE, Scope::Project, "AGENTS") => (
+            InstallLayout {
+                root: project.to_path_buf(),
+                shared: true,
+            },
+            "AGENTS.md",
+        ),
+        (CODEX, Scope::User, "AGENTS") => (
+            InstallLayout {
+                root: env.codex_home.clone(),
+                shared: false,
+            },
+            "AGENTS.md",
+        ),
+        (CODEX, Scope::User, "AGENTS.override") => (
+            InstallLayout {
+                root: env.codex_home.clone(),
+                shared: false,
+            },
+            "AGENTS.override.md",
+        ),
+        (CODEX, Scope::Project, "AGENTS") => (
+            InstallLayout {
+                root: project.to_path_buf(),
+                shared: true,
+            },
+            "AGENTS.md",
+        ),
+        (CODEX, Scope::Project, "AGENTS.override") => (
+            InstallLayout {
+                root: project.to_path_buf(),
+                shared: false,
+            },
+            "AGENTS.override.md",
+        ),
+        (CLAUDE, Scope::User, "CLAUDE") => (
+            InstallLayout {
+                root: env.home.join(".claude"),
+                shared: true,
+            },
+            "CLAUDE.md",
+        ),
+        (CLAUDE, Scope::Project, "CLAUDE") => (
+            InstallLayout {
+                root: project.to_path_buf(),
+                shared: true,
+            },
+            "CLAUDE.md",
+        ),
+        (CLAUDE, Scope::Project, "claude-dir-CLAUDE") => (
+            InstallLayout {
+                root: project.join(".claude"),
+                shared: false,
+            },
+            "CLAUDE.md",
+        ),
+        (CLAUDE, Scope::Project, "CLAUDE.local") => (
+            InstallLayout {
+                root: project.to_path_buf(),
+                shared: false,
+            },
+            "CLAUDE.local.md",
+        ),
+        (KIMI, Scope::User, "AGENTS") => (
+            InstallLayout {
+                root: env.kimi_home.clone(),
+                shared: false,
+            },
+            "AGENTS.md",
+        ),
+        (KIMI, Scope::User, "shared-AGENTS") => (
+            InstallLayout {
+                root: env.home.join(".agents"),
+                shared: true,
+            },
+            "AGENTS.md",
+        ),
+        (KIMI, Scope::Project, "AGENTS") => (
+            InstallLayout {
+                root: project.to_path_buf(),
+                shared: true,
+            },
+            "AGENTS.md",
+        ),
+        (OPENCODE, Scope::User, "AGENTS") => (
+            InstallLayout {
+                root: env.opencode_config.clone(),
+                shared: false,
+            },
+            "AGENTS.md",
+        ),
+        (OPENCODE, Scope::Project, "AGENTS") => (
+            InstallLayout {
+                root: project.to_path_buf(),
+                shared: true,
+            },
+            "AGENTS.md",
+        ),
+        (OPENCODE, Scope::Project, "CLAUDE") => (
+            InstallLayout {
+                root: project.to_path_buf(),
+                shared: true,
+            },
+            "CLAUDE.md",
+        ),
+        _ => {
+            return Err(AssetError::validation(format!(
+                "提示词 `{native_id}` 不支持安装到 {tool} 的 {} 作用域（仅允许工具默认提示词文件名；请改用下载原生文件后手动放置）",
+                scope.as_str()
+            )))
+        }
+    };
+    Ok(resolved)
+}
+
+// ===== 安装目标（文件型 agent/prompt / 目录型 skill）=====
 
 #[derive(Debug)]
-enum PutTarget {
-    /// 单文件 agent：包内只允许入口文件。
+pub(crate) enum PutTarget {
+    /// 单文件资源（agent / prompt）：包内只允许入口文件。
     File { path: PathBuf, package_path: String },
     /// 目录型 skill：包内全部文件写入资源目录。
     Dir { path: PathBuf },
@@ -287,6 +442,9 @@ fn resolve_put_target(
     root: &Path,
 ) -> Result<PutTarget, AssetError> {
     match kind {
+        AssetKind::Prompt => Err(AssetError::internal(
+            "prompt 必须通过 resolve_prompt_layout_with 的白名单路径安装",
+        )),
         AssetKind::Skill => {
             if !common::safe_segment(&manifest.native_id) {
                 return Err(AssetError::validation(format!(
@@ -381,20 +539,40 @@ pub fn install_bundle(
         "安装",
     )?;
     let env = LayoutEnv::from_process();
+    if m.kind == AssetKind::Prompt {
+        let (layout, file_name) =
+            resolve_prompt_layout_with(&env, &m.tool, target_scope, &m.native_id, project_root)?;
+        let target = PutTarget::File {
+            path: layout.root.join(file_name),
+            package_path: m.entry_path.clone(),
+        };
+        return install_parsed_with_target(&parsed, &layout, target, overwrite);
+    }
     let layout = resolve_layout_with(&env, &m.tool, m.kind, target_scope, project_root)?;
     install_parsed(&parsed, &layout, overwrite)
 }
 
-/// 安装核心（测试注入目标布局用）。
+/// 安装核心（测试注入目标布局用，用于 agent / skill）。
 pub(crate) fn install_parsed(
     parsed: &ParsedBundle,
     layout: &InstallLayout,
     overwrite: bool,
 ) -> Result<InstallResult, AssetError> {
     let m = &parsed.manifest;
+    let target = resolve_put_target(&m.tool, m.kind, m, &layout.root)?;
+    install_parsed_with_target(parsed, layout, target, overwrite)
+}
+
+/// 安装核心（接收已解析的目标文件/目录；agent/skill 与 prompt 白名单共用）。
+pub(crate) fn install_parsed_with_target(
+    parsed: &ParsedBundle,
+    layout: &InstallLayout,
+    target: PutTarget,
+    overwrite: bool,
+) -> Result<InstallResult, AssetError> {
+    let m = &parsed.manifest;
     let root = &layout.root;
     ensure_dir_root(root)?;
-    let target = resolve_put_target(&m.tool, m.kind, m, root)?;
     let target_path = match &target {
         PutTarget::File { path, .. } => path.clone(),
         PutTarget::Dir { path } => path.clone(),
@@ -427,11 +605,11 @@ pub(crate) fn install_parsed(
         });
     }
 
-    // 文件型 agent 只允许一个入口文件（未知附件形态不静默丢失）。
+    // 文件型资源（agent / prompt）只允许一个入口文件（未知附件形态不静默丢失）。
     if let PutTarget::File { package_path, .. } = &target {
         if parsed.files.len() != 1 || parsed.files[0].0 != *package_path {
             return Err(AssetError::validation(format!(
-                "单文件 agent 的资源包应只含入口文件 {package_path}，实际 {} 个条目",
+                "单文件资源的资源包应只含入口文件 {package_path}，实际 {} 个条目",
                 parsed.files.len()
             )));
         }
@@ -1279,5 +1457,97 @@ mod tests {
         assert!(warnings[0].contains("内置 Agent"));
         let warnings = builtin_override_warnings(CODEX, AssetKind::Agent, "custom", &[]);
         assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn prompt_install_uses_whitelist_skips_and_backs_up_on_overwrite() {
+        let src = temp_root("install-prompt-src");
+        let body = "# 全局规范\r\n请使用简体中文。\r\n";
+        std::fs::write(src.join("AGENTS.md"), body.as_bytes()).unwrap();
+        let plan = ExportPlanBuilder::new(ZCODE, AssetKind::Prompt, Scope::User, "AGENTS")
+            .native_format(MD_PROMPT)
+            .entry_path("AGENTS.md")
+            .source_root(&src)
+            .file(PlannedFile {
+                path: "AGENTS.md".into(),
+                executable: false,
+                binary: false,
+            })
+            .build();
+        let envelope = bundle::pack_from_disk(&src, &plan).unwrap();
+
+        let home = temp_root("install-prompt-home");
+        let env = env_at(&home);
+        let (layout, file_name) =
+            resolve_prompt_layout_with(&env, ZCODE, Scope::User, "AGENTS", None).unwrap();
+        assert_eq!(file_name, "AGENTS.md");
+        assert!(!layout.shared);
+
+        let parsed = bundle::parse_bundle(&envelope).unwrap();
+        let target = PutTarget::File {
+            path: layout.root.join(file_name),
+            package_path: parsed.manifest.entry_path.clone(),
+        };
+        let first = install_parsed_with_target(&parsed, &layout, target, false).unwrap();
+        assert_eq!(first.installed_paths.len(), 1);
+        assert_eq!(
+            std::fs::read(home.join(".zcode/AGENTS.md")).unwrap(),
+            body.as_bytes()
+        );
+
+        // 默认跳过已有文件
+        let target = PutTarget::File {
+            path: layout.root.join(file_name),
+            package_path: parsed.manifest.entry_path.clone(),
+        };
+        let second = install_parsed_with_target(&parsed, &layout, target, false).unwrap();
+        assert!(second.installed_paths.is_empty());
+        assert_eq!(second.skipped.len(), 1);
+
+        // overwrite=true 先备份再覆盖
+        let target = PutTarget::File {
+            path: layout.root.join(file_name),
+            package_path: parsed.manifest.entry_path.clone(),
+        };
+        let third = install_parsed_with_target(&parsed, &layout, target, true).unwrap();
+        let backup = third.backup_dir.expect("覆盖全局提示词必须备份");
+        assert!(Path::new(&backup).join("AGENTS.md").is_file());
+
+        // 白名单拒绝任意文件名或跨作用域非法目标（防覆盖工具配置根目录）
+        assert_eq!(
+            resolve_prompt_layout_with(&env, CLAUDE, Scope::User, "settings", None)
+                .unwrap_err()
+                .code(),
+            "VALIDATION_FAILED"
+        );
+        assert_eq!(
+            resolve_prompt_layout_with(&env, CLAUDE, Scope::User, "CLAUDE.local", None)
+                .unwrap_err()
+                .code(),
+            "VALIDATION_FAILED"
+        );
+        assert_eq!(
+            resolve_prompt_layout_with(&env, OPENCODE, Scope::User, "CLAUDE", None)
+                .unwrap_err()
+                .code(),
+            "VALIDATION_FAILED"
+        );
+
+        // Kimi 共享目录与 Claude 项目级 .claude/CLAUDE.md 映射到正确根目录
+        let (kimi_shared, kimi_file) =
+            resolve_prompt_layout_with(&env, KIMI, Scope::User, "shared-AGENTS", None).unwrap();
+        assert_eq!(kimi_shared.root, home.join(".agents"));
+        assert!(kimi_shared.shared);
+        assert_eq!(kimi_file, "AGENTS.md");
+
+        let proj = home.join("repo");
+        let (cc_sub, cc_file) =
+            resolve_prompt_layout_with(&env, CLAUDE, Scope::Project, "claude-dir-CLAUDE", Some(&proj))
+                .unwrap();
+        assert_eq!(cc_sub.root, proj.join(".claude"));
+        assert_eq!(cc_file, "CLAUDE.md");
+
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

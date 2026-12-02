@@ -9,9 +9,9 @@
 
 export const agentAssets = {
   // ===== 页面标题与说明 =====
-  "dashboard.agentAssets": "Agent 与 Skill",
+  "dashboard.agentAssets": "Agent 资产",
   "dashboard.agentAssets.desc":
-    "在本机发现子代理与 Skill，预览文件清单后上传到同步服务；也可浏览其他设备的资源，下载原生文件或安装到本机。",
+    "在本机发现子代理、Skill 与全局/项目提示词，预览文件清单后上传到同步服务；也可浏览其他设备的资产，下载原生文件或安装到本机。",
 
   // ===== 服务端状态卡 =====
   "dashboard.agentAssets.server.title": "服务端资源库",
@@ -36,6 +36,8 @@ export const agentAssets = {
   "dashboard.agentAssets.server.retry": "重试",
   "dashboard.agentAssets.server.insecureTransport":
     "当前同步地址使用非回环的明文 HTTP，设备凭证与资源内容可能被窃听或篡改；建议改用 HTTPS。",
+  "dashboard.agentAssets.server.promptUnsupported":
+    "当前同步服务端尚未升级，暂不支持上传提示词（prompt）；更新同步服务端（server/app.py）并重启后即可使用，本机扫描与原生导出不受影响。",
 
   // ===== 工具与作用域选择 =====
   "dashboard.agentAssets.select.title": "工具与作用域",
@@ -44,6 +46,7 @@ export const agentAssets = {
   "dashboard.agentAssets.select.scope": "作用域",
   "dashboard.agentAssets.select.kindAgent": "子代理",
   "dashboard.agentAssets.select.kindSkill": "Skill",
+  "dashboard.agentAssets.select.kindPrompt": "提示词",
   "dashboard.agentAssets.select.scopeUser": "用户级",
   "dashboard.agentAssets.select.scopeProject": "项目级",
   "dashboard.agentAssets.select.projectRoot": "项目根路径",
@@ -100,11 +103,15 @@ export const agentAssets = {
   "dashboard.agentAssets.local.metaTools": "工具",
   "dashboard.agentAssets.local.parseFailed":
     "frontmatter 解析失败：{error}（归档仍按原文件字节进行）",
+  "dashboard.agentAssets.local.promptParseFailed":
+    "正文无法预览：{error}（归档仍按原文件字节进行）",
   "dashboard.agentAssets.local.files": "文件清单（{n}）",
   "dashboard.agentAssets.local.binary": "二进制文件",
   "dashboard.agentAssets.local.executable": "可执行",
   "dashboard.agentAssets.local.frontmatter": "frontmatter 原文",
   "dashboard.agentAssets.local.noFrontmatter": "无 frontmatter",
+  "dashboard.agentAssets.local.promptContent": "提示词正文预览",
+  "dashboard.agentAssets.local.emptyPrompt": "文件内容为空",
   "dashboard.agentAssets.local.sensitive": "敏感字段（{n}）",
   "dashboard.agentAssets.local.sensitiveHint":
     "以下字段可能包含凭据或敏感配置，上传前请确认。",
@@ -122,7 +129,9 @@ export const agentAssets = {
   "dashboard.agentAssets.import.actionTitle": "手选原生文件/目录导入",
   "dashboard.agentAssets.import.pickAgentTitle": "选择子代理文件",
   "dashboard.agentAssets.import.pickSkillTitle": "选择 Skill 目录",
+  "dashboard.agentAssets.import.pickPromptTitle": "选择提示词文件",
   "dashboard.agentAssets.import.agentFilter": "子代理文件",
+  "dashboard.agentAssets.import.promptFilter": "Markdown 提示词文件",
   "dashboard.agentAssets.import.pickFailed": "无法打开文件选择器：{error}",
   "dashboard.agentAssets.import.blockedPending":
     "该工具/类型首期仅占位，暂不支持手选导入。",
@@ -381,9 +390,9 @@ export const agentAssets = {
 
 /** 英文词典：键集由 mapped type 与中文强制一致。 */
 export const agentAssetsEn: { [K in keyof typeof agentAssets]: string } = {
-  "dashboard.agentAssets": "Agents & Skills",
+  "dashboard.agentAssets": "Agent Assets",
   "dashboard.agentAssets.desc":
-    "Discover subagents and skills on this device, review the file list, then upload them to the sync server. You can also browse assets from other devices and download native files or install them locally.",
+    "Discover subagents, skills and global/project prompt files on this device, review the file list, then upload them to the sync server. You can also browse assets from other devices and download native files or install them locally.",
 
   "dashboard.agentAssets.server.title": "Server library",
   "dashboard.agentAssets.server.checking": "Checking server status…",
@@ -408,6 +417,8 @@ export const agentAssetsEn: { [K in keyof typeof agentAssets]: string } = {
   "dashboard.agentAssets.server.retry": "Retry",
   "dashboard.agentAssets.server.insecureTransport":
     "The sync server uses plain HTTP on a non-loopback host. Device credentials and asset contents may be intercepted or tampered with; switching to HTTPS is recommended.",
+  "dashboard.agentAssets.server.promptUnsupported":
+    "This sync server does not support prompt assets yet. Upgrade and restart the sync server (server/app.py) to upload prompts; local scanning and native export still work.",
 
   "dashboard.agentAssets.select.title": "Tool and scope",
   "dashboard.agentAssets.select.tool": "Tool",
@@ -415,6 +426,7 @@ export const agentAssetsEn: { [K in keyof typeof agentAssets]: string } = {
   "dashboard.agentAssets.select.scope": "Scope",
   "dashboard.agentAssets.select.kindAgent": "Subagent",
   "dashboard.agentAssets.select.kindSkill": "Skill",
+  "dashboard.agentAssets.select.kindPrompt": "Prompt",
   "dashboard.agentAssets.select.scopeUser": "User",
   "dashboard.agentAssets.select.scopeProject": "Project",
   "dashboard.agentAssets.select.projectRoot": "Project root",
@@ -475,11 +487,15 @@ export const agentAssetsEn: { [K in keyof typeof agentAssets]: string } = {
   "dashboard.agentAssets.local.metaTools": "Tools",
   "dashboard.agentAssets.local.parseFailed":
     "Frontmatter parsing failed: {error} (archiving still uses the raw file bytes)",
+  "dashboard.agentAssets.local.promptParseFailed":
+    "Cannot preview content: {error} (archiving still uses the raw file bytes)",
   "dashboard.agentAssets.local.files": "Files ({n})",
   "dashboard.agentAssets.local.binary": "Binary file",
   "dashboard.agentAssets.local.executable": "Executable",
   "dashboard.agentAssets.local.frontmatter": "Raw frontmatter",
   "dashboard.agentAssets.local.noFrontmatter": "No frontmatter",
+  "dashboard.agentAssets.local.promptContent": "Prompt preview",
+  "dashboard.agentAssets.local.emptyPrompt": "File is empty",
   "dashboard.agentAssets.local.sensitive": "Sensitive fields ({n})",
   "dashboard.agentAssets.local.sensitiveHint":
     "These fields may contain credentials or sensitive configuration. Review them before uploading.",
@@ -497,7 +513,9 @@ export const agentAssetsEn: { [K in keyof typeof agentAssets]: string } = {
   "dashboard.agentAssets.import.actionTitle": "Import native files or folders",
   "dashboard.agentAssets.import.pickAgentTitle": "Select subagent files",
   "dashboard.agentAssets.import.pickSkillTitle": "Select skill folders",
+  "dashboard.agentAssets.import.pickPromptTitle": "Select prompt files",
   "dashboard.agentAssets.import.agentFilter": "Subagent files",
+  "dashboard.agentAssets.import.promptFilter": "Markdown prompt files",
   "dashboard.agentAssets.import.pickFailed": "Cannot open the picker: {error}",
   "dashboard.agentAssets.import.blockedPending":
     "This tool/type is a placeholder; hand-picked import is unavailable.",

@@ -321,6 +321,7 @@ impl Adapter for ZcodeAdapter {
                 self.discover_agents()
             }
             AssetKind::Skill => self.discover_skills(scope, project_root),
+            AssetKind::Prompt => Ok(self.discover_prompts(scope, project_root)),
         }
     }
 
@@ -377,6 +378,13 @@ impl Adapter for ZcodeAdapter {
     }
 
     fn import_path(&self, kind: AssetKind, path: &Path) -> Result<InspectionReport, AssetError> {
+        if kind == AssetKind::Prompt {
+            return common::import_prompt_path(
+                crate::agent_assets::capabilities::ZCODE,
+                path,
+                &["AGENTS"],
+            );
+        }
         let md = common::validate_import_source(path)?;
         let (root, entry_path, native_id, display, description, mut warnings) = match kind {
             AssetKind::Agent => {
@@ -460,6 +468,7 @@ impl Adapter for ZcodeAdapter {
                     warnings,
                 )
             }
+            AssetKind::Prompt => unreachable!("prompt 已在入口提前返回"),
         };
         let asset = DiscoveredAsset {
             tool: crate::agent_assets::capabilities::ZCODE.into(),
@@ -640,6 +649,26 @@ impl ZcodeAdapter {
         Ok(out)
     }
 
+    // ---- prompt（全局 ~/.zcode/AGENTS.md 与项目级 <project>/AGENTS.md）----
+
+    fn discover_prompts(&self, scope: Scope, project_root: Option<&Path>) -> Vec<DiscoveredAsset> {
+        let dir = match scope {
+            Scope::User => self.home.join(".zcode"),
+            Scope::Project => project_root.unwrap_or_else(|| Path::new("")).to_path_buf(),
+        };
+        common::discover_prompts(
+            crate::agent_assets::capabilities::ZCODE,
+            scope,
+            vec![common::PromptSpec {
+                native_id: "AGENTS",
+                display_name: "AGENTS.md",
+                file_name: "AGENTS.md",
+                dir,
+                warnings: Vec::new(),
+            }],
+        )
+    }
+
     // ---- inspect（定位后解析）----
 
     fn inspect_found(
@@ -647,6 +676,9 @@ impl ZcodeAdapter {
         kind: AssetKind,
         found: &DiscoveredAsset,
     ) -> Result<InspectionReport, AssetError> {
+        if kind == AssetKind::Prompt {
+            return common::inspect_prompt(found);
+        }
         let root = Path::new(&found.source_root);
         let mut warnings = found.warnings.clone();
         let mut metadata = AssetMetadata {
@@ -752,6 +784,7 @@ impl ZcodeAdapter {
                     )));
                 }
             }
+            AssetKind::Prompt => unreachable!("prompt 已在入口提前返回"),
         }
         Ok(InspectionReport {
             asset: found.clone(),

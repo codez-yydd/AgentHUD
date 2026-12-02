@@ -478,6 +478,18 @@ export function AgentAssetsPage() {
             },
           ],
         });
+      } else if (kind === "prompt") {
+        picked = await openNativeDialog({
+          multiple: true,
+          directory: false,
+          title: t("dashboard.agentAssets.import.pickPromptTitle"),
+          filters: [
+            {
+              name: t("dashboard.agentAssets.import.promptFilter"),
+              extensions: ["md"],
+            },
+          ],
+        });
       } else {
         try {
           picked = await openNativeDialog({
@@ -1310,6 +1322,14 @@ export function AgentAssetsPage() {
         error={serverError}
         onRetry={() => void loadServerStatus()}
       />
+
+      {server?.supported &&
+        !server.supported_kinds?.includes("prompt") &&
+        (kind === "prompt" || remoteFilterKind === "prompt") && (
+          <AlertBanner type="warning">
+            {t("dashboard.agentAssets.server.promptUnsupported")}
+          </AlertBanner>
+        )}
 
       {capabilitiesError && (
         <AlertBanner type="error">
@@ -2558,6 +2578,7 @@ function InspectorContent({
   }
 
   const meta = report.metadata;
+  const isPrompt = report.asset.kind === "prompt";
   const entryFile = report.files.find(
     (file) => file.path === report.asset.entry_path
   );
@@ -2582,25 +2603,34 @@ function InspectorContent({
             </span>
             {meta.description ?? "—"}
           </div>
-          <div>
-            <span className="font-medium">
-              {t("dashboard.agentAssets.local.metaModel")}:{" "}
-            </span>
-            <span className="num db-mono">{meta.model ?? "—"}</span>
-          </div>
-          <div>
-            <span className="font-medium">
-              {t("dashboard.agentAssets.local.metaTools")}:{" "}
-            </span>
-            <span className="num db-mono">
-              {meta.tools.length > 0 ? meta.tools.join(", ") : "—"}
-            </span>
-          </div>
+          {!isPrompt && (
+            <>
+              <div>
+                <span className="font-medium">
+                  {t("dashboard.agentAssets.local.metaModel")}:{" "}
+                </span>
+                <span className="num db-mono">{meta.model ?? "—"}</span>
+              </div>
+              <div>
+                <span className="font-medium">
+                  {t("dashboard.agentAssets.local.metaTools")}:{" "}
+                </span>
+                <span className="num db-mono">
+                  {meta.tools.length > 0 ? meta.tools.join(", ") : "—"}
+                </span>
+              </div>
+            </>
+          )}
           {!meta.parsed_ok && (
             <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-amber-700">
-              {t("dashboard.agentAssets.local.parseFailed", {
-                error: meta.parse_error ?? "—",
-              })}
+              {t(
+                isPrompt
+                  ? "dashboard.agentAssets.local.promptParseFailed"
+                  : "dashboard.agentAssets.local.parseFailed",
+                {
+                  error: meta.parse_error ?? "—",
+                }
+              )}
             </div>
           )}
         </div>
@@ -2693,10 +2723,14 @@ function InspectorContent({
         </div>
       </div>
 
-      {/* frontmatter 原文（只读；二进制入口不展示内容） */}
+      {/* frontmatter 原文 / 提示词正文预览（只读；二进制入口不展示内容） */}
       <div>
         <div className="mb-1 text-[11px] font-semibold" style={{ color: "var(--db-text)" }}>
-          {t("dashboard.agentAssets.local.frontmatter")}
+          {t(
+            isPrompt
+              ? "dashboard.agentAssets.local.promptContent"
+              : "dashboard.agentAssets.local.frontmatter"
+          )}
         </div>
         {entryIsBinary ? (
           <p className="db-empty">{t("dashboard.agentAssets.local.binary")}</p>
@@ -2713,7 +2747,11 @@ function InspectorContent({
           </pre>
         ) : (
           <p className="db-empty">
-            {t("dashboard.agentAssets.local.noFrontmatter")}
+            {t(
+              isPrompt
+                ? "dashboard.agentAssets.local.emptyPrompt"
+                : "dashboard.agentAssets.local.noFrontmatter"
+            )}
           </p>
         )}
       </div>

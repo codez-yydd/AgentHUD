@@ -12,7 +12,7 @@
 
 | 术语 | 含义 |
 | --- | --- |
-| 资源（asset） | 一个子代理（agent）或一个 Skill（skill），是上传、版本化、下载的最小单位 |
+| 资源（asset） | 一个子代理（`agent`）、一个 Skill（`skill`）或一份提示词文件（`prompt`，如全局/项目级 `AGENTS.md` / `CLAUDE.md`），是上传、版本化、下载的最小单位 |
 | 资源包（bundle） | 清单（manifest）+ 逐文件原始内容字节，跨设备传输的载体 |
 | 工具（tool） | 资源所属的 coding agent，见 §2 工具 ID |
 | 作用域（scope） | `user`（用户级）或 `project`（项目级） |
@@ -35,13 +35,14 @@
 
 ### 2.2 资源类型 `kind`
 
-`agent`（子代理）| `skill`（技能）。每类工具的行为可能不同，逐组合声明能力。
+`agent`（子代理）| `skill`（技能）| `prompt`（全局/项目提示词文件）。每类工具的行为可能不同，逐组合声明能力。
 
 ### 2.3 原生格式 `native_format`（开放词汇，未知值必须容忍）
 
 | 值 | 含义 |
 | --- | --- |
 | `markdown-frontmatter` | YAML frontmatter + Markdown 正文（zcode/claude/kimi 当前版 agent、opencode Markdown agent） |
+| `markdown` | 纯 Markdown 提示词文件（各工具用户级全局提示词与项目级指令文件，如 `AGENTS.md`、`AGENTS.override.md`、`CLAUDE.md`、`CLAUDE.local.md`） |
 | `toml` | 独立 TOML 文件（codex agent） |
 | `jsonc-inline` | 从内联 JSON/JSONC 配置中提取的单个条目（opencode 内联 agent；原文件不整体打包，见 §3.4） |
 | `yaml-legacy` | 旧 kimi-cli 的 YAML agent 声明 |
@@ -75,7 +76,7 @@
 | --- | --- | --- | --- |
 | `schema_version` | u32 | 是 | 当前 `1`；不认识的版本必须拒绝（`BUNDLE_INVALID`） |
 | `tool` | string | 是 | §2.1 工具 ID |
-| `kind` | string | 是 | `agent` \| `skill` |
+| `kind` | string | 是 | `agent` \| `skill` \| `prompt` |
 | `native_format` | string | 是 | §2.3 |
 | `native_id` | string | 是 | 原生标识；同一工具内按 §10 各适配器规则唯一 |
 | `display_name` | string | 是 | 界面显示名；缺失元数据时取 `native_id`，不得为空串 |

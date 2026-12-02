@@ -25,6 +25,7 @@ import type { IconProps } from "./icons";
 import {
   AboutIcon,
   AccountsIcon,
+  AssetsIcon,
   CompareIcon,
   LogsIcon,
   OverviewIcon,
@@ -126,7 +127,7 @@ const NAV_ITEMS: {
   { view: "sync", labelKey: "dashboard.sync", Icon: SyncIcon },
   { view: "accounts", labelKey: "dashboard.accounts", Icon: AccountsIcon },
   { view: "pricing", labelKey: "dashboard.pricing", Icon: PricingIcon },
-  { view: "agents", labelKey: "dashboard.agentAssets", Icon: AccountsIcon },
+  { view: "agents", labelKey: "dashboard.agentAssets", Icon: AssetsIcon },
   { view: "skin", labelKey: "dashboard.skin", Icon: SkinIcon },
   { view: "settings", labelKey: "dashboard.settings", Icon: SettingsIcon },
   { view: "about", labelKey: "dashboard.about", Icon: AboutIcon },

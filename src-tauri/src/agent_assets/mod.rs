@@ -52,12 +52,13 @@ impl Scope {
     }
 }
 
-/// 资源类型：子代理（`agent`）/ 技能（`skill`）。
+/// 资源类型：子代理（`agent`）/ 技能（`skill`）/ 提示词（`prompt`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AssetKind {
     Agent,
     Skill,
+    Prompt,
 }
 
 impl AssetKind {
@@ -66,6 +67,7 @@ impl AssetKind {
         match self {
             AssetKind::Agent => "agent",
             AssetKind::Skill => "skill",
+            AssetKind::Prompt => "prompt",
         }
     }
 }
@@ -375,7 +377,8 @@ fn import_files_impl(tool: &str, kind_raw: &str, paths: &[String]) -> Vec<Import
     let kind = match kind_raw {
         "agent" => Ok(AssetKind::Agent),
         "skill" => Ok(AssetKind::Skill),
-        other => Err(format!("kind 必须是 agent 或 skill: {other}")),
+        "prompt" => Ok(AssetKind::Prompt),
+        other => Err(format!("kind 必须是 agent、skill 或 prompt: {other}")),
     };
     let adapter = registry::adapter_for(tool);
     paths
@@ -530,6 +533,7 @@ mod tests {
         assert_eq!(Scope::Project.as_str(), "project");
         assert_eq!(AssetKind::Agent.as_str(), "agent");
         assert_eq!(AssetKind::Skill.as_str(), "skill");
+        assert_eq!(AssetKind::Prompt.as_str(), "prompt");
         // serde wire 形状与契约一致（小写字符串）
         assert_eq!(
             serde_json::to_string(&Scope::Project).unwrap(),
@@ -538,6 +542,10 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&AssetKind::Skill).unwrap(),
             "\"skill\""
+        );
+        assert_eq!(
+            serde_json::to_string(&AssetKind::Prompt).unwrap(),
+            "\"prompt\""
         );
     }
 
@@ -725,5 +733,116 @@ mod tests {
         assert_eq!(bundle::bundle_digest(&parsed.files), envelope.bundle_sha256);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn five_adapters_prompt_discover_inspect_pack_and_install_round_trip() {
+        use crate::agent_assets::adapter::Adapter;
+        use crate::agent_assets::adapters::{
+            claude::ClaudeAdapter, codex::CodexAdapter, kimi::KimiAdapter,
+            opencode::OpencodeAdapter, zcode::ZcodeAdapter,
+        };
+        use crate::agent_assets::bundle;
+
+        let home = tests_support::temp_root("all-prompts");
+        let project = home.join("workspace");
+        std::fs::create_dir_all(home.join(".zcode")).unwrap();
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::create_dir_all(home.join(".kimi-code")).unwrap();
+        std::fs::create_dir_all(home.join(".agents")).unwrap();
+        std::fs::create_dir_all(home.join(".config/opencode")).unwrap();
+        std::fs::create_dir_all(project.join(".claude")).unwrap();
+
+        let zcode_body = "# ZCode 全局指令\r\n使用简体中文。\r\n";
+        std::fs::write(home.join(".zcode/AGENTS.md"), zcode_body.as_bytes()).unwrap();
+        std::fs::write(home.join(".codex/AGENTS.md"), "# Codex 默认指令\n").unwrap();
+        std::fs::write(home.join(".codex/AGENTS.override.md"), "# Codex 覆盖指令\n").unwrap();
+        std::fs::write(home.join(".claude/CLAUDE.md"), "# Claude 全局指令\n").unwrap();
+        std::fs::write(home.join(".kimi-code/AGENTS.md"), "# Kimi 全局指令\n").unwrap();
+        std::fs::write(home.join(".agents/AGENTS.md"), "# 跨工具共享指令\n").unwrap();
+        std::fs::write(
+            home.join(".config/opencode/AGENTS.md"),
+            "# OpenCode 全局指令\n",
+        )
+        .unwrap();
+
+        // 项目级文件
+        std::fs::write(project.join("AGENTS.md"), "# 项目通用指令\n").unwrap();
+        std::fs::write(project.join("CLAUDE.md"), "# 项目 Claude 指令\n").unwrap();
+        std::fs::write(project.join(".claude/CLAUDE.md"), "# .claude 子目录指令\n").unwrap();
+        std::fs::write(project.join("CLAUDE.local.md"), "# 个人项目笔记\n").unwrap();
+
+        // 1. ZCode：用户级 + 项目级，CRLF 逐字节保留
+        let zc = ZcodeAdapter::with_home(home.clone());
+        let zc_user = zc.discover(AssetKind::Prompt, Scope::User, None).unwrap();
+        assert_eq!(zc_user.len(), 1);
+        assert_eq!(zc_user[0].native_id, "AGENTS");
+        assert_eq!(zc_user[0].native_format, "markdown");
+        let zc_plan = zc
+            .plan_export(AssetKind::Prompt, Scope::User, "AGENTS", None)
+            .unwrap();
+        let zc_env = bundle::pack_plan(&zc_plan).unwrap();
+        let zc_parsed = bundle::parse_bundle(&zc_env).unwrap();
+        assert_eq!(zc_parsed.files[0].1, zcode_body.as_bytes());
+        assert_eq!(
+            zc.discover(AssetKind::Prompt, Scope::Project, Some(&project))
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 2. Codex：AGENTS.md 与 AGENTS.override.md 双文件 + 优先覆盖提示
+        let cx = CodexAdapter::with_home(home.clone());
+        let cx_user = cx.discover(AssetKind::Prompt, Scope::User, None).unwrap();
+        assert_eq!(cx_user.len(), 2);
+        let cx_base = cx_user.iter().find(|a| a.native_id == "AGENTS").unwrap();
+        assert!(cx_base
+            .warnings
+            .iter()
+            .any(|w| w.contains("AGENTS.override.md")));
+
+        // 3. Claude Code：用户级 1 个 + 项目级 3 个（CLAUDE / claude-dir-CLAUDE / CLAUDE.local）
+        let cc = ClaudeAdapter::with_home(home.clone());
+        let cc_user = cc.discover(AssetKind::Prompt, Scope::User, None).unwrap();
+        assert_eq!(cc_user.len(), 1);
+        assert_eq!(cc_user[0].native_id, "CLAUDE");
+        let cc_proj = cc
+            .discover(AssetKind::Prompt, Scope::Project, Some(&project))
+            .unwrap();
+        assert_eq!(cc_proj.len(), 3);
+        assert!(cc_proj.iter().any(|a| a.native_id == "claude-dir-CLAUDE"));
+        assert!(cc_proj.iter().any(|a| a.native_id == "CLAUDE.local"));
+
+        // 4. Kimi Code：用户级（专属 + 共享 ~/.agents/AGENTS.md）
+        let km = KimiAdapter::with_home(home.clone());
+        let km_user = km.discover(AssetKind::Prompt, Scope::User, None).unwrap();
+        assert_eq!(km_user.len(), 2);
+        assert!(km_user.iter().any(|a| a.native_id == "AGENTS"));
+        assert!(km_user.iter().any(|a| a.native_id == "shared-AGENTS"));
+
+        // 5. OpenCode：用户级 1 个 + 项目级 2 个（AGENTS + 兼容 CLAUDE）
+        let oc = OpencodeAdapter::with_home(home.clone());
+        let oc_user = oc.discover(AssetKind::Prompt, Scope::User, None).unwrap();
+        assert_eq!(oc_user.len(), 1);
+        assert_eq!(oc_user[0].native_id, "AGENTS");
+        let oc_proj = oc
+            .discover(AssetKind::Prompt, Scope::Project, Some(&project))
+            .unwrap();
+        assert_eq!(oc_proj.len(), 2);
+        let oc_claude = oc_proj.iter().find(|a| a.native_id == "CLAUDE").unwrap();
+        assert!(oc_claude.warnings.iter().any(|w| w.contains("优先加载 AGENTS.md")));
+
+        // 6. import_files_impl 接收 "prompt"
+        let imported = import_files_impl(
+            "zcode",
+            "prompt",
+            &[home.join(".zcode/AGENTS.md").to_string_lossy().into_owned()],
+        );
+        assert_eq!(imported.len(), 1);
+        assert!(imported[0].importable);
+        assert_eq!(imported[0].asset.as_ref().unwrap().native_id, "AGENTS");
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

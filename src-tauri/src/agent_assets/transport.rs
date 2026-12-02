@@ -37,6 +37,9 @@ pub struct ServerLimits {
 pub struct ServerCapabilities {
     pub api_version: u32,
     pub limits: ServerLimits,
+    /// 服务端支持的资源类型列表（旧服务端省略此字段时视为仅支持 agent/skill）。
+    #[serde(default)]
+    pub supported_kinds: Option<Vec<String>>,
 }
 
 /// 服务端支持状态（命令 `agent_assets_server_status` 的返回；契约 §7）。
@@ -49,6 +52,8 @@ pub struct ServerAssetStatus {
     pub api_version: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limits: Option<ServerLimits>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supported_kinds: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// 人读细节（网络错误原因等），与 reason 配套。
@@ -250,6 +255,7 @@ pub fn server_status() -> Result<ServerAssetStatus, AssetError> {
                 supported: false,
                 api_version: None,
                 limits: None,
+                supported_kinds: None,
                 reason: Some("CONFIG_MISSING".into()),
                 detail: Some(e),
                 insecure_transport: false,
@@ -262,6 +268,7 @@ pub fn server_status() -> Result<ServerAssetStatus, AssetError> {
             supported: false,
             api_version: None,
             limits: None,
+            supported_kinds: None,
             reason: Some("CONFIG_MISSING".into()),
             detail: Some("尚未注册同步服务端".into()),
             insecure_transport,
@@ -277,6 +284,7 @@ pub fn server_status() -> Result<ServerAssetStatus, AssetError> {
                 supported: true,
                 api_version: Some(caps.api_version),
                 limits: Some(caps.limits),
+                supported_kinds: caps.supported_kinds,
                 reason: None,
                 detail: None,
                 insecure_transport,
@@ -285,6 +293,7 @@ pub fn server_status() -> Result<ServerAssetStatus, AssetError> {
                 supported: false,
                 api_version: None,
                 limits: None,
+                supported_kinds: None,
                 reason: Some("OLD_SERVER_UNSUPPORTED".into()),
                 detail: Some(format!("能力接口响应无法解析（可能为旧服务端或代理）: {e}")),
                 insecure_transport,
@@ -296,6 +305,7 @@ pub fn server_status() -> Result<ServerAssetStatus, AssetError> {
                 supported: false,
                 api_version: None,
                 limits: None,
+                supported_kinds: None,
                 reason: Some("OLD_SERVER_UNSUPPORTED".into()),
                 detail: Some("服务端版本过旧，未提供 agent-assets 能力接口，请升级服务端".into()),
                 insecure_transport,
@@ -305,6 +315,7 @@ pub fn server_status() -> Result<ServerAssetStatus, AssetError> {
             supported: false,
             api_version: None,
             limits: None,
+            supported_kinds: None,
             reason: Some("UNAUTHORIZED".into()),
             detail: Some("设备凭证无效或已被撤销".into()),
             insecure_transport,
@@ -315,6 +326,7 @@ pub fn server_status() -> Result<ServerAssetStatus, AssetError> {
             supported: false,
             api_version: None,
             limits: None,
+            supported_kinds: None,
             reason: Some("NETWORK_ERROR".into()),
             detail: Some(
                 "请求被反向代理或 WAF 拦截（HTTP 403）：请检查服务端地址、网关与访问规则".into(),
@@ -325,6 +337,7 @@ pub fn server_status() -> Result<ServerAssetStatus, AssetError> {
             supported: false,
             api_version: None,
             limits: None,
+            supported_kinds: None,
             reason: Some("NETWORK_ERROR".into()),
             detail: Some(map_http_error("探测 agent-assets 能力", e).message),
             insecure_transport,
@@ -513,6 +526,7 @@ mod tests {
             supported: true,
             api_version: Some(1),
             limits: None,
+            supported_kinds: None,
             reason: None,
             detail: None,
             insecure_transport: false,

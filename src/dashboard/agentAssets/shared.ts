@@ -41,10 +41,11 @@ export const TOOL_ORDER: readonly {
   { id: "minimax", name: "MiniMax Code", tabName: "MiniMax", brand: "minimax" },
 ];
 
-/** 资源类型配置表（为后续扩展 Command 等新类型预留，所有类型遍历与标签均读此表）。 */
+/** 资源类型配置表（所有类型遍历与标签均读此表）。 */
 export const KIND_DEFS: readonly { id: AssetKind; labelKey: MessageKey }[] = [
   { id: "agent", labelKey: "dashboard.agentAssets.select.kindAgent" },
   { id: "skill", labelKey: "dashboard.agentAssets.select.kindSkill" },
+  { id: "prompt", labelKey: "dashboard.agentAssets.select.kindPrompt" },
 ];
 
 export const SCOPE_ORDER: readonly AssetScope[] = ["user", "project"];

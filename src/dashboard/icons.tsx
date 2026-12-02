@@ -390,6 +390,26 @@ export function SkinIcon({ className }: IconProps) {
   );
 }
 
+/** Agent 资产：三层叠片（子代理 / Skill / 提示词等多类资源集合的通用语义） */
+export function AssetsIcon({ className }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden
+    >
+      <path d="M12 3 3 7.5 12 12l9-4.5Z" />
+      <path d="m3 12 9 4.5 9-4.5" />
+      <path d="m3 16.5 9 4.5 9-4.5" />
+    </svg>
+  );
+}
+
 /** 外链：方框 + 斜出箭头（点击在本机浏览器打开外部链接的通用语义） */
 export function ExternalLinkIcon({ className }: IconProps) {
   return (

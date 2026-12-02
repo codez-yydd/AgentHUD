@@ -534,6 +534,7 @@ impl Adapter for OpencodeAdapter {
         match kind {
             AssetKind::Agent => self.discover_agents(scope, project_root),
             AssetKind::Skill => self.discover_skills(scope, project_root),
+            AssetKind::Prompt => Ok(self.discover_prompts(scope, project_root)),
         }
     }
 
@@ -555,7 +556,9 @@ impl Adapter for OpencodeAdapter {
                     scope.as_str()
                 ))
             })?;
-        if found.native_format == JSONC_INLINE {
+        if kind == AssetKind::Prompt {
+            common::inspect_prompt(&found)
+        } else if found.native_format == JSONC_INLINE {
             self.inspect_inline(&found, scope, project_root)
         } else {
             self.inspect_markdown(kind, &found)
@@ -604,6 +607,9 @@ impl Adapter for OpencodeAdapter {
     }
 
     fn import_path(&self, kind: AssetKind, path: &Path) -> Result<InspectionReport, AssetError> {
+        if kind == AssetKind::Prompt {
+            return common::import_prompt_path(OPENCODE, path, &["AGENTS", "CLAUDE"]);
+        }
         let md = common::validate_import_source(path)?;
         let mut warnings = vec!["来源：手选原生文件导入".to_string()];
         let (root, entry_path, native_id, display, description) = match kind {
@@ -707,6 +713,7 @@ impl Adapter for OpencodeAdapter {
                     description,
                 )
             }
+            AssetKind::Prompt => unreachable!("prompt 已在入口提前返回"),
         };
         let asset = DiscoveredAsset {
             tool: OPENCODE.into(),
@@ -976,11 +983,52 @@ impl OpencodeAdapter {
         Ok(out)
     }
 
+    fn discover_prompts(&self, scope: Scope, project_root: Option<&Path>) -> Vec<DiscoveredAsset> {
+        let specs = match scope {
+            Scope::User => vec![common::PromptSpec {
+                native_id: "AGENTS",
+                display_name: "AGENTS.md",
+                file_name: "AGENTS.md",
+                dir: self.config_home.clone(),
+                warnings: Vec::new(),
+            }],
+            Scope::Project => {
+                let p = project_root.unwrap_or_else(|| Path::new(""));
+                let has_agents = p.join("AGENTS.md").is_file();
+                let claude_warning = if has_agents {
+                    "同目录存在 AGENTS.md，OpenCode 优先加载 AGENTS.md 而忽略此文件"
+                } else {
+                    "兼容读取项：同目录无 AGENTS.md 时 OpenCode 会读取 CLAUDE.md"
+                };
+                vec![
+                    common::PromptSpec {
+                        native_id: "AGENTS",
+                        display_name: "AGENTS.md",
+                        file_name: "AGENTS.md",
+                        dir: p.to_path_buf(),
+                        warnings: Vec::new(),
+                    },
+                    common::PromptSpec {
+                        native_id: "CLAUDE",
+                        display_name: "CLAUDE.md",
+                        file_name: "CLAUDE.md",
+                        dir: p.to_path_buf(),
+                        warnings: vec![claude_warning.to_string()],
+                    },
+                ]
+            }
+        };
+        common::discover_prompts(OPENCODE, scope, specs)
+    }
+
     fn inspect_markdown(
         &self,
         kind: AssetKind,
         found: &DiscoveredAsset,
     ) -> Result<InspectionReport, AssetError> {
+        if kind == AssetKind::Prompt {
+            return common::inspect_prompt(found);
+        }
         let root = Path::new(&found.source_root);
         let mut warnings = found.warnings.clone();
         let mut metadata = AssetMetadata {
@@ -1056,6 +1104,7 @@ impl OpencodeAdapter {
                     )));
                 }
             }
+            AssetKind::Prompt => unreachable!("prompt 已在入口提前返回"),
         }
         Ok(InspectionReport {
             asset: found.clone(),

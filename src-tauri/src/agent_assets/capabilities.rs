@@ -142,6 +142,7 @@ fn pending(
 
 const FM: &str = "markdown-frontmatter";
 const SKILL: &str = "skill-dir";
+const MD_PROMPT: &str = "markdown";
 
 /// C/D 工作包对四款工具的文档核对结论（本机均未安装 CLI）。
 const DOC_CHECK_NOTE: &str =
@@ -172,6 +173,20 @@ pub fn all_entries() -> Vec<CapabilityEntry> {
             SKILL,
             "项目级 Skill 首期仅发现与归档；目录格式待实际版本样例验证后开放安装",
         ),
+        full(
+            ZCODE,
+            AssetKind::Prompt,
+            Scope::User,
+            MD_PROMPT,
+            "全局提示词 ~/.zcode/AGENTS.md，覆盖前自动备份",
+        ),
+        full(
+            ZCODE,
+            AssetKind::Prompt,
+            Scope::Project,
+            MD_PROMPT,
+            "项目级提示词 <project>/AGENTS.md（同目录其他支持 AGENTS.md 的工具共用）",
+        ),
         // ---- Codex（C 工作包）----
         full(
             CODEX,
@@ -195,6 +210,20 @@ pub fn all_entries() -> Vec<CapabilityEntry> {
             "保留附属资源及 agents/openai.yaml",
         ),
         full(CODEX, AssetKind::Skill, Scope::Project, SKILL, ""),
+        full(
+            CODEX,
+            AssetKind::Prompt,
+            Scope::User,
+            MD_PROMPT,
+            "全局提示词 $CODEX_HOME/AGENTS.md（存在 AGENTS.override.md 时优先生效）",
+        ),
+        full(
+            CODEX,
+            AssetKind::Prompt,
+            Scope::Project,
+            MD_PROMPT,
+            "项目级提示词 <project>/AGENTS.md 与 AGENTS.override.md",
+        ),
         // ---- Claude Code（C 工作包）----
         full(
             CLAUDE,
@@ -212,6 +241,20 @@ pub fn all_entries() -> Vec<CapabilityEntry> {
         ),
         full(CLAUDE, AssetKind::Skill, Scope::User, SKILL, "保留子目录"),
         full(CLAUDE, AssetKind::Skill, Scope::Project, SKILL, ""),
+        full(
+            CLAUDE,
+            AssetKind::Prompt,
+            Scope::User,
+            MD_PROMPT,
+            "全局提示词 ~/.claude/CLAUDE.md（同时会被 OpenCode 作为无 AGENTS.md 时的兼容回退）",
+        ),
+        full(
+            CLAUDE,
+            AssetKind::Prompt,
+            Scope::Project,
+            MD_PROMPT,
+            "项目级提示词 <project>/CLAUDE.md、.claude/CLAUDE.md 与 CLAUDE.local.md",
+        ),
         // ---- Kimi Code（D 工作包）----
         full(
             KIMI,
@@ -241,6 +284,20 @@ pub fn all_entries() -> Vec<CapabilityEntry> {
             Scope::Project,
             SKILL,
             ".kimi-code/skills/ 与共享目录",
+        ),
+        full(
+            KIMI,
+            AssetKind::Prompt,
+            Scope::User,
+            MD_PROMPT,
+            "全局提示词 $KIMI_CODE_HOME/AGENTS.md 与共享 ~/.agents/AGENTS.md",
+        ),
+        full(
+            KIMI,
+            AssetKind::Prompt,
+            Scope::Project,
+            MD_PROMPT,
+            "项目级提示词 <project>/AGENTS.md",
         ),
         // ---- OpenCode（D 工作包）----
         full(
@@ -272,6 +329,20 @@ pub fn all_entries() -> Vec<CapabilityEntry> {
             "也读 Claude 与共享目录",
         ),
         full(OPENCODE, AssetKind::Skill, Scope::Project, SKILL, ""),
+        full(
+            OPENCODE,
+            AssetKind::Prompt,
+            Scope::User,
+            MD_PROMPT,
+            "全局提示词 ~/.config/opencode/AGENTS.md（缺失时会回退读 ~/.claude/CLAUDE.md，后者在 Claude Code 页签管理）",
+        ),
+        full(
+            OPENCODE,
+            AssetKind::Prompt,
+            Scope::Project,
+            MD_PROMPT,
+            "项目级提示词 <project>/AGENTS.md（同目录无 AGENTS.md 时兼容读 CLAUDE.md）",
+        ),
         // ---- DSH（E 工作包；占位）----
         pending(
             DSH,
@@ -295,6 +366,20 @@ pub fn all_entries() -> Vec<CapabilityEntry> {
             "待发行版验证：<dshHome>/skills 与 .dsh/skills；预览禁止求值 !!js",
         ),
         pending(DSH, AssetKind::Skill, Scope::Project, SKILL, "待发行版验证"),
+        pending(
+            DSH,
+            AssetKind::Prompt,
+            Scope::User,
+            MD_PROMPT,
+            "待发行版验证全局提示词路径",
+        ),
+        pending(
+            DSH,
+            AssetKind::Prompt,
+            Scope::Project,
+            MD_PROMPT,
+            "待发行版验证",
+        ),
         // ---- MiniMax Code（E 工作包；占位）----
         pending(
             MINIMAX,
@@ -322,6 +407,20 @@ pub fn all_entries() -> Vec<CapabilityEntry> {
             AssetKind::Skill,
             Scope::Project,
             SKILL,
+            "待发行版验证",
+        ),
+        pending(
+            MINIMAX,
+            AssetKind::Prompt,
+            Scope::User,
+            MD_PROMPT,
+            "待发行版验证全局提示词路径",
+        ),
+        pending(
+            MINIMAX,
+            AssetKind::Prompt,
+            Scope::Project,
+            MD_PROMPT,
             "待发行版验证",
         ),
     ];

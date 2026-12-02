@@ -158,6 +158,7 @@ impl Adapter for ClaudeAdapter {
         match kind {
             AssetKind::Agent => self.discover_agents(scope, project_root),
             AssetKind::Skill => self.discover_skills(scope, project_root),
+            AssetKind::Prompt => Ok(self.discover_prompts(scope, project_root)),
         }
     }
 
@@ -213,6 +214,9 @@ impl Adapter for ClaudeAdapter {
     }
 
     fn import_path(&self, kind: AssetKind, path: &Path) -> Result<InspectionReport, AssetError> {
+        if kind == AssetKind::Prompt {
+            return common::import_prompt_path(CLAUDE, path, &["CLAUDE", "CLAUDE.local"]);
+        }
         let md = common::validate_import_source(path)?;
         let mut warnings = vec!["来源：手选原生文件导入".to_string()];
         let (root, entry_path, native_id, display, description) = match kind {
@@ -291,6 +295,7 @@ impl Adapter for ClaudeAdapter {
                     description,
                 )
             }
+            AssetKind::Prompt => unreachable!("prompt 已在入口提前返回"),
         };
         let asset = DiscoveredAsset {
             tool: CLAUDE.into(),
@@ -445,11 +450,56 @@ impl ClaudeAdapter {
         Ok(out)
     }
 
+    fn discover_prompts(&self, scope: Scope, project_root: Option<&Path>) -> Vec<DiscoveredAsset> {
+        let specs = match scope {
+            Scope::User => vec![common::PromptSpec {
+                native_id: "CLAUDE",
+                display_name: "CLAUDE.md",
+                file_name: "CLAUDE.md",
+                dir: self.home.join(".claude"),
+                warnings: Vec::new(),
+            }],
+            Scope::Project => {
+                let p = project_root.unwrap_or_else(|| Path::new(""));
+                vec![
+                    common::PromptSpec {
+                        native_id: "CLAUDE",
+                        display_name: "CLAUDE.md",
+                        file_name: "CLAUDE.md",
+                        dir: p.to_path_buf(),
+                        warnings: Vec::new(),
+                    },
+                    common::PromptSpec {
+                        native_id: "claude-dir-CLAUDE",
+                        display_name: ".claude/CLAUDE.md",
+                        file_name: "CLAUDE.md",
+                        dir: p.join(".claude"),
+                        warnings: Vec::new(),
+                    },
+                    common::PromptSpec {
+                        native_id: "CLAUDE.local",
+                        display_name: "CLAUDE.local.md",
+                        file_name: "CLAUDE.local.md",
+                        dir: p.to_path_buf(),
+                        warnings: vec![
+                            "个人项目笔记文件（官方建议加入 .gitignore），上传前请确认是否包含私有信息"
+                                .to_string(),
+                        ],
+                    },
+                ]
+            }
+        };
+        common::discover_prompts(CLAUDE, scope, specs)
+    }
+
     fn inspect_found(
         &self,
         kind: AssetKind,
         found: &DiscoveredAsset,
     ) -> Result<InspectionReport, AssetError> {
+        if kind == AssetKind::Prompt {
+            return common::inspect_prompt(found);
+        }
         let root = Path::new(&found.source_root);
         let mut warnings = found.warnings.clone();
         let mut metadata = AssetMetadata {
@@ -526,6 +576,7 @@ impl ClaudeAdapter {
                     )));
                 }
             }
+            AssetKind::Prompt => unreachable!("prompt 已在入口提前返回"),
         }
 
         Ok(InspectionReport {

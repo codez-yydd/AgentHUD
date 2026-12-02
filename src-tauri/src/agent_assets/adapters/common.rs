@@ -11,9 +11,18 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::agent_assets::adapter::{FileBrief, SensitiveHint};
+use crate::agent_assets::adapter::{
+    AssetMetadata, DiscoveredAsset, FileBrief, InspectionReport, SensitiveHint,
+};
 use crate::agent_assets::adapters::zcode::{FrontValue, Frontmatter};
-use crate::agent_assets::AssetError;
+use crate::agent_assets::{AssetError, AssetKind, Scope};
+
+/// 纯 Markdown 提示词文件的原生格式标识（契约 §2.3）。
+pub(crate) const PROMPT_MD: &str = "markdown";
+/// 提示词详情正文预览上限（64 KiB）：超出截断预览，打包与上传仍包含完整字节。
+const MAX_PROMPT_PREVIEW_BYTES: usize = 64 * 1024;
+/// 单文件敏感行提示上限（防止大文件重复命中刷屏）。
+const MAX_PROMPT_SENSITIVE_HINTS: usize = 20;
 
 /// skill 目录遍历深度上限（防失控目录）。
 pub(crate) const MAX_WALK_DEPTH: usize = 8;
@@ -455,6 +464,395 @@ pub(crate) fn ensure_agent_file(
     Ok(())
 }
 
+// ===== 全局 / 项目提示词文件共用发现、解析与手选导入 =====
+
+/// 单个待扫描的提示词文件条目（由各适配器按工具官方文档声明）。
+pub(crate) struct PromptSpec {
+    pub native_id: &'static str,
+    pub display_name: &'static str,
+    pub file_name: &'static str,
+    pub dir: PathBuf,
+    pub warnings: Vec<String>,
+}
+
+/// 从提示词正文提取一行简要摘要（首个非空行/标题 + 行数），便于列表快速辨识。
+pub(crate) fn extract_prompt_summary(text: &str) -> Option<String> {
+    let cleaned = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let line_count = cleaned.lines().count();
+    let first = cleaned
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && *line != "---")
+        .map(|line| line.trim_start_matches('#').trim())
+        .filter(|line| !line.is_empty());
+    match first {
+        Some(line) => {
+            let clipped: String = line.chars().take(72).collect();
+            let suffix = if line.chars().count() > 72 { "…" } else { "" };
+            Some(format!("{clipped}{suffix}（{line_count} 行）"))
+        }
+        None => Some(format!("空文件（{line_count} 行）")),
+    }
+}
+
+/// 预览截断：64 KiB 内原样展示，超出按合法 UTF-8 字符边界截断并附提示。
+fn truncate_prompt_preview(text: &str) -> String {
+    if text.len() <= MAX_PROMPT_PREVIEW_BYTES {
+        return text.to_string();
+    }
+    let mut end = MAX_PROMPT_PREVIEW_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}\n\n…（正文共 {} 字节，预览已截断；打包与上传仍包含完整原文）",
+        &text[..end],
+        text.len()
+    )
+}
+
+/// 启发式扫描提示词正文中的疑似凭据/私钥（仅报行号与类型，不泄露原值）。
+pub(crate) fn scan_prompt_sensitive(file: &str, text: &str) -> Vec<SensitiveHint> {
+    let mut out = Vec::new();
+    for (idx, raw_line) in text.lines().enumerate() {
+        if out.len() >= MAX_PROMPT_SENSITIVE_HINTS {
+            break;
+        }
+        let line_no = idx + 1;
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----") {
+            push_sensitive(
+                &mut out,
+                file,
+                &format!("第 {line_no} 行（私钥块）"),
+                "提示词正文疑似包含 PEM 私钥，上传前请确认",
+            );
+            continue;
+        }
+        if let Some(kind) = detect_token_prefix(line) {
+            push_sensitive(
+                &mut out,
+                file,
+                &format!("第 {line_no} 行（{kind}）"),
+                "提示词正文疑似包含凭据或令牌，上传前请确认",
+            );
+            continue;
+        }
+        if let Some(key) = detect_secret_assignment(line) {
+            push_sensitive(
+                &mut out,
+                file,
+                &format!("第 {line_no} 行（{key}）"),
+                "提示词正文疑似包含明文密钥赋值，上传前请确认",
+            );
+        }
+    }
+    out
+}
+
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn looks_placeholder(val: &str) -> bool {
+    let lower = val.to_ascii_lowercase();
+    lower.contains("xxx")
+        || lower.contains("your_")
+        || lower.contains("your-")
+        || lower.contains("example")
+        || lower.contains("placeholder")
+        || lower.contains("dummy")
+        || lower.contains("test_key")
+        || lower.contains("****")
+        || lower.starts_with('<')
+        || lower.starts_with("${")
+        || lower.starts_with('$')
+        || val.bytes().all(|b| b == val.as_bytes()[0])
+}
+
+fn detect_token_prefix(line: &str) -> Option<&'static str> {
+    for raw in line.split(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '(' | ')' | '[' | ']' | ',' | ';' | '=' | ':')
+    }) {
+        let tok = raw.trim();
+        if tok.len() < 20 || looks_placeholder(tok) {
+            continue;
+        }
+        if !tok.bytes().all(is_token_char) {
+            continue;
+        }
+        if tok.starts_with("sk-") && tok.len() >= 24 {
+            return Some("API Key");
+        }
+        if (tok.starts_with("ghp_")
+            || tok.starts_with("gho_")
+            || tok.starts_with("ghu_")
+            || tok.starts_with("ghs_")
+            || tok.starts_with("ghr_"))
+            && tok.len() >= 24
+        {
+            return Some("GitHub Token");
+        }
+        if tok.starts_with("github_pat_") && tok.len() >= 30 {
+            return Some("GitHub PAT");
+        }
+        if tok.starts_with("AIza") && tok.len() >= 30 {
+            return Some("Google API Key");
+        }
+        if tok.starts_with("AKIA")
+            && tok.len() == 20
+            && tok.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
+            return Some("AWS Access Key");
+        }
+        if (tok.starts_with("xoxb-")
+            || tok.starts_with("xoxp-")
+            || tok.starts_with("xoxa-")
+            || tok.starts_with("xoxs-"))
+            && tok.len() >= 24
+        {
+            return Some("Slack Token");
+        }
+    }
+    None
+}
+
+fn detect_secret_assignment(line: &str) -> Option<String> {
+    let sep = line.find('=').or_else(|| line.find(':'))?;
+    let lhs = line[..sep].trim();
+    let rhs = line[sep + 1..].trim();
+    // 键名取分隔符前最后一个标识符段（兼容 export API_KEY=... / - api_key: ...）
+    let key = lhs
+        .rsplit(|c: char| c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '*' | '-'))
+        .next()
+        .unwrap_or("")
+        .trim();
+    if key.is_empty() || key.len() > 48 {
+        return None;
+    }
+    let key_lower = key.to_ascii_lowercase();
+    let is_secret_name = [
+        "api_key",
+        "apikey",
+        "access_token",
+        "auth_token",
+        "secret_key",
+        "private_key",
+        "master_token",
+        "gitee_token",
+        "github_token",
+        "password",
+    ]
+    .iter()
+    .any(|w| key_lower.contains(w));
+    if !is_secret_name {
+        return None;
+    }
+    let val = rhs
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';'));
+    if val.len() < 16 || looks_placeholder(val) {
+        return None;
+    }
+    let has_alpha = val.bytes().any(|b| b.is_ascii_alphabetic());
+    let has_digit = val.bytes().any(|b| b.is_ascii_digit());
+    if has_alpha && has_digit && val.bytes().all(|b| b.is_ascii_graphic()) {
+        Some(key.to_string())
+    } else {
+        None
+    }
+}
+
+/// 按工具声明表扫描本机提示词文件（只读）。
+pub(crate) fn discover_prompts(
+    tool: &str,
+    scope: Scope,
+    specs: Vec<PromptSpec>,
+) -> Vec<DiscoveredAsset> {
+    let mut out = Vec::new();
+    for spec in specs {
+        let path = spec.dir.join(spec.file_name);
+        let Ok(md) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let mut warnings = spec.warnings;
+        if md.file_type().is_symlink() {
+            if !path.is_file() {
+                continue;
+            }
+            warnings.insert(
+                0,
+                "该提示词文件是符号链接/junction，受路径安全策略限制无法直接归档或上传"
+                    .to_string(),
+            );
+        } else if !md.is_file() {
+            continue;
+        }
+        let description = match read_text(&path) {
+            Some(text) => extract_prompt_summary(&text),
+            None => {
+                warnings.push("文件不可读或不是 UTF-8 文本（打包仍按原始字节处理）".to_string());
+                None
+            }
+        };
+        out.push(DiscoveredAsset {
+            tool: tool.to_string(),
+            kind: AssetKind::Prompt,
+            scope,
+            native_id: spec.native_id.to_string(),
+            native_format: PROMPT_MD.to_string(),
+            display_name: spec.display_name.to_string(),
+            description,
+            entry_path: spec.file_name.to_string(),
+            warnings,
+            source_root: spec.dir.to_string_lossy().into_owned(),
+        });
+    }
+    out
+}
+
+/// 解析已发现/手选的提示词文件：返回文件清单、正文预览与敏感内容提示。
+pub(crate) fn inspect_prompt(found: &DiscoveredAsset) -> Result<InspectionReport, AssetError> {
+    let root = Path::new(&found.source_root);
+    let path = root.join(&found.entry_path);
+    let md = std::fs::metadata(&path).map_err(|e| {
+        AssetError::not_found(format!(
+            "提示词文件不存在或不可访问: {} ({e})",
+            path.display()
+        ))
+    })?;
+    if !md.is_file() {
+        return Err(AssetError::not_found(format!(
+            "提示词路径不是普通文件: {}",
+            path.display()
+        )));
+    }
+    let bytes = std::fs::read(&path)
+        .map_err(|e| AssetError::io(format!("读取提示词文件失败: {} ({e})", path.display())))?;
+    let binary = bytes.iter().take(8 * 1024).any(|&b| b == 0);
+
+    let mut warnings = found.warnings.clone();
+    let mut sensitive = Vec::new();
+    let mut metadata = AssetMetadata {
+        name: Some(found.display_name.clone()),
+        description: found.description.clone(),
+        model: None,
+        tools: Vec::new(),
+        frontmatter_raw: None,
+        parsed_ok: false,
+        parse_error: None,
+    };
+
+    if binary {
+        metadata.parse_error = Some("文件包含二进制内容，不支持文本预览".to_string());
+        warnings.push("提示词文件包含二进制字节，预览已跳过（归档仍按原字节处理）".to_string());
+    } else {
+        match String::from_utf8(bytes) {
+            Ok(text) => {
+                metadata.parsed_ok = true;
+                metadata.description = extract_prompt_summary(&text);
+                metadata.frontmatter_raw = Some(truncate_prompt_preview(&text));
+                sensitive = scan_prompt_sensitive(&found.entry_path, &text);
+            }
+            Err(_) => {
+                metadata.parse_error = Some("文件不是有效 UTF-8 文本".to_string());
+                warnings.push("文件不是有效 UTF-8 文本，预览已跳过（归档仍按原字节处理）".to_string());
+            }
+        }
+    }
+
+    let files = vec![FileBrief {
+        path: found.entry_path.clone(),
+        size: md.len(),
+        executable: false,
+        binary,
+    }];
+
+    Ok(InspectionReport {
+        asset: found.clone(),
+        metadata,
+        files,
+        sensitive_fields: sensitive,
+        warnings,
+        external_references: Vec::new(),
+    })
+}
+
+/// 手选提示词文件导入（支持任意 .md 文件归档；非工具默认文件名附安装受限提示）。
+pub(crate) fn import_prompt_path(
+    tool: &str,
+    path: &Path,
+    installable_native_ids: &[&str],
+) -> Result<InspectionReport, AssetError> {
+    let md = validate_import_source(path)?;
+    if !md.is_file() {
+        return Err(AssetError::validation(format!(
+            "提示词需选择单个 Markdown 文件，不能是目录: {}",
+            path.display()
+        )));
+    }
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let lower = file_name.to_ascii_lowercase();
+    if !lower.ends_with(".md") {
+        return Err(AssetError::validation(format!(
+            "提示词文件扩展名需为 .md: {}",
+            path.display()
+        )));
+    }
+    if crate::agent_assets::safety::validate_relative_path(&file_name).is_err() {
+        return Err(AssetError::path_unsafe(format!(
+            "提示词文件名不是安全的包内路径: {file_name}"
+        )));
+    }
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let native_id = match lower.as_str() {
+        "agents.md" => "AGENTS".to_string(),
+        "agents.override.md" => "AGENTS.override".to_string(),
+        "claude.md" => "CLAUDE".to_string(),
+        "claude.local.md" => "CLAUDE.local".to_string(),
+        _ => {
+            if !safe_segment(&stem) {
+                return Err(AssetError::validation(format!(
+                    "提示词文件名不能作为安全 native_id: {stem}"
+                )));
+            }
+            stem
+        }
+    };
+    let mut warnings = vec!["来源：手选提示词文件导入".to_string()];
+    if !installable_native_ids.contains(&native_id.as_str()) {
+        warnings.push(format!(
+            "文件名 `{file_name}` 不是 {tool} 的默认提示词文件名：可上传归档与原生导出，自动安装仅支持默认提示词文件名"
+        ));
+    }
+    let root = path.parent().unwrap_or_else(|| Path::new(""));
+    let description = read_text(path).as_deref().and_then(extract_prompt_summary);
+    let asset = DiscoveredAsset {
+        tool: tool.to_string(),
+        kind: AssetKind::Prompt,
+        scope: Scope::User,
+        native_id,
+        native_format: PROMPT_MD.to_string(),
+        display_name: file_name.clone(),
+        description,
+        entry_path: file_name,
+        warnings,
+        source_root: root.to_string_lossy().into_owned(),
+    };
+    inspect_prompt(&asset)
+}
+
 // ============================================================
 // 单测：列表拆分、敏感键、slug 与目录遍历边界。
 // ============================================================
@@ -573,5 +971,54 @@ mod tests {
         for p in ["SKILL.md", "scripts/run.sh", "README.md", "keymap.json"] {
             assert!(!looks_like_credential_file(p), "不应识别: {p}");
         }
+    }
+
+    #[test]
+    fn prompt_summary_and_sensitive_scan_basics() {
+        let text = "# 全局规范\n\n使用简体中文。\nAPI_KEY=sk-1234567890abcdef1234567890\n示例：sk-xxxxxxxxxxxxxxxxxxxxxxxx\n";
+        let summary = extract_prompt_summary(text).unwrap();
+        assert!(summary.contains("全局规范"));
+        assert!(summary.contains("5 行"));
+        let hints = scan_prompt_sensitive("AGENTS.md", text);
+        // 真实前缀命中、占位符 sk-xxxx 被豁免
+        assert_eq!(hints.len(), 1);
+        assert!(hints[0].field.contains("第 4 行"));
+    }
+
+    #[test]
+    fn prompt_discover_inspect_and_import_round_trip() {
+        let root = crate::agent_assets::tests_support::temp_root("common-prompt");
+        let body = "# ZCode 全局指令\r\n全部使用 UTF-8。\r\n";
+        std::fs::write(root.join("AGENTS.md"), body.as_bytes()).unwrap();
+        let found = discover_prompts(
+            "zcode",
+            Scope::User,
+            vec![PromptSpec {
+                native_id: "AGENTS",
+                display_name: "AGENTS.md",
+                file_name: "AGENTS.md",
+                dir: root.clone(),
+                warnings: Vec::new(),
+            }],
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].native_id, "AGENTS");
+        assert_eq!(found[0].native_format, PROMPT_MD);
+        let report = inspect_prompt(&found[0]).unwrap();
+        assert!(report.metadata.parsed_ok);
+        assert_eq!(report.metadata.frontmatter_raw.as_deref(), Some(body));
+        assert_eq!(report.files.len(), 1);
+
+        // 非工具默认文件名手选导入允许归档但附安装限制提示
+        let custom = root.join("custom-rules.md");
+        std::fs::write(&custom, "# 自定义规则\n").unwrap();
+        let imported = import_prompt_path("zcode", &custom, &["AGENTS"]).unwrap();
+        assert_eq!(imported.asset.native_id, "custom-rules");
+        assert!(imported
+            .warnings
+            .iter()
+            .any(|w| w.contains("不是 zcode 的默认提示词文件名")));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

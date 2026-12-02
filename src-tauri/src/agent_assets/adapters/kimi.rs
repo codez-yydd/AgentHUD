@@ -312,6 +312,7 @@ impl Adapter for KimiAdapter {
         match kind {
             AssetKind::Agent => self.discover_agents(scope, project_root),
             AssetKind::Skill => self.discover_skills(scope, project_root),
+            AssetKind::Prompt => Ok(self.discover_prompts(scope, project_root)),
         }
     }
 
@@ -367,6 +368,9 @@ impl Adapter for KimiAdapter {
     }
 
     fn import_path(&self, kind: AssetKind, path: &Path) -> Result<InspectionReport, AssetError> {
+        if kind == AssetKind::Prompt {
+            return common::import_prompt_path(KIMI, path, &["AGENTS"]);
+        }
         let md = common::validate_import_source(path)?;
         let mut warnings = vec!["来源：手选原生文件导入".to_string()];
         let (root, entry_path, native_id, display, description, native_format) = match kind {
@@ -480,6 +484,7 @@ impl Adapter for KimiAdapter {
                     SKILL_DIR,
                 )
             }
+            AssetKind::Prompt => unreachable!("prompt 已在入口提前返回"),
         };
         let asset = DiscoveredAsset {
             tool: KIMI.into(),
@@ -758,11 +763,43 @@ impl KimiAdapter {
         Ok(out)
     }
 
+    fn discover_prompts(&self, scope: Scope, project_root: Option<&Path>) -> Vec<DiscoveredAsset> {
+        let specs = match scope {
+            Scope::User => vec![
+                common::PromptSpec {
+                    native_id: "AGENTS",
+                    display_name: "AGENTS.md",
+                    file_name: "AGENTS.md",
+                    dir: self.kimi_home.clone(),
+                    warnings: Vec::new(),
+                },
+                common::PromptSpec {
+                    native_id: "shared-AGENTS",
+                    display_name: "~/.agents/AGENTS.md",
+                    file_name: "AGENTS.md",
+                    dir: self.home.join(".agents"),
+                    warnings: vec!["来源：共享 ~/.agents/AGENTS.md（跨工具共享全局提示词）".to_string()],
+                },
+            ],
+            Scope::Project => vec![common::PromptSpec {
+                native_id: "AGENTS",
+                display_name: "AGENTS.md",
+                file_name: "AGENTS.md",
+                dir: project_root.unwrap_or_else(|| Path::new("")).to_path_buf(),
+                warnings: Vec::new(),
+            }],
+        };
+        common::discover_prompts(KIMI, scope, specs)
+    }
+
     fn inspect_found(
         &self,
         kind: AssetKind,
         found: &DiscoveredAsset,
     ) -> Result<InspectionReport, AssetError> {
+        if kind == AssetKind::Prompt {
+            return common::inspect_prompt(found);
+        }
         let root = Path::new(&found.source_root);
         let mut warnings = found.warnings.clone();
         let mut metadata = AssetMetadata {
@@ -921,6 +958,7 @@ impl KimiAdapter {
                     )));
                 }
             }
+            AssetKind::Prompt => unreachable!("prompt 已在入口提前返回"),
         }
 
         Ok(InspectionReport {

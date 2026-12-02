@@ -1210,8 +1210,8 @@ export type AssetTool =
   | "dsh"
   | "minimax";
 
-/** 资源类型：子代理 / Skill。 */
-export type AssetKind = "agent" | "skill";
+/** 资源类型：子代理 / Skill / 提示词。 */
+export type AssetKind = "agent" | "skill" | "prompt";
 
 /** 作用域：用户级 / 项目级。 */
 export type AssetScope = "user" | "project";
@@ -1396,6 +1396,8 @@ export interface ServerAssetStatus {
   supported: boolean;
   api_version?: number | null;
   limits?: ServerAssetLimits | null;
+  /** 服务端支持的资源类型（旧服务端省略此字段时视为仅支持 agent/skill）。 */
+  supported_kinds?: string[] | null;
   reason?: string | null;
   detail?: string | null;
   /** 同步地址为非回环的裸 http://（建议改用 HTTPS）。 */

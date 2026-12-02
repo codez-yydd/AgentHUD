@@ -49,7 +49,7 @@ const DASHBOARD_PAGES: { page: string; label: string; keywords: string }[] = [
   { page: "sync", label: "同步与设备", keywords: "sync tongbu devices" },
   { page: "accounts", label: "凭证与账号", keywords: "accounts zhanghao credential" },
   { page: "pricing", label: "价格设置", keywords: "pricing jiage price" },
-  { page: "agents", label: "Agent 与 Skill", keywords: "agents skill assets" },
+  { page: "agents", label: "Agent 资产", keywords: "agents skill prompt assets zichan tishici agents.md claude.md" },
   { page: "settings", label: "设置", keywords: "settings shezhi main" },
 ];
 

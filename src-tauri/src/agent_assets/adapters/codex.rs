@@ -410,6 +410,7 @@ impl Adapter for CodexAdapter {
         match kind {
             AssetKind::Agent => self.discover_agents(scope, project_root),
             AssetKind::Skill => self.discover_skills(scope, project_root),
+            AssetKind::Prompt => Ok(self.discover_prompts(scope, project_root)),
         }
     }
 
@@ -465,6 +466,9 @@ impl Adapter for CodexAdapter {
     }
 
     fn import_path(&self, kind: AssetKind, path: &Path) -> Result<InspectionReport, AssetError> {
+        if kind == AssetKind::Prompt {
+            return common::import_prompt_path(CODEX, path, &["AGENTS", "AGENTS.override"]);
+        }
         let md = common::validate_import_source(path)?;
         let mut warnings = vec!["来源：手选原生文件导入".to_string()];
         let (root, entry_path, native_id, display, description) = match kind {
@@ -564,6 +568,7 @@ impl Adapter for CodexAdapter {
                     description,
                 )
             }
+            AssetKind::Prompt => unreachable!("prompt 已在入口提前返回"),
         };
         let asset = DiscoveredAsset {
             tool: CODEX.into(),
@@ -767,11 +772,49 @@ impl CodexAdapter {
         Ok(out)
     }
 
+    fn discover_prompts(&self, scope: Scope, project_root: Option<&Path>) -> Vec<DiscoveredAsset> {
+        let dir = match scope {
+            Scope::User => self.codex_home.clone(),
+            Scope::Project => project_root.unwrap_or_else(|| Path::new("")).to_path_buf(),
+        };
+        let has_override = dir.join("AGENTS.override.md").is_file();
+        let agents_warnings = if has_override {
+            vec!["同目录存在 AGENTS.override.md，Codex 优先加载覆盖文件".to_string()]
+        } else {
+            Vec::new()
+        };
+        common::discover_prompts(
+            CODEX,
+            scope,
+            vec![
+                common::PromptSpec {
+                    native_id: "AGENTS",
+                    display_name: "AGENTS.md",
+                    file_name: "AGENTS.md",
+                    dir: dir.clone(),
+                    warnings: agents_warnings,
+                },
+                common::PromptSpec {
+                    native_id: "AGENTS.override",
+                    display_name: "AGENTS.override.md",
+                    file_name: "AGENTS.override.md",
+                    dir,
+                    warnings: vec![
+                        "覆盖文件：存在时 Codex 优先加载此文件而非 AGENTS.md".to_string()
+                    ],
+                },
+            ],
+        )
+    }
+
     fn inspect_found(
         &self,
         kind: AssetKind,
         found: &DiscoveredAsset,
     ) -> Result<InspectionReport, AssetError> {
+        if kind == AssetKind::Prompt {
+            return common::inspect_prompt(found);
+        }
         let root = Path::new(&found.source_root);
         let mut warnings = found.warnings.clone();
         let mut metadata = AssetMetadata {
@@ -875,6 +918,7 @@ impl CodexAdapter {
                     )));
                 }
             }
+            AssetKind::Prompt => unreachable!("prompt 已在入口提前返回"),
         }
 
         Ok(InspectionReport {
