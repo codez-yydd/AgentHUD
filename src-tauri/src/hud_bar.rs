@@ -685,6 +685,18 @@ fn plan_of(value: Option<&str>) -> Option<String> {
     }
 }
 
+/// Codex Pro 档位的显示名称，与 Codex 客户端一致。
+fn codex_plan_of(value: Option<&str>) -> Option<String> {
+    let value = value?.trim();
+    let label = match value.to_ascii_lowercase().as_str() {
+        "prolite" => "Pro",
+        "pro" => "Pro (More)",
+        "promax" => "Pro (Max)",
+        _ => value,
+    };
+    plan_of(Some(label))
+}
+
 /// 追加一个条目（无窗口数据不出现，与"查询失败跳过该源"口径一致）。
 fn push_agent(
     agents: &mut Vec<HudBarAgent>,
@@ -1007,7 +1019,7 @@ fn build_usage(
         push_agent(
             &mut agents,
             "codex",
-            plan_of(limits.plan_type.as_deref()),
+            codex_plan_of(limits.plan_type.as_deref()),
             rate_limit_windows(
                 limits.primary_pct,
                 limits.primary_reset_at,
@@ -3931,6 +3943,24 @@ mod tests {
         assert_eq!(agents[1].quotas.len(), 2); // kimi 月窗口未填：仅 5h + 周
                                                // 全部失败：空列表（前端空态占位）
         assert!(build_usage(None, None, None, None, None, None, None).is_empty());
+    }
+
+    #[test]
+    fn build_usage_formats_codex_plan_badge() {
+        for (plan_type, expected) in [
+            ("prolite", "Pro"),
+            ("pro", "Pro (More)"),
+            ("promax", "Pro (Max)"),
+            ("plus", "plus"),
+        ] {
+            let codex = CodexRateLimits {
+                plan_type: Some(plan_type.into()),
+                primary_pct: Some(25.0),
+                ..Default::default()
+            };
+            let agents = build_usage(None, Some(&codex), None, None, None, None, None);
+            assert_eq!(agents[0].plan.as_deref(), Some(expected));
+        }
     }
 
     #[test]

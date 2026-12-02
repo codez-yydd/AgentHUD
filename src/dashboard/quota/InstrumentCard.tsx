@@ -9,7 +9,7 @@
 import { useMemo } from "react";
 import type { CSSProperties } from "react";
 import { BrandIcon } from "../../BrandIcon";
-import { formatResetStamp, levelLabel } from "../../format";
+import { formatCodexPlan, formatResetStamp, levelLabel } from "../../format";
 import type { TFn } from "../../i18n";
 import { useResetDisplay } from "../../resetDisplay";
 import { QuotaDial } from "./QuotaDial";
@@ -119,12 +119,11 @@ export function InstrumentCard({
   // 仪表读数仍然照常展示，但用户不该把陈旧读数当成实时状态
   const stale = latestAt != null && nowMs - latestAt > 24 * 60 * 60 * 1000;
   const size = dialSizeOf(rows.length);
-  // 套餐标识：zai 走统一的 lite/pro/max 词条；其它通道的 plan_type 多为小写
-  // 英文（plus/free/team），这里统一首字母大写，避免卡片右上角出现小写胶囊
-  const plan = series.plan
+  const planLabel = series.source === "codex" ? formatCodexPlan(series.plan) : series.plan;
+  const plan = planLabel
     ? series.source === "zai"
-      ? levelLabel(series.plan)
-      : series.plan.charAt(0).toUpperCase() + series.plan.slice(1)
+      ? levelLabel(planLabel)
+      : planLabel.charAt(0).toUpperCase() + planLabel.slice(1)
     : null;
   const sourceColor = sourceColorOf(series.source);
 

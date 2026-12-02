@@ -19,7 +19,7 @@ import type {
   Stats,
   TrendPoint,
 } from "./types";
-import { formatCost, formatCountdownCore, formatMs, formatResetStamp, formatTokens, formatTps, levelLabel } from "./format";
+import { formatCodexPlan, formatCost, formatCountdownCore, formatMs, formatResetStamp, formatTokens, formatTps, levelLabel } from "./format";
 import { modelCost } from "./merge";
 import {
   canonicalModelId,
@@ -1072,7 +1072,7 @@ export function SummaryTab({
       color: AGENT_COLOR.codex,
       tintBg: "rgba(16, 163, 127, 0.07)",
       nameClass: "text-emerald-700",
-      badge: codexRate?.plan_type ?? null,
+      badge: formatCodexPlan(codexRate?.plan_type),
       badgeClass: "bg-emerald-500/12 text-emerald-700",
       cost: codexCostRaw,
       tokens: codexTokens,

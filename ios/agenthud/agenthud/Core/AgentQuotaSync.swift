@@ -58,7 +58,17 @@ public struct SyncedAgentQuotaGroup: Identifiable {
 
     /// 套餐徽标：planType（CLI 通道）优先，plan_name（provider 通道）兜底
     public var planBadge: String? {
-        if let p = planType, !p.isEmpty { return p }
+        if let p = planType, !p.isEmpty {
+            if agent == .codex {
+                switch p.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                case "prolite": return "Pro"
+                case "pro": return "Pro (More)"
+                case "promax": return "Pro (Max)"
+                default: break
+                }
+            }
+            return p
+        }
         if let p = planName, !p.isEmpty { return p }
         return nil
     }

@@ -109,6 +109,20 @@ export function levelLabel(level: string): string {
   return LEVEL_LABEL[level] || level;
 }
 
+/** Codex Pro 档位的显示名称，与 Codex 客户端一致。 */
+export function formatCodexPlan(plan: string | null | undefined): string | null {
+  switch (plan?.trim().toLowerCase()) {
+    case "prolite":
+      return "Pro";
+    case "pro":
+      return "Pro (More)";
+    case "promax":
+      return "Pro (Max)";
+    default:
+      return plan ?? null;
+  }
+}
+
 /** 时间范围预设 → [from_ms, to_ms] 毫秒时间戳 */
 export function rangeToMs(
   preset: string,

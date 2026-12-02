@@ -94,6 +94,7 @@ interface Props {
    *  （Anthropic 口径：input 不含 cache_read/cache_creation，需用输入侧总量
    *  做分母，否则比率会远超 100%） */
   cacheRateMode: "included" | "separate";
+  planLabel?: string | null;
   /** 周额度今日增量；仅周窗口显示。 */
   agentQuotaDelta?: AgentQuotaDelta;
   /** 渲染在额度卡之前的内容（页顶额度块、加油包余额等） */
@@ -124,6 +125,7 @@ export function AgentUsagePanel({
   pricing,
   empty,
   cacheRateMode,
+  planLabel,
   agentQuotaDelta,
   before,
   after,
@@ -173,6 +175,7 @@ export function AgentUsagePanel({
 
   const stats = snapshot.stats;
   const rate = snapshot.rate_limits;
+  const quotaPlan = planLabel ?? rate?.plan_type;
   const ov = stats.overall;
 
   // 总花费：对趋势桶求和（与后端口径一致，双货币各自累加）
@@ -410,8 +413,8 @@ export function AgentUsagePanel({
           <QuotaCard
             title={t("stats.rateLimits")}
             tag={
-              rate.plan_type ? (
-                <span className="capitalize">{rate.plan_type}</span>
+              quotaPlan ? (
+                <span className="capitalize">{quotaPlan}</span>
               ) : undefined
             }
             rows={quotaRows}
