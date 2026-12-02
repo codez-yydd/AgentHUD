@@ -138,6 +138,22 @@ export function durationText(ms: number | null): string | null {
   return ms != null && ms > 0 ? formatSeconds(ms) : null;
 }
 
+/** 与 request_logs::cache_denominator 一致：Claude / Kimi 的输入不含缓存读写。 */
+export function requestCacheHitRate(row: RequestLogRow): number | null {
+  const { source, input_tokens, cache_read_tokens, cache_write_tokens } = row;
+  const input = source === "claude" || source === "kimi"
+    ? input_tokens + cache_read_tokens + cache_write_tokens
+    : input_tokens;
+  if (input <= 0 || !Number.isFinite(input) || !Number.isFinite(cache_read_tokens)) return null;
+  return Math.max(0, Math.min(1, cache_read_tokens / input));
+}
+
+export function durationTone(ms: number | null): "fast" | "slow" | "very-slow" | null {
+  if (ms == null || ms <= 0 || !Number.isFinite(ms)) return null;
+  if (ms <= 10_000) return "fast";
+  return ms < 30_000 ? "slow" : "very-slow";
+}
+
 /** 估算标记文本：有值且请求起点是推断的（timing_estimated）时前面加 ≈；
  *  无值原样返回 null，由调用方显示占位 */
 export function estimatedText(

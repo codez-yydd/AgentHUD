@@ -1,24 +1,14 @@
 /**
- * 请求日志明细表：10 列（时间 / 来源 / 模型 / 输入 / 输出 / 缓存 / 花费 / 耗时 /
- * 首字 / 速度）。缓存读写合并为一列（"12.3万 / 4.5万"，精确值走 title），列宽按
- * 1100 默认窗口的内容区（约 810px）排布，逐列见 dashboard.css 的
- * .db-logs__col-*：时间列按内容收缩（不占声明宽，上限 172）；来源列和数值列
- * 用声明宽（96 + 60 + 60 + 92 + 66 + 60 + 58 + 66 = 558px）；模型列是表里唯一的
- * 自动宽列，下限 75px、随模型名变宽，其它各列取定后剩下的宽度全归它。单元格
- * 水平内边距 6px。1100 默认窗中英文均无横向滚动；更窄的窗口或超长数值
- * （跨年时间、十亿级 token）由 .db-table-wrap 横向滚动兜底，不会把数值
- * 挤成两行。
+ * 请求日志明细表：缓存命中率、首字耗时、总耗时和请求状态分别成列。
  *
  * 单元格口径：
  *  - 时间：今天 "HH:mm:ss"，其余 "MM-DD HH:mm"（跨年补年份），完整时间在 title 里
- *    （详情抽屉也有）；时间后按行状态挂小徽标（error 红色显错误码 / 无码「失败」、
- *    cancelled 中性「中断」、成功但重试过的行琥珀色「重试 N」，其余不显示，悬停
- *    给完整口径，各来源读同名字段、规则相同）；来源列显示品牌小图标 + 短名，
+ *    （详情抽屉也有）；来源列显示品牌小图标 + 短名，
  *    title 给与下拉一致的全名；远端行（带 device 字段）在来源下加设备名小徽标
  *    （title 给设备名 + 完整 id，本机行不标——默认口径下本机是主体，逐行全标
  *    只是噪音）；
  *  - token 用项目现成的 locale 感知紧凑格式化（中文 万/亿、英文 K/M/B），
- *    缓存列两项并列；
+ *    缓存命中率按来源计算，缓存读写的精确值在悬停提示中；
  *  - 花费：按展示币种取一列；有 token 但折算为 0 → 「未定价」（与总览页 Agent 表
  *    同一套口径，避免把"没配价"伪装成"不花钱"）；无 token → 「—」；
  *  - 耗时 / 首字：秒一位 / 两位小数；取来源库的真实值（导入器从会话日志取证
@@ -54,6 +44,7 @@ import {
   LOG_PAGE_SIZE,
   SOURCE_AGENT,
   durationText,
+  durationTone,
   estimatedText,
   exactCount,
   formatLogSpeed,
@@ -61,6 +52,7 @@ import {
   logTimeShort,
   noDurationHintKey,
   noTtftHintKey,
+  requestCacheHitRate,
   sourceLabel,
   sourceShortLabel,
   speedHintKey,
@@ -79,7 +71,7 @@ function Dash({ title, children }: { title: string; children?: ReactNode }) {
 }
 
 /**
- * 时间列旁的请求状态徽标：按行状态返回小标签或 null（未知 / 进行中不显示）。
+ * 独立状态列。成功状态来自请求记录，错误码来自来源上报。
  *  - error：红色，有错误码显码（如 429）、无码显「失败」，悬停说明完整口径
  *    （失败前有过重试的行再带上重试次数）；
  *  - cancelled：中性灰「中断」；
@@ -93,7 +85,7 @@ function StatusBadge({ row }: { row: RequestLogRow }) {
     const n = row.retry_count ?? 0;
     return (
       <span
-        className="db-tag db-logs__status db-tag--error"
+        className="db-logs__status db-logs__status--error"
         title={
           code
             ? n > 0
@@ -115,7 +107,7 @@ function StatusBadge({ row }: { row: RequestLogRow }) {
   if (row.status === "cancelled") {
     return (
       <span
-        className="db-tag db-logs__status db-logs__status--fit db-tag--cancelled"
+        className="db-logs__status"
         title={t("dashboard.logs.statusCancelledTitle")}
       >
         {t("dashboard.logs.statusCancelled")}
@@ -127,7 +119,7 @@ function StatusBadge({ row }: { row: RequestLogRow }) {
     const code = row.error_code;
     return (
       <span
-        className="db-tag db-logs__status db-logs__status--fit db-tag--retry"
+        className="db-logs__status db-logs__status--retry"
         title={
           code
             ? n === 1
@@ -142,7 +134,14 @@ function StatusBadge({ row }: { row: RequestLogRow }) {
       </span>
     );
   }
-  return null;
+  if (row.status === "completed") {
+    return (
+      <span className="db-logs__status db-logs__status--ok">
+        {t("dashboard.logs.statusOk")}
+      </span>
+    );
+  }
+  return <Dash title={t("dashboard.logs.statusUnknownTitle")} />;
 }
 
 /** 表头（真实表格与骨架共用同一份，保证形状一致） */
@@ -166,15 +165,16 @@ function LogTableHead() {
         <th className="db-table__num db-logs__col-cost">
           {t("dashboard.logs.colCost")}
         </th>
-        <th className="db-table__num db-logs__col-duration">
-          {t("dashboard.logs.colDuration")}
-        </th>
         <th className="db-table__num db-logs__col-ttft">
           {t("dashboard.logs.colTtft")}
+        </th>
+        <th className="db-table__num db-logs__col-duration">
+          {t("dashboard.logs.colDuration")}
         </th>
         <th className="db-table__num db-logs__col-speed">
           {t("dashboard.logs.colSpeed")}
         </th>
+        <th className="db-logs__col-status">{t("dashboard.logs.colStatus")}</th>
       </tr>
     </thead>
   );
@@ -373,10 +373,12 @@ export function LogTable({
         <tbody ref={tbodyRef}>
           {rows.map((row) => {
             const cost = costOf(row.cost_usd, row.cost_cny, currency);
+            const cacheHitRate = requestCacheHitRate(row);
             const duration = estimatedText(
               durationText(row.duration_ms),
               row.timing_estimated
             );
+            const tone = durationTone(row.duration_ms);
             const ttft = estimatedText(ttftText(row.ttft_ms), row.timing_estimated);
             const speed = speedOf(row);
             const fullTime = logTimeFull(row.started_at);
@@ -402,18 +404,8 @@ export function LogTable({
                   }
                 }}
               >
-                {/* 时间 + 状态徽标：单元格 title 保留完整时间，徽标自带更具体的
-                    title（HTML 原生提示取最内层带 title 的元素，悬停徽标时生效）。
-                    内容包进 .db-logs__time 弹性容器：时间文字不收缩，错误码徽标
-                    在容器内收缩截断，有界徽标（中断 / 重试）完整显示，列宽按
-                    内容自适应（上限见 .db-logs__col-time 的 max-width） */}
                 <td className="db-logs__col-time num" title={fullTime}>
-                  <span className="db-logs__time">
-                    <span className="db-logs__time-text">
-                      {logTimeShort(row.started_at, nowMs)}
-                    </span>
-                    <StatusBadge row={row} />
-                  </span>
+                  {logTimeShort(row.started_at, nowMs)}
                 </td>
                 {/* 品牌小图标 + 短名（速度页来源列同款写法，图标 currentColor
                     跟随文字色）+ 全名 title：下拉叫 Z.ai / DeepSeek Harness，
@@ -456,7 +448,6 @@ export function LogTable({
                 <td className="db-table__num db-logs__col-output num">
                   {formatTokensLocale(row.output_tokens, locale)}
                 </td>
-                {/* 缓存读 / 缓存写合并列：精确值在 title */}
                 <td
                   className="db-table__num db-logs__col-cache num"
                   title={t("dashboard.logs.cacheCellTitle", {
@@ -464,8 +455,11 @@ export function LogTable({
                     write: exactCount(row.cache_write_tokens, locale),
                   })}
                 >
-                  {formatTokensLocale(row.cache_read_tokens, locale)} /{" "}
-                  {formatTokensLocale(row.cache_write_tokens, locale)}
+                  {cacheHitRate == null ? (
+                    <Dash title={t("dashboard.logs.metricsCacheHint")} />
+                  ) : (
+                    `${(cacheHitRate * 100).toFixed(2)}%`
+                  )}
                 </td>
                 <td className="db-table__num db-logs__col-cost num">
                   {cost > 0 ? (
@@ -481,21 +475,6 @@ export function LogTable({
                 {/* 耗时 / 首字：起点是推断的行（timing_estimated）带 ≈ 前缀 +
                     估算口径 title；缺失走灰化「—」，title 按行归属 / 来源区分
                     措辞（远端行 / Claude / Codex / 其它来源各自说明原因） */}
-                <td className="db-table__num db-logs__col-duration num">
-                  {duration != null ? (
-                    <span
-                      title={
-                        row.timing_estimated
-                          ? t("dashboard.logs.timingEstimatedHint")
-                          : undefined
-                      }
-                    >
-                      {duration}
-                    </span>
-                  ) : (
-                    <Dash title={t(noDurationHintKey(row))} />
-                  )}
-                </td>
                 <td className="db-table__num db-logs__col-ttft num">
                   {ttft != null ? (
                     <span
@@ -511,6 +490,22 @@ export function LogTable({
                     <Dash title={t(noTtftHintKey(row))} />
                   )}
                 </td>
+                <td className="db-table__num db-logs__col-duration num">
+                  {duration != null ? (
+                    <span
+                      className={tone ? `db-logs__duration--${tone}` : undefined}
+                      title={
+                        row.timing_estimated
+                          ? t("dashboard.logs.timingEstimatedHint")
+                          : undefined
+                      }
+                    >
+                      {duration}
+                    </span>
+                  ) : (
+                    <Dash title={t(noDurationHintKey(row))} />
+                  )}
+                </td>
                 <td className="db-table__num db-logs__col-speed num">
                   {speed ? (
                     <span title={t(speedHintKey(speed.basis, row.source))}>
@@ -523,6 +518,9 @@ export function LogTable({
                   ) : (
                     <Dash title={t("dashboard.logs.noSpeedTitle")} />
                   )}
+                </td>
+                <td className="db-logs__col-status">
+                  <StatusBadge row={row} />
                 </td>
               </tr>
             );
@@ -542,11 +540,11 @@ export function LogTableSkeleton() {
         <tbody>
           {Array.from({ length: LOG_PAGE_SIZE }, (_, i) => (
             <tr key={i}>
-              {Array.from({ length: 10 }, (_, col) => (
+              {Array.from({ length: 11 }, (_, col) => (
                 <td key={col}>
                   <Skeleton
                     className={`h-3 ${
-                      col === 2 ? "w-32" : col === 5 ? "w-12" : col >= 3 ? "w-10 ml-auto" : "w-16"
+                      col === 2 ? "w-32" : col >= 3 && col <= 9 ? "w-10 ml-auto" : "w-16"
                     }`}
                   />
                 </td>

@@ -1441,7 +1441,7 @@ export interface RequestLogRow {
    *  本机行 = "{source}|{来源库行 id}"；远端行 = "{source}|{device_id}|{local_rowid}"。 */
   row_key: string;
   /** 请求状态（后端归一后仅 completed / cancelled / error；未知或进行中为
-   *  null）。日志页在时间旁以徽标展示失败 / 中断 / 重试。 */
+   *  null）。日志页的状态列展示成功、失败、中断和重试。 */
   status?: "completed" | "cancelled" | "error" | null;
   /** 最终失败的错误码，或最近一次重试的错误码。 */
   error_code?: string | null;

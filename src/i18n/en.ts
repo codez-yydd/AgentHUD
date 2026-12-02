@@ -2200,13 +2200,15 @@ export const en: typeof zh = {
     "dashboard.logs.colModel": "Model",
     "dashboard.logs.colInput": "Input",
     "dashboard.logs.colOutput": "Output",
-    "dashboard.logs.colCache": "Cache",
+    "dashboard.logs.colCache": "Cache hit rate",
     "dashboard.logs.cacheCellTitle":
       "Cache read {read} · cache write {write}",
     "dashboard.logs.colCost": "Cost",
     "dashboard.logs.colDuration": "Duration",
     "dashboard.logs.colTtft": "TTFT",
     "dashboard.logs.colSpeed": "Speed",
+    "dashboard.logs.colStatus": "Status",
+    "dashboard.logs.statusUnknownTitle": "Request status is unavailable",
     // Model-speed page table columns (speed percentiles / TTFT / duration /
     // input-output / success reuse the speed.* keys from the stats dict)
     "dashboard.speed.colRank": "Rank",

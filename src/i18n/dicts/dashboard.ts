@@ -852,14 +852,15 @@ export const dashboard = {
   "dashboard.logs.colModel": "模型",
   "dashboard.logs.colInput": "输入",
   "dashboard.logs.colOutput": "输出",
-  // 缓存读 / 缓存写合并列（值形如「12.3万 / 4.5万」，精确值在 title）
-  "dashboard.logs.colCache": "缓存",
+  "dashboard.logs.colCache": "缓存命中率",
   "dashboard.logs.cacheCellTitle": "缓存读 {read} · 缓存写 {write}",
   "dashboard.logs.colCost": "花费",
   "dashboard.logs.colDuration": "耗时",
-  "dashboard.logs.colTtft": "首字",
+  "dashboard.logs.colTtft": "首字耗时",
   // 速度列：数值 + 小号 t/s 单位；≈ 表示按总耗时估算的近似速度
   "dashboard.logs.colSpeed": "速度",
+  "dashboard.logs.colStatus": "状态",
+  "dashboard.logs.statusUnknownTitle": "暂无可用的请求状态",
   // 模型速度页的表列（速度三列 / 首字 / 耗时 / 输入输出 / 成功率等复用
   // stats dict 的 speed.* 键，见 SpeedPage 表头）
   "dashboard.speed.colRank": "排名",

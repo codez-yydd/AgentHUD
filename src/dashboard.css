@@ -3371,30 +3371,6 @@ html.dark .db-shell-lights--blur .db-shell-light {
   vertical-align: 1px;
 }
 
-/* 请求日志时间列旁的请求状态徽标：error 红 / cancelled 中性 / 重试成功琥珀。
-   配色风格与上面各变体一致（半透明底 + 单色文字）；amber / 中性档走 --db-*
-   变量在 .dark 段自动提亮，无需覆盖；红档沿用本文件「错误反馈色 = rose
-   #e11d48」先例，暗色下需显式提亮（见下方 .dark 覆盖，同 db-sync__error） */
-.db-tag--error {
-  background: rgba(225, 29, 72, 0.14);
-  color: #e11d48;
-}
-
-/* 暗色下失败徽标文字提亮（固定红在 slate-900 底上偏暗，沿 db-sync__error） */
-.dark .db-tag--error {
-  color: #fb7185;
-}
-
-.db-tag--cancelled {
-  background: var(--db-track);
-  color: var(--db-text-dim);
-}
-
-.db-tag--retry {
-  background: rgba(245, 158, 11, 0.16);
-  color: var(--db-accent-amber);
-}
-
 /* ---- 差异面板 ---- */
 .db-diff__actions {
   display: flex;
@@ -3670,50 +3646,23 @@ html.dark .db-shell-lights--blur .db-shell-light {
   gap: 5px;
 }
 
-/* ---- 明细表：10 列按 1100 默认窗口的内容区（约 810px）排布——
-   时间（按内容收缩，不占声明宽，上限 172） + 来源 + 模型（自动宽，下限 75）
-   + 输入 + 输出 + 缓存 + 花费 + 耗时 + 首字 + 速度。来源列和数值列声明宽合计
-   558px，加上模型列下限 75 共 633px，再加时间列的实际内容宽；富余宽度全归
-   模型列（表里唯一的自动宽列）。1100 默认窗中英文均无横向滚动。单元格水平
-   内边距 6px（来源列加品牌图标后十列空间更紧，通用的 12px 与更早的 7px 都会
-   让英文档的 min-content 总和超出 810）。min-width 放开靠 auto 布局按内容
-   自适应；更窄的窗口 / 超长数值（跨年时间、十亿级 token）由 .db-table-wrap
-   横向滚动兜底，绝不把数值挤成两行 */
+/* 明细表：模型列分配富余宽度，紧凑数字和状态保持单行，窄窗可横向滚动。 */
 .db-logs-table {
   min-width: 0;
 }
 
-/* 十列内边距收 6px：来源列加品牌小图标后，英文档十列 min-content 总和贴着
-   1100 窗内容区，7px 会重新溢出（首尾列贴卡内边距的对齐规则（.db-card__body
-   内 first/last-child）特异性更高，仍然生效） */
 .db-logs-table th,
 .db-logs-table td {
   padding-left: 6px;
   padding-right: 6px;
 }
 
-/* 时间列：按内容自适应，宽度随本页最宽的「时间 + 徽标」组合走（多数行只有
-   「HH:mm:ss」≈ 62px）。width: 1px 是「只按内容收缩、不参与富余分配」的写法：
-   声明了定宽的列拿到的宽度 = max(声明宽, 本列最宽内容)，窗口再宽也不变长，
-   多出来的宽度全归模型列（表里唯一的自动宽列）；只写 max-width 拦不住——实测
-   窗口拉宽后这一列会涨到 300px 以上。max-width 172 是保险上限，按最坏情况
-   定——非今天时间（MM-DD HH:mm，79.2px）+ 最宽的有界标签（英文 Retried 12，
-   67px）+ 间距 + 内边距 ≈ 162px，更长的组合（如很长的错误码）仍在徽标里
-   省略，不会把表格撑宽。自动刷新或翻页时，新出现的行若带更长的组合，这一列
-   会变宽、模型列等量变窄；更窄的窗口由 .db-table-wrap 横向滚动兜底 */
 .db-logs__col-time {
   width: 1px;
-  max-width: 172px;
   white-space: nowrap;
 }
 
-/* 来源列：宽度覆盖「品牌小图标 9.75px（h-3 = 0.75rem，基准字号 13px）+
-   间距 5px + 最长短名（OpenCode ≈ 65px）+ 内边距 + 余量」，固定列宽优先于
-   按内容自适应，刷新时不随行内容跳动。来源格内容最小宽度 ≈ 91.5px（图标 +
-   间距 + nowrap 短名 + 6px×2 内边距），声明 96，实际由 auto 布局渲染
-   ≈ 92–94px：OpenCode 右侧视觉空隙 zh ≈ 8px / en ≈ 7px，十列内边距收 6px
-   后中英文 1100 窗均无横向滚动（除时间列外的声明合计 633px，时间列按内容收缩）；更窄的窗口由
-   .db-table-wrap 横向滚动兜底 */
+/* 来源列覆盖品牌图标和最长短名。 */
 .db-logs__col-source {
   width: 96px;
   white-space: nowrap;
@@ -3748,9 +3697,8 @@ html.dark .db-shell-lights--blur .db-shell-light {
   width: 60px;
 }
 
-/* 缓存列（缓存读 / 缓存写合并）：两项并列 + 中间分隔，略宽于普通数值列 */
 .db-logs__col-cache {
-  width: 92px;
+  width: 84px;
 }
 
 .db-logs__col-cost {
@@ -3762,11 +3710,18 @@ html.dark .db-shell-lights--blur .db-shell-light {
 }
 
 .db-logs__col-ttft {
-  width: 58px;
+  width: 66px;
 }
 
-/* 速度：数值 + t/s 单位单行（计时口径完整说明在 title，第二行小字不再占
-   一行高度——十列预算下它会让整列多出一行） */
+.db-logs__col-status {
+  width: 90px;
+  white-space: nowrap;
+}
+
+.db-logs__col-status .db-table__dash {
+  text-align: left;
+}
+
 .db-logs__col-speed {
   width: 66px;
   white-space: nowrap;
@@ -3793,52 +3748,39 @@ html.dark .db-shell-lights--blur .db-shell-light {
   white-space: nowrap;
 }
 
-/* 时间列内容容器：约束在列内容区内（max-width: 100%），flex 布局按角色
-   分配宽度——时间文字不收缩（.db-logs__time-text）、有界徽标（中断 / 重试）
-   完整显示（--fit）、错误码徽标收缩截断；gap 提供时间与徽标的 4px 间距。
-   无徽标的行只有时间文字，观感与纯文本一致（左对齐、垂直居中） */
-.db-logs__time {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  max-width: 100%;
-  vertical-align: middle;
-}
-
-/* 时间文字：弹性容器里的固定项（不参与收缩），不换行由 .db-logs__col-time
-   的 nowrap 继承保证 */
-.db-logs__time-text {
-  flex: none;
-}
-
-/* 时间列旁的状态徽标（db-tag + 状态变体共用）。时间列是 .num 等宽字体，
-   徽标沿 UI 无衬线栈（与其它 .db-tag 使用处一致——标签不是数字读数），
-   英文标签明显更窄，给列宽预算留余量。错误码徽标是弹性容器里唯一可收缩
-   的项：min-width: 0 让表格自动布局的列最小内容宽不含它（长错误码不撑宽
-   列），省略号收尾、完整码在悬停提示里不丢信息 */
 .db-logs__status {
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text",
-    "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei",
-    sans-serif;
-  flex: 0 1 auto;
-  min-width: 0;
+  display: inline-block;
+  max-width: 78px;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
-  /* 上限盖住较长的枚举错误码（rate_limited ≈ 78px）：时间列改 max-width 后
-     按上限算——最坏组合 跨月时间（79.2px）+ gap 4 + 有界徽标 67 + 内边距 12
-     ≈ 162 ≤ 172，常见长码完整显示不折省略号；跨月时间 + 更长错误码超出上限
-     的行徽标让位收缩（完整码仍在 title）；常见短码（429 / 重试 12 / 中断）
-     远小于它，观感不变 */
-  max-width: 84px;
+  vertical-align: middle;
+  color: var(--db-text-dim);
 }
 
-/* 有界徽标（中断 / 重试 N）：完整显示不收缩（重试次数就是要传达的信息），
-   不受错误码上限钳制，其最宽组合（英文 Retried 12 ≈ 67px）已计入时间列
-   max-width 的 172 上限 */
-.db-logs__status--fit {
-  flex: none;
-  max-width: none;
+.db-logs__status::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-inline-end: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  vertical-align: 1px;
+}
+
+.db-logs__status--ok,
+.db-logs__duration--fast {
+  color: var(--db-chip-text);
+}
+
+.db-logs__status--retry,
+.db-logs__duration--slow {
+  color: var(--db-accent-amber);
+}
+
+.db-logs__status--error,
+.db-logs__duration--very-slow {
+  color: var(--db-quota-danger);
 }
 
 /* 远端行的设备徽标：来源列内第二行小字，观感对齐速度单位的弱化层级
