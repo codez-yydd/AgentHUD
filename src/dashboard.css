@@ -9365,29 +9365,20 @@ body.card-resizing * {
 }
 
 /* ============================================================
- * 皮肤中心页（SkinPage）：hub 入口卡 + 子页嵌入容器。
- * 子页复用面板皮肤组件本体（SkinStandalonePanel / ThemePanel，
- * 300px 窄窗版式），此处只做容器级适配，不改组件。
+ * 皮肤中心：Agent 卡片网格、Agent 标签栏与原有设置表单的布局适配。
  * ============================================================ */
 
-/* hub 视图内容上限：hub 沿用 .db-page（1280 上限）而子页 .db-skin-embed
-   是 860，点进子页内容宽骤收 + 页头字号同步降档，双重跳变观感差；hub
-   收到 1000 居中后跳变收敛（子页仍保留「进入专注视图」的收窄语义） */
 .db-page.db-skin-hub-page {
-  max-width: 1000px;
+  max-width: 860px;
 }
 
-/* hub 双列入口卡：大窗下两卡并排（窄窗 SkinHubPanel 的单列卡在此会
-   呈"300px 内容孤悬大窗"的观感，故按主窗口骨架重排） */
 .db-skin-hub {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
   gap: 14px;
   align-items: stretch;
 }
 
-/* 入口卡：db-card 面 + hover 提亮（语义沿窄窗 EntryCard：图标 + 标题 +
-   一行说明 + 右侧箭头）；配色走 --db-* 变量，亮暗自动跟随 */
 .db-skin-entry {
   display: flex;
   align-items: center;
@@ -9407,6 +9398,12 @@ body.card-resizing * {
 
 .db-skin-entry:active {
   transform: scale(0.99);
+}
+
+.db-skin-entry:focus-visible,
+.db-skin-agent-header .db-seg__btn:focus-visible {
+  outline: 2px solid var(--db-accent-sky);
+  outline-offset: 2px;
 }
 
 .db-skin-entry__icon {
@@ -9467,6 +9464,30 @@ body.card-resizing * {
   flex-direction: column;
 }
 
+.db-skin-agent-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  flex: none;
+  margin-inline: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--db-border);
+}
+
+.db-skin-agent-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--db-text);
+}
+
+.db-skin-panel {
+  flex: 1;
+  min-height: 0;
+}
+
 /* 窄窗版式的大窗适配（仅本嵌入容器作用域）：皮肤组件文案按 9/10/11px
    小字排版，大窗下按主窗口层级提档——说明文字 13px 第二档、正文标签
    12-13px、卡片标题 14px / 600（见下方 .section-title），读起来像主窗口
@@ -9525,36 +9546,6 @@ body.card-resizing * {
 
 .db-skin-embed .toolbar-btn {
   font-size: 13px;
-}
-
-/* 嵌入页头：主窗口左对齐版式——「返回」在左、标题紧挨其后（不再居中），
-   标题 18px / 600 对齐主窗口页头标题档（!important 压过 text-[13px]
-   字号工具类——页头 h1 也带该类）；底部发丝线统一到 --db-border。
-   右侧占位组（重复的主题 / 语言切换，与侧栏底部那组重复）整体隐藏。
-   border-b + slate-900/8 组合只出现在 PageHeader 根上（两个子页共用） */
-.db-skin-embed .border-b.border-slate-900\/8 {
-  padding: 13px 16px 12px;
-  border-bottom-color: var(--db-border);
-}
-
-.db-skin-embed .border-b.border-slate-900\/8 > .flex.items-center.justify-between {
-  justify-content: flex-start;
-  gap: 10px;
-}
-
-.db-skin-embed .border-b.border-slate-900\/8 .btn-ghost {
-  font-size: 13px;
-}
-
-.db-skin-embed h1 {
-  font-size: 18px !important;
-  font-weight: 600;
-  text-align: left;
-  color: var(--db-text);
-}
-
-.db-skin-embed .min-w-\[2\.5rem\] {
-  display: none;
 }
 
 /* ---- 嵌入内容的中性化（组件是 Tailwind 硬编码色，只能在此作用域覆写）----

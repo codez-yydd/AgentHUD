@@ -55,9 +55,6 @@ export const dashboard = {
   "dashboard.sync.desc": "本机同步状态、服务端设备管理与数据清理。",
   "dashboard.accounts.desc": "ZCode 账号快照管理，以及各 Agent 源本地登录凭证的一览。",
   "dashboard.pricing.desc": "模型单价维护与价格表更新。",
-  // 皮肤中心页说明：两张入口卡（免注入 / 需注入）沿用 theme 域既有文案
-  "dashboard.skin.desc":
-    "会话悬浮窗、桌面宠物与 ZCode 动态壁纸的外观设置入口。",
   "dashboard.about.desc": "应用信息、版本与更新，以及项目仓库与反馈入口。",
 
   // 悬浮窗统计页的主窗口入口（头部工具条图标按钮 + 完整提示/aria）

@@ -788,17 +788,12 @@ export const en: typeof zh = {
   } satisfies typeof settings),
 
   ...({
-    "theme.title": "Skin",
     "theme.toolbarEntry": "Skin",
-    // Sub-page titles / hub entry card titles: no-injection (standalone
-    // windows, no skin install needed) / requires skin injection into ZCode
-    "theme.sectionStandalone": "No injection · standalone windows",
-    "theme.sectionInjected": "Requires ZCode injection",
-    // One-line descriptions of the two entry cards on the hub page
-    "theme.hubStandaloneDesc":
-      "Session HUD and desktop pet — usable without installing the skin",
-    "theme.hubInjectedDesc":
-      "Live wallpaper skin and injected usage bars — install and inject into ZCode first",
+    "theme.zcodeCardDesc": "Live wallpapers, usage bars, session HUD, and desktop pets",
+    "theme.backToAgents": "Back to agents",
+    "theme.tabList": "ZCode skin modes",
+    "theme.tabStandalone": "No injection",
+    "theme.tabInjected": "Injection",
     "theme.loading": "Loading wallpaper state…",
 
     "theme.cardTitle": "ZCode Live Wallpaper",
@@ -1377,10 +1372,6 @@ export const en: typeof zh = {
       "ZCode account snapshot management and an overview of local agent credentials.",
     "dashboard.pricing.desc":
       "Model unit-price maintenance and pricing table updates.",
-    // Skin center page: two entry cards (injection-free / injection required)
-    // reuse the existing theme.* copy
-    "dashboard.skin.desc":
-      "Appearance settings for the session HUD, desktop pet and ZCode dynamic wallpaper.",
     "dashboard.about.desc":
       "App info, version and updates, plus project links and feedback.",
 

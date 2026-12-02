@@ -24,7 +24,6 @@ import {
 import {
   AlertBanner,
   PageBody,
-  PageHeader,
   PageShell,
   PillButton,
   PillGroup,
@@ -51,11 +50,7 @@ const baseName = (p: string) => p.split(/[\\/]/).pop() ?? p;
  * （pet.json），改完经 setPetConfig 即时生效。
  */
 
-interface Props {
-  onBack: () => void;
-}
-
-export function SkinStandalonePanel({ onBack }: Props) {
+export function SkinStandalonePanel() {
   const { t } = useI18n();
   const [error, setError] = useState<string | null>(null);
   const [flash, setFlash] = useState<string | null>(null);
@@ -268,7 +263,6 @@ export function SkinStandalonePanel({ onBack }: Props) {
 
   return (
     <PageShell>
-      <PageHeader title={t("theme.sectionStandalone")} onBack={onBack} />
       <PageBody className="page-stack">
         {error && <AlertBanner>{error}</AlertBanner>}
         {flash && <AlertBanner type="success">{flash}</AlertBanner>}

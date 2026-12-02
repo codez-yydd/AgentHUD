@@ -1,25 +1,16 @@
 /**
- * 皮肤域词典：三层页面结构共用——
- * 1. SkinHubPanel 分类页（theme.title + theme.hub*Desc 入口说明）；
- * 2. SkinStandalonePanel 免注入子页（会话悬浮窗 + 桌面宠物，
- *    theme.sectionStandalone 兼作页标题）；
- * 3. ThemePanel 需注入子页（Agent 安装/壁纸库/效果参数，
- *    theme.sectionInjected 兼作页标题）。
+ * 皮肤中心的 Agent 入口、标签栏和设置表单文案。
  * 进度 stage 文案（theme.stage.*）与 Rust 侧 zbar://agent-theme-progress
  * 事件的 stage 值一一对应。
  */
 
 export const theme = {
-  "theme.title": "皮肤",
-  // 主面板工具栏入口按钮（SVG 调色板图标）
   "theme.toolbarEntry": "皮肤",
-  // 子页标题/分类页入口卡标题：免注入（独立窗口功能，不依赖皮肤安装）/
-  // 需注入（需先安装皮肤注入 ZCode）
-  "theme.sectionStandalone": "免注入 · 独立窗口",
-  "theme.sectionInjected": "需注入 ZCode",
-  // 分类页两张入口卡的一行说明
-  "theme.hubStandaloneDesc": "会话悬浮窗与桌面宠物，无需安装皮肤即可使用",
-  "theme.hubInjectedDesc": "动态壁纸皮肤与注入版统计条，需先安装并注入 ZCode",
+  "theme.zcodeCardDesc": "动态壁纸、统计条、会话悬浮窗和桌面宠物",
+  "theme.backToAgents": "返回 Agent 列表",
+  "theme.tabList": "ZCode 皮肤类型",
+  "theme.tabStandalone": "免注入",
+  "theme.tabInjected": "注入",
   "theme.loading": "正在读取壁纸状态…",
 
   // ===== Agent 应用卡片 =====

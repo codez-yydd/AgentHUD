@@ -22,7 +22,6 @@ import {
   BtnSecondary,
   LoadingState,
   PageBody,
-  PageHeader,
   PageShell,
   SettingsCard,
   StatusBadge,
@@ -313,10 +312,6 @@ const isCurrentEntry = (
 /** 需要二次确认浮层的危险动作 */
 type ConfirmAction = "install" | "uninstall";
 
-interface Props {
-  onBack: () => void;
-}
-
 /**
  * 需注入子页：ZCode 动态壁纸的安装 / 还原 / 壁纸库 / 效果参数面板
  * （皮肤分类页的「需注入 ZCode」入口；免注入功能——会话悬浮窗与
@@ -327,7 +322,7 @@ interface Props {
  * - 安装/还原由 Rust 侧经 zbar://agent-theme-progress 事件推送分阶段进度
  * - 滑块本地即时反馈，300ms 防抖整体落盘 set_agent_theme_params
  */
-export function ThemePanel({ onBack }: Props) {
+export function ThemePanel() {
   const { t } = useI18n();
   // null = 首屏状态读取中；读取失败保持 null 并经 AlertBanner 提示
   const [state, setState] = useState<AgentThemeState | null>(null);
@@ -442,6 +437,13 @@ export function ThemePanel({ onBack }: Props) {
       setPanelSticky(false).catch(() => {});
       if (saveTimer.current !== undefined) {
         window.clearTimeout(saveTimer.current);
+        saveTimer.current = undefined;
+        const pendingParams = paramsRef.current;
+        if (pendingParams) {
+          setAgentThemeParams("zcode", pendingParams).catch((error) => {
+            console.error("Failed to save wallpaper parameters when leaving the tab", error);
+          });
+        }
       }
       if (flashTimer.current !== undefined) {
         window.clearTimeout(flashTimer.current);
@@ -824,7 +826,6 @@ export function ThemePanel({ onBack }: Props) {
   if (!state) {
     return (
       <PageShell>
-        <PageHeader title={t("theme.sectionInjected")} onBack={onBack} />
         {error ? (
           <PageBody>
             <AlertBanner>{error}</AlertBanner>
@@ -855,7 +856,6 @@ export function ThemePanel({ onBack }: Props) {
   return (
     <div className="relative h-full">
       <PageShell>
-        <PageHeader title={t("theme.sectionInjected")} onBack={onBack} />
         <PageBody className="page-stack">
           {error && <AlertBanner>{error}</AlertBanner>}
           {flash && !busy && (
