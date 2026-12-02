@@ -89,6 +89,9 @@ objc2-core-media = "0.3"
 objc2 = "0.6"
 objc2-app-kit = "0.3"
 objc2-foundation = { version = "0.3", features = ["NSProcessInfo"] }
+# 截图 OCR：直接把 RGBA 画布交给系统 Vision。
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["CGColorSpace", "CGDataProvider", "CGImage"] }
+objc2-vision = { version = "0.3", default-features = false, features = ["VNObservation", "VNRecognizeTextRequest", "VNRequest", "VNRequestHandler", "objc2-core-graphics"] }
 
 [target.'cfg(windows)'.dependencies]
 # 读取 Windows 系统代理设置（HKCU Internet Settings），wham/usage 实时额度查询用

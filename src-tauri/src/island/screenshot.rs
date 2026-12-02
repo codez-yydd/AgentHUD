@@ -38,6 +38,8 @@ pub const SHOT_SAVED_EVENT: &str = "zbar://shot-saved";
 /// 录屏中途失败：覆盖层据此弹提示
 pub const SHOT_RECORD_ERROR_EVENT: &str = "zbar://shot-record-error";
 
+#[cfg(target_os = "macos")]
+mod ocr_macos;
 mod record;
 // 命令宏会生成同名的 `__cmd__*` 辅助项，必须整体 re-export 才能被
 // `generate_handler!` 找到。
@@ -3422,9 +3424,11 @@ pub fn on_pin_close_requested(app: &AppHandle, label: &str) {
 // 本地 OCR / 二维码
 // ============================================================
 
-fn ocr_image(image: &image::RgbaImage) -> Result<OcrResult, String> {
+fn ocr_image(image: image::RgbaImage) -> Result<OcrResult, String> {
     #[cfg(target_os = "windows")]
     {
+        use windows::core::HSTRING;
+        use windows::Globalization::Language;
         use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
         use windows::Media::Ocr::OcrEngine;
         use windows::Storage::Streams::DataWriter;
@@ -3434,20 +3438,20 @@ fn ocr_image(image: &image::RgbaImage) -> Result<OcrResult, String> {
             let _ = RoInitialize(RO_INIT_MULTITHREADED);
         }
         let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600).max(512);
-        let src = if image.width() > max_dim || image.height() > max_dim {
+        let image = if image.width() > max_dim || image.height() > max_dim {
             let ratio = (max_dim as f64 / image.width().max(image.height()) as f64).min(1.0);
             let nw = (image.width() as f64 * ratio).round().max(1.0) as u32;
             let nh = (image.height() as f64 * ratio).round().max(1.0) as u32;
-            image::imageops::resize(image, nw, nh, image::imageops::FilterType::Triangle)
+            image::imageops::resize(&image, nw, nh, image::imageops::FilterType::Triangle)
         } else {
-            image.clone()
+            image
         };
-        let mut bgra = Vec::with_capacity((src.width() * src.height() * 4) as usize);
-        for px in src.pixels() {
-            bgra.extend_from_slice(&[px[2], px[1], px[0], 255]);
+        let (width, height) = image.dimensions();
+        let mut bgra = image.into_raw();
+        for pixel in bgra.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+            pixel[3] = 255;
         }
-        let engine = OcrEngine::TryCreateFromUserProfileLanguages()
-            .map_err(|e| format!("Windows OCR 不可用（请先在系统设置中安装语言识别组件）: {e}"))?;
         let writer = DataWriter::new().map_err(|e| format!("创建 OCR 缓冲区失败: {e}"))?;
         writer
             .WriteBytes(&bgra)
@@ -3458,57 +3462,164 @@ fn ocr_image(image: &image::RgbaImage) -> Result<OcrResult, String> {
         let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
             &buffer,
             BitmapPixelFormat::Bgra8,
-            src.width() as i32,
-            src.height() as i32,
+            width as i32,
+            height as i32,
         )
         .map_err(|e| format!("创建 OCR 位图失败: {e}"))?;
-        let result = engine
-            .RecognizeAsync(&bitmap)
-            .map_err(|e| format!("启动 OCR 失败: {e}"))?
-            .get()
-            .map_err(|e| format!("OCR 识别失败: {e}"))?;
-        let text = result
-            .Text()
-            .map(|t| t.to_string_lossy())
-            .unwrap_or_default();
-        let mut lines = Vec::new();
-        if let Ok(list) = result.Lines() {
-            for line in list {
-                if let Ok(t) = line.Text() {
-                    let s = t.to_string_lossy();
-                    if !s.trim().is_empty() {
-                        lines.push(s);
-                    }
-                }
+
+        let engine_for = |tag: &str| {
+            let language = Language::CreateLanguage(&HSTRING::from(tag)).ok()?;
+            OcrEngine::TryCreateFromLanguage(&language).ok()
+        };
+        let profile_engine = OcrEngine::TryCreateFromUserProfileLanguages().ok();
+        let primary_language = profile_engine
+            .as_ref()
+            .and_then(|engine| engine.RecognizerLanguage().ok())
+            .and_then(|language| language.LanguageTag().ok())
+            .map(|tag| tag.to_string_lossy().to_ascii_lowercase());
+        let primary_language = primary_language
+            .as_deref()
+            .and_then(|tag| tag.split('-').next());
+        let chinese_engine = || engine_for("zh-Hans-CN").or_else(|| engine_for("zh-Hant-TW"));
+        let english_engine = || engine_for("en-US").or_else(|| engine_for("en-GB"));
+        let (primary, chinese) = match primary_language {
+            Some("zh") => (english_engine(), profile_engine),
+            Some("en") => (profile_engine, chinese_engine()),
+            Some(_) => (profile_engine, None),
+            None => (profile_engine.or_else(english_engine), chinese_engine()),
+        };
+        // 在同一个位图上发起两个异步识别，避免串行等待，也不重复解码截图。
+        let primary = primary.map(|engine| engine.RecognizeAsync(&bitmap));
+        let chinese = chinese.map(|engine| engine.RecognizeAsync(&bitmap));
+        let primary = primary.map(|op| op.and_then(|op| op.get()).map(read_windows_ocr));
+        let chinese = chinese.map(|op| op.and_then(|op| op.get()).map(read_windows_ocr));
+
+        match (primary, chinese) {
+            (Some(Ok(primary)), Some(Ok(chinese)))
+                if !primary.ok || contains_han_run(&chinese.text) =>
+            {
+                Ok(chinese)
             }
+            (Some(Ok(result)), _) | (_, Some(Ok(result))) => Ok(result),
+            (Some(Err(error)), _) | (_, Some(Err(error))) => {
+                Err(format!("Windows OCR 识别失败: {error}"))
+            }
+            (None, None) => Err("Windows OCR 不可用，请先在系统设置中安装语言识别组件".into()),
         }
-        let clean = text.trim().to_string();
-        return Ok(OcrResult {
-            ok: !clean.is_empty(),
-            text: clean.clone(),
-            lines,
-            error: if clean.is_empty() {
-                "未识别到文字".into()
-            } else {
-                String::new()
-            },
-        });
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        ocr_macos::recognize_text(&image)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = image;
-        Err("OCR 目前仅支持 Windows".into())
+        Err("OCR 目前仅支持 Windows / macOS".into())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn is_han(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{323af}'
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn contains_han_run(text: &str) -> bool {
+    // WinRT 可能在汉字之间插入空格。忽略单个误认的汉字和同一字形的重复。
+    let mut previous = None;
+    for ch in text.chars() {
+        if is_han(ch) {
+            if previous.is_some_and(|previous| previous != ch) {
+                return true;
+            }
+            previous = Some(ch);
+        } else if !matches!(ch, ' ' | '\t') {
+            previous = None;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn clean_windows_ocr_line(text: &str) -> String {
+    let text = text.trim();
+    let mut clean = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut previous = None;
+    while let Some(ch) = chars.next() {
+        // 中文引擎会给逐字识别出的汉字添加空格。保留英文和代码原有的空格。
+        let han_space = ch == ' '
+            && previous.is_some_and(is_han)
+            && chars.peek().is_some_and(|&next| {
+                is_han(next) || matches!(next, '。' | '，' | '、' | '；' | '：' | '？' | '！')
+            });
+        if !han_space {
+            clean.push(ch);
+        }
+        previous = Some(ch);
+    }
+    clean
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_ocr(result: windows::Media::Ocr::OcrResult) -> OcrResult {
+    let lines: Vec<String> = result
+        .Lines()
+        .into_iter()
+        .flat_map(|lines| lines.into_iter())
+        .filter_map(|line| line.Text().ok())
+        .map(|text| clean_windows_ocr_line(&text.to_string_lossy()))
+        .filter(|text| !text.is_empty())
+        .collect();
+    let text = if lines.is_empty() {
+        result
+            .Text()
+            .map(|text| clean_windows_ocr_line(&text.to_string_lossy()))
+            .unwrap_or_default()
+    } else {
+        lines.join("\n")
+    };
+    let ok = !text.is_empty();
+    OcrResult {
+        ok,
+        text,
+        lines,
+        error: if ok { String::new() } else { "未识别到文字".into() },
     }
 }
 
 #[tauri::command]
 pub async fn shot_ocr(data_url: String) -> Result<OcrResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let image = decode_data_url(&data_url)?;
-        ocr_image(&image)
-    })
-    .await
-    .map_err(|e| join_error_message("OCR", e))?
+    tauri::async_runtime::spawn_blocking(move || ocr_image(decode_data_url(&data_url)?))
+        .await
+        .map_err(|e| join_error_message("OCR", e))?
+}
+
+/// 截图画布走原始 RGBA IPC，省去 PNG 编码、Base64 和解码。
+#[tauri::command]
+pub async fn shot_ocr_pixels(request: tauri::ipc::Request<'_>) -> Result<OcrResult, String> {
+    let tauri::ipc::InvokeBody::Raw(packet) = request.body() else {
+        return Err("OCR 需要原始 RGBA 字节".into());
+    };
+    let Some((header, pixels)) = packet.split_at_checked(8) else {
+        return Err("OCR 位图缺少尺寸".into());
+    };
+    let width = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    let height = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|area| area.checked_mul(4));
+    if width == 0 || height == 0 || expected != Some(pixels.len()) {
+        return Err("OCR 位图尺寸与像素数据不匹配".into());
+    }
+    let image = image::RgbaImage::from_raw(width, height, pixels.to_vec())
+        .ok_or_else(|| "无法读取 OCR 位图".to_string())?;
+    tauri::async_runtime::spawn_blocking(move || ocr_image(image))
+        .await
+        .map_err(|e| join_error_message("OCR", e))?
 }
 
 fn qr_image(image: &image::RgbaImage) -> Result<QrResult, String> {

@@ -481,7 +481,8 @@ Rust 和 React。许可证见 [第三方声明](../THIRD_PARTY_NOTICES.md)。
 - **滚动长截图**：框选后按 `Ctrl+Shift+R`（或点“开始滚动”），编辑器移出屏幕，向选区中心窗口发送真实滚轮消息，逐帧抓取并按行签名拼接；支持网页、聊天记录、文档等常规滚动容器。Windows 走 `PostMessage`+`mouse_event`，macOS 用 CoreGraphics `CGEventCreateScrollWheelEvent` 投像素级滚轮事件（首次使用需在「系统设置 → 隐私与安全性 → 辅助功能」里勾选 AgentHUD，未授权会给出明确提示）。
 - **标注器**：矩形/椭圆/箭头/画笔/高亮/文字/序号/马赛克/模糊，颜色与线宽、撤销重做、重新框选。
 - **贴图**：`Ctrl+P`，把当前画面钉成无边框置顶窗口，可拖动、按比例缩放、复制、保存。
-- **本地 OCR**：`Ctrl+Shift+O`，走 Windows.Media.Ocr，不联网；结果可直接复制。
+- **本地 OCR**：点「提取文字」后，截图原始像素直接交给本机识别引擎，结果可复制。Windows 使用 Windows.Media.Ocr，首选中英文且安装了相应组件时自动处理中文、英文与混排。macOS 10.15 起使用 Apple Vision，识别语言随系统版本变化，支持自动检测的版本会启用它。
+- **截图翻译**。选区工具栏点「截图翻译」，或按 Windows 的 `Ctrl+Shift+T`、macOS 的 `⌘⇧T`。先在本机识别文字，再用灵动岛设置里保存的翻译平台或自定义接口生成简体中文译文。翻译接口收到的是识别出的文字，结果可分别复制原文和译文。
 - **二维码**：`Ctrl+Shift+Q`，本地 `rqrr` 解码，结果可复制。
 - **录屏**（飞书式）：框选后选 `MP4` / `GIF`、是否画鼠标，点「开始录制」或
   `Ctrl+Shift+G`。覆盖层隐藏（录制期间不显示），屏幕右下角浮出录制条
@@ -625,7 +626,7 @@ Rust 和 React。许可证见 [第三方声明](../THIRD_PARTY_NOTICES.md)。
 - **截图**：`island/screenshot.rs` 用 GDI `BitBlt` / `PrintWindow` 抓屏，
   PNG 原始字节走 `shot_session_image` raw IPC；滚动截图用
   `PostMessage(WM_MOUSEWHEEL)` + 真实输入补发，按行签名搜索重叠拼接；OCR 用
-  WinRT `Windows.Media.Ocr`；二维码用 `rqrr`；GIF 用 `gif` crate；MP4 用
+  WinRT $win（Windows）或 Apple Vision（macOS）；二维码用 `rqrr`；GIF 用 $gif crate；MP4 用
   VideoToolbox（H.264）+ `mp4` crate。截图设置存在 `island.db` 的
   `shot_settings` 表。
 

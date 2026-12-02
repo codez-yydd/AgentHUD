@@ -1383,20 +1383,6 @@ export async function copyText(text: string): Promise<void> {
   return invoke("shot_copy_text", { text });
 }
 
-/** 图片 → 文字（复用截图 OCR 命令，入参是 data URL） */
-export async function ocrImage(dataUrl: string): Promise<{
-  ok: boolean;
-  text: string;
-  lines: string[];
-  error: string;
-}> {
-  if (!IS_TAURI) {
-    const text = "AgentHUD · 剪贴板 OCR 预览文本\n第二行示例内容";
-    return delay({ ok: true, text, lines: text.split("\n"), error: "" }, 400);
-  }
-  return invoke("shot_ocr", { dataUrl });
-}
-
 // ===== 片段库 =====
 
 export async function listSnippets(): Promise<Snippet[]> {

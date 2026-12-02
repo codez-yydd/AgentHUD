@@ -369,9 +369,18 @@ export async function closePin(id: number): Promise<void> {
   return invoke("shot_pin_close", { id });
 }
 
-export async function ocrShot(dataUrl: string): Promise<OcrResult> {
-  if (!IS_TAURI) return delay(mockOcr(), 700);
-  return invoke<OcrResult>("shot_ocr", { dataUrl });
+export async function ocrShot(source: ImageData | string): Promise<OcrResult> {
+  if (!IS_TAURI) return delay(mockOcr(), 400);
+  if (typeof source === "string") {
+    return invoke<OcrResult>("shot_ocr", { dataUrl: source });
+  }
+  const { width, height, data } = source;
+  const packet = new Uint8Array(8 + data.byteLength);
+  const header = new DataView(packet.buffer);
+  header.setUint32(0, width, true);
+  header.setUint32(4, height, true);
+  packet.set(data, 8);
+  return invoke<OcrResult>("shot_ocr_pixels", packet);
 }
 
 export async function qrShot(dataUrl: string): Promise<QrResult> {

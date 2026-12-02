@@ -11,11 +11,12 @@ import {
   type ReactElement,
 } from "react";
 import { flushSync } from "react-dom";
+import { translateText } from "../dashboard/islandSettings/wset/settingsApi";
 import { IS_TAURI } from "../island/api";
 import { IS_MAC, IS_WINDOWS, shortcutParts, shortcutText } from "../shortcuts";
 import {
   activateShotScreen,
-  closeShot,
+  closeShot as closeShotWindow,
   copyShot,
   copyShotBitmap,
   copyText,
@@ -122,6 +123,13 @@ interface DrawDrag {
   points: number[];
 }
 
+type ShotTranslation =
+  | { state: "loading" }
+  | { state: "ready"; text: string }
+  | { state: "error"; message: string };
+
+type OcrModal = { kind: "ocr"; result: OcrResult; translation?: ShotTranslation };
+
 const COLORS = ["#ffffff", "#ff5d6c", "#ffb84d", "#56d98b", "#6ea8ff", "#c79bff", "#ff7ad9"];
 const WIDTHS = [2, 4, 6, 9];
 const TOOL_META: { key: Tool; label: string; hotkey: string }[] = [
@@ -206,7 +214,7 @@ async function canvasToPngBytes(canvas: HTMLCanvasElement): Promise<Uint8Array> 
   return new Uint8Array(await blob.arrayBuffer());
 }
 
-/** PNG 字节转 data URL：FileReader 异步转换，给保存 / 贴图 / OCR 这些仍以
+/** PNG 字节转 data URL：FileReader 异步转换，给保存 / 贴图等仍以
  *  data URL 为入参的命令复用，同样不在主线程拼大字符串。 */
 function pngBytesToDataUrl(bytes: Uint8Array): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -260,8 +268,9 @@ export default function ShotApp() {
   const [toast, setToast] = useState("");
   const [busy, setBusy] = useState("");
   const [modal, setModal] = useState<
-    { kind: "ocr"; result: OcrResult } | { kind: "qr"; result: QrResult } | null
+    OcrModal | { kind: "qr"; result: QrResult } | null
   >(null);
+  const ocrRequest = useRef<AbortController | null>(null);
   const [settings, setSettings] = useState<ShotSettings | null>(null);
   const [historyNote, setHistoryNote] = useState("");
   // 录屏设置：格式与鼠标指针，选完区域后直接在截图条里调
@@ -769,7 +778,7 @@ export default function ShotApp() {
         void closeShot();
         return;
       }
-      if (typing) return;
+      if (typing || modal) return;
       // 录屏倒计时中 Enter/空格 = 跳过剩余等待立即开录；其余快捷键照旧忽略：
       // 既防 Ctrl+Shift+G 重入，也避免滚动快捷键在录制即将开始时又改动选区
       if (recCountdownRef.current) {
@@ -878,6 +887,11 @@ export default function ShotApp() {
       if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "o") {
         event.preventDefault();
         void runOcr();
+        return;
+      }
+      if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "t") {
+        event.preventDefault();
+        void runOcr(true);
         return;
       }
       if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "q") {
@@ -1510,7 +1524,7 @@ export default function ShotApp() {
     return canvasToPngBytes(await getExportCanvas());
   }
 
-  /** 保存 / 贴图 / OCR / 二维码仍是 data URL 入参，从这里转一道。 */
+  /** 保存、贴图和二维码使用 data URL。 */
   async function exportImageDataUrl(): Promise<string> {
     return pngBytesToDataUrl(await exportImageBytes());
   }
@@ -1584,15 +1598,45 @@ export default function ShotApp() {
     }
   }
 
-  async function runOcr() {
+  function closeShot() {
+    ocrRequest.current?.abort();
+    return closeShotWindow();
+  }
+
+  async function translateOcr(result: OcrResult) {
+    const pending: OcrModal = { kind: "ocr", result, translation: { state: "loading" } };
+    setModal(pending);
+    let translation: ShotTranslation;
+    try {
+      translation = { state: "ready", text: await translateText(result.text) };
+    } catch (error) {
+      translation = { state: "error", message: error instanceof Error ? error.message : String(error) };
+    }
+    // 关闭结果或重新截图后，不让旧请求重新打开结果窗口。
+    setModal((current) => current === pending ? { ...pending, translation } : current);
+  }
+
+  async function runOcr(translate = false) {
     if (busy) return;
+    const request = new AbortController();
+    ocrRequest.current = request;
     setBusy("正在识别文字…");
     try {
-      const result = await ocrShot(await exportImageDataUrl());
-      setModal({ kind: "ocr", result });
+      redraw();
+      const canvas = await getExportCanvas();
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("画布尚未准备好");
+      const result = await ocrShot(ctx.getImageData(0, 0, canvas.width, canvas.height));
+      if (request.signal.aborted) return;
+      if (translate && result.ok && result.text.trim()) {
+        void translateOcr(result);
+      } else {
+        setModal({ kind: "ocr", result });
+      }
     } catch (error) {
-      showToast(String(error), 4200);
+      if (!request.signal.aborted) showToast(String(error), 4200);
     } finally {
+      if (ocrRequest.current === request) ocrRequest.current = null;
       setBusy("");
     }
   }
@@ -2162,6 +2206,15 @@ export default function ShotApp() {
                 <button type="button" className="shot-action" title={`提取文字（${shortcutText("Ctrl+Shift+O")}）`} onClick={() => void runOcr()}>
                   <ShotIcon name="ocr" size={15} />
                 </button>
+                <button
+                  type="button"
+                  className="shot-action"
+                  aria-label="截图翻译"
+                  title={`截图翻译（${shortcutText("Ctrl+Shift+T")}）`}
+                  onClick={() => void runOcr(true)}
+                >
+                  <ShotIcon name="translate" size={15} />
+                </button>
                 <button type="button" className="shot-action" title={`识别二维码（${shortcutText("Ctrl+Shift+Q")}）`} onClick={() => void runQr()}>
                   <ShotIcon name="qr" size={15} />
                 </button>
@@ -2219,10 +2272,18 @@ export default function ShotApp() {
 
       {modal ? (
         <div className="shot-modal-backdrop" onPointerDown={() => setModal(null)}>
-          <div className="shot-modal" onPointerDown={(event) => event.stopPropagation()}>
+          <div
+            className={`shot-modal${modal.kind === "ocr" && modal.translation ? " shot-modal--translation" : ""}`}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="shot-result-title"
+            onPointerDown={(event) => event.stopPropagation()}
+          >
             <div className="shot-modal-head">
               <div>
-                <b>{modal.kind === "ocr" ? "提取文字" : "二维码识别"}</b>
+                <b id="shot-result-title">
+                  {modal.kind === "ocr" ? (modal.translation ? "截图翻译" : "提取文字") : "二维码识别"}
+                </b>
                 <span>
                   {modal.kind === "ocr"
                     ? modal.result.ok
@@ -2233,17 +2294,27 @@ export default function ShotApp() {
                       : "未识别到二维码"}
                 </span>
               </div>
-              <button type="button" onClick={() => setModal(null)}>
+              <button type="button" aria-label="关闭" onClick={() => setModal(null)}>
                 <ShotIcon name="close" size={15} />
               </button>
             </div>
             {modal.kind === "ocr" ? (
-              modal.result.ok ? (
+              modal.translation ? (
+                <ShotTranslationResult
+                  original={modal.result.text}
+                  translation={modal.translation}
+                  onCopy={copyModalText}
+                  onRetry={() => void translateOcr(modal.result)}
+                />
+              ) : modal.result.ok ? (
                 <>
                   <textarea readOnly value={modal.result.text} />
                   <div className="shot-modal-actions">
                     <button type="button" className="shot-btn" onClick={() => void copyModalText(modal.result.text)}>
                       复制全部
+                    </button>
+                    <button type="button" className="shot-btn" onClick={() => void translateOcr(modal.result)}>
+                      翻译成简体中文
                     </button>
                     <button type="button" className="shot-btn primary" onClick={() => setModal(null)}>
                       完成
@@ -2525,6 +2596,7 @@ type IconName =
   | "crop"
   | "window"
   | "ocr"
+  | "translate"
   | "qr"
   | "pin"
   | "copy"
@@ -2545,6 +2617,58 @@ function Shortcut({ combo }: { combo: string }) {
           <kbd>{part}</kbd>
         </Fragment>
       ))}
+    </>
+  );
+}
+
+function ShotTranslationResult({
+  original,
+  translation,
+  onCopy,
+  onRetry,
+}: {
+  original: string;
+  translation: ShotTranslation;
+  onCopy: (text: string) => Promise<void>;
+  onRetry: () => void;
+}) {
+  return (
+    <>
+      <div className="shot-translation-grid">
+        <div className="shot-translation-pane">
+          <span aria-hidden="true">识别原文</span>
+          <textarea aria-label="识别原文" readOnly value={original} />
+        </div>
+        <div className="shot-translation-pane">
+          <span aria-hidden="true">简体中文译文</span>
+          {translation.state === "ready" ? (
+            <textarea aria-label="简体中文译文" readOnly value={translation.text} />
+          ) : translation.state === "loading" ? (
+            <div className="shot-translation-status" role="status">
+              正在翻译…
+            </div>
+          ) : (
+            <div className="shot-translation-status" role="alert">
+              {translation.message}
+            </div>
+          )}
+        </div>
+      </div>
+      <div className="shot-modal-actions">
+        <button type="button" className="shot-btn" onClick={() => void onCopy(original)}>
+          复制原文
+        </button>
+        {translation.state === "ready" && (
+          <button type="button" className="shot-btn primary" onClick={() => void onCopy(translation.text)}>
+            复制译文
+          </button>
+        )}
+        {translation.state === "error" && (
+          <button type="button" className="shot-btn primary" onClick={onRetry}>
+            重试翻译
+          </button>
+        )}
+      </div>
     </>
   );
 }
@@ -2593,6 +2717,7 @@ function ShotIcon({ name, size = 16 }: { name: IconName; size?: number }) {
         <path d="M8 9h8M8 12h5M8 15h7" />
       </>
     ),
+    translate: <path d="M3 5h12M9 3v2m4 0c0 5-3 9-9 12m2-9c1 3 3 5 6 7m1 6 4-10 4 10m-6.8-3h5.6" />,
     qr: (
       <>
         <rect x="4" y="4" width="6" height="6" rx="1" />

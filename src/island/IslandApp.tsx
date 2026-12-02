@@ -15,6 +15,7 @@ import {
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { ocrShot } from "../shot/api";
 import {
   addWeatherCity,
   addWeatherCityExact,
@@ -27,7 +28,6 @@ import {
   clipboardSetLimit,
   copyClipboard,
   copyText,
-  ocrImage,
   beginIslandDrag,
   endIslandDrag,
   getClipboard,
@@ -3461,7 +3461,7 @@ export default function IslandApp() {
             }}
             onOcr={(item) => {
               // 图片转文字：走截图 OCR，识别结果直接写回剪贴板
-              void ocrImage(item.image)
+              void ocrShot(item.image)
                 .then((result) => {
                   if (!result.ok || !result.text.trim()) {
                     showToast(result.error || "没识别到文字");

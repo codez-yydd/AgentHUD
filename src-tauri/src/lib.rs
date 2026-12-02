@@ -4187,6 +4187,7 @@ pub fn run() {
             island::screenshot::shot_pin_close,
             island::screenshot::shot_copy_file,
             island::screenshot::shot_ocr,
+            island::screenshot::shot_ocr_pixels,
             island::screenshot::shot_qr,
             // 主窗口（Dashboard）：托盘菜单与悬浮窗统计页按钮共用的打开入口
             main_window::open_main_window,

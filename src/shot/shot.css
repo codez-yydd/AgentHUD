@@ -1200,7 +1200,7 @@ kbd {
   left: 50%;
   bottom: 130px;
   transform: translateX(-50%);
-  z-index: 34;
+  z-index: 41;
   padding: 8px 13px;
   border-radius: 9px;
   background: rgba(8, 11, 18, 0.92);
@@ -1310,6 +1310,54 @@ kbd {
   display: flex;
   justify-content: flex-end;
   gap: 6px;
+}
+
+.shot-modal--translation {
+  width: min(760px, calc(100vw - 44px));
+  max-height: min(580px, calc(100vh - 44px));
+  overflow-y: auto;
+}
+
+.shot-translation-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px;
+}
+
+.shot-translation-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.shot-translation-pane textarea,
+.shot-translation-status {
+  min-height: 140px;
+  height: clamp(140px, 34vh, 280px);
+  flex: none;
+}
+
+.shot-translation-status {
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  padding: 10px 11px;
+  color: rgba(228, 235, 250, 0.75);
+  line-height: 1.65;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.045);
+}
+
+.shot-translation-status[role="alert"] {
+  color: #ffb7c2;
+}
+
+@media (max-width: 560px) {
+  .shot-translation-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .shot-record-summary {
