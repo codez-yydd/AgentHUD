@@ -356,6 +356,7 @@ import {
   WeatherGlyph,
 } from "./ui";
 import { UsageActivityPage } from "./UsageActivityPage";
+import { IslandHoverHints } from "./overlays";
 import {
   COMPACT_HEIGHT,
   LIVE_CAPTION_HEIGHT,
@@ -4210,6 +4211,7 @@ export default function IslandApp() {
             {contextItems}
           </>
         ) : null}
+        <IslandHoverHints rootRef={rootRef} enabled={open && !dragging && !contextMenu} />
         {toast ? <div className="island-toast">{toast}</div> : null}
       </div>
     </NowProvider>

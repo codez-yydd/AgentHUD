@@ -16,6 +16,7 @@ import {
 } from "../shot/api";
 import type { ShotHistoryItem, ShotMonitor, ShotSettings } from "../shot/types";
 import { hotkeyText } from "../shortcuts";
+import { IslandSelect } from "./IslandSelect";
 import { Icon, SectionHead } from "./ui";
 
 type StartMode = "shot" | "scroll" | "record";
@@ -212,35 +213,29 @@ export function ScreenshotPage({ onToast }: { onToast: (message: string) => void
       </div>
 
       <div className="shot-options">
-        <label className="shot-option" title="截图所在显示器">
-          <Icon name="monitor" size={12} />
-          <select
-            value={monitorIndex}
-            onChange={(event) => {
-              const value = event.target.value;
-              setMonitorIndex(value === "current" ? "current" : Number(value));
-            }}
-          >
-            <option value="current">当前屏幕</option>
-            {monitors.map((monitor) => (
-              <option key={monitor.index} value={monitor.index}>
-                {monitor.primary ? "主屏" : `屏 ${monitor.index + 1}`} · {monitor.width}×{monitor.height}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="shot-option" title="延时后自动抓屏">
-          <Icon name="timer" size={12} />
-          <select
-            value={settings.delaySec}
-            onChange={(event) => persist({ delaySec: Number(event.target.value) })}
-          >
-            <option value={0}>无延迟</option>
-            <option value={3}>延时 3 秒</option>
-            <option value={5}>延时 5 秒</option>
-            <option value={10}>延时 10 秒</option>
-          </select>
-        </label>
+        <IslandSelect
+          icon="monitor"
+          ariaLabel="截图所在显示器"
+          value={monitorIndex}
+          onChange={setMonitorIndex}
+          options={[
+            { value: "current", label: "当前屏幕" },
+            ...monitors.map((monitor) => ({
+              value: monitor.index,
+              label: `${monitor.primary ? "主屏" : `屏 ${monitor.index + 1}`} · ${monitor.width}×${monitor.height}`,
+            })),
+          ]}
+        />
+        <IslandSelect
+          icon="timer"
+          ariaLabel="延时后自动抓屏"
+          value={settings.delaySec}
+          onChange={(delaySec) => persist({ delaySec })}
+          options={[0, 3, 5, 10].map((value) => ({
+            value,
+            label: value === 0 ? "无延迟" : `延时 ${value} 秒`,
+          }))}
+        />
         <div className="shot-format" role="group" aria-label="保存格式">
           {(["png", "jpg"] as const).map((format) => (
             <button

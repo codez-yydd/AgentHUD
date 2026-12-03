@@ -376,6 +376,7 @@ export interface StockMinute {
   code: string;
   prevClose: number;
   points: number[];
+  times?: string[];
 }
 
 export interface MediaState {

@@ -13,6 +13,8 @@ import {
 import { copyText, getStockMinute, searchStock } from "./api";
 import { CityPickerModal, type CityPick } from "./cityPickerModal";
 import { ClashPanel } from "./ClashPanel";
+import { IslandSelect } from "./IslandSelect";
+import { StockTrend } from "./StockTrend";
 import { PetFace, type CompactPointerSample } from "./PetFace";
 import {
   KIND_COLORS,
@@ -1042,48 +1044,6 @@ export function MessagesPage({
 // 股票
 // ============================================================
 
-function Sparkline({ points, prevClose, height = 42 }: { points: number[]; prevClose: number; height?: number }) {
-  if (points.length < 2) {
-    return <div className="sparkline-empty" style={{ height }} />;
-  }
-  const min = Math.min(...points, prevClose || Infinity);
-  const max = Math.max(...points, prevClose || -Infinity);
-  const span = Math.max(0.0001, max - min);
-  const w = 220;
-  const step = w / (points.length - 1);
-  const path = points
-    .map((p, i) => `${i === 0 ? "M" : "L"}${(i * step).toFixed(1)},${(height - ((p - min) / span) * (height - 4) - 2).toFixed(1)}`)
-    .join(" ");
-  const up = points[points.length - 1] >= prevClose;
-  return (
-    <svg className="sparkline" viewBox={`0 0 ${w} ${height}`} preserveAspectRatio="none" aria-hidden="true">
-      <defs>
-        <linearGradient id={`spark-${up ? "up" : "down"}`} x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor={up ? "var(--stock-up)" : "var(--stock-down)"} stopOpacity="0.28" />
-          <stop offset="100%" stopColor={up ? "var(--stock-up)" : "var(--stock-down)"} stopOpacity="0" />
-        </linearGradient>
-      </defs>
-      <path
-        d={`${path} L${w},${height} L0,${height} Z`}
-        fill={`url(#spark-${up ? "up" : "down"})`}
-        stroke="none"
-      />
-      <path d={path} fill="none" stroke={up ? "var(--stock-up)" : "var(--stock-down)"} strokeWidth="1.6" />
-      {prevClose > 0 ? (
-        <line
-          x1="0"
-          x2={w}
-          y1={height - ((prevClose - min) / span) * (height - 4) - 2}
-          y2={height - ((prevClose - min) / span) * (height - 4) - 2}
-          stroke="var(--text-faint)"
-          strokeWidth="1"
-          strokeDasharray="3 4"
-        />
-      ) : null}
-    </svg>
-  );
-}
-
 /** 行情接口的美股键大小写不固定，比较时统一忽略大小写。 */
 function sameStock(a: string, b: string): boolean {
   return a.trim().toLowerCase() === b.trim().toLowerCase();
@@ -1137,9 +1097,10 @@ export function StocksPage({
         if (id === requestId.current) setMinute(data);
       })
       .catch(() => {
-        if (id === requestId.current) setMinute(null);
+        // 同一标的刷新失败时保留上一份分时，切股时按代码筛掉旧图。
       });
-  }, [selected]);
+    return () => { requestId.current++; };
+  }, [selected, stocks?.updatedAt]);
 
   const search = async () => {
     if (!query.trim()) return;
@@ -1154,6 +1115,7 @@ export function StocksPage({
   };
 
   const quote = quotes.find((q) => sameStock(q.code, selected ?? "")) ?? null;
+  const quoteMinute = minute && quote && sameStock(minute.code, quote.code) ? minute : undefined;
   const up = (quote?.pct ?? 0) >= 0;
   const quoteTime = quote
     ? / /.test(quote.time)
@@ -1248,7 +1210,7 @@ export function StocksPage({
               </div>
             </div>
           </div>
-          <Sparkline points={minute?.points ?? []} prevClose={minute?.prevClose || quote.prevClose} height={64} />
+          <StockTrend key={quote.code} minute={quoteMinute} prevClose={quoteMinute?.prevClose || quote.prevClose} />
           <div className="stock-stats">
             <span>今开 {quote.open.toFixed(2)}</span>
             <span>最高 {quote.high.toFixed(2)}</span>
@@ -1933,19 +1895,15 @@ export function ClipboardPage({
           ) : (
             <span className="clip-toolbar-hint">只保留图片</span>
           )}
-          <label className="clip-limit" title="保留条数上限">
+          <div className="clip-limit">
             <span>上限</span>
-            <select
+            <IslandSelect
+              ariaLabel="保留条数上限"
               value={limit}
-              onChange={(event) => onLimit(Number(event.target.value))}
-            >
-              {[5, 10, 20, 50].map((value) => (
-                <option key={value} value={value}>
-                  {value}
-                </option>
-              ))}
-            </select>
-          </label>
+              onChange={onLimit}
+              options={[5, 10, 20, 50].map((value) => ({ value, label: String(value) }))}
+            />
+          </div>
         </div>
       ) : null}
 

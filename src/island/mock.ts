@@ -524,6 +524,10 @@ export function mockClipboardWithImage(): ClipItem[] {
 export const mockMinute: StockMinute = {
   code: "sh000001",
   prevClose: 3352.11,
+  times: Array.from({ length: 120 }, (_, i) => {
+    const minute = 9 * 60 + 30 + i;
+    return `${Math.floor(minute / 60)}${String(minute % 60).padStart(2, "0")}`.padStart(4, "0");
+  }),
   points: Array.from({ length: 120 }, (_, i) => {
     const base = 3352.11 + Math.sin(i / 9) * 10 + i * 0.28;
     return Number(base.toFixed(2));

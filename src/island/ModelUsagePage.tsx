@@ -8,8 +8,9 @@
  * 文字全部随 --fs-scale 缩放；不硬编码色值（来源色走 agentColor，其余走岛内色板变量）。
  */
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { displayModelName } from "../modelName";
+import { ChartHint } from "./overlays";
 import type {
   ModelUsageGroupRow,
   ModelUsageOverview,
@@ -309,6 +310,8 @@ export function ModelUsagePage({
   const [detailDim, setDetailDim] = useState<DetailDim>("models");
   const [trendMetric, setTrendMetric] = useState<TrendMetric>("tokens");
   const [chartType, setChartType] = useState<ChartType>("bar");
+  const [trendCursor, setTrendCursor] = useState<{ fromMs: number; anchor: HTMLElement } | null>(null);
+  const trendHintId = useId();
   const [sortBy, setSortBy] = useState<DetailSortKey>("total");
   const [sortDesc, setSortDesc] = useState(true);
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
@@ -423,6 +426,25 @@ export function ModelUsagePage({
       valueText: fmtMetricValue(peakValue, trendMetric, currencySymbol),
     };
   }, [visibleBuckets, trendMetric, isUsd, currencySymbol]);
+
+  const activeBucket = visibleBuckets.find((bucket) => bucket.fromMs === trendCursor?.fromMs);
+  function formatTrendValue(value: number) {
+    if (trendMetric === "cost") return fmtFullMoney(value, currencySymbol);
+    return `${fmtRequestsFull(value)} ${trendMetric === "requests" ? "次" : "Token"}`;
+  }
+  const trendHintRows = activeBucket
+    ? [
+        ...(trendMetric === "cost" ? [] : activeBucket.bySource
+          .map((item) => ({
+            label: sourceTag(item.source),
+            color: agentColor(item.source),
+            value: trendMetric === "requests" ? item.requests : item.totalTokens,
+          }))
+          .filter((item) => item.value > 0)
+          .map((item) => ({ ...item, value: formatTrendValue(item.value) }))),
+        { label: "合计", value: formatTrendValue(trendBucketValue(activeBucket, trendMetric, isUsd)) },
+      ]
+    : [];
 
   // 柱状图图例：按来源占比降序，最多 5 项，多余计入 +N
   const legendData = useMemo(() => {
@@ -947,33 +969,48 @@ export function ModelUsagePage({
                   <>
                     <div
                       className="usage-trend-bars"
-                      role="img"
-                      aria-label={`按${trendMetric === "cost" ? "花费" : trendMetric === "requests" ? "请求数" : "Token 数"}的用量趋势柱状图`}
+                      role="group"
+                      tabIndex={visibleBuckets.length > 0 ? 0 : undefined}
+                      aria-label={`按${trendMetric === "cost" ? "花费" : trendMetric === "requests" ? "请求数" : "Token 数"}的趋势，按左右方向键查看时段`}
+                      aria-describedby={activeBucket ? trendHintId : undefined}
+                      data-island-chart
+                      data-no-dblclick
+                      onPointerLeave={(event) => { if (event.pointerType !== "touch") setTrendCursor(null); }}
+                      onBlur={() => setTrendCursor(null)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Escape") {
+                          setTrendCursor(null);
+                          return;
+                        }
+                        if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+                        const current = visibleBuckets.findIndex((bucket) => bucket.fromMs === trendCursor?.fromMs);
+                        const step = event.key === "ArrowLeft" ? -1 : 1;
+                        const index = current < 0 ? (step < 0 ? visibleBuckets.length - 1 : 0)
+                          : Math.min(visibleBuckets.length - 1, Math.max(0, current + step));
+                        const anchor = event.currentTarget.children[index];
+                        if (!(anchor instanceof HTMLElement)) return;
+                        event.preventDefault();
+                        setTrendCursor({ fromMs: visibleBuckets[index].fromMs, anchor });
+                      }}
                     >
-                      {visibleBuckets.map((bucket, index) => {
+                      {visibleBuckets.map((bucket) => {
                         const value = trendBucketValue(bucket, trendMetric, isUsd);
                         const height =
                           trendMax > 0 ? Math.max(0, Math.min(100, (value / trendMax) * 100)) : 0;
-                        const metricText = (metricValue: number): string =>
-                          trendMetric === "tokens"
-                            ? `${fmtTokensZero(metricValue)} Token`
-                            : trendMetric === "requests"
-                              ? `${fmtRequestsFull(metricValue)} 次`
-                              : fmtCompactMoney(metricValue, currencySymbol);
-                        const titleLines = [bucket.label];
-                        if (trendMetric !== "cost") {
-                          for (const seg of bucket.bySource) {
-                            const segValue =
-                              trendMetric === "requests" ? seg.requests : seg.totalTokens;
-                            if (segValue <= 0) continue;
-                            titleLines.push(`${sourceTag(seg.source)} ${metricText(segValue)}`);
-                          }
-                        }
-                        titleLines.push(`合计 ${metricText(value)}`);
-                        const title = titleLines.join("\n");
                         let accumulated = 0;
                         return (
-                          <div className="usage-trend-col" key={index} title={title}>
+                          <div
+                            className={`usage-trend-col${activeBucket === bucket ? " is-highlighted" : ""}`}
+                            key={bucket.fromMs}
+                            onPointerEnter={(event) => {
+                              if (event.pointerType !== "touch") {
+                                setTrendCursor({ fromMs: bucket.fromMs, anchor: event.currentTarget });
+                              }
+                            }}
+                            onPointerDown={(event) => {
+                              setTrendCursor({ fromMs: bucket.fromMs, anchor: event.currentTarget });
+                            }}
+                          >
                             <div className="usage-trend-stack">
                               {bucket.bySource.length === 0 || value <= 0 ? (
                                 <span className="usage-trend-zero" aria-hidden="true" />
@@ -1018,6 +1055,14 @@ export function ModelUsagePage({
                         );
                       })}
                     </div>
+                    {activeBucket && trendCursor?.anchor.isConnected && (
+                      <ChartHint
+                        anchor={trendCursor.anchor}
+                        heading={activeBucket.label}
+                        rows={trendHintRows}
+                        id={trendHintId}
+                      />
+                    )}
                     {visibleBuckets.length > 0 ? (
                       <div className="usage-trend-labels">
                         <span>{visibleBuckets[0].label}</span>

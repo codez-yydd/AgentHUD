@@ -442,6 +442,7 @@ pub struct StockMinute {
     pub code: String,
     pub prev_close: f64,
     pub points: Vec<f64>,
+    pub times: Vec<String>,
 }
 
 #[cfg(test)]
@@ -492,20 +493,28 @@ pub async fn island_stock_minute(code: String) -> Result<StockMinute, String> {
             .and_then(|v| v.parse::<f64>().ok())
             .unwrap_or(0.0);
         let mut points = Vec::new();
+        let mut times = Vec::new();
         if let Some(rows) = node.get("data").and_then(|d| d.as_array()) {
             for row in rows {
                 let Some(s) = row.as_str() else { continue };
-                if let Some(price) = s.split_whitespace().nth(1) {
-                    if let Ok(v) = price.parse::<f64>() {
-                        points.push(v);
-                    }
-                }
+                let mut fields = s.split_whitespace();
+                let Some(time) = fields.next() else { continue };
+                let Some(price) = fields
+                    .next()
+                    .and_then(|value| value.parse::<f64>().ok())
+                    .filter(|value| value.is_finite())
+                else {
+                    continue;
+                };
+                points.push(price);
+                times.push(time.to_string());
             }
         }
         Ok(StockMinute {
             code,
             prev_close,
             points,
+            times,
         })
     })
     .await

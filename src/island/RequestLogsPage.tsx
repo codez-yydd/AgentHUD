@@ -16,6 +16,7 @@ import { readSyncConfigCached } from "../dashboard/syncConfig";
 import { I18nProvider, useI18n } from "../i18n";
 import type { Currency, DeviceInfo } from "../types";
 import { getIslandLogDevices, getIslandRequestLogs, IS_TAURI } from "./api";
+import { IslandSelect } from "./IslandSelect";
 import { EmptyState, Icon } from "./ui";
 
 type Props = { active: boolean; currency: Currency };
@@ -121,6 +122,14 @@ function RequestLogs({ active, currency }: Props) {
       ? t("dashboard.logs.remoteUnreachableDevice")
       : t("dashboard.logs.emptyDeviceTitle", { name: deviceLabel(selectedDevice) })
     : t("dashboard.logs.emptyTitle");
+  const deviceOptions = [
+    { value: "all", label: t("dashboard.overview.scope.all") },
+    { value: "local", label: t("dashboard.overview.scope.local") },
+    ...devices.map((item) => ({ value: item.device_id, label: deviceLabel(item.device_id) })),
+  ];
+  if (selectedDevice && !deviceOptions.some((option) => option.value === selectedDevice)) {
+    deviceOptions.push({ value: selectedDevice, label: deviceLabel(selectedDevice) });
+  }
 
   return (
     <div className="page usage-requests">
@@ -139,38 +148,32 @@ function RequestLogs({ active, currency }: Props) {
           ))}
         </div>
         <div className="head-actions">
-          <select
-            aria-label={t("dashboard.logs.deviceLabel")}
+          <IslandSelect
+            ariaLabel={t("dashboard.logs.deviceLabel")}
             title={syncEnabled === false ? t("dashboard.overview.syncDisabledHint") : undefined}
             disabled={!syncEnabled}
             value={effectiveDevice}
-            onChange={(event) => { setDevice(event.target.value); setPage(1); }}
-          >
-            <option value="all">{t("dashboard.overview.scope.all")}</option>
-            <option value="local">{t("dashboard.overview.scope.local")}</option>
-            {devices.map((item) => (
-              <option key={item.device_id} value={item.device_id}>{deviceLabel(item.device_id)}</option>
-            ))}
-            {selectedDevice && !devices.some((item) => item.device_id === selectedDevice) && (
-              <option value={selectedDevice}>{deviceLabel(selectedDevice)}</option>
-            )}
-          </select>
-          <select
-            aria-label={t("dashboard.logs.sourceLabel")}
+            options={deviceOptions}
+            onChange={(next) => { setDevice(next); setPage(1); }}
+          />
+          <IslandSelect
+            ariaLabel={t("dashboard.logs.sourceLabel")}
             value={source}
-            onChange={(event) => { setSource(event.target.value); setPage(1); }}
-          >
-            <option value="">{t("dashboard.logs.sourceAll")}</option>
-            {LOG_SOURCES.map((item) => <option key={item} value={item}>{sourceLabel(item)}</option>)}
-          </select>
-          <label className="usage-request-refresh">
+            options={[
+              { value: "", label: t("dashboard.logs.sourceAll") },
+              ...LOG_SOURCES.map((item) => ({ value: item, label: sourceLabel(item) })),
+            ]}
+            onChange={(next) => { setSource(next); setPage(1); }}
+          />
+          <div className="usage-request-refresh">
             {t("dashboard.logs.autoRefresh")}
-            <select value={refreshMs} onChange={(event) => changeRefreshInterval(Number(event.target.value))}>
-              {REFRESH_MS_OPTIONS.map((ms) => (
-                <option key={ms} value={ms}>{refreshIntervalLabel(ms, t)}</option>
-              ))}
-            </select>
-          </label>
+            <IslandSelect
+              ariaLabel={t("dashboard.logs.autoRefresh")}
+              value={refreshMs}
+              onChange={changeRefreshInterval}
+              options={REFRESH_MS_OPTIONS.map((ms) => ({ value: ms, label: refreshIntervalLabel(ms, t) }))}
+            />
+          </div>
           <button
             type="button"
             className={`mini-icon-btn${loading && rows.length > 0 ? " spinning" : ""}`}

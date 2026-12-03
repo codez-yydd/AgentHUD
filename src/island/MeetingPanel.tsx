@@ -13,7 +13,7 @@
  * - 浏览器预览（!IS_TAURI）走 api.ts 的 mock 会话状态机，列表用假数据。
  */
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { KeyboardEvent as ReactKeyboardEvent } from "react";
+import { IslandSelect } from "./IslandSelect";
 import {
   meetingAddMark,
   meetingAudio,
@@ -114,18 +114,6 @@ function deviceOptions(devices: MeetingAudioDevice[]): DeviceOption[] {
   ];
 }
 
-/**
- * 音频输入设备下拉（自建，不用原生 `<select>`）。
- *
- * 为什么不用原生：弹层由 WebView2 画成独立窗口，在岛的「透明 + 置顶 + 圆角
- * 裁剪」窗口里真机上会变成白底白字、且被窗口边缘裁掉半截（552px 宽的面板里
- * 完全看不清）。这里用 DOM 绝对定位列表，配色走岛的玻璃变量，底色比右键菜单
- * 更实（列表压在按钮/列表文字上，必须不透字），下方空间不足时向上翻。
- *
- * 交互：点击展开并顺带重扫设备（热插拔）；↑↓ 移动、Enter 选中、Esc / 点外部
- * 收起；触发器 `aria-haspopup` + `aria-expanded`，列表 `role="listbox"`、
- * 行 `role="option"`。
- */
 function DevicePicker({
   devices,
   value,
@@ -139,148 +127,30 @@ function DevicePicker({
   scanning: boolean;
   onRefresh: () => void;
 }) {
-  const [open, setOpen] = useState(false);
-  /** 弹层方向：下方放不下就向上翻（列表最高 ~168px） */
-  const [dir, setDir] = useState<"down" | "up">("down");
-  const [active, setActive] = useState(0);
-  const wrapRef = useRef<HTMLDivElement | null>(null);
-  const listRef = useRef<HTMLDivElement | null>(null);
-  const triggerRef = useRef<HTMLButtonElement | null>(null);
-
   const options = deviceOptions(devices);
-  const current = options.find((option) => option.id === value) ?? options[0];
-  // 重扫后选项可能变少：高亮下标夹到有效范围，避免 Enter 选到 undefined
-  const activeIndex = Math.min(active, options.length - 1);
-
-  const openList = useCallback(() => {
-    const rect = wrapRef.current?.getBoundingClientRect();
-    if (rect) {
-      const below = window.innerHeight - rect.bottom;
-      const above = rect.top;
-      setDir(below < 190 && above > below ? "up" : "down");
-    }
-    setActive(Math.max(0, options.findIndex((option) => option.id === value)));
-    setOpen(true);
-    onRefresh();
-  }, [onRefresh, options, value]);
-
-  const close = useCallback((refocus: boolean) => {
-    setOpen(false);
-    if (refocus) triggerRef.current?.focus();
-  }, []);
-
-  const pick = useCallback(
-    (id: string) => {
-      onChange(id);
-      close(true);
-    },
-    [close, onChange]
-  );
-
-  // 展开后把焦点交给列表（键盘可用），收起/点外部就关
-  useEffect(() => {
-    if (!open) return;
-    listRef.current?.focus({ preventScroll: true });
-    const onPointerDown = (event: MouseEvent) => {
-      if (!wrapRef.current?.contains(event.target as Node)) setOpen(false);
-    };
-    document.addEventListener("mousedown", onPointerDown);
-    return () => document.removeEventListener("mousedown", onPointerDown);
-  }, [open]);
-
-  // 键盘移动时让高亮行滚进可视区（列表自身 overflow 滚动）
-  useEffect(() => {
-    if (!open) return;
-    listRef.current
-      ?.querySelector<HTMLElement>(`[data-index="${activeIndex}"]`)
-      ?.scrollIntoView({ block: "nearest" });
-  }, [activeIndex, open]);
-
-  const onListKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    const last = options.length - 1;
-    if (event.key === "Escape") {
-      event.preventDefault();
-      close(true);
-    } else if (event.key === "Tab") {
-      setOpen(false);
-    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-      event.preventDefault();
-      const step = event.key === "ArrowDown" ? 1 : -1;
-      setActive((index) => {
-        const from = Math.min(index, last);
-        return (from + step + options.length) % options.length;
-      });
-    } else if (event.key === "Home" || event.key === "End") {
-      event.preventDefault();
-      setActive(event.key === "Home" ? 0 : last);
-    } else if (event.key === "Enter" || event.key === " ") {
-      event.preventDefault();
-      const option = options[activeIndex];
-      if (option) pick(option.id);
-    }
-  };
+  const selected = options.find((option) => option.id === value) ?? options[0];
 
   return (
-    <div className="meet-picker" ref={wrapRef}>
-      <button
-        ref={triggerRef}
-        type="button"
-        className="meet-select"
-        aria-haspopup="listbox"
-        aria-expanded={open}
-        aria-label="音频输入设备"
-        title={current.label}
-        onClick={() => (open ? close(true) : openList())}
-        onKeyDown={(event) => {
-          if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-            event.preventDefault();
-            openList();
-          }
-        }}
-      >
-        <span className="meet-select-text">{current.label}</span>
-        <Icon name="chevron" size={11} className={`meet-caret${open ? " open" : ""}`} />
-      </button>
-
-      {open ? (
-        <div
-          ref={listRef}
-          className="meet-picker-pop"
-          data-dir={dir}
-          role="listbox"
-          aria-label="音频输入设备"
-          tabIndex={-1}
-          onKeyDown={onListKeyDown}
-        >
-          {options.map((option, index) => (
-            <div
-              key={option.id || "__default"}
-              data-index={index}
-              data-active={index === activeIndex ? "true" : undefined}
-              role="option"
-              aria-selected={option.id === value}
-              className="meet-option"
-              onMouseEnter={() => setActive(index)}
-              onClick={() => pick(option.id)}
-            >
-              <span className="meet-option-text">{option.label}</span>
-              {option.id === value ? <Icon name="check" size={11} /> : null}
-            </div>
-          ))}
-          <div className="meet-picker-foot">
-            <span>{devices.length > 0 ? `${devices.length} 个输入设备` : "未检测到输入设备"}</span>
-            <button
-              type="button"
-              className="mini-text-btn"
-              disabled={scanning}
-              onClick={onRefresh}
-            >
-              {scanning ? "扫描中…" : "重新扫描"}
-            </button>
-          </div>
+    <IslandSelect
+      ariaLabel="音频输入设备"
+      options={options.map((option) => ({ value: option.id, label: option.label }))}
+      value={selected.id}
+      onChange={onChange}
+      onOpen={onRefresh}
+      footer={
+        <div className="meet-picker-foot">
+          <span>{devices.length > 0 ? `${devices.length} 个输入设备` : "未检测到输入设备"}</span>
+          <button
+            type="button"
+            className="mini-text-btn"
+            aria-disabled={scanning}
+            onClick={() => { if (!scanning) onRefresh(); }}
+          >
+            {scanning ? "扫描中…" : "重新扫描"}
+          </button>
         </div>
-      ) : null}
-    </div>
+      }
+    />
   );
 }
 
