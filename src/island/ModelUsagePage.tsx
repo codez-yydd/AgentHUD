@@ -677,7 +677,6 @@ export function ModelUsagePage({
   return (
     <div className="page usage-page">
       <SectionHead
-        title="用量"
         hint={hint}
         action={
           <div className="head-actions">

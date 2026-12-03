@@ -43,6 +43,8 @@ export type TabKey =
   | "shot"
   | "tool";
 
+export const USAGE_SECTION_LABEL = "用量与日志";
+
 export interface LauncherItem {
   name: string;
   path: string;

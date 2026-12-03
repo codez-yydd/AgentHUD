@@ -12,7 +12,7 @@
  */
 import type { RequestLogRow, RequestLogSource } from "../../types";
 import type { RequestLogSpeedBasis } from "../../requestSpeed";
-import type { MessageKey } from "../../i18n";
+import type { MessageKey, TFn } from "../../i18n";
 import { formatSeconds, formatTps } from "../../format";
 import {
   addLocalDays,
@@ -23,6 +23,16 @@ import {
 
 /** 每页条数（与后端缺省一致；后端会夹在 [10, 100]） */
 export const LOG_PAGE_SIZE = 20;
+
+export const REFRESH_MS_REALTIME = 1000;
+export const REFRESH_MS_DEFAULT = 30_000;
+export const REFRESH_MS_OPTIONS = [0, REFRESH_MS_REALTIME, 5000, 10_000, REFRESH_MS_DEFAULT, 60_000];
+
+export function refreshIntervalLabel(ms: number, t: TFn): string {
+  if (ms === 0) return t("dashboard.logs.autoRefreshOff");
+  if (ms === REFRESH_MS_REALTIME) return t("dashboard.logs.autoRefreshRealtime");
+  return t("dashboard.logs.autoRefreshSec", { n: ms / 1000 });
+}
 
 /** 页面来源顺序（与后端 request_logs::SOURCES 同序）：筛选项与列展示顺序 */
 export const LOG_SOURCES: RequestLogSource[] = [

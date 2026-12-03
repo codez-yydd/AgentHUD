@@ -2,6 +2,8 @@
 
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getRequestLogs, listRemoteDevices, selectableRemoteDevices } from "../api";
+import type { RequestLogsPage } from "../types";
 import { CANVAS_H, CANVAS_W, INSET } from "./liquid";
 import { advanceSpring, hasDragMovement, nearestScreenEdge, screenGap, springAt, type Spring } from "./motion";
 import type {
@@ -1723,4 +1725,28 @@ export async function getModelUsage(range?: ModelUsageRange): Promise<ModelUsage
     return delay({ ...m.mockModelUsage(range), generatedAt: Date.now() });
   }
   return invoke<ModelUsageOverview>("island_model_usage", { range: range ?? "today" });
+}
+
+export async function getIslandRequestLogs(
+  fromMs: number,
+  toMs: number,
+  page: number,
+  pageSize: number,
+  options: NonNullable<Parameters<typeof getRequestLogs>[4]> = {},
+): Promise<Pick<RequestLogsPage, "rows" | "total" | "failed_sources">> {
+  if (IS_TAURI) return getRequestLogs(fromMs, toMs, page, pageSize, options);
+
+  const { mockRequestLogs } = await mocks();
+  const { agent, scope, device } = options;
+  const rows = mockRequestLogs.filter((row) =>
+    row.started_at >= fromMs && row.started_at < toMs && (!agent || row.source === agent) &&
+    (device ? row.device === device : scope === "all" || !row.device)
+  );
+  const start = page * pageSize;
+  return delay({ rows: rows.slice(start, start + pageSize), total: rows.length, failed_sources: [] });
+}
+
+export async function getIslandLogDevices(localDeviceId?: string) {
+  if (!IS_TAURI) return (await mocks()).mockRequestLogDevices;
+  return selectableRemoteDevices(await listRemoteDevices(), localDeviceId);
 }

@@ -194,7 +194,7 @@ export function LogTable({
   busy,
   page,
   viewKey,
-  deviceLabel,
+  deviceLabel = (id) => id,
   selectedDevice,
   onOpen,
 }: {
@@ -214,11 +214,11 @@ export function LogTable({
   viewKey: string;
   /** 设备 id → 展示名（页面统一维护：本机带「（本机）」后缀、远端取清单
    *  设备名、缺名回退 id 前 8 位）；远端行徽标用 */
-  deviceLabel: (deviceId: string) => string;
+  deviceLabel?: (deviceId: string) => string;
   /** 当前选中的具体设备 id（可选）：整表已筛到该设备时逐行徽标无信息量，
    *  与之相同的行不再渲染设备徽标；undefined = 未筛设备，逐行照常标记 */
   selectedDevice?: string;
-  onOpen: (row: RequestLogRow) => void;
+  onOpen?: (row: RequestLogRow) => void;
 }) {
   const { locale, t } = useI18n();
 
@@ -239,6 +239,10 @@ export function LogTable({
   const tbodyRef = useRef<HTMLTableSectionElement | null>(null);
   /** 表体滚动容器：行位置改记表体内容坐标时读它的 scrollTop */
   const wrapRef = useRef<HTMLDivElement | null>(null);
+
+  useLayoutEffect(() => {
+    if (!onOpen && wrapRef.current) wrapRef.current.scrollTop = 0;
+  }, [onOpen, viewKey]);
 
   useLayoutEffect(() => {
     const table = tableRef.current;
@@ -367,6 +371,9 @@ export function LogTable({
       ref={wrapRef}
       className={`db-table-wrap${busy ? " db-table-wrap--busy" : ""}`}
       aria-busy={busy || undefined}
+      tabIndex={onOpen ? undefined : 0}
+      role={onOpen ? undefined : "region"}
+      aria-label={onOpen ? undefined : t("dashboard.logs.tableTitle")}
     >
       <table ref={tableRef} className="db-table db-logs-table">
         <LogTableHead />
@@ -391,18 +398,18 @@ export function LogTable({
                 // 旧行 key 不变，React 只增删变化的行，刷新动画才有可能
                 key={row.row_key}
                 data-row-key={row.row_key}
-                className="db-logs__row"
-                tabIndex={0}
-                onClick={() => {
+                className={onOpen ? "db-logs__row" : undefined}
+                tabIndex={onOpen ? 0 : undefined}
+                onClick={onOpen && (() => {
                   if (!busy) onOpen(row);
-                }}
-                onKeyDown={(e) => {
+                })}
+                onKeyDown={onOpen && ((e) => {
                   if (busy) return;
                   if (e.key === "Enter" || e.key === " ") {
                     e.preventDefault();
                     onOpen(row);
                   }
-                }}
+                })}
               >
                 <td className="db-logs__col-time num" title={fullTime}>
                   {logTimeShort(row.started_at, nowMs)}

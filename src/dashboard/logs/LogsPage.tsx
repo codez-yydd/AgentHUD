@@ -91,8 +91,12 @@ import {
   LOG_PAGE_SIZE,
   LOG_SOURCES,
   LOGS_RANGES,
+  REFRESH_MS_DEFAULT,
+  REFRESH_MS_OPTIONS,
+  REFRESH_MS_REALTIME,
   exactCount,
   rangeWindow,
+  refreshIntervalLabel,
   sourceLabel,
   type LogsRange,
 } from "./model";
@@ -224,17 +228,6 @@ function saveLogsDevice(value: string): void {
  *  不重复请求，新鲜期内直接命中；只存在本窗口内存，不落盘） */
 let deviceListCache: { list: DeviceInfo[]; at: number } | null = null;
 const DEVICE_LIST_FRESH_MS = 60_000;
-
-/**
- * 自动刷新间隔档位（页头下拉）：关闭 / 实时（1 秒）/ 5 / 10 / 30 / 60 秒。
- * 取值即毫秒数（0 = 关闭，1000 = 实时档），数组顺序即下拉展示顺序；默认
- * 30 秒。实时档的静默刷新只重取明细、不重取模型清单（见 useLogsData 的
- * rowsOnly），且在途不叠加请求。
- */
-const REFRESH_MS_OPTIONS = [0, 1000, 5000, 10000, 30000, 60000];
-const REFRESH_MS_DEFAULT = 30000;
-/** 实时档（1 秒一轮）：文案独立（「实时」而非「1 秒」），静默刷新不带清单 */
-const REFRESH_MS_REALTIME = 1000;
 
 /** 恢复可见补刷的最小间隔（毫秒）：距上次成功取数不足该值时不补刷——
  *  刚刷过的数据没必要因一次窗口切换再取一轮 */
@@ -699,12 +692,7 @@ export function LogsPage() {
     () =>
       REFRESH_MS_OPTIONS.map((ms) => ({
         value: String(ms),
-        label:
-          ms === 0
-            ? t("dashboard.logs.autoRefreshOff")
-            : ms === REFRESH_MS_REALTIME
-              ? t("dashboard.logs.autoRefreshRealtime")
-              : t("dashboard.logs.autoRefreshSec", { n: ms / 1000 }),
+        label: refreshIntervalLabel(ms, t),
       })),
     [t]
   );

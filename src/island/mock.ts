@@ -1,5 +1,6 @@
 /** 浏览器预览用的假数据（无 Tauri 环境下 island.html 仍可完整渲染/截图） */
 
+import type { DeviceInfo, RequestLogRow } from "../types";
 import type {
   ClipItem,
   HudBarAgent,
@@ -681,6 +682,47 @@ export const mockMeetings: MeetingItem[] = [
  * 模型行同时覆盖 avgTps 有值与 null 两种形态；按传入的 range 回显档位与
  * 对应趋势粒度（today → hour、7d/30d → day、all → month）。
  */
+const mockLogModels = [
+  { source: "zcode", model_id: "glm-5.4" },
+  { source: "codex", model_id: "gpt-5.6" },
+  { source: "claude", model_id: "claude-sonnet-4-6" },
+] as const;
+
+export const mockRequestLogDevices: DeviceInfo[] = [
+  { device_id: "mock-mac", device_name: "Studio Mac", created_at: now },
+];
+
+export const mockRequestLogs: RequestLogRow[] = Array.from({ length: 28 }, (_, index) => {
+  const model = mockLogModels[index % mockLogModels.length];
+  const first = index === 0;
+  const failed = index % 10 === 4;
+  const cancelled = index % 10 === 6;
+  return {
+    ...model,
+    row_key: `${model.source}|${index}`,
+    provider_id: "preview",
+    device: index % 7 === 2 ? mockRequestLogDevices[0].device_id : undefined,
+    started_at: Math.max(new Date(now).setHours(0, 0, 0, 0), now - (index + 1) * 30_000),
+    input_tokens: 72_600 - index * 150,
+    output_tokens: failed ? 0 : 360 + index * 20,
+    cache_read_tokens: index % 3 === 0 ? 72_420 - index * 150 : 0,
+    cache_write_tokens: 0,
+    reasoning_tokens: 0,
+    total_tokens: 72_960 - index * 130,
+    cost_usd: failed ? 0 : 0.21,
+    cost_cny: failed ? 0 : 1.47,
+    session_id: null,
+    project: null,
+    ttft_ms: first ? 6800 : failed ? null : 2400,
+    duration_ms: failed ? null : first ? 9500 : 7100 + 950 * index,
+    speed_tps: failed ? null : 44 + index,
+    speed_quality: failed ? null : "generation",
+    status: failed ? "error" : cancelled ? "cancelled" : "completed",
+    error_code: failed || index === 8 ? "429" : null,
+    retry_count: index === 8 ? 1 : 0,
+  };
+});
+
 export function mockModelUsage(range?: string): ModelUsageOverview {
   const fromMs = new Date().setHours(0, 0, 0, 0);
   const normRange =

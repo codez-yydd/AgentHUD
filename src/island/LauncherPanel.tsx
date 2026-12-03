@@ -13,7 +13,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { launcherProjects, openIslandSettingsWindow } from "./api";
 import { openShotFolder, startShot } from "../shot/api";
-import type { LauncherProject, TabKey } from "./types";
+import { USAGE_SECTION_LABEL, type LauncherProject, type TabKey } from "./types";
 import { Icon, type IconName } from "./ui";
 
 interface LauncherEntry {
@@ -28,7 +28,7 @@ interface LauncherEntry {
 
 const ISLAND_TABS: { key: TabKey; label: string; icon: IconName; keywords: string }[] = [
   { key: "home", label: "主页", icon: "home", keywords: "home zhuye" },
-  { key: "usage", label: "用量", icon: "gauge", keywords: "usage yongliang model token cost" },
+  { key: "usage", label: USAGE_SECTION_LABEL, icon: "gauge", keywords: "usage yongliang model token cost logs rizhi 请求日志" },
   { key: "msg", label: "消息", icon: "message", keywords: "message xiaoxi notify" },
   { key: "stock", label: "股票", icon: "chart", keywords: "stock gupiao" },
   { key: "weather", label: "天气", icon: "weather", keywords: "weather tianqi" },

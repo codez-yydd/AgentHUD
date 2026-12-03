@@ -893,14 +893,14 @@ export function SectionHead({
   hint,
   action,
 }: {
-  title: string;
+  title?: string;
   hint?: string;
   action?: ReactNode;
 }) {
   return (
     <div className="section-head">
       <div>
-        <div className="section-title">{title}</div>
+        {title ? <div className="section-title">{title}</div> : null}
         {hint ? <div className="section-hint">{hint}</div> : null}
       </div>
       {action}

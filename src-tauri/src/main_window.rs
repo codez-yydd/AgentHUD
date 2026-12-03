@@ -212,7 +212,7 @@ fn ensure_main_window(app: &AppHandle, visible: bool) -> Result<(), String> {
         return Ok(());
     }
 
-    #[allow(unused_mut)] // 只有 macOS 分支再赋值用到 mut，其它平台压掉警告
+    #[allow(unused_mut)] // Windows 和 macOS 的窗口设置会重新赋值
     let mut builder = WebviewWindowBuilder::new(
         app,
         MAIN_WINDOW_LABEL,
@@ -231,6 +231,13 @@ fn ensure_main_window(app: &AppHandle, visible: bool) -> Result<(), String> {
     .resizable(true)
     .center()
     .visible(visible);
+    // 主窗口的任务栏按钮使用与托盘相同的透明标志。
+    #[cfg(target_os = "windows")]
+    {
+        builder = builder
+            .icon(crate::TRAY_ICON.clone())
+            .map_err(|e| format!("设置主窗口图标失败: {e}"))?;
+    }
     // macOS：窗口本体透明，底色和四角圆角由 dashboard 页面画（dashboard.html 的
     // db-rounded 规则）。无边框窗口系统不会加圆角，只能这样画；阴影保持系统
     // 默认，会跟着圆角内容走。其它平台维持不透明直角窗不变。
@@ -241,12 +248,45 @@ fn ensure_main_window(app: &AppHandle, visible: bool) -> Result<(), String> {
             .background_color(tauri::window::Color(0, 0, 0, 0));
     }
     // 合并 WebView2 渲染进程（内存压降专项，见 webview_args.rs 模块注释）
-    builder
+    let _window = builder
         .merged_renderer()
         .build()
         .map_err(|e| format!("创建主窗口失败: {e}"))?;
 
+    #[cfg(target_os = "windows")]
+    if let Err(error) = set_taskbar_icon(_window) {
+        eprintln!("[agenthud-main-window] 设置任务栏图标失败: {error}");
+    }
+
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn set_taskbar_icon(window: tauri::WebviewWindow) -> tauri::Result<()> {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SendMessageW, ICON_BIG, ICON_SMALL, WM_GETICON, WM_SETICON,
+    };
+
+    let main_window = window.clone();
+    window.run_on_main_thread(move || {
+        let Ok(hwnd) = main_window.hwnd() else {
+            return;
+        };
+        // Tauri 的窗口图标只设置 ICON_SMALL。任务栏可取 ICON_BIG，复用
+        // Tauri 持有的同一个 HICON，随窗口释放。
+        unsafe {
+            let icon = SendMessageW(hwnd, WM_GETICON, Some(WPARAM(ICON_SMALL as usize)), None);
+            if icon.0 != 0 {
+                SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_BIG as usize)),
+                    Some(LPARAM(icon.0)),
+                );
+            }
+        }
+    })
 }
 
 #[cfg(test)]

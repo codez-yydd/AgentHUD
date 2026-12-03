@@ -197,7 +197,7 @@ const EXPAND_MODES: { key: ExpandMode; label: string }[] = [
 
 /** 「显示板块」可勾选的板块（只有主页固定显示，不在此列）。 */
 const SECTION_TABS: { key: TabKey; label: string; icon: IconName }[] = [
-  { key: "usage", label: "用量", icon: "gauge" },
+  { key: "usage", label: USAGE_SECTION_LABEL, icon: "gauge" },
   { key: "msg", label: "消息", icon: "message" },
   { key: "stock", label: "股票", icon: "chart" },
   { key: "weather", label: "天气", icon: "weather" },
@@ -338,7 +338,7 @@ import type {
   ModelUsageRange,
   WeatherState,
 } from "./types";
-import { LIVE_CAPTION_HOLD_MS, LIVE_CAPTION_LIMIT, tempUnitSuffix } from "./types";
+import { LIVE_CAPTION_HOLD_MS, LIVE_CAPTION_LIMIT, USAGE_SECTION_LABEL, tempUnitSuffix } from "./types";
 import {
   agentLabel,
   BrandMark,
@@ -355,7 +355,7 @@ import {
   Slider,
   WeatherGlyph,
 } from "./ui";
-import { ModelUsagePage } from "./ModelUsagePage";
+import { UsageActivityPage } from "./UsageActivityPage";
 import {
   COMPACT_HEIGHT,
   LIVE_CAPTION_HEIGHT,
@@ -452,7 +452,7 @@ const PANEL_UNMOUNT_DELAY_MS = 10 * 60_000;
 
 const TABS: { key: TabKey; label: string; icon: IconName }[] = [
   { key: "home", label: "主页", icon: "home" },
-  { key: "usage", label: "用量", icon: "gauge" },
+  { key: "usage", label: USAGE_SECTION_LABEL, icon: "gauge" },
   { key: "msg", label: "消息", icon: "message" },
   { key: "stock", label: "股票", icon: "chart" },
   { key: "weather", label: "天气", icon: "weather" },
@@ -612,10 +612,6 @@ export default function IslandApp() {
     []
   );
 
-  useEffect(() => {
-    if (!open || tab !== "usage" || !pageVisible) return;
-    void loadModelUsage(modelUsageRange, false);
-  }, [open, tab, pageVisible, modelUsageRange, loadModelUsage]);
   /** 交互计数：滚轮 / 点击后重置 autoCycle 计时 */
   const [interactSeq, setInteractSeq] = useState(0);
   // ===== 实时字幕（收起态字幕层 + 翻译页历史）=====
@@ -3310,15 +3306,15 @@ export default function IslandApp() {
         );
       case "usage":
         return (
-          <ModelUsagePage
+          <UsageActivityPage
+            active={open && pageVisible}
+            currency={todayUsage?.currency === "USD" ? "usd" : "cny"}
             data={modelUsage}
             range={modelUsageRange}
             loading={modelUsageLoading}
             error={modelUsageError}
-            // 切档只改 state：effect 依赖 modelUsageRange，由它统一发起拉取
-            //（缓存按档位键控，换档必然 miss，不会出现切档发两次请求）
-            onRangeChange={(next) => setModelUsageRange(next)}
-            onRefresh={() => void loadModelUsage(modelUsageRange, true)}
+            onRangeChange={setModelUsageRange}
+            loadUsage={loadModelUsage}
           />
         );
       case "stock":

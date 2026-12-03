@@ -1281,7 +1281,7 @@ html.island-preview .island::after {
 }
 
 .nav-tab.active .nav-label {
-  max-width: 72px;
+  max-width: calc(72px * var(--fs-scale, 1));
   margin-left: 6px;
   opacity: 1;
 }
@@ -2643,6 +2643,201 @@ html.island-preview .island::after {
   color: var(--low) !important;
   background: var(--panel-strong);
 }
+
+/* ===== 用量与日志 ===== */
+
+.usage-activity {
+  height: 100%;
+  min-height: 0;
+  gap: 7px;
+}
+
+.usage-activity-tabs {
+  align-self: flex-start;
+}
+
+.usage-activity-tabs button {
+  padding-inline: 12px;
+  white-space: nowrap;
+}
+
+.usage-activity-panel {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+
+.usage-requests {
+  height: 100%;
+  min-height: 0;
+  gap: 7px;
+}
+
+.usage-request-filters {
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.usage-request-filters .head-actions {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
+.usage-request-refresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: calc(10px * var(--fs-scale, 1));
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.usage-request-filters select {
+  max-width: 13em;
+  min-height: 24px;
+  padding: 2px 5px;
+  border: 1px solid var(--hairline);
+  border-radius: 7px;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  font-size: calc(10px * var(--fs-scale, 1));
+}
+
+.usage-request-warning,
+.usage-request-footer,
+.usage-request-message {
+  font-size: calc(10px * var(--fs-scale, 1));
+  color: var(--muted);
+}
+
+.usage-request-warning {
+  color: var(--warn);
+}
+
+.usage-request-message {
+  display: grid;
+  flex: 1;
+  place-items: center;
+  min-height: 60px;
+}
+
+.usage-request-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  min-height: 22px;
+  gap: 4px 8px;
+  margin-top: auto;
+}
+
+/* 复用主窗口 LogTable 的列和单元格，表格尺寸与颜色跟随灵动岛。 */
+.usage-requests .db-table-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll-thumb, var(--hairline)) transparent;
+  border: 1px solid var(--hairline);
+  border-radius: 9px;
+  background: var(--panel);
+}
+
+.usage-requests .db-table-wrap--busy {
+  opacity: 0.6;
+}
+
+.usage-requests .db-logs-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: calc(10px * var(--fs-scale, 1));
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.usage-requests .db-logs-table :is(th, td) {
+  height: calc(28px * var(--fs-scale, 1));
+  padding: 3px 5px;
+  border-bottom: 1px solid var(--hairline);
+  text-align: left;
+}
+
+.usage-requests .db-logs-table tr:last-child td {
+  border-bottom: 0;
+}
+
+.usage-requests .db-logs-table tr:hover td {
+  background: var(--panel);
+}
+
+.usage-requests .db-logs-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: color-mix(in srgb, var(--glass-solid), rgb(var(--tint-rgb)) 44%);
+  color: var(--text-soft);
+  font-weight: 650;
+}
+
+.usage-requests .db-logs-table .db-table__num {
+  text-align: right;
+}
+
+.usage-requests .db-logs__source {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.usage-requests .db-logs__source-icon {
+  width: 11px;
+  height: 11px;
+  flex: none;
+}
+
+.usage-requests .db-logs__device {
+  display: block;
+  max-width: 8em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--muted);
+  font-size: 0.85em;
+}
+
+.usage-requests .db-logs__model,
+.usage-requests .db-logs__status {
+  display: block;
+  max-width: 13em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.usage-requests .db-logs__status {
+  max-width: 8em;
+  color: var(--muted);
+}
+
+.usage-requests .db-logs__status::before {
+  content: "";
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  margin-inline-end: 4px;
+  border-radius: 50%;
+  background: currentColor;
+  vertical-align: 1px;
+}
+
+.usage-requests :is(.db-logs__status--ok, .db-logs__duration--fast) { color: var(--ok); }
+.usage-requests :is(.db-logs__status--retry, .db-logs__duration--slow) { color: var(--warn); }
+.usage-requests :is(.db-logs__status--error, .db-logs__duration--very-slow) { color: var(--low); }
+.usage-requests .db-table__dash { color: var(--faint); }
+.usage-requests .db-logs__speed-unit { margin-inline-start: 2px; color: var(--muted); }
+.usage-requests .db-logs__speed-basis { display: none; }
 
 /* ===== 用量页（多视图版：顶部统计带 + 总览 / 明细 / 时段三视图） =====
    布局复用 .page 默认结构；分段控件复用 .tool-seg / .head-actions；

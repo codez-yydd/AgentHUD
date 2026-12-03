@@ -49,6 +49,7 @@ import type {
   RequestLogScope,
   RequestLogSource,
   RequestLogSummary,
+  RequestLogsPage,
 } from "../../types";
 import type { CustomRangeValue } from "../CustomRangeMenu";
 import { LOG_PAGE_SIZE, rangeWindow, type LogsRange } from "./model";
@@ -77,7 +78,13 @@ export interface LogsQuery {
   ready: boolean;
   /** 页码（1 基，页面语义；转成后端的 0 基） */
   page: number;
+  /** 紧凑日志视图没有模型下拉，无需查询模型清单。 */
+  includeModels?: boolean;
 }
+
+type FetchRows = (...args: Parameters<typeof getRequestLogs>) => Promise<
+  Omit<RequestLogsPage, "summary"> & { summary?: RequestLogSummary }
+>;
 
 export interface LogsDataState {
   rows: RequestLogRow[];
@@ -123,7 +130,8 @@ export function useLogsData({
   device,
   ready,
   page,
-}: LogsQuery): LogsDataState {
+  includeModels = true,
+}: LogsQuery, fetchRows: FetchRows = getRequestLogs): LogsDataState {
   const [rows, setRows] = useState<RequestLogRow[]>([]);
   const [rowsPage, setRowsPage] = useState(1);
   /** 当前 rows 生效时的筛选条件 + 页码键：只在成功时随 rows 更新（见接口注释） */
@@ -182,7 +190,7 @@ export function useLogsData({
     ]);
     // 静默刷新保持现有画面：不置 loading（按钮不转圈、表格不压暗）
     if (!silent) setLoading(true);
-    getRequestLogs(fromMs, toMs, page - 1, LOG_PAGE_SIZE, {
+    fetchRows(fromMs, toMs, page - 1, LOG_PAGE_SIZE, {
       agent: source ? (source as RequestLogSource) : undefined,
       model: model || undefined,
       scope,
@@ -218,7 +226,11 @@ export function useLogsData({
         setFailedSources([]);
         setError(shortError(e));
       });
-  }, [custom, range, source, model, scope, device, ready, page, nonce]);
+    return () => {
+      rowsReqRef.current++;
+      rowsInFlightRef.current = false;
+    };
+  }, [custom, range, source, model, scope, device, ready, page, nonce, fetchRows]);
 
   // 模型清单：只随来源 / 范围 / 数据范围（与手动刷新）重取；成功才发布（失败
   // 保持 null，页面不做失效校正，下拉退化为「全部模型」而不是给出错误清单）。
@@ -227,7 +239,7 @@ export function useLogsData({
     custom ? `${custom.fromMs}-${custom.toMs}` : ""
   }`;
   useEffect(() => {
-    if (!ready) return;
+    if (!ready || !includeModels) return;
     const reqId = ++modelsReqRef.current;
     const isCurrent = () => reqId === modelsReqRef.current;
     const { fromMs, toMs } = custom ?? rangeWindow(range, Date.now());
@@ -241,7 +253,8 @@ export function useLogsData({
       .catch(() => {
         /* 静默：清单失败不影响明细展示 */
       });
-  }, [range, source, scope, ready, modelsKey, modelsNonce]);
+    return () => { modelsReqRef.current++; };
+  }, [range, source, scope, ready, modelsKey, modelsNonce, includeModels]);
 
   const reload = useCallback((options?: { silent?: boolean; rowsOnly?: boolean }) => {
     // 静默轮不叠加：上一笔明细还在途中时直接跳过本轮（定时器下一秒再试；
