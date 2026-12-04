@@ -194,6 +194,7 @@ export function LogTable({
   busy,
   page,
   viewKey,
+  animateSinglePrependOnly = false,
   deviceLabel = (id) => id,
   selectedDevice,
   onOpen,
@@ -212,6 +213,8 @@ export function LogTable({
    *  同一查询的刷新才播行动画；切筛选 / 翻页的键随新数据一起变化、首载
    *  无上一次状态，一律跳过 */
   viewKey: string;
+  /** 紧凑视图仅在顶部插入一条且其余行顺序一致时播放刷新动画。 */
+  animateSinglePrependOnly?: boolean;
   /** 设备 id → 展示名（页面统一维护：本机带「（本机）」后缀、远端取清单
    *  设备名、缺名回退 id 前 8 位）；远端行徽标用 */
   deviceLabel?: (deviceId: string) => string;
@@ -287,6 +290,8 @@ export function LogTable({
     }
 
     const shiftAnims = new Map<string, Animation>();
+    // 批量补齐或替换时直接显示整页，避免紧凑视图里的多行同时隐藏。
+    const previousKeys = animateSinglePrependOnly && prev ? Array.from(prev.keys) : null;
     // 播放条件：浏览器支持 Web Animations API、第 1 页、同一视图（viewKey
     // 未变）、不是取数等待期（busy 时表内是旧行，动画等数据到达那次提交再播）
     const canAnimate =
@@ -294,7 +299,13 @@ export function LogTable({
       page === 1 &&
       !busy &&
       prev != null &&
-      prev.viewKey === viewKey;
+      prev.viewKey === viewKey &&
+      (previousKeys === null || (
+        rows.length > 1 &&
+        rows.length === Math.min(previousKeys.length + 1, LOG_PAGE_SIZE) &&
+        !prev.keys.has(rows[0].row_key) &&
+        rows.slice(1).every((row, index) => row.row_key === previousKeys[index])
+      ));
     if (canAnimate && prev) {
       // reduced-motion 用户只保留单元格底色高亮（无淡入、无位移）
       const reduceMotion = window.matchMedia(
@@ -364,7 +375,7 @@ export function LogTable({
     prevStateRef.current = { viewKey, keys, tops, shiftAnims };
     // rows 引用变化（新一批数据）、busy / viewKey / page 变化都可能触发本
     // effect；同一 rows 引用重复触发时 keys 已收录全部行，不会重播动画
-  }, [rows, viewKey, page, busy]);
+  }, [rows, viewKey, page, busy, animateSinglePrependOnly]);
 
   return (
     <div

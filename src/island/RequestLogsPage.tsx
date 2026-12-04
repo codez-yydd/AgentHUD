@@ -204,6 +204,7 @@ function RequestLogs({ active, currency }: Props) {
           busy={loading}
           page={rowsPage}
           viewKey={rowsViewKey}
+          animateSinglePrependOnly
           deviceLabel={deviceLabel}
           selectedDevice={selectedDevice}
         />
