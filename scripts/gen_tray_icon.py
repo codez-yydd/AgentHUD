@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""生成托盘图标（透明背景）。
+"""从品牌原稿生成透明底的桌面系统图标。
 
 应用图标（src-tauri/icons/icon.png）带一块深色圆角底板，直接放进菜单栏 /
-托盘是一块黑色小方块。这个脚本从它里面把标志图形抠出来，去掉底板、外框线
-和光晕，做成透明底的托盘图标。
+托盘是一块黑色小方块。这个脚本提取标志图形，去掉底板、外框线和光晕，
+供托盘、Windows 任务栏和 macOS Dock 使用。
 
 用法: python3 scripts/gen_tray_icon.py          （依赖 Pillow：pip install pillow）
 输出:
@@ -13,8 +13,10 @@
                                        所以画布高 36px；标志是个横向的「A」，画布
                                        宽度随标志的长宽比来，标志高 13pt。
   - src-tauri/icons/tray-icon-32.png   32×32，其它平台的托盘用（托盘图标是正方形的）。
+  - src-tauri/icons/icon.ico          Windows 可执行文件、任务栏和安装程序。
+  - src-tauri/icons/icon.icns         macOS 应用包（Dock 和 Finder）。
 
-应用图标换了之后要重新跑一次，再确认菜单栏里浅色 / 深色下都看得清。
+品牌原稿换了之后要重新跑一次，再确认系统浅色 / 深色背景下都看得清。
 
 做法:
   - 实心 = 亮度（RGB 最大值）高于 T_SOLID 的像素：蓝紫色缎带、面板描边和色条；
@@ -43,7 +45,9 @@ MAC_CANVAS_H = 36        # macOS：18pt @2x
 MAC_MARK_H = 26          # macOS：标志高 13pt（上下各留 2.5pt）
 MAC_PAD_X = 4            # macOS：标志左右各留 2pt
 OTHER_SIZE = 32          # 其它平台：32×32 的正方形画布
-OTHER_PAD_RATIO = 0.09   # 其它平台：四周留白，图形主体约占画布 84%
+SQUARE_PAD_RATIO = 0.09  # 正方形系统图标：四周留白
+ICO_SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
+ICNS_SIZES = (32, 64, 128, 256, 512, 1024)
 
 
 def extract_mark(im):
@@ -138,8 +142,8 @@ def mac_icon(mark):
 
 
 def square_icon(mark, size):
-    """其它平台：正方形画布，标志等比缩小后居中。"""
-    inner = round(size * (1 - OTHER_PAD_RATIO * 2))
+    """在正方形透明画布内按比例缩放并居中。"""
+    inner = round(size * (1 - SQUARE_PAD_RATIO * 2))
     scale = min(inner / mark.width, inner / mark.height)
     w, h = max(1, round(mark.width * scale)), max(1, round(mark.height * scale))
     icon = Image.new("RGBA", (size, size), (0, 0, 0, 0))
@@ -160,6 +164,12 @@ def main():
         path = os.path.join(icons_dir, name)
         icon.save(path)
         print(f"{path}  {icon.width}×{icon.height}  （标志 {mark.width}×{mark.height}）")
+
+    for name, sizes in (("icon.ico", ICO_SIZES), ("icon.icns", ICNS_SIZES)):
+        path = os.path.join(icons_dir, name)
+        frames = [square_icon(mark, size) for size in sizes]
+        frames[-1].save(path, sizes=[frame.size for frame in frames], append_images=frames[:-1])
+        print(f"{path}  {', '.join(str(size) for size in sizes)} px")
 
 
 if __name__ == "__main__":

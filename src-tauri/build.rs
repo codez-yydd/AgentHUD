@@ -1,5 +1,12 @@
 fn main() {
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS");
+    // Tauri embeds these icons in the Windows executable and the macOS developer app.
+    match target_os.as_deref() {
+        Ok("windows") => println!("cargo:rerun-if-changed=icons/icon.ico"),
+        Ok("macos") => println!("cargo:rerun-if-changed=icons/icon.icns"),
+        _ => {}
+    }
+    if target_os.as_deref() == Ok("windows") {
         let source = "native/island_glass";
         println!("cargo:rerun-if-changed={source}");
         let mut build = cc::Build::new();
