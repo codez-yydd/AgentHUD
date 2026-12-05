@@ -25,11 +25,9 @@
 # GitHub 下载走代理（默认 http://127.0.0.1:33210，可用 GH_PROXY 覆盖，
 # 置空则直连）；Gitee 始终直连。
 #
-# 流程（原 release.yml Gitee 步骤的同款逻辑，幂等可重跑，5 步）：
-#   下载 GitHub Release 产物 → 创建/复用正式版 release（tag=v版本，上传
-#   全部程序附件）→ 删 Gitee 旧 latest release（仅 404 视为不存在）→
-#   创建新 latest release → payload 先传（失败查服务端、已存在跳过、
-#   退避重试）→ 完整性校验 → latest.json 最后提交 → 回读确认
+# 流程：下载 GitHub Release 产物 → 创建/复用正式版 release（tag=v版本，
+#   上传并校验程序附件）→ 重建 latest release → 上传并回读 latest.json。
+# latest.json 指向正式版附件，同一版本只存一份程序附件。
 #
 # 正式版 release 永不删除，累积保留版本历史；latest 为滚动更新源，删旧
 # 重建不触碰版本 tag。背景：脚本原逻辑只维护一个滚动复用的 latest release
@@ -129,7 +127,8 @@ PAYLOAD=()
 while IFS= read -r name; do
   [[ -n "$name" ]] || continue
   echo "  下载 $name"
-  gh_curl -fSL --max-time 300 -o "$WORK/$name" "$DL_BASE/$name"
+  gh_curl -fSL --retry 3 --retry-all-errors --retry-delay 2 --retry-max-time 360 \
+    --max-time 300 -o "$WORK/$name" "$DL_BASE/$name"
   [[ "$name" == gitee-latest.json ]] || PAYLOAD+=("$name")
 done <<< "$ASSETS"
 # payload 必须齐 8 个（双平台安装包 + .sig 签名）：部分发布会让 latest.json
@@ -146,6 +145,18 @@ if [[ ${#PAYLOAD[@]} -ne 8 ]]; then
 fi
 [[ ${#PAYLOAD[@]} -gt 0 ]] || { echo '错误：未下载到任何程序附件'; exit 1; }
 [[ -f "$WORK/gitee-latest.json" ]] || { echo '错误：缺少 gitee-latest.json（由 Release 流水线生成）'; exit 1; }
+
+# 兼容历史 GitHub 产物里指向滚动 tag 的更新地址。
+DOWNLOAD_BASE="https://gitee.com/$GITEE_REPO/releases/download"
+jq -e --arg version "$VERSION" --arg rolling "$DOWNLOAD_BASE/latest/" \
+  --arg official "$DOWNLOAD_BASE/v$VERSION/" '
+  select(.version == $version and (.platforms | length) > 0)
+  | .platforms[].url |= (
+      if startswith($rolling) then $official + ltrimstr($rolling)
+      elif startswith($official) then .
+      else error("Gitee 更新地址无效") end
+    )
+' "$WORK/gitee-latest.json" > "$WORK/latest.json"
 
 # ---------------------------------------------------------------------------
 # 2. 创建/复用正式版 release（tag=v版本）：正式版永不删除，累积保留版本
@@ -186,13 +197,23 @@ EOF
   echo "  正式版 release 已创建 (id=$OFFICIAL_ID)"
 fi
 for name in "${PAYLOAD[@]}"; do
+  if attachment_exists "$OFFICIAL_ID" "$name"; then
+    echo "  正式版已有 $name，跳过上传"
+    continue
+  fi
   upload "$OFFICIAL_ID" "$name" "$name" || exit 1
+done
+echo '[3/5] 校验正式版附件'
+OFFICIAL_ATTACHMENTS=$(attach_list "$OFFICIAL_ID")
+for name in "${PAYLOAD[@]}"; do
+  jq -e --arg n "$name" 'map(.name) | index($n) != null' <<<"$OFFICIAL_ATTACHMENTS" >/dev/null \
+    || { echo "错误：正式版缺少附件 $name，停止更新 latest"; exit 1; }
 done
 
 # ---------------------------------------------------------------------------
 # 3. 删除旧 latest release（仅 404 视为不存在）
 # ---------------------------------------------------------------------------
-echo '[3/5] 清理 Gitee 旧 latest release'
+echo '[4/5] 重建 Gitee latest release'
 OLD_RESP=$(curl -sS --connect-timeout 20 --max-time 60 -w '\n%{http_code}' "$API/tags/latest?$TOKEN_PARAM") || true
 OLD_CODE="${OLD_RESP##*$'\n'}"
 OLD_BODY="${OLD_RESP%$'\n'*}"
@@ -213,9 +234,8 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 4. 创建新 latest release 并上传 payload（业务级重试）
+# 继续创建 latest release
 # ---------------------------------------------------------------------------
-echo '[4/5] 创建新 latest release 并上传附件'
 # 创建请求体走 UTF-8 JSON 文件：Windows 的原生 curl 会把命令行里的中文按本地
 # 码页（GBK）转码发出，Gitee 报 invalid byte sequence in UTF-8；文件字节直传
 # 三端（macOS/Linux/Git Bash）行为一致，jq 解析兼作 UTF-8 编码自检。
@@ -235,32 +255,11 @@ LATEST_ID=$(echo "$BODY" | jq -r '.id // empty')
 [[ -n "$LATEST_ID" ]] || { echo '错误：未解析到 latest release id'; exit 1; }
 echo "  latest release 已创建 (id=$LATEST_ID)"
 
-for name in "${PAYLOAD[@]}"; do
-  upload "$LATEST_ID" "$name" "$name" || exit 1
-done
-
 # ---------------------------------------------------------------------------
-# 5. 完整性校验 → latest.json 最后提交 → 回读确认
+# 5. 提交更新清单 → 回读确认
 # ---------------------------------------------------------------------------
-echo '[5/5] 完整性校验并提交 latest.json'
-FINAL_LIST=''
-for i in 1 2 3; do
-  if FINAL_LIST=$(curl -sf --connect-timeout 20 --max-time 60 "$API/$LATEST_ID/attach_files?$TOKEN_PARAM" 2>/dev/null); then
-    break
-  fi
-  FINAL_LIST=''
-  [[ $i -eq 3 ]] || { echo "  列表查询失败（第 $i/3 次），10s 后重试"; sleep 10; }
-done
-[[ -n "$FINAL_LIST" ]] || { echo '错误：附件列表查询失败，无法校验'; exit 1; }
-MISSING=0
-for name in "${PAYLOAD[@]}"; do
-  jq -e --arg n "$name" 'map(.name) | index($n) != null' <<<"$FINAL_LIST" >/dev/null \
-    || { echo "  缺失: $name"; MISSING=1; }
-done
-[[ $MISSING -eq 0 ]] || { echo '错误：完整性校验失败，不提交 latest.json（重跑本脚本恢复）'; exit 1; }
-echo "  校验通过：${#PAYLOAD[@]} 个程序附件全部就位"
-
-upload "$LATEST_ID" gitee-latest.json latest.json || { echo '错误：latest.json 上传失败'; exit 1; }
+echo '[5/5] 提交 latest.json'
+upload "$LATEST_ID" latest.json latest.json || { echo '错误：latest.json 上传失败'; exit 1; }
 attachment_exists "$LATEST_ID" latest.json || { echo '错误：latest.json 未确认'; exit 1; }
 
 echo ''

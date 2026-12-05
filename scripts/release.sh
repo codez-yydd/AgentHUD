@@ -82,7 +82,7 @@ fi
 
 echo "==> 4/5 生成 latest.json（双源）"
 GH_BASE="https://github.com/$GITHUB_REPO/releases/download/v$VERSION"
-GITEE_BASE="https://gitee.com/$GITEE_REPO/releases/download/latest"
+GITEE_BASE="https://gitee.com/$GITEE_REPO/releases/download/v$VERSION"
 PUB_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 # 组装 latest.json：有 NSIS 则含 windows；macOS 产物存在（在 mac 上构建）才纳入

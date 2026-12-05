@@ -154,7 +154,7 @@ jobs:
           export VERSION
 
           GH_BASE="https://github.com/$GH_REPO_NAME/releases/download/v$VERSION"
-          GITEE_BASE="https://gitee.com/$GITEE_REPO_NAME/releases/download/latest"
+          GITEE_BASE="https://gitee.com/$GITEE_REPO_NAME/releases/download/v$VERSION"
           python3 scripts/gen_latest.py "$GH_BASE" out/latest.json
           python3 scripts/gen_latest.py "$GITEE_BASE" out/gitee-latest.json
           cat out/latest.json
