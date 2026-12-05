@@ -1718,13 +1718,17 @@ export async function meetingOpenFolder(id: string): Promise<void> {
   return invoke("meeting_open_folder", { id });
 }
 
-/** 灵动岛「用量」页：按时间档获取本机 7 个来源的模型用量汇总 */
-export async function getModelUsage(range?: ModelUsageRange): Promise<ModelUsageOverview> {
+/** 灵动岛「用量」页：按时间档及设备范围汇总模型用量。 */
+export async function getModelUsage(range: ModelUsageRange, device: string): Promise<ModelUsageOverview> {
   if (!IS_TAURI) {
     const m = await mocks();
     return delay({ ...m.mockModelUsage(range), generatedAt: Date.now() });
   }
-  return invoke<ModelUsageOverview>("island_model_usage", { range: range ?? "today" });
+  return invoke<ModelUsageOverview>("island_model_usage", {
+    range,
+    scope: device === "local" ? "local" : "all",
+    device: device === "local" || device === "all" ? undefined : device,
+  });
 }
 
 export async function getIslandRequestLogs(

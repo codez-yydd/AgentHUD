@@ -1,6 +1,6 @@
 /**
  * 灵动岛「用量」页（多视图版）：顶部统计带 + 总览 / 明细 / 时段三视图。
- * 只读展示本机 7 个请求来源的模型用量明细；数据契约见 types.ts
+ * 按当前设备范围展示 7 个请求来源的模型用量明细；数据契约见 types.ts
  * （与 src-tauri/src/request_logs.rs 的 camelCase 序列化对齐）。
  *
  * 硬性约束：柱状图 / 热力图 / 排行条 / 占比条 / 构成条全部静态（严禁常驻动效），
@@ -297,6 +297,8 @@ export function ModelUsagePage({
   range,
   loading,
   error,
+  device,
+  deviceLabel,
   onRangeChange,
   onRefresh,
 }: {
@@ -304,6 +306,8 @@ export function ModelUsagePage({
   range: ModelUsageRange;
   loading: boolean;
   error: string | null;
+  device: string;
+  deviceLabel: string;
   onRangeChange: (next: ModelUsageRange) => void;
   onRefresh: () => void;
 }) {
@@ -360,19 +364,22 @@ export function ModelUsagePage({
   const modelsCount = data?.summary?.modelsCount;
   const sourcesCount = data?.summary?.sourcesCount;
   const streakDays = data?.summary?.streakDays ?? 0;
+  const remoteFailed = data?.failedSources.includes("remote") ?? false;
+  const scopeLabel = device === "all" && remoteFailed ? "本机" : deviceLabel;
+  const usageEmpty = `${rangeLabel(activeRange)}${scopeLabel}暂无模型用量记录`;
   const countsHint =
     typeof modelsCount === "number" &&
     Number.isFinite(modelsCount) &&
     typeof sourcesCount === "number" &&
     Number.isFinite(sourcesCount)
       ? `${modelsCount} 个模型 · ${sourcesCount} 个来源 · ${
-          streakDays > 0 ? `连续 ${streakDays} 天 · ` : ""
+          streakDays > 0 ? `连续${data?.summary.streakLowerBound ? "至少" : ""} ${streakDays} 天 · ` : ""
         }`
       : "";
   let hint: string;
   if (error && data) {
     hint = `${rangeLabel(activeRange)} · 加载失败 · ${fmtClock(generatedAt)} 数据`;
-  } else if (data?.failedSources.length) {
+  } else if (data?.failedSources.some((source) => source !== "remote")) {
     hint = `${rangeLabel(activeRange)} · 部分来源读取失败 · ${fmtClock(generatedAt)} 更新`;
   } else if (loading && data) {
     hint = `${countsHint}加载中…`;
@@ -744,6 +751,10 @@ export function ModelUsagePage({
         }
       />
 
+      {remoteFailed && device === "all" && (
+        <div className="usage-request-warning" role="status">同步服务用量读取失败，当前仅显示本机数据</div>
+      )}
+
       {!data && !error ? (
         <div className="usage-loading" aria-busy="true">
           <div className="usage-skeleton-block">
@@ -770,7 +781,7 @@ export function ModelUsagePage({
           }
         />
       ) : !hasRows ? (
-        <EmptyState icon="gauge" title={`${rangeLabel(activeRange)}暂无本机模型用量记录`} />
+        <EmptyState icon="gauge" title={remoteFailed && device !== "all" ? "所选设备用量读取失败" : usageEmpty} />
       ) : (
         <>
           {/* 顶部统计带：大数值在上，小号标签 + 环比在下，项间细线分隔 */}
@@ -1594,7 +1605,7 @@ export function ModelUsagePage({
             /* ================= 视图三：时段 ================= */
             <div className={`usage-table-view ${refreshing ? "is-refreshing" : ""}`}>
               {dailyRows.length === 0 ? (
-                <EmptyState icon="gauge" title={`${rangeLabel(activeRange)}暂无本机模型用量记录`} />
+                <EmptyState icon="gauge" title={usageEmpty} />
               ) : (
                 <>
                   <div className="usage-tbl-grid usage-tbl-daily usage-cols usage-head">
@@ -1692,7 +1703,7 @@ export function ModelUsagePage({
         {activeRange !== "today" && summary
           ? `${rangeLabel(activeRange)}活跃 ${summary.activeDays} 天 · `
           : ""}
-        仅本机请求，不含 Cursor 与其他设备 · 未定价模型花费按 0 计
+        {scopeLabel} · 不含 Cursor · 未定价模型花费按 0 计
         {activeRange === "all" ? " · 全部档不统计输出速度" : ""}
         {data?.truncated ? " · 仅显示用量最高的 200 个模型" : ""}
         {view === "detail" && detailDim === "projects" && data?.projects?.truncated

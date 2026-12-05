@@ -1805,6 +1805,13 @@ pub fn fetch_remote_usage_records(
     req: RemoteUsageRecordsRequest,
 ) -> Result<RemoteUsageRecords, String> {
     let cfg = load_sync_config()?;
+    fetch_remote_usage_records_with_config(req, &cfg)
+}
+
+pub(crate) fn fetch_remote_usage_records_with_config(
+    req: RemoteUsageRecordsRequest,
+    cfg: &SyncConfig,
+) -> Result<RemoteUsageRecords, String> {
     if !cfg.enabled || cfg.device_token.is_empty() {
         return Err("同步未启用或未注册设备".into());
     }

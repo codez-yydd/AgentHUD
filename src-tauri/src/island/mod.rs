@@ -2047,6 +2047,8 @@ fn resolve_model_usage_range(range: Option<&str>) -> (&'static str, i64, i64, Op
 #[tauri::command]
 pub async fn island_model_usage(
     range: Option<String>,
+    scope: Option<String>,
+    device: Option<String>,
 ) -> Result<crate::request_logs::ModelUsageOverview, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let (norm_range, from_ms, to_ms, prev_window) =
@@ -2058,7 +2060,9 @@ pub async fn island_model_usage(
             _ => "day",
         };
         let mut overview =
-            crate::request_logs::collect_model_usage(from_ms, to_ms, bucket, prev_window);
+            crate::request_logs::collect_model_usage(
+                from_ms, to_ms, bucket, prev_window, scope.as_deref(), device.as_deref(),
+            );
         overview.range = norm_range.to_string();
         Ok(overview)
     })

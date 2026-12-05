@@ -2680,8 +2680,11 @@ html.island-preview .island::after {
   gap: 7px;
 }
 
-.usage-activity-tabs {
-  align-self: flex-start;
+.usage-activity-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 
 .usage-activity-tabs button {

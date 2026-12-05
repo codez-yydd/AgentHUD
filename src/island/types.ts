@@ -703,6 +703,7 @@ export interface ModelUsageSummary {
   activeDays: number;
   /** 从今天往前连续有请求的本地自然日数（今天无请求则从昨天起算） */
   streakDays: number;
+  streakLowerBound?: boolean;
 }
 
 /** 上一等长周期汇总（环比用；「全部」档 / 上一周期查询失败时为 null） */

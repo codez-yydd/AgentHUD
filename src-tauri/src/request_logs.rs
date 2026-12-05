@@ -35,6 +35,8 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+mod island_usage;
+
 /// 全部来源（顺序即默认归并的稳定次序，同毫秒按此升序）。pub(crate)：
 /// model_speed（速度页多源聚合）与本模块共用同一份来源清单。
 pub(crate) const SOURCES: [&str; 7] = [
@@ -1212,6 +1214,8 @@ pub struct ModelUsageSummary {
     /// 从今天往前连续有请求的本地自然日数（今天无请求则从昨天起算）
     #[serde(default)]
     pub streak_days: i64,
+    /// 连续日期已跨出远端明细区间，streak_days 为已确认的天数下界。
+    pub streak_lower_bound: bool,
 }
 
 /// 上一等长周期的汇总（环比用）。today 对比昨日全天、7d 对比前 7 天、
@@ -1959,6 +1963,14 @@ fn session_short_label(session_id: &str) -> String {
 /// 单来源按项目分组聚合：SQL 按 (项目键, provider_id, model_id) 分组，
 /// Rust 侧逐子组用现有 lookup_model_price + price_cost 计价后再汇总进 acc。
 /// project_expr 返回 None（如 zcode）或表达式为 NULL 时全部归入 key = ""（「未归类」）。
+fn usage_project_expr(conn: &Connection, source: &str) -> Option<String> {
+    if crate::db::has_column(conn, "model_usage", "usage_project") {
+        Some("usage_project".to_string())
+    } else {
+        project_expr(conn, source)
+    }
+}
+
 fn query_source_project_usage(
     conn: &Connection,
     source: &str,
@@ -1977,7 +1989,7 @@ fn query_source_project_usage(
         model_usage_token_exprs(conn);
     let duration_sql = duration_expr(conn);
     let status_sql = status_expr(conn);
-    let group_sql = match project_expr(conn, source) {
+    let group_sql = match usage_project_expr(conn, source) {
         Some(expr) => format!("COALESCE({expr}, '')"),
         None => "''".to_string(),
     };
@@ -2079,7 +2091,7 @@ fn query_source_session_usage(
         model_usage_token_exprs(conn);
     let duration_sql = duration_expr(conn);
     let status_sql = status_expr(conn);
-    let subtitle_sql = match project_expr(conn, source) {
+    let subtitle_sql = match usage_project_expr(conn, source) {
         Some(expr) => format!("MAX({expr})"),
         None => "NULL".to_string(),
     };
@@ -2387,8 +2399,7 @@ fn merge_model_avg_tps(stats: &[crate::model_speed::ModelSpeedStat]) -> Option<f
 }
 
 /// 把 model_speed 的组级速度按 (source, model_id) 注入本源模型行的 avg_tps。
-/// 复用 get_model_speed 背后的 collect_source_speed_with_remote（仅本机：
-/// remote_rows 传空；显式时间范围：to_ms = Some，与用量窗口同一半开区间），
+/// 复用 get_model_speed 背后的 collect_source_speed_with_remote，
 /// 不另写速度公式。收集失败只记日志（avg_tps 留 None），不影响用量主数据。
 fn attach_model_avg_tps(
     conn: &Connection,
@@ -2396,6 +2407,7 @@ fn attach_model_avg_tps(
     from_ms: i64,
     to_ms: i64,
     rows: &mut [ModelUsageRow],
+    remote_rows: &[crate::sync::RemoteUsageRecord],
 ) {
     let now_ms = chrono::Utc::now().timestamp_millis();
     match crate::model_speed::collect_source_speed_with_remote(
@@ -2404,7 +2416,7 @@ fn attach_model_avg_tps(
         from_ms,
         Some(to_ms),
         now_ms,
-        &[],
+        remote_rows,
     ) {
         Ok(stats) => {
             for row in rows.iter_mut() {
@@ -2448,7 +2460,7 @@ fn summarize_model_usage(
     summary
 }
 
-/// 灵动岛「用量」页一次取数：本机 7 个请求来源按 `(source, model_id)` 聚合。
+/// 灵动岛「用量」页按请求日志的设备范围聚合 7 个请求来源。
 /// - `bucket`：趋势粒度（"hour" | "day" | "month"，由调用方按时间档决定）；
 /// - `prev_window`：上一等长周期的窗口（None = 该档无环比，「全部」档）。
 ///
@@ -2462,16 +2474,17 @@ pub fn collect_model_usage(
     to_ms: i64,
     bucket: &str,
     prev_window: Option<(i64, i64)>,
+    scope: Option<&str>,
+    device: Option<&str>,
 ) -> ModelUsageOverview {
     const MAX_MODEL_ROWS: usize = 200;
     const MAX_GROUP_ROWS: usize = 200;
 
-    for source in SOURCES {
-        if let Some(import) = import_fn_for_source(source) {
+    let device = device.map(str::trim).filter(|id| !id.is_empty());
+    if device.is_none() {
+        for import in SOURCES.into_iter().filter_map(import_fn_for_source) {
             if let Err(e) = import() {
-                eprintln!(
-                    "[agenthud-request-logs] 来源 {source} 查询前增量导入失败，已跳过: {e}"
-                );
+                eprintln!("[agenthud-request-logs] 用量查询前增量导入失败: {e}");
             }
         }
     }
@@ -2489,8 +2502,26 @@ pub fn collect_model_usage(
         };
     };
     let include_heat = should_include_heat(from_ms, to_ms);
+    let include_speed = to_ms - from_ms <= 31 * 86_400_000;
     let mut models: Vec<ModelUsageRow> = Vec::new();
     let mut failed_sources: Vec<String> = Vec::new();
+    let mut prev_summary = prev_window.map(|_| ModelUsagePrevSummary::default());
+    let remote_from = prev_window.map_or(from_ms, |(prev_from, _)| from_ms.min(prev_from));
+    let remote = if scope_all(scope) || device.is_some() {
+        match island_usage::load_remote_usage(remote_from, to_ms, device, include_speed.then_some(from_ms)) {
+            Ok(conn) => Some(conn),
+            Err(e) => {
+                eprintln!("[agenthud-request-logs] 远端用量读取失败: {e}");
+                failed_sources.push("remote".into());
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if remote.is_none() && device.is_some() {
+        prev_summary = None;
+    }
     let mut hit_numerator = 0i64;
     let mut hit_denominator = 0i64;
     let mut failed_requests = 0i64;
@@ -2510,15 +2541,27 @@ pub fn collect_model_usage(
     let mut status_by_source: BTreeMap<&'static str, (i64, i64, i64)> = BTreeMap::new();
 
     for source in SOURCES {
-        let conn = match open_source(source) {
-            Ok(Some(conn)) => conn,
-            Ok(None) => continue,
+        let local = match if device.is_none() { open_source(source) } else { Ok(None) } {
+            Ok(conn) => conn,
             Err(e) => {
                 eprintln!("[agenthud-request-logs] 来源 {source} 打开失败，已跳过: {e}");
                 failed_sources.push(source.to_string());
-                continue;
+                prev_summary = None;
+                None
             }
         };
+        let remote_source = remote.as_ref().filter(|staging| {
+            match island_usage::select_source(staging, source, local.as_ref()) {
+                Ok(present) => present,
+                Err(e) => {
+                    eprintln!("[agenthud-request-logs] 来源 {source} 合并远端用量失败: {e}");
+                    failed_sources.push(source.to_string());
+                    prev_summary = None;
+                    false
+                }
+            }
+        });
+        let Some(conn) = remote_source.or(local.as_ref()) else { continue };
         if source == "codex" {
             match query_codex_modes(&conn, from_ms, to_ms) {
                 Ok(modes) => codex_modes = modes,
@@ -2535,8 +2578,16 @@ pub fn collect_model_usage(
                 // 读进内存，全表反复载入太重，且 zcode 源读日志时持有进程级
                 // 互斥量会阻塞速度页；页面每 30 秒刷新一次，代价不可接受，
                 // avg_tps 保持 None（前端显示为空）
-                if to_ms - from_ms <= 31 * 86_400_000 {
-                    attach_model_avg_tps(&conn, source, from_ms, to_ms, &mut rows);
+                if include_speed {
+                    let speed_rows = remote_source.map_or_else(|| Ok(Vec::new()), |staging| {
+                        island_usage::speed_rows(staging, source)
+                    });
+                    match speed_rows {
+                        Ok(remote_rows) => attach_model_avg_tps(
+                            local.as_ref().unwrap_or(conn), source, from_ms, to_ms, &mut rows, &remote_rows,
+                        ),
+                        Err(e) => eprintln!("[agenthud-request-logs] 来源 {source} 读取远端速度失败: {e}"),
+                    }
                 }
                 models.extend(rows);
                 hit_numerator = hit_numerator.saturating_add(num);
@@ -2607,6 +2658,21 @@ pub fn collect_model_usage(
                 }
             }
         }
+        if let (Some(prev), Some((prev_from, prev_to))) = (&mut prev_summary, prev_window) {
+            match query_source_model_usage(conn, source, prev_from, prev_to, &pricing.usd, fx) {
+                Ok((rows, _, _)) => {
+                    let totals = summarize_model_usage(&rows, 0, 0);
+                    prev.requests = prev.requests.saturating_add(totals.requests);
+                    prev.total_tokens = prev.total_tokens.saturating_add(totals.total_tokens);
+                    prev.cost_usd += totals.cost_usd;
+                    prev.cost_cny += totals.cost_cny;
+                }
+                Err(e) => {
+                    eprintln!("[agenthud-request-logs] 来源 {source} 上一周期查询失败，环比不可用: {e}");
+                    prev_summary = None;
+                }
+            }
+        }
     }
 
     let mut summary = summarize_model_usage(&models, hit_numerator, hit_denominator);
@@ -2614,7 +2680,16 @@ pub fn collect_model_usage(
     summary.failed_requests = failed_requests;
     summary.cancelled_requests = cancelled_requests;
     summary.active_days = active_dates.len() as i64;
-    summary.streak_days = compute_streak_days(&streak_dates, chrono::Local::now().date_naive());
+    let today = chrono::Local::now().date_naive();
+    summary.streak_days = compute_streak_days(&streak_dates, today);
+    if remote.is_some() && remote_from > 0 && summary.streak_days > 0 {
+        let from_day = chrono::Local.timestamp_millis_opt(remote_from).single();
+        let checked_days = summary.streak_days as u64
+            + u64::from(!streak_dates.contains(&today.format("%Y-%m-%d").to_string()));
+        summary.streak_lower_bound = today.checked_sub_days(chrono::Days::new(checked_days))
+            .zip(from_day)
+            .is_some_and(|(gap, from)| gap < from.date_naive());
+    }
     summary.models_count = models.len();
 
     // 来源维度行：在截断前装配（截断只影响列表展示，bySource 要覆盖全部数据）
@@ -2677,40 +2752,6 @@ pub fn collect_model_usage(
     }
     failed_sources.sort();
     failed_sources.dedup();
-
-    // 上一等长周期：纯查询、不触发导入、不保留模型明细；任一来源查询失败
-    // 视为「上一周期数据不可信」，整体置 None（前端环比显示「—」）
-    let prev_summary = prev_window.and_then(|(prev_from, prev_to)| {
-        let mut prev = ModelUsagePrevSummary::default();
-        let mut prev_ok = true;
-        for source in SOURCES {
-            let conn = match open_source(source) {
-                Ok(Some(conn)) => conn,
-                Ok(None) => continue,
-                Err(_) => {
-                    prev_ok = false;
-                    break;
-                }
-            };
-            match query_source_model_usage(&conn, source, prev_from, prev_to, &pricing.usd, fx) {
-                Ok((rows, _, _)) => {
-                    let totals = summarize_model_usage(&rows, 0, 0);
-                    prev.requests = prev.requests.saturating_add(totals.requests);
-                    prev.total_tokens = prev.total_tokens.saturating_add(totals.total_tokens);
-                    prev.cost_usd += totals.cost_usd;
-                    prev.cost_cny += totals.cost_cny;
-                }
-                Err(e) => {
-                    eprintln!(
-                        "[agenthud-request-logs] 来源 {source} 上一周期查询失败，环比不可用: {e}"
-                    );
-                    prev_ok = false;
-                    break;
-                }
-            }
-        }
-        prev_ok.then_some(prev)
-    });
 
     let (trend, _) = assemble_model_usage_trend(&trend_maps, bucket, from_ms, to_ms, fx);
     let projects = finalize_group_rows(project_acc, false, MAX_GROUP_ROWS);

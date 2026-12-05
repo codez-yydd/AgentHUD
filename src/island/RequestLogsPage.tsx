@@ -12,14 +12,13 @@ import {
   type LogsRange,
 } from "../dashboard/logs/model";
 import { useLogsData } from "../dashboard/logs/useLogsData";
-import { readSyncConfigCached } from "../dashboard/syncConfig";
 import { I18nProvider, useI18n } from "../i18n";
-import type { Currency, DeviceInfo } from "../types";
-import { getIslandLogDevices, getIslandRequestLogs, IS_TAURI } from "./api";
+import type { Currency } from "../types";
+import { getIslandRequestLogs } from "./api";
 import { IslandSelect } from "./IslandSelect";
 import { EmptyState, Icon } from "./ui";
 
-type Props = { active: boolean; currency: Currency };
+type Props = { active: boolean; currency: Currency; device: string; deviceLabel: (id: string) => string };
 const REFRESH_KEY = "agenthud-island-logs-refresh-ms";
 
 function loadRefreshInterval() {
@@ -40,66 +39,46 @@ export default function RequestLogsPage(props: Props) {
   );
 }
 
-function RequestLogs({ active, currency }: Props) {
+function RequestLogs({ active, currency, device, deviceLabel }: Props) {
   const { locale, t } = useI18n();
   const [range, setRange] = useState<LogsRange>("today");
   const [source, setSource] = useState("");
-  const [device, setDevice] = useState("all");
-  const [devices, setDevices] = useState<DeviceInfo[]>([]);
-  const [syncEnabled, setSyncEnabled] = useState<boolean | null>(null);
-  const [page, setPage] = useState(1);
+  const [paging, setPaging] = useState({ device, page: 1 });
+  const page = paging.device === device ? paging.page : 1;
+  const setPage = (page: number) => setPaging({ device, page });
   const [refreshMs, setRefreshMs] = useState(loadRefreshInterval);
-  const effectiveDevice = syncEnabled ? device : "local";
-  const selectedDevice = effectiveDevice === "all" || effectiveDevice === "local" ? "" : effectiveDevice;
-  const ready = active && syncEnabled !== null;
+  const selectedDevice = device === "all" || device === "local" ? "" : device;
 
-  useEffect(() => {
-    if (!active) return;
-    let current = true;
-    async function loadDevices() {
-      const config = IS_TAURI ? await readSyncConfigCached({ refresh: true }) : null;
-      if (!current) return;
-      const enabled = !IS_TAURI || Boolean(config?.enabled && config.device_token && config.device_id);
-      setSyncEnabled(enabled);
-      if (!enabled) return;
-      const list = await getIslandLogDevices(config?.device_id);
-      if (current) setDevices(list);
-    }
-    void loadDevices().catch(() => {
-      // 清单故障不影响全部设备与本机查询，已加载的名称继续可用。
-    });
-    return () => { current = false; };
-  }, [active]);
-
-  const { rows, rowsPage, rowsViewKey, total, failedSources, loading, error, lastUpdatedAt, reload } =
+  const { rows, rowsPage, rowsViewKey, rowsDevice, total, failedSources, loading, error, lastUpdatedAt, reload } =
     useLogsData({
       range,
       custom: null,
       source,
       model: "",
-      scope: effectiveDevice === "local" ? "local" : "all",
+      scope: device === "local" ? "local" : "all",
       device: selectedDevice,
-      ready,
+      ready: active,
       page,
       includeModels: false,
     }, getIslandRequestLogs);
 
   useEffect(() => {
-    if (!ready || refreshMs === 0) return;
+    if (!active || refreshMs === 0) return;
     const timer = window.setInterval(() => {
       if (!document.hidden) reload({ silent: true, rowsOnly: true });
     }, refreshMs);
     return () => window.clearInterval(timer);
-  }, [ready, refreshMs, reload]);
+  }, [active, refreshMs, reload]);
 
-  const totalPages = Math.max(1, Math.ceil(total / LOG_PAGE_SIZE));
+  const scopeMatches = rowsDevice === device;
+  const visibleRows = scopeMatches ? rows : [];
+  const waitingForScope = !scopeMatches && !error;
+  const totalPages = scopeMatches ? Math.max(1, Math.ceil(total / LOG_PAGE_SIZE)) : 1;
   useEffect(() => {
-    if (!loading && !error && rowsPage > totalPages) setPage(totalPages);
-  }, [loading, error, rowsPage, totalPages]);
-
-  function deviceLabel(id: string) {
-    return devices.find((item) => item.device_id === id)?.device_name || id.slice(0, 8);
-  }
+    if (scopeMatches && !loading && !error && rowsPage > totalPages) {
+      setPaging({ device, page: totalPages });
+    }
+  }, [device, scopeMatches, loading, error, rowsPage, totalPages]);
 
   function changeRefreshInterval(ms: number) {
     setRefreshMs(ms);
@@ -110,11 +89,11 @@ function RequestLogs({ active, currency }: Props) {
     }
   }
 
-  const remoteFailed = failedSources.includes("remote");
-  const failedLocalSources = failedSources.filter((item) => item !== "remote");
+  const remoteFailed = scopeMatches && failedSources.includes("remote");
+  const failedLocalSources = scopeMatches ? failedSources.filter((item) => item !== "remote") : [];
   const scopeLabel = selectedDevice
     ? deviceLabel(selectedDevice)
-    : effectiveDevice === "local" || remoteFailed
+    : device === "local" || remoteFailed
       ? t("dashboard.logs.localOnly")
       : t("dashboard.overview.scope.all");
   const emptyTitle = selectedDevice
@@ -122,14 +101,6 @@ function RequestLogs({ active, currency }: Props) {
       ? t("dashboard.logs.remoteUnreachableDevice")
       : t("dashboard.logs.emptyDeviceTitle", { name: deviceLabel(selectedDevice) })
     : t("dashboard.logs.emptyTitle");
-  const deviceOptions = [
-    { value: "all", label: t("dashboard.overview.scope.all") },
-    { value: "local", label: t("dashboard.overview.scope.local") },
-    ...devices.map((item) => ({ value: item.device_id, label: deviceLabel(item.device_id) })),
-  ];
-  if (selectedDevice && !deviceOptions.some((option) => option.value === selectedDevice)) {
-    deviceOptions.push({ value: selectedDevice, label: deviceLabel(selectedDevice) });
-  }
 
   return (
     <div className="page usage-requests">
@@ -148,14 +119,6 @@ function RequestLogs({ active, currency }: Props) {
           ))}
         </div>
         <div className="head-actions">
-          <IslandSelect
-            ariaLabel={t("dashboard.logs.deviceLabel")}
-            title={syncEnabled === false ? t("dashboard.overview.syncDisabledHint") : undefined}
-            disabled={!syncEnabled}
-            value={effectiveDevice}
-            options={deviceOptions}
-            onChange={(next) => { setDevice(next); setPage(1); }}
-          />
           <IslandSelect
             ariaLabel={t("dashboard.logs.sourceLabel")}
             value={source}
@@ -176,7 +139,7 @@ function RequestLogs({ active, currency }: Props) {
           </div>
           <button
             type="button"
-            className={`mini-icon-btn${loading && rows.length > 0 ? " spinning" : ""}`}
+            className={`mini-icon-btn${loading && visibleRows.length > 0 ? " spinning" : ""}`}
             title={t("common.refresh")}
             aria-label={t("common.refresh")}
             onClick={() => reload({ rowsOnly: true })}
@@ -196,9 +159,9 @@ function RequestLogs({ active, currency }: Props) {
         </div>
       )}
 
-      {rows.length > 0 ? (
+      {visibleRows.length > 0 ? (
         <LogTable
-          rows={rows}
+          rows={visibleRows}
           nowMs={lastUpdatedAt ?? Date.now()}
           currency={currency}
           busy={loading}
@@ -208,7 +171,7 @@ function RequestLogs({ active, currency }: Props) {
           deviceLabel={deviceLabel}
           selectedDevice={selectedDevice}
         />
-      ) : loading ? (
+      ) : loading || waitingForScope ? (
         <div className="usage-request-message" role="status">{t("common.loading")}</div>
       ) : error ? (
         <EmptyState
@@ -228,10 +191,10 @@ function RequestLogs({ active, currency }: Props) {
       <div className="usage-request-footer">
         <span>{scopeLabel}</span>
         <div className="head-actions" aria-live="polite">
-          {!error && lastUpdatedAt !== null && (
+          {scopeMatches && !error && lastUpdatedAt !== null && (
             <span>{t("dashboard.logs.pageTotal", { n: exactCount(total, locale) })}</span>
           )}
-          {(rowsPage > 1 || totalPages > 1) && (
+          {scopeMatches && (rowsPage > 1 || totalPages > 1) && (
             <>
               <button
                 type="button"

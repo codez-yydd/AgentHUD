@@ -96,6 +96,7 @@ export interface LogsDataState {
    *  已生效口径，与 rowsPage 同一思路）。消费方据此判定「同一查询的刷新」
    *  （刷新行动画的播放条件之一），不能拿当前筛选状态拼键替代 */
   rowsViewKey: string;
+  rowsDevice: string;
   /** 当前筛选条件下的总条数（后端各源 COUNT 之和） */
   total: number;
   /** 当前筛选条件下的全范围汇总（指标卡）；尚未取到 / 出错时为 null */
@@ -136,6 +137,7 @@ export function useLogsData({
   const [rowsPage, setRowsPage] = useState(1);
   /** 当前 rows 生效时的筛选条件 + 页码键：只在成功时随 rows 更新（见接口注释） */
   const [rowsViewKey, setRowsViewKey] = useState("");
+  const [rowsDevice, setRowsDevice] = useState("");
   const [total, setTotal] = useState(0);
   const [summary, setSummary] = useState<RequestLogSummary | null>(null);
   const [failedSources, setFailedSources] = useState<string[]>([]);
@@ -201,6 +203,7 @@ export function useLogsData({
         rowsInFlightRef.current = false;
         setRows(result.rows);
         setRowsViewKey(key);
+        setRowsDevice(device || scope);
         setRowsPage(page);
         setTotal(result.total);
         setSummary(result.summary ?? null);
@@ -269,6 +272,7 @@ export function useLogsData({
   return {
     rows,
     rowsViewKey,
+    rowsDevice,
     rowsPage,
     total,
     summary,

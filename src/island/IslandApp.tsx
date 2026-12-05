@@ -548,11 +548,12 @@ export default function IslandApp() {
   const [usage, setUsage] = useState<HudBarUsage | null>(null);
   const [todayUsage, setTodayUsage] = useState<TodayUsageTotals | null>(null);
   const [modelUsage, setModelUsage] = useState<ModelUsageOverview | null>(null);
+  const [modelUsageDevice, setModelUsageDevice] = useState<string | null>(null);
   const [modelUsageRange, setModelUsageRange] = useState<ModelUsageRange>("today");
   const [modelUsageLoading, setModelUsageLoading] = useState(false);
   const [modelUsageError, setModelUsageError] = useState<string | null>(null);
   const modelUsageReqId = useRef(0);
-  const modelUsageCacheRef = useRef<{ range: ModelUsageRange; at: number } | null>(null);
+  const modelUsageCacheRef = useRef<{ range: ModelUsageRange; device: string; at: number } | null>(null);
   const [weather, setWeather] = useState<WeatherState | null>(null);
   const [stocks, setStocks] = useState<StocksState | null>(null);
   const [media, setMedia] = useState<MediaState>(EMPTY_MEDIA);
@@ -588,19 +589,24 @@ export default function IslandApp() {
   // 「用量」页按需拉取：仅在面板展开、位于 usage 标签且页面可见时触发；
   // 同档位 30 秒内复用内存缓存，切换档位或手动刷新强制重拉，无常驻定时器。
   const loadModelUsage = useCallback(
-    async (targetRange: ModelUsageRange, force = false) => {
+    async (targetRange: ModelUsageRange, device: string, force = false) => {
+      const reqId = ++modelUsageReqId.current;
       const cached = modelUsageCacheRef.current;
-      if (!force && cached && cached.range === targetRange && Date.now() - cached.at < 30_000) {
+      if (!force && cached?.range === targetRange && cached.device === device && Date.now() - cached.at < 30_000) {
+        setModelUsageLoading(false);
+        setModelUsageError(null);
         return;
       }
-      const reqId = ++modelUsageReqId.current;
       setModelUsageLoading(true);
       setModelUsageError(null);
       try {
-        const res = await getModelUsage(targetRange);
+        const res = await getModelUsage(targetRange, device);
         if (reqId !== modelUsageReqId.current) return;
         setModelUsage(res);
-        modelUsageCacheRef.current = { range: targetRange, at: Date.now() };
+        setModelUsageDevice(device);
+        modelUsageCacheRef.current = res.failedSources.includes("remote")
+          ? null
+          : { range: targetRange, device, at: Date.now() };
       } catch (err) {
         if (reqId !== modelUsageReqId.current) return;
         setModelUsageError(err instanceof Error ? err.message : String(err));
@@ -3311,6 +3317,7 @@ export default function IslandApp() {
             active={open && pageVisible}
             currency={todayUsage?.currency === "USD" ? "usd" : "cny"}
             data={modelUsage}
+            dataDevice={modelUsageDevice}
             range={modelUsageRange}
             loading={modelUsageLoading}
             error={modelUsageError}
