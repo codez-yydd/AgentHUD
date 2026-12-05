@@ -574,9 +574,8 @@ fn provider_quota_cursor_after(
 
 /// 执行一次增量上传（分阶段）：先 zcode 明细（含额度快照），再 codex / claude /
 /// dsh / opencode / kimi 各派生库的明细。各来源游标相互独立：
-/// - zcode 失败：整体返回 Err，游标不前进（下次重试），与原有行为一致；
-/// - 其余来源失败：不阻断已成功来源的结果，错误仅记日志，游标停在最近
-///   成功批次并随配置落盘（下次从断点续传）。
+/// - 未找到 ZCode 数据库时，只跳过 ZCode 明细，快照和其他来源照常上传；
+/// - 其余来源失败时继续上传后续来源，保存已成功批次的游标，再返回错误。
 pub fn upload_incremental() -> Result<SyncOutcome, String> {
     let mut cfg = load_sync_config()?;
     if !cfg.enabled || cfg.device_token.is_empty() {
@@ -635,6 +634,7 @@ pub fn upload_incremental() -> Result<SyncOutcome, String> {
         .max();
 
     // ===== 阶段一：zcode 明细（records 固定 source="zcode"）=====
+    let has_zcode_db = db::db_path().is_ok();
     let mut since = cfg.last_uploaded_rowid;
     let mut total_uploaded = 0usize;
     const BATCH: usize = 500;
@@ -643,14 +643,16 @@ pub fn upload_incremental() -> Result<SyncOutcome, String> {
     // （session_id / project_key / project_display）；否则按旧契约上传。
     let zcode_proto = zcode_protocol(&base, &token);
     let zcode_with_projects = zcode_proto >= 5 && crate::zcode_sessions::has_project_mapping();
-    if prepare_speed_backfill(&mut cfg,zcode_proto) { since = cfg.last_uploaded_rowid; }
+    if has_zcode_db && prepare_speed_backfill(&mut cfg, zcode_proto) {
+        since = cfg.last_uploaded_rowid;
+    }
     // proto 10 一次性重传（0 → 1：清 Claude 修订游标；Codex 走独立定向通道，
     // 见 prepare_timing_backfill / run_timing_backlog）。副作用只落在 cfg 上。
     prepare_timing_backfill(&mut cfg, zcode_proto);
     if zcode_proto >= 11 && cfg.codex_modes_version == TIMING_FIELDS_NONE {
         cfg.codex_modes_version = TIMING_FIELDS_TRIGGERED;
     }
-    if zcode_proto >= 9 && since > 0 {
+    if has_zcode_db && zcode_proto >= 9 && since > 0 {
         // Logging and SQLite commits are independent. Replay recently completed
         // rows so delayed first-content evidence can enrich an uploaded row.
         // Server UPSERTs metadata without incrementing token counts.
@@ -659,7 +661,11 @@ pub fn upload_incremental() -> Result<SyncOutcome, String> {
     }
 
     loop {
-        let records = query_zcode_rows_with_sessions(since, BATCH, zcode_with_projects)?;
+        let records = if has_zcode_db {
+            query_zcode_rows_with_sessions(since, BATCH, zcode_with_projects)?
+        } else {
+            Vec::new()
+        };
         // 明细耗尽，且还有未发的快照 → 发一个空 records 的批次把快照送出
         let records_empty = records.is_empty();
         if records_empty
@@ -773,68 +779,27 @@ pub fn upload_incremental() -> Result<SyncOutcome, String> {
         }
     }
 
-    // ===== 阶段二：Codex 明细（records 固定 source="codex"，失败不阻断）=====
-    let mut codex_uploaded = 0usize;
-    match upload_derived_source_incremental(&mut cfg, &base, &token, "codex") {
-        Ok(n) => codex_uploaded = n,
-        Err(e) => {
-            // 游标已随每批成功推进（见函数内），稍后随配置落盘，下次从断点续传
-            eprintln!("[agenthud-sync] Codex 增量上传失败（下次重试）: {e}");
-        }
-    }
-
-    // ===== 阶段三：Claude 明细（records 固定 source="claude"，失败不阻断）=====
-    let mut claude_uploaded = 0usize;
-    match upload_derived_source_incremental(&mut cfg, &base, &token, "claude") {
-        Ok(n) => claude_uploaded = n,
-        Err(e) => {
-            eprintln!("[agenthud-sync] Claude 增量上传失败（下次重试）: {e}");
-        }
-    }
-
-    // ===== 阶段四：DSH 明细（本地采集型，与 zcode/kimicode 同属可上传来源）=====
-    let mut dsh_uploaded = 0usize;
-    match upload_derived_source_incremental(&mut cfg, &base, &token, "dsh") {
-        Ok(n) => dsh_uploaded = n,
-        Err(e) => {
-            eprintln!("[agenthud-sync] DSH 增量上传失败（下次重试）: {e}");
-        }
-    }
-
-    // ===== 阶段五：OpenCode 明细（本地采集型，派生库 ~/.agenthud/opencode.sqlite）=====
-    let mut opencode_uploaded = 0usize;
-    match upload_derived_source_incremental(&mut cfg, &base, &token, "opencode") {
-        Ok(n) => opencode_uploaded = n,
-        Err(e) => {
-            eprintln!("[agenthud-sync] OpenCode 增量上传失败（下次重试）: {e}");
-        }
-    }
-
-    // ===== 阶段六：Kimi 明细（本地采集型，派生库 ~/.agenthud/kimi.sqlite）=====
-    // 注意：这是**用量明细**通道；Kimi 的额度快照走 agent_quota_snapshots，
-    // 两者游标与 payload 字段都不同，互不影响。
-    let mut kimi_uploaded = 0usize;
-    match upload_derived_source_incremental(&mut cfg, &base, &token, "kimi") {
-        Ok(n) => kimi_uploaded = n,
-        Err(e) => {
-            eprintln!("[agenthud-sync] Kimi 增量上传失败（下次重试）: {e}");
-        }
-    }
-
-    // ===== 阶段七：MiniMax Code 明细（本地采集型，派生库 ~/.agenthud/minimaxcode.sqlite）=====
-    let mut minimaxcode_uploaded = 0usize;
-    match upload_derived_source_incremental(&mut cfg, &base, &token, "minimaxcode") {
-        Ok(n) => minimaxcode_uploaded = n,
-        Err(e) => {
-            eprintln!("[agenthud-sync] MiniMax Code 增量上传失败（下次重试）: {e}");
+    let mut upload_errors = Vec::new();
+    for (source, label) in [
+        ("codex", "Codex"),
+        ("claude", "Claude Code"),
+        ("dsh", "DeepSeek Harness"),
+        ("opencode", "OpenCode"),
+        ("kimi", "Kimi Code"),
+        ("minimaxcode", "MiniMax Code"),
+    ] {
+        match upload_derived_source_incremental(&mut cfg, &base, &token, source) {
+            Ok(n) => total_uploaded += n,
+            Err(e) => upload_errors.push(format!("{label} 增量上传失败（{e}）")),
         }
     }
 
     let _ = snapshot_cursor_advanced; // 标记已用，避免未读警告
     let _ = agent_quota_snapshot_cursor_advanced;
-    let now = chrono::Local::now().timestamp_millis();
     cfg.last_uploaded_rowid = since;
-    cfg.last_sync_at = now;
+    if upload_errors.is_empty() {
+        cfg.last_sync_at = chrono::Local::now().timestamp_millis();
+    }
     // 落盘竞态防护（与本轮开头的 load 之间隔着多批网络上传，可达 15s+）：
     // 期间用户可能在 UI 上「暂停同步」或「断开连接」——这些操作会立即写盘
     // （enabled=false / 清空凭证）。若把开头读到的旧快照原样全量写回，会把
@@ -863,16 +828,14 @@ pub fn upload_incremental() -> Result<SyncOutcome, String> {
         eprintln!("[agenthud-sync] 价格表同步失败（下一轮重试）: {e}");
     }
 
+    if !upload_errors.is_empty() {
+        return Err(upload_errors.join("\n"));
+    }
+
     Ok(SyncOutcome {
-        uploaded: total_uploaded
-            + codex_uploaded
-            + claude_uploaded
-            + dsh_uploaded
-            + opencode_uploaded
-            + kimi_uploaded
-            + minimaxcode_uploaded,
+        uploaded: total_uploaded,
         new_max_rowid: since,
-        last_sync_at: now,
+        last_sync_at: cfg.last_sync_at,
     })
 }
 
@@ -885,7 +848,7 @@ pub fn upload_incremental() -> Result<SyncOutcome, String> {
 ///   server_url / device_id / device_name / device_token 全取最新，不回滚
 ///   用户在 UI 上的暂停等操作），仅覆盖本轮推进的字段：各来源明细游标
 ///   （last_uploaded_*_rowid / *_rev_ts / codex 模型回填双游标）、三类快照
-///   游标与 last_sync_at。新增来源的游标若忘在这里覆盖，会被
+///   游标。last_sync_at 保留最近一次成功的时间。新增来源的游标若忘在这里覆盖，会被
 ///   `落盘合并取最新身份与本轮游标` 单测的字段清单提醒补齐。
 fn merge_config_for_save(
     started_token: &str,
@@ -916,7 +879,7 @@ fn merge_config_for_save(
     merged.last_uploaded_snapshot_ts = ran.last_uploaded_snapshot_ts;
     merged.last_uploaded_agent_quota_snapshot_ts = ran.last_uploaded_agent_quota_snapshot_ts;
     merged.last_uploaded_provider_quota_ts = ran.last_uploaded_provider_quota_ts;
-    merged.last_sync_at = ran.last_sync_at;
+    merged.last_sync_at = latest.last_sync_at.max(ran.last_sync_at);
     Some(merged)
 }
 

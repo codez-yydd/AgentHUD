@@ -27,6 +27,27 @@ dist-ssr
 .zcode/
 .zcodeignore
 .claude/
+.codex/
+
+# 本机凭证、签名私钥和应用数据
+.env
+.env.*
+!.env.example
+!.env.sample
+.tauri/
+.agenthud/
+.zbar/
+*.key
+*.pem
+*.p12
+*.pfx
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-wal
+*.db-shm
 
 # Rust 构建产物（server/）
 server/target/
@@ -34,7 +55,7 @@ target/
 
 # Python 虚拟环境 + 服务端数据（不入库）
 .venv/
-server/zbar-data/
+zbar-data/
 server/__pycache__/
 __pycache__/
 *.pyc

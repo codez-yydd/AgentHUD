@@ -2386,7 +2386,11 @@ async fn set_auto_cleanup(req: AutoCleanupServerRequest) -> Result<sync::AutoCle
 async fn pending_upload_count() -> Result<i64, String> {
     tauri::async_runtime::spawn_blocking(|| {
         let cfg = sync::load_sync_config().unwrap_or_default();
-        let zcode = (db::max_rowid()? - cfg.last_uploaded_rowid).max(0);
+        let zcode = if db::db_path().is_ok() {
+            (db::max_rowid()? - cfg.last_uploaded_rowid).max(0)
+        } else {
+            0
+        };
         let codex = codex::max_rowid()
             .map(|m| (m - cfg.last_uploaded_codex_rowid).max(0))
             .unwrap_or(0);

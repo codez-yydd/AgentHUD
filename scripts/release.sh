@@ -1,14 +1,12 @@
 #!/usr/bin/env bash
 # ============================================================================
-# ZBar 发布脚本：版本号同步 → 签名构建 → 生成双源 latest.json → 上传双仓库
+# AgentHUD 本地发布脚本：版本号同步 → 签名构建 → 生成双源元数据 → 上传 GitHub
 #
 # 用法:
-#   scripts/release.sh 0.2.0                 # 构建并上传 GitHub + Gitee
+#   scripts/release.sh 0.2.0                 # 构建并上传 GitHub
 #   scripts/release.sh 0.2.0 --no-upload     # 只构建不上传（本地验证产物）
-#   scripts/release.sh 0.2.0 --no-gitee      # 跳过 Gitee 上传（本机直连 Gitee
-#                                            #   大附件易超时，Gitee 侧由
-#                                            #   scripts/publish_gitee.sh 直发）
 #   scripts/release.sh 0.2.0 --notes "修复XX" # 指定更新说明（默认取参数后全部）
+#   Gitee 单独运行 scripts/publish_gitee.sh。
 #
 #   上传前会校验远程 main 的版本号已同步（创建 release 会在远程 main HEAD
 #   自动打 tag，版本号未提交推送会被拦下）：先提交并推送版本号变更再运行
@@ -21,8 +19,6 @@
 #   gh                          GitHub CLI（已登录）；未安装时自动改用 git 凭据
 #                               里的 PAT 走 REST API 兜底（需 jq；PAT 也可用
 #                               GITHUB_TOKEN 环境变量提供）
-#   GITEE_TOKEN                 Gitee 私人令牌（设置→私人令牌，勾选 projects）
-#
 # 双仓库更新机制:
 #   应用内 updater 的 endpoints 依次尝试 GitHub latest.json 与 Gitee 固定 tag
 #   的 latest.json；两份 latest.json 内容一致，仅安装包下载 url 指向各自仓库，
@@ -34,17 +30,15 @@ set -euo pipefail
 VERSION="${1:-}"
 NOTES=""
 UPLOAD=1
-SKIP_GITEE=0
-shift_done=0
 if [[ -z "$VERSION" ]]; then
-  echo "用法: scripts/release.sh <版本号> [--no-upload] [--no-gitee] [--notes \"更新说明\"]" >&2
+  echo "用法: scripts/release.sh <版本号> [--no-upload] [--notes \"更新说明\"]" >&2
   exit 1
 fi
 shift || true
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --no-upload) UPLOAD=0 ;;
-    --no-gitee) SKIP_GITEE=1 ;;
+    --no-gitee) ;; # 兼容旧命令，Gitee 固定由独立脚本发布
     --notes) shift; NOTES="${1:-}" ;;
     *) NOTES="$NOTES$1 " ;;
   esac
@@ -61,16 +55,16 @@ BUNDLE_DIR="$ROOT/src-tauri/target/release/bundle"
 
 [[ -f "$KEY_PATH" ]] || { echo "未找到更新签名私钥: $KEY_PATH（见脚本头部说明）" >&2; exit 1; }
 
-echo "==> 1/6 同步版本号到 $VERSION"
+echo "==> 1/5 同步版本号到 $VERSION"
 # 三处版本号：package.json / tauri.conf.json / Cargo.toml（tauri 打包以 tauri.conf.json 为准）
 # 用 perl 替换而非 sed：BSD/GNU sed 的 -i 与 0,/addr/ 语法在 macOS 上不兼容
 perl -pi -e 's/"version": "[^"]*"/"version": "'"$VERSION"'"/' package.json src-tauri/tauri.conf.json
 perl -pi -e 'if (!$done && /^version = /) { s/version = "[^"]*"/version = "'"$VERSION"'"/; $done = 1 }' src-tauri/Cargo.toml
 
-echo "==> 2/6 安装依赖"
+echo "==> 2/5 安装依赖"
 npm install --silent
 
-echo "==> 3/6 签名构建（产物含 .sig 签名文件）"
+echo "==> 3/5 签名构建（产物含 .sig 签名文件）"
 # TAURI_SIGNING_PRIVATE_KEY 可直接传私钥文件路径（tauri CLI 自动识别）
 export TAURI_SIGNING_PRIVATE_KEY="$KEY_PATH"
 export TAURI_SIGNING_PRIVATE_KEY_PASSWORD=""
@@ -86,7 +80,7 @@ if [[ -z "$NSIS_EXE" && -z "$MAC_TAR" ]]; then
   exit 1
 fi
 
-echo "==> 4/6 生成 latest.json（双源）"
+echo "==> 4/5 生成 latest.json（双源）"
 GH_BASE="https://github.com/$GITHUB_REPO/releases/download/v$VERSION"
 GITEE_BASE="https://gitee.com/$GITEE_REPO/releases/download/latest"
 PUB_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -136,8 +130,8 @@ fi
 # 前置校验：无论 gh 还是 REST 路径，创建 release 都会在远程 main 当前 HEAD
 # 自动打 tag；本地刚改的版本号若未提交推送，tag 就会落在旧版本号的提交上、
 # CI 构建出错误版本（v1.7.0 踩坑），故上传前先核对远程 main 的版本号
-git fetch origin main --quiet || { echo "错误：git fetch origin main 失败，无法校验远程版本号（检查网络与远程配置）" >&2; exit 1; }
-REMOTE_VERSION=$(git show origin/main:src-tauri/tauri.conf.json | python3 -c "import json,sys;print(json.load(sys.stdin)['version'])") \
+git fetch --quiet "https://github.com/$GITHUB_REPO.git" refs/heads/main || { echo "错误：读取 GitHub main 失败，无法校验远程版本号" >&2; exit 1; }
+REMOTE_VERSION=$(git show FETCH_HEAD:src-tauri/tauri.conf.json | python3 -c "import json,sys;print(json.load(sys.stdin)['version'])") \
   || { echo "错误：读取远程 main 的 tauri.conf.json 版本号失败" >&2; exit 1; }
 if [[ "$REMOTE_VERSION" != "$VERSION" ]]; then
   echo "错误：远程 main 上的版本号仍是 $REMOTE_VERSION，与本次发布版本 $VERSION 不一致。" >&2
@@ -147,7 +141,7 @@ if [[ "$REMOTE_VERSION" != "$VERSION" ]]; then
   exit 1
 fi
 
-echo "==> 5/6 上传 GitHub Release（tag v$VERSION，自动标记 latest）"
+echo "==> 5/5 上传 GitHub Release（tag v$VERSION，自动标记 latest）"
 GH_FILES=("$BUNDLE_DIR/latest.json" "$BUNDLE_DIR/gitee-latest.json")
 [[ -n "$NSIS_EXE" ]] && GH_FILES+=("$NSIS_EXE" "$NSIS_EXE.sig")
 [[ -n "$MSI" ]] && GH_FILES+=("$MSI")
@@ -230,52 +224,4 @@ EOF
   echo "    GitHub Release 完成：${RELEASE_URL:-https://github.com/$GITHUB_REPO/releases/tag/v$VERSION}"
 fi
 
-# ---------- Gitee（固定 tag latest，endpoint 用静态 URL）----------
-# 背景：本机直连 Gitee 上传大附件会持续超时，Gitee 侧发布统一由
-# scripts/publish_gitee.sh 本地直发（从 GitHub Release 拉产物后直传）；
-# 需跳过本段时用 --no-gitee（Gitee 是最后一步，直接收尾）
-if [[ "$SKIP_GITEE" == "1" ]]; then
-  echo "==> 跳过 Gitee 上传（--no-gitee）——请随后运行 scripts/publish_gitee.sh $VERSION \"<说明>\""
-  echo "    Gitee 侧产物位置（publish_gitee.sh 会从 GitHub Release 自动拉取）："
-  ls -la "$BUNDLE_DIR/gitee-latest.json" || true
-  exit 0
-fi
-echo "==> 6/6 上传 Gitee Release（固定 tag latest）"
-: "${GITEE_TOKEN:?需要导出 GITEE_TOKEN（Gitee 设置→私人令牌，勾选 projects）}"
-GITEE_API="https://gitee.com/api/v5/repos/$GITEE_REPO/releases"
-
-# 删除旧 latest release（tag 保留复用；无则首次创建）
-OLD_ID=$(curl -sf "$GITEE_API/tags/latest?access_token=$GITEE_TOKEN" | grep -o '"id":[0-9]*' | head -1 | cut -d: -f2 || true)
-if [[ -n "${OLD_ID:-}" ]]; then
-  curl -sf -X DELETE "$GITEE_API/$OLD_ID?access_token=$GITEE_TOKEN" >/dev/null && echo "    已删除旧 latest release"
-fi
-
-# 附件先上传拿 file_path（不加 head -1：pipefail 下 head 提前关管道会让 grep 收
-# SIGPIPE 返回非零被误判失败；响应本身单条，直接整条解析）
-attach() { # $1 = 文件路径 $2 = 上传后的文件名（Gitee 以上传名为准）
-  curl -sf -X POST "$GITEE_API/attach_files?access_token=$GITEE_TOKEN" \
-    -F "file=@$1;filename=$2" | grep -o '"path":"[^"]*"' | cut -d'"' -f4
-}
-FILES=""
-if [[ -n "$NSIS_EXE" ]]; then
-  for f in "$NSIS_EXE" "$NSIS_EXE.sig"; do
-    p=$(attach "$f" "$(basename "$f")"); FILES="$FILES$p,"
-  done
-  [[ -n "$MSI" ]] && { p=$(attach "$MSI" "$(basename "$MSI")"); FILES="$FILES$p,"; }
-fi
-[[ -n "$MAC_TAR" ]] && { p=$(attach "$MAC_TAR" "$(basename "$MAC_TAR")"); FILES="$FILES$p,"; }
-p=$(attach "$BUNDLE_DIR/gitee-latest.json" "latest.json"); FILES="$FILES$p,"   # Gitee 侧文件名必须是 latest.json
-FILES="${FILES%,}"
-
-curl -sf -X POST "$GITEE_API" \
-  -d "access_token=$GITEE_TOKEN" \
-  -d "tag_name=latest" \
-  -d "name=AgentHUD v$VERSION（应用内更新源）" \
-  -d "body=${NOTES:-AgentHUD $VERSION 自动更新通道，保持最新版即可。}" \
-  -d "files=$FILES" >/dev/null && echo "    Gitee release 已创建"
-
-echo ""
-echo "✅ 发布完成。请验证两个更新源可达："
-echo "   https://github.com/$GITHUB_REPO/releases/latest/download/latest.json"
-echo "   https://gitee.com/$GITEE_REPO/releases/download/latest/latest.json"
-echo "别忘了提交代码并推送双仓库（git push / git push gitee main:master）。"
+echo "==> GitHub 发布完成。Gitee 单独运行 scripts/publish_gitee.sh $VERSION。"

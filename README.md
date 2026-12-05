@@ -299,7 +299,7 @@ git tag v0.2.0
 git push origin v0.2.0
 ```
 
-The pipeline (`.github/workflows/release.yml`) automatically: builds and signs three platforms in parallel (Windows x64 / macOS Apple Silicon / macOS Intel, artifacts carry `.sig`) → generates two `latest.json` files (installer download URLs pointing at each repo) → creates a GitHub Release (tag `v{version}`, marked latest) → recreates the Gitee Release under the fixed tag `latest` (update metadata source). If the Gitee upload fails or the token is missing, re-run the `release` job from the Actions page to publish it alone.
+GitHub Actions builds and signs Windows x64, macOS Apple Silicon, and macOS Intel packages in parallel, then uploads the packages, signatures, and both updater manifests to GitHub Releases. Once all artifacts are available, set `GITEE_TOKEN` in your local environment and run `scripts/publish_gitee.sh <version> "$(cat .github/release-notes/v<version>.md)"` to publish the versioned Gitee release and its `latest` update feed. Replace `<version>` with the release version.
 
 > The macOS packages are not signed with a developer certificate nor notarized; on first launch right-click the app → "Open", or allow it in System Settings.
 

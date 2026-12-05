@@ -299,7 +299,7 @@ git tag v0.2.0
 git push origin v0.2.0
 ```
 
-流水线（`.github/workflows/release.yml`）自动完成：三平台并行签名构建（Windows x64 / macOS Apple Silicon / macOS Intel，产物带 `.sig`）→ 生成两份 `latest.json`（安装包下载地址分别指向 GitHub / Gitee 各自仓库）→ 创建 GitHub Release（tag `v{版本}`，自动标记 latest）→ 重建 Gitee 固定 tag `latest` 的 Release（作为更新元数据源）。Gitee 源上传失败或未配置 token 时，在 Actions 页面重跑 `release` job 即可单独补发。
+GitHub Actions 并行签名构建 Windows x64、macOS Apple Silicon 和 macOS Intel 安装包，并把安装包、签名和两份更新元数据上传至 GitHub Release。产物齐全后，在本机通过环境变量 `GITEE_TOKEN` 配置令牌，运行 `scripts/publish_gitee.sh <版本> "$(cat .github/release-notes/v<版本>.md)"` 发布 Gitee 正式版和 `latest` 更新源。请将命令中的 `<版本>` 替换为实际版本号。
 
 > macOS 安装包未做开发者证书签名与公证，首次打开需右键安装包 →「打开」，或在系统设置中允许。
 

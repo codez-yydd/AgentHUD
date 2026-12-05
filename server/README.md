@@ -58,7 +58,7 @@ python3 app.py
 
 ```
 [zbar-sync] 初始化完成
-[zbar-sync] MASTER_TOKEN: 9f3a7c2e8b1d4a6f...
+[zbar-sync] MASTER_TOKEN: <首次启动生成的令牌>
 [zbar-sync]   ↑ 复制此 token 到客户端「同步设置」注册设备
 [zbar-sync] 监听端口: 3838
 ```

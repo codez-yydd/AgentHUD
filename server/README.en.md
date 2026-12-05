@@ -56,7 +56,7 @@ Output looks like:
 
 ```
 [zbar-sync] Initialized
-[zbar-sync] MASTER_TOKEN: 9f3a7c2e8b1d4a6f...
+[zbar-sync] MASTER_TOKEN: <token generated at first startup>
 [zbar-sync]   ↑ Copy this token to the client "Sync Settings" to register a device
 [zbar-sync] Listening on port: 3838
 ```
