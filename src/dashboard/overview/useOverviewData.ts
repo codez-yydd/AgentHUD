@@ -117,7 +117,7 @@ const CACHE_FRESH_MS = 60_000;
 // 刷新完成后整份替换。只接受同一天（windowStartMs 与今天对齐）的快照，跨天
 // 直接丢弃——「今日」卡片与 24h 趋势不能拿昨天的数据冒充。
 const OVERVIEW_CACHE_KEY = "zbar-dashboard-overview-cache";
-const OVERVIEW_CACHE_VERSION = 2;
+const OVERVIEW_CACHE_VERSION = 4;
 /** Map → 可 JSON 序列化的标记键（OverviewRaw 里 merged/quotas/byModel 都是 Map） */
 const MAP_MARK = "__zbarMap";
 
@@ -361,7 +361,12 @@ async function loadAgentDays(
       break;
     }
     case "codex": {
-      addTrendDays((await fetchCodexUsage(fromMs, toMs, TREND_BUCKET)).trend, days);
+      const snapshot = await fetchCodexUsage(fromMs, toMs, TREND_BUCKET, true);
+      addTrendDays(snapshot.trend, days);
+      for (const { label, modes } of snapshot.mode_usage ?? []) {
+        const day = days.get(label);
+        if (day) day.codexModes = modes;
+      }
       break;
     }
     case "claude": {

@@ -178,6 +178,14 @@ New read-only endpoint, no schema changes involved: the request-logs page's "all
 
 ---
 
+## proto 11: Codex request modes
+
+Codex records in `POST /sync` and `GET /usage_records` support an optional `service_tier` field. Known modes are `standard`, `fast`, `flex` and `ultrafast`. Records without a confirmed mode remain in the usage totals. After negotiation with a proto 11 server, clients backfill existing mode evidence using the original record keys and retain their incremental upload cursors.
+
+`GET /usage` returns `codex_modes` for the selected range and in trend buckets with known modes. Each entry contains `requests` and `total_tokens` under the same source and device filters.
+
+---
+
 ## Pricing Sync (POST / GET /pricing)
 
 Mobile no longer edits model prices; the desktop is the only editor. The server stores the **single global** price table, and both desktops and mobile treat it as the source of truth. Desktops push per-model deltas with `base_revision`; the server merges and increments revision; every desktop pulls the full table on its next sync, while mobile stays read-only.

@@ -32,6 +32,7 @@ import { Card, PageTitleWithDesc, Skeleton } from "./primitives";
 import { RefreshIcon } from "./icons";
 import { RemainingTrendCard } from "./quota/RemainingTrendCard";
 import { CockpitDeck } from "./quota/CockpitDeck";
+import { CodexQuotaCard } from "./quota/CodexQuotaCard";
 import { InstrumentCard } from "./quota/InstrumentCard";
 import { ResetRail } from "./quota/ResetRail";
 import { useQuotaData, QUOTA_COCKPIT_DAYS } from "./quota/useQuotaData";
@@ -165,6 +166,14 @@ export function QuotaPage() {
           </button>
         </div>
       </header>
+
+      {state.codexAnalysisStatus !== "hidden" && (
+        <CodexQuotaCard
+          analysis={state.codexAnalysis}
+          status={state.codexAnalysisStatus}
+          now={nowMs}
+        />
+      )}
 
       {/* 单通道本地历史读取失败：弱提示（该通道按暂无历史数据降级）；
           整页硬错误态下不重复显示（错误态已说明读取失败） */}

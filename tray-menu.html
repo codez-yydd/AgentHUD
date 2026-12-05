@@ -485,6 +485,33 @@
       .usage-body.is-busy {
         opacity: 0.68;
       }
+      .usage-codex-modes {
+        flex: none;
+        padding: 5px 8px;
+        border: 1px solid var(--m-border);
+        border-radius: 7px;
+        font-size: 11px;
+      }
+      .usage-codex-modes summary {
+        cursor: pointer;
+      }
+      .usage-codex-modes dl {
+        display: grid;
+        gap: 4px;
+        margin: 6px 0 0;
+      }
+      .usage-codex-modes dl > div {
+        display: flex;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .usage-codex-modes dd {
+        margin: 0;
+        font-variant-numeric: tabular-nums;
+      }
+      .usage-codex-modes p {
+        margin: 5px 0 0;
+      }
       .stats {
         display: grid;
         grid-template-columns: 1fr 1fr;
@@ -1100,6 +1127,11 @@
               </div>
             </div>
 
+            <details class="usage-codex-modes" id="usage-codex-modes" hidden>
+              <summary id="usage-codex-modes-title">Codex 请求模式</summary>
+              <dl id="usage-codex-mode-rows"></dl>
+              <p id="usage-codex-mode-note" hidden></p>
+            </details>
             <div class="chart-card">
               <div class="chart-head">
                 <span class="chart-title" id="chart-title">使用趋势 · 当天</span>

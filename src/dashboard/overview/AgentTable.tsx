@@ -13,11 +13,13 @@
  * 周额度列在 provider 条目带月窗口（key="monthly"，如 OpenCode Go）时，
  * 主体（周/账单周期）与进度条下方再附加一组紧凑的「xx% 月 ↻ 时间 + 细进度条」。
  */
+import { Fragment, useId, useState } from "react";
 import { BrandIcon } from "../../BrandIcon";
 import { formatCost, formatResetStamp, formatTokensLocale } from "../../format";
 import { useI18n } from "../../i18n";
 import { remainingGradient, remainingTextColor } from "../../widgets";
 import type { Currency } from "../../types";
+import type { CodexModeView } from "../../codexUsage";
 import { costOf, type AgentRow } from "./derive";
 import { Card } from "./primitives";
 import type { Hour5Info } from "./useOverviewData";
@@ -40,6 +42,8 @@ export function AgentTable({
   useDetail?: boolean;
 }) {
   const { locale, t } = useI18n();
+  const [modesOpen, setModesOpen] = useState(false);
+  const modesId = useId();
   const quotaOnlyCount = rows.filter((row) => row.quota != null).length;
 
   return (
@@ -100,56 +104,114 @@ export function AgentTable({
                 </tr>
               </thead>
               <tbody>
-                {displayRows.map((row) => (
-                  <tr key={row.id}>
-                    <td>
-                      <div className="db-agent">
-                        <span className="db-agent__icon" style={{ color: row.color }}>
-                          <BrandIcon brand={row.id} className="h-4 w-4" />
-                        </span>
-                        <span className="db-agent__name">{row.label}</span>
-                      </div>
-                    </td>
-                    {!quotaOnly && (
-                      <>
-                        <td className="db-table__num num">
-                          {row.todayTokens > 0
-                            ? formatTokensLocale(row.todayTokens, locale)
-                            : "—"}
-                        </td>
-                        <td className="db-table__num num">
-                          {row.rangeTokens > 0
-                            ? formatTokensLocale(row.rangeTokens, locale)
-                            : "—"}
-                          {/* 范围内数值含其他设备贡献时的行内小标记（「全部设备」才会出现） */}
-                          {row.remoteRangeTokens > 0 && (
-                            <span
-                              className="db-tag db-tag--remote"
-                              title={t("dashboard.overview.remoteIncludedHint")}
-                            >
-                              {t("dashboard.overview.remoteIncluded")}
+                {displayRows.map((row) => {
+                  const modes = row.codexModes;
+                  return (
+                    <Fragment key={row.id}>
+                      <tr>
+                        <td>
+                          <div className="db-agent">
+                            <span className="db-agent__icon" style={{ color: row.color }}>
+                              <BrandIcon brand={row.id} className="h-4 w-4" />
                             </span>
-                          )}
+                            {modes ? (
+                              <button
+                                type="button"
+                                className="db-agent__mode-toggle"
+                                aria-expanded={modesOpen}
+                                aria-controls={modesOpen ? modesId : undefined}
+                                title={t("dashboard.overview.codexModes")}
+                                onClick={() => setModesOpen((open) => !open)}
+                              >
+                                <span className="db-agent__name">{row.label}</span>
+                                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                                  <path d="m4 6 4 4 4-4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+                                </svg>
+                              </button>
+                            ) : <span className="db-agent__name">{row.label}</span>}
+                          </div>
                         </td>
-                        <td className="db-table__num num">
-                          {costCellText(row, currency, t)}
+                        {!quotaOnly && (
+                          <>
+                            <td className="db-table__num num">
+                              {row.todayTokens > 0
+                                ? formatTokensLocale(row.todayTokens, locale)
+                                : "—"}
+                            </td>
+                            <td className="db-table__num num">
+                              {row.rangeTokens > 0
+                                ? formatTokensLocale(row.rangeTokens, locale)
+                                : "—"}
+                              {/* 范围内数值含其他设备贡献时的行内小标记（「全部设备」才会出现） */}
+                              {row.remoteRangeTokens > 0 && (
+                                <span
+                                  className="db-tag db-tag--remote"
+                                  title={t("dashboard.overview.remoteIncludedHint")}
+                                >
+                                  {t("dashboard.overview.remoteIncluded")}
+                                </span>
+                              )}
+                            </td>
+                            <td className="db-table__num num">
+                              {costCellText(row, currency, t)}
+                            </td>
+                          </>
+                        )}
+                        <td>
+                          <QuotaCell row={row} />
                         </td>
-                      </>
-                    )}
-                    <td>
-                      <QuotaCell row={row} />
-                    </td>
-                    <td className="db-table__quota--compact">
-                      <Hour5Cell hour5={row.quota?.hour5 ?? null} />
-                    </td>
-                  </tr>
-                ))}
+                        <td className="db-table__quota--compact">
+                          <Hour5Cell hour5={row.quota?.hour5 ?? null} />
+                        </td>
+                      </tr>
+                      {modes && modesOpen && (
+                        <tr id={modesId}>
+                          <td colSpan={quotaOnly ? 3 : 6}>
+                            <CodexModes usage={modes} total={row.rangeTokens} />
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         );
       }}
     </Card>
+  );
+}
+
+function CodexModes({ usage, total }: { usage: CodexModeView; total: number }) {
+  const { locale, t } = useI18n();
+  const count = new Intl.NumberFormat(locale);
+  const percent = new Intl.NumberFormat(locale, { style: "percent", maximumFractionDigits: 1 });
+  const fastTokens = usage.modes.find((row) => row.mode === "fast")?.tokens ?? 0;
+  return (
+    <div className="db-agent-modes">
+      <div className="db-agent-modes__head">
+        <strong>{t("dashboard.overview.codexModes")}</strong>
+        {total > 0 && <span>{t("dashboard.overview.codexFastShare", { share: percent.format(fastTokens / total) })}</span>}
+      </div>
+      <dl className="db-agent-modes__groups">
+        {usage.modes.map(({ mode, requests, tokens }) => (
+          <div key={mode}>
+            <dt>{t(`dashboard.logs.tier.${mode}`)}</dt>
+            <dd className="num">
+              <strong>{formatTokensLocale(tokens, locale)} Token</strong>
+              <span>{t("dashboard.overview.codexModeRequests", { count: count.format(requests) })}</span>
+            </dd>
+          </div>
+        ))}
+      </dl>
+      {usage.unclassified && (
+        <div>{t("dashboard.overview.codexModeEvidenceMissing", {
+          count: count.format(usage.unclassified.requests),
+          tokens: formatTokensLocale(usage.unclassified.tokens, locale),
+        })}</div>
+      )}
+    </div>
   );
 }
 

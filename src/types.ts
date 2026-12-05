@@ -310,6 +310,7 @@ export interface RemoteTrendBucket {
   by_model: RemoteTrendBucketModel[];
   total_tokens: number;
   requests: number;
+  codex_modes?: CodexUsageByMode;
 }
 
 /** /usage 返回的远端聚合 */
@@ -833,6 +834,56 @@ export interface KimiDevicePollResult {
 
 // ===== Codex 用量统计（与 Rust codex 模块结构一一对应）=====
 
+export type CodexServiceTier = "standard" | "fast" | "flex" | "ultrafast";
+
+export type CodexUsageByMode = Partial<Record<CodexServiceTier, {
+  requests: number;
+  total_tokens: number;
+}>>;
+
+export interface CodexModeBreakdown {
+  requests: number;
+  totalTokens: number;
+  modes: CodexUsageByMode;
+}
+
+export interface CodexQuotaEstimate {
+  low: number;
+  center: number;
+  high: number;
+  official_reference: boolean;
+  rollout_samples: number;
+}
+
+export interface CodexQuotaScenario {
+  samples: number;
+  estimate: CodexQuotaEstimate | null;
+}
+
+export interface CodexQuotaAnalysis {
+  plan: string | null;
+  fast_reference: number | null;
+  windows: {
+    minutes: number;
+    observed_at: number;
+    reset_at: number;
+    remaining_pct: number;
+    live_observations: number;
+    used_changed: boolean;
+  }[];
+  models: {
+    model: string;
+    cache_rate: number;
+    output_share: number;
+    windows: {
+      minutes: number;
+      standard: CodexQuotaScenario;
+      fast: CodexQuotaScenario;
+      fast_multiplier: number | null;
+    }[];
+  }[];
+}
+
 /** Codex（OpenAI Codex CLI）速率限制（解析本地 ~/.codex 会话得到） */
 export interface CodexRateLimits {
   /** 套餐类型："plus" / "pro" 等 */
@@ -852,6 +903,8 @@ export interface CodexRateLimits {
 export interface CodexSnapshot {
   stats: Stats;
   trend: TrendPoint[];
+  /** 本机已识别的模式，与 trend 共用分桶及用量口径。 */
+  mode_usage?: { label: string; modes: CodexUsageByMode }[];
   /** 速率限制（API 中转等无本地限流数据的模式为 null） */
   rate_limits: CodexRateLimits | null;
 }
@@ -1401,6 +1454,8 @@ export type RequestLogSource =
 
 /** 一行请求级明细（一次模型请求） */
 export interface RequestLogRow {
+  /** 本机 Codex 日志中该轮次的请求模式。 */
+  service_tier?: CodexServiceTier;
   source: RequestLogSource;
   /** 请求开始时间（毫秒时间戳） */
   started_at: number;

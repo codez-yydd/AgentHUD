@@ -322,7 +322,8 @@ def sync():
         # (device_id, local_rowid) 撞键静默丢弃，客户端发现 proto < 2 时
         # 不会推进 codex 游标，升级服务端后自动恢复，数据不丢。
         "proto": (
-            (10 if _timing_fields_available() else (9 if hasattr(db, "_speed_evidence") else 8))
+            (11 if callable(getattr(db, "_migrate_usage_records_service_tier", None))
+             else (10 if _timing_fields_available() else (9 if hasattr(db, "_speed_evidence") else 8)))
             if _speed_fields_available()
             else (
                 7

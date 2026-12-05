@@ -180,6 +180,14 @@ PORT=8080 python3 app.py
 
 ---
 
+## proto 11：Codex 请求模式
+
+`POST /sync` 和 `GET /usage_records` 的 Codex 明细支持可选字段 `service_tier`。已识别值为 `standard`、`fast`、`flex`、`ultrafast`，模式未确认的记录仍计入用量总计。新客户端连接 proto 11 服务端后会补传本机已有的模式证据，原请求主键和增量游标不变。其他设备的旧记录随相应客户端升级和同步逐步补齐。
+
+`GET /usage` 在范围汇总和有模式数据的趋势桶中返回 `codex_modes`。每个模式提供 `requests` 和 `total_tokens`，沿用接口的来源与设备筛选范围。
+
+---
+
 ## 定价同步（POST / GET /pricing）
 
 手机端不再编辑模型价格，桌面端是唯一编辑入口；服务端保存**全局唯一**价格表，桌面端和手机端都以它为准。桌面端把本地改动按模型增量推送（带 `base_revision`），服务端合并后 revision+1；所有桌面端下一轮同步拉取整表，手机端只读。

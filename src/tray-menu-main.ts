@@ -42,6 +42,8 @@
  * 区自适应、底栏 90；小屏由 Rust 缩窗，内容区滚动、底栏常驻）。
  */
 import { invoke } from "@tauri-apps/api/core";
+import { codexModeLabel, summarizeCodexModes } from "./codexUsage";
+import type { CodexModeBreakdown } from "./types";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
@@ -114,6 +116,7 @@ interface TrayMenuUsage {
   bucket: "hour" | "day";
   isUsd: boolean;
   summary: TrayUsageSummary;
+  codexModes?: CodexModeBreakdown;
   trend: TrayUsagePoint[];
   failedSources: string[];
 }
@@ -755,6 +758,42 @@ function renderStats(data: TrayMenuUsage): void {
   statCacheDetailEl.textContent = `${msg.cacheWrite} ${compact(
     summary.cacheWriteTokens
   )} · ${msg.cacheRead} ${compact(summary.cacheReadTokens)}`;
+  renderCodexModes(data.codexModes);
+}
+
+function renderCodexModes(usage: CodexModeBreakdown | undefined): void {
+  const section = document.getElementById("usage-codex-modes");
+  const title = document.getElementById("usage-codex-modes-title");
+  const rows = document.getElementById("usage-codex-mode-rows");
+  const note = document.getElementById("usage-codex-mode-note");
+  if (!section || !title || !rows || !note) return;
+  if (!usage || (usage.requests <= 0 && usage.totalTokens <= 0)) {
+    section.hidden = true;
+    rows.replaceChildren();
+    return;
+  }
+  const english = locale === "en";
+  section.hidden = false;
+  const fastTokens = compact(usage.modes.fast?.total_tokens ?? 0);
+  title.textContent = `${english ? "Codex modes" : "Codex 请求模式"} · Fast ${fastTokens} Token`;
+  const { modes, unclassified } = summarizeCodexModes(usage.modes, usage.requests, usage.totalTokens);
+  rows.replaceChildren(...modes.map((row) => {
+    const item = document.createElement("div");
+    const name = document.createElement("dt");
+    const data = document.createElement("dd");
+    name.textContent = codexModeLabel(row.mode);
+    data.textContent = `${formatInt(row.requests)} ${english ? "requests" : "次"} · ${compact(row.tokens)} Token`;
+    item.append(name, data);
+    return item;
+  }));
+  note.hidden = !unclassified;
+  if (unclassified) {
+    const count = formatInt(unclassified.requests);
+    const tokens = compact(unclassified.tokens);
+    note.textContent = english
+      ? `Requests without mode evidence: ${count} · ${tokens} tokens`
+      : `另有 ${count} 次请求缺少模式证据 · ${tokens} Token`;
+  }
 }
 
 // ===== 趋势图（纯 DOM/CSS 柱状图） =====

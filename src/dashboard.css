@@ -2395,6 +2395,66 @@ html.dark .db-shell-lights--blur .db-shell-light {
   font-weight: 500;
 }
 
+.db-agent__mode-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.db-agent__mode-toggle svg {
+  color: var(--db-text-dim);
+}
+
+.db-agent__mode-toggle[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+
+.db-agent__mode-toggle:hover,
+.db-agent__mode-toggle:focus-visible {
+  color: var(--db-accent);
+}
+
+.db-agent-modes {
+  display: grid;
+  gap: 8px;
+  padding: 8px 0 10px;
+  color: var(--db-text-dim);
+  font-size: 11px;
+}
+
+.db-agent-modes__head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 3px 12px;
+}
+
+.db-agent-modes__groups {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 110px), 1fr));
+  gap: 6px;
+  margin: 0;
+}
+
+.db-agent-modes__groups > div {
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--db-row-border);
+  border-radius: 7px;
+}
+
+.db-agent-modes__groups dd {
+  display: grid;
+  margin: 2px 0 0;
+}
+
+.db-agent-modes strong {
+  color: var(--db-text);
+  font-weight: 600;
+}
+
 .db-quota {
   display: flex;
   flex-direction: column;
@@ -3739,6 +3799,28 @@ html.dark .db-shell-lights--blur .db-shell-light {
 /* 速度计时口径第二行小字：隐藏（完整口径在单元格 title，悬停可见） */
 .db-logs__speed-basis {
   display: none;
+}
+
+.db-logs__model-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.db-logs__tier {
+  flex: none;
+  padding: 0 4px;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  color: var(--db-text-dim, currentColor);
+  font-size: 9px;
+  white-space: nowrap;
+}
+
+.db-logs__tier[data-tier="fast"],
+.db-logs__tier[data-tier="ultrafast"] {
+  color: var(--db-accent, currentColor);
 }
 
 .db-logs__model {
@@ -6247,6 +6329,86 @@ html.dark .db-shell-lights--blur .db-shell-light {
   align-items: center;
   gap: 8px;
   margin-bottom: 10px;
+}
+
+.db-codex-quota > .db-card__body {
+  display: grid;
+  gap: 10px;
+}
+
+.db-codex-quota__head,
+.db-codex-quota__window-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.db-codex-quota__model {
+  width: 176px;
+  max-width: 100%;
+}
+
+.db-codex-quota__secondary,
+.db-codex-quota__reference,
+.db-codex-quota__scenario > span {
+  color: var(--db-text-dim);
+  font-size: 11px;
+  margin: 0;
+}
+
+.db-codex-quota__windows {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr));
+  gap: 12px;
+}
+
+.db-codex-quota__window {
+  display: grid;
+  align-content: start;
+  gap: 6px;
+  border: 1px solid var(--db-row-border);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+
+.db-codex-quota__window-head h3 {
+  font-size: 12px;
+  font-weight: 600;
+  margin: 0;
+}
+
+.db-codex-quota__scenarios {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--db-row-border);
+}
+
+.db-codex-quota__scenario {
+  display: grid;
+  align-content: start;
+  gap: 3px;
+}
+
+.db-codex-quota__basis {
+  color: var(--db-text-dim);
+  font-size: 11px;
+}
+
+.db-codex-quota__basis summary {
+  width: fit-content;
+  cursor: pointer;
+}
+
+.db-codex-quota__basis > div {
+  margin-top: 3px;
+}
+
+.db-codex-quota__basis > div:first-of-type {
+  margin-top: 6px;
 }
 
 .db-qc-select {

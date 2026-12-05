@@ -160,6 +160,7 @@ function buildCsv(rows: RequestLogRow[]): string {
     "status",
     "error_code",
     "retry_count",
+    "service_tier",
   ];
   const lines = [header.join(",")];
   for (const row of rows) {
@@ -188,6 +189,7 @@ function buildCsv(rows: RequestLogRow[]): string {
         row.status ?? "",
         row.error_code ?? "",
         row.retry_count ?? 0,
+        row.service_tier ?? "",
       ]
         .map(csvCell)
         .join(",")

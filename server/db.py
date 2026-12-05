@@ -77,6 +77,7 @@ CREATE TABLE IF NOT EXISTS {table} (
     error_code                  TEXT,
     retry_count                 INTEGER NOT NULL DEFAULT 0,
     timing_estimated            INTEGER,
+    service_tier                TEXT,
     PRIMARY KEY (device_id, source, local_rowid)
 )
 """
@@ -461,6 +462,20 @@ def _migrate_usage_records_speed_columns(conn):
         )
 
 
+def _migrate_usage_records_service_tier(conn):
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(usage_records)")}
+    if cols and "service_tier" not in cols:
+        conn.execute("ALTER TABLE usage_records ADD COLUMN service_tier TEXT")
+        conn.commit()
+
+
+def _codex_service_tier(record):
+    if record.get("source") != "codex":
+        return None
+    tier = record.get("service_tier")
+    return tier if tier in ("standard", "fast", "flex", "ultrafast", "unknown") else None
+
+
 def init_db():
     """初始化数据库：创建数据目录 + 自动建库建表（幂等，可重复调用）。
 
@@ -484,6 +499,7 @@ def init_db():
         _migrate_agent_quota_snapshots(conn)
         _migrate_usage_records_speed_columns(conn)
         _migrate_usage_records_timing_columns(conn)
+        _migrate_usage_records_service_tier(conn)
         _migrate_agent_assets(conn)
         if not conn.in_transaction:
             # 迁移中的 DROP TABLE 会连带删掉索引（含 agent 快照表上的两个），
@@ -615,9 +631,9 @@ def insert_usage_records(device_id, records, uploaded_at):
                          computed_total_tokens, uploaded_at,
                          session_id, project_key, project_display,
                          duration_ms, time_to_first_token_ms, speed_evidence,
-                         status, error_code, retry_count, timing_estimated)
+                         status, error_code, retry_count, timing_estimated, service_tier)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                            ?, ?, ?, ?)
+                            ?, ?, ?, ?, ?)
                     ON CONFLICT(device_id, source, local_rowid) DO UPDATE SET
                         started_at = CASE
                             WHEN excluded.computed_total_tokens > usage_records.computed_total_tokens
@@ -691,11 +707,31 @@ def insert_usage_records(device_id, records, uploaded_at):
                         timing_estimated = COALESCE(
                             excluded.timing_estimated,
                             usage_records.timing_estimated
-                        )
+                        ),
+                        service_tier = CASE
+                            WHEN excluded.computed_total_tokens > usage_records.computed_total_tokens
+                                THEN excluded.service_tier
+                            WHEN excluded.started_at = usage_records.started_at
+                                 AND excluded.computed_total_tokens = usage_records.computed_total_tokens
+                                 AND excluded.input_tokens = usage_records.input_tokens
+                                 AND excluded.output_tokens = usage_records.output_tokens
+                                 AND excluded.cache_read_input_tokens = usage_records.cache_read_input_tokens
+                                THEN COALESCE(excluded.service_tier, usage_records.service_tier)
+                            ELSE usage_records.service_tier
+                        END
                     WHERE (excluded.speed_evidence IS NOT NULL
                            AND excluded.computed_total_tokens >= usage_records.computed_total_tokens
                            AND excluded.speed_evidence IS NOT usage_records.speed_evidence)
                        OR excluded.computed_total_tokens > usage_records.computed_total_tokens
+                       OR (
+                           excluded.service_tier IS NOT NULL
+                           AND excluded.service_tier IS NOT usage_records.service_tier
+                           AND excluded.started_at = usage_records.started_at
+                           AND excluded.computed_total_tokens = usage_records.computed_total_tokens
+                           AND excluded.input_tokens = usage_records.input_tokens
+                           AND excluded.output_tokens = usage_records.output_tokens
+                           AND excluded.cache_read_input_tokens = usage_records.cache_read_input_tokens
+                       )
                        OR (
                            COALESCE(usage_records.model_id, '') = ''
                            AND COALESCE(excluded.model_id, '') != ''
@@ -746,6 +782,7 @@ def insert_usage_records(device_id, records, uploaded_at):
                         _record_error_code(r.get("error_code")),
                         _record_retry_count(r.get("retry_count")),
                         _record_timing_estimated(r.get("timing_estimated")),
+                        _codex_service_tier(r),
                     ),
                 )
                 accepted += cur.rowcount
@@ -886,6 +923,31 @@ def _query_overall_and_models(conn, from_ms, to_ms, device_ids, source=None):
     return overall, by_model
 
 
+def _query_codex_modes(conn, from_ms, to_ms, device_ids, source, width=None):
+    if source and source != "codex":
+        return {}
+    dev_frag, dev_params = _build_device_filter(device_ids)
+    bucket_expr = f"(started_at/{width})*{width}" if width is not None else "0"
+    rows = conn.execute(
+        f"""
+        SELECT {bucket_expr} AS bucket_ms, service_tier, COUNT(*),
+               COALESCE(SUM(computed_total_tokens), 0)
+        FROM usage_records
+        WHERE started_at >= ? AND started_at < ? {dev_frag}
+          AND source = 'codex' AND service_tier IN ('standard', 'fast', 'flex', 'ultrafast')
+        GROUP BY bucket_ms, service_tier
+        """,
+        [from_ms, to_ms] + dev_params,
+    )
+    by_bucket = {}
+    for start, tier, requests, tokens in rows:
+        by_bucket.setdefault(start, {})[tier] = {
+            "requests": requests,
+            "total_tokens": tokens,
+        }
+    return by_bucket
+
+
 def _align_bucket_start_utc(ms, bucket):
     """把毫秒时间戳对齐到桶起点（UTC 整除，与 Rust 版一致）。
     label 返回桶起始 ms 字符串，前端按本地时区格式化。
@@ -935,6 +997,7 @@ def _query_trend(conn, from_ms, to_ms, bucket, device_ids, source=None):
     # 旧循环最后一次迭代 start + (N-1)*width < to_ms，桶序列并集的右边界
     bucket_count = (to_ms - start + width - 1) // width
     range_end = start + bucket_count * width
+    codex_modes = _query_codex_modes(conn, start, range_end, device_ids, source, width)
 
     rows = conn.execute(
         f"""
@@ -972,14 +1035,15 @@ def _query_trend(conn, from_ms, to_ms, bucket, device_ids, source=None):
         by_model = by_bucket.get(start, [])
         total_tokens = sum(m["total_tokens"] for m in by_model)
         requests = sum(m["requests"] for m in by_model)
-        out.append(
-            {
-                "label": str(start),  # 桶起始 ms，前端格式化
-                "by_model": by_model,
-                "total_tokens": total_tokens,
-                "requests": requests,
-            }
-        )
+        point = {
+            "label": str(start),  # 桶起始 ms，前端格式化
+            "by_model": by_model,
+            "total_tokens": total_tokens,
+            "requests": requests,
+        }
+        if start in codex_modes:
+            point["codex_modes"] = codex_modes[start]
+        out.append(point)
         start += width
     return out
 
@@ -999,6 +1063,7 @@ def query_usage(from_ms, to_ms, bucket, device_ids, source=None):
             "overall": overall,
             "by_model": by_model,
             "trend": trend,
+            "codex_modes": _query_codex_modes(conn, from_ms, to_ms, device_ids, source).get(0, {}),
         }
     finally:
         conn.close()
@@ -1567,7 +1632,7 @@ def query_usage_records(
                    cache_creation_input_tokens, reasoning_tokens,
                    computed_total_tokens, session_id, project_key, project_display,
                    duration_ms, time_to_first_token_ms, speed_evidence,
-                   status, error_code, retry_count, timing_estimated
+                   status, error_code, retry_count, timing_estimated, service_tier
             FROM usage_records
             WHERE {where}
             ORDER BY started_at DESC, device_id ASC, source ASC, local_rowid ASC
@@ -1619,6 +1684,7 @@ def query_usage_records(
                 "duration_ms": r["duration_ms"],
                 "time_to_first_token_ms": r["time_to_first_token_ms"],
                 "speed_evidence": json.loads(r["speed_evidence"]) if r["speed_evidence"] else None,
+                "service_tier": r["service_tier"],
                 # proto 10 请求状态：老记录 / 未知值为 NULL；客户端按缺省
                 # None（未知态）处理。timing_estimated 归一为 True/False/None。
                 "status": r["status"],

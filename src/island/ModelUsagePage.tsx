@@ -10,6 +10,7 @@
 
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { displayModelName } from "../modelName";
+import { codexModeLabel, summarizeCodexModes } from "../codexUsage";
 import { ChartHint } from "./overlays";
 import type {
   ModelUsageGroupRow,
@@ -383,6 +384,10 @@ export function ModelUsagePage({
 
   // ===== 顶部统计带 =====
   const summary = data?.summary;
+  const codexModes = data?.codexModes;
+  const codexModeView = codexModes && (codexModes.requests > 0 || codexModes.totalTokens > 0)
+    ? summarizeCodexModes(codexModes.modes, codexModes.requests, codexModes.totalTokens)
+    : null;
   const prev = data?.prevSummary ?? null;
   const summaryCost = summary ? (isUsd ? summary.costUsd : summary.costCny) : 0;
   const prevCost = prev ? (isUsd ? prev.costUsd : prev.costCny) : null;
@@ -838,6 +843,28 @@ export function ModelUsagePage({
               </div>
             </div>
           </div>
+
+          {codexModeView && (
+            <details className="usage-codex-modes">
+              <summary>
+                Codex 请求模式
+                <span>Fast {fmtTokensZero(codexModes?.modes.fast?.total_tokens ?? 0)} Token</span>
+              </summary>
+              <dl>
+                {codexModeView.modes.map((row) => (
+                  <div key={row.mode}>
+                    <dt>{codexModeLabel(row.mode)}</dt>
+                    <dd>{fmtRequestsFull(row.requests)} 次 · {fmtTokensZero(row.tokens)} Token</dd>
+                  </div>
+                ))}
+              </dl>
+              {codexModeView.unclassified && (
+                <p className="usage-codex-modes__note">
+                  另有 {fmtRequestsFull(codexModeView.unclassified.requests)} 次请求缺少模式证据 · {fmtTokensZero(codexModeView.unclassified.tokens)} Token
+                </p>
+              )}
+            </details>
+          )}
 
           {/* 视图页签行（固定）：左 [总览 | 明细 | 时段]，右 当前视图控制项 */}
           <div className="usage-viewbar">

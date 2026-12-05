@@ -23,7 +23,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import type { AccountMeta } from "../../types";
+import type { AccountMeta, CodexQuotaAnalysis } from "../../types";
 import {
   fetchClaudeUsage,
   fetchCodexUsage,
@@ -32,6 +32,7 @@ import {
   fetchProviderQuota,
   fetchQuota,
   getAgentQuotaHistory,
+  getCodexQuotaAnalysis,
   getProviderQuotaHistory,
   getQuotaHistory,
   hasProviderCredentials,
@@ -74,6 +75,8 @@ export interface QuotaCockpitRaw {
 
 export interface QuotaCockpitState {
   data: QuotaCockpitRaw | null;
+  codexAnalysis: CodexQuotaAnalysis | null;
+  codexAnalysisStatus: "hidden" | "loading" | "loaded" | "error";
   /** 首载进行中（无任何数据可渲染时） */
   loading: boolean;
   /** 整页硬错误：三路历史全部失败且无任何数据（重试态用） */
@@ -99,6 +102,8 @@ function shortError(error: unknown): string {
 export function useQuotaData(): QuotaCockpitState {
   const { t } = useI18n();
   const [data, setData] = useState<QuotaCockpitRaw | null>(null);
+  const [codexAnalysis, setCodexAnalysis] = useState<CodexQuotaAnalysis | null>(null);
+  const [codexAnalysisStatus, setCodexAnalysisStatus] = useState<QuotaCockpitState["codexAnalysisStatus"]>("loading");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [partialFailures, setPartialFailures] = useState<string[] | null>(null);
@@ -119,6 +124,23 @@ export function useQuotaData(): QuotaCockpitState {
     const isCurrent = () => reqId === loadReqId.current;
     const nowMs = Date.now();
     const fromMs = startOfDaysAgo(QUOTA_COCKPIT_DAYS, nowMs);
+    if (loadAgentVisibility().codex === false) {
+      setCodexAnalysisStatus("hidden");
+      setCodexAnalysis(null);
+    } else {
+      void getCodexQuotaAnalysis().then(
+        (analysis) => {
+          if (!isCurrent()) return;
+          setCodexAnalysis(analysis);
+          setCodexAnalysisStatus("loaded");
+        },
+        () => {
+          if (!isCurrent()) return;
+          setCodexAnalysis(null);
+          setCodexAnalysisStatus("error");
+        },
+      );
+    }
 
     const [zaiRes, agentRes, providerRes, accountsRes] = await Promise.allSettled([
       getQuotaHistory(true, fromMs),
@@ -270,6 +292,8 @@ export function useQuotaData(): QuotaCockpitState {
   // 首载：纯本地读取（零 HTTP）
   useEffect(() => {
     const subscription = listen("zbar://account-changed", () => {
+      setCodexAnalysis(null);
+      setCodexAnalysisStatus("loading");
       void fetchQuota().catch(() => {}).then(() => loadLocal());
     });
     return () => { void subscription.then((unlisten) => unlisten()); };
@@ -285,6 +309,8 @@ export function useQuotaData(): QuotaCockpitState {
 
   return {
     data,
+    codexAnalysis,
+    codexAnalysisStatus,
     loading,
     error,
     partialFailures,

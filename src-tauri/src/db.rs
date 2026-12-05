@@ -613,6 +613,8 @@ pub(crate) fn default_source() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed_evidence: Option<crate::token_speed::SpeedEvidence>,
     pub local_rowid: i64,
     pub started_at: i64,
@@ -701,6 +703,7 @@ pub(crate) fn query_since_at(
     let mut rows = stmt
         .query_map(rusqlite::params![since, limit as i64], |row| {
             Ok(UsageRow {
+                service_tier: None,
                 speed_evidence: None,
                 local_rowid: row.get(0)?,
                 started_at: row.get(1)?,
@@ -1509,6 +1512,7 @@ mod tests {
     #[test]
     fn usage_row_serializes_timing_fields() {
         let full = UsageRow {
+            service_tier: None,
             speed_evidence: None,
             local_rowid: 1,
             started_at: 1000,

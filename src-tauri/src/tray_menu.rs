@@ -429,6 +429,7 @@ pub struct TrayMenuUsage {
     pub bucket: String,
     pub is_usd: bool,
     pub summary: TrayUsageSummary,
+    pub codex_modes: crate::request_logs::CodexModeBreakdown,
     pub trend: Vec<TrayUsagePoint>,
     /// 打开 / 查询失败的来源（库不存在不算）；前端弱提示，不清空数据
     pub failed_sources: Vec<String>,
@@ -474,6 +475,7 @@ pub async fn tray_menu_usage(range: String) -> Result<TrayMenuUsage, String> {
             to_ms,
             bucket: bucket.to_string(),
             is_usd: crate::pricing::load_currency() == "usd",
+            codex_modes: overview.codex_modes,
             summary: TrayUsageSummary {
                 requests: summary.requests,
                 cost_usd: summary.cost_usd,

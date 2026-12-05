@@ -26,22 +26,25 @@ use std::sync::{Mutex, OnceLock};
 use chrono::{Datelike, Local, TimeZone};
 
 use crate::agent_quota_history;
+use crate::codex_quota_analysis::{account_scope, QuotaContext};
 use crate::db;
 use crate::pricing::config_dir;
 
 // ===== 路径定位 =====
 
 /// Codex sessions 目录路径（不做存在性检查，供诊断展示）。
-/// 环境变量 ZBAR_CODEX_HOME（指向 .codex 根目录）优先，否则 ~/.codex/sessions。
+/// 日志与认证必须解析到同一个 Codex Home。
+fn codex_home() -> PathBuf {
+    ["ZBAR_CODEX_HOME", "CODEX_HOME"]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .find(|home| !home.trim().is_empty())
+        .map(|home| PathBuf::from(home.trim()))
+        .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".codex"))
+}
+
 fn sessions_dir_path() -> PathBuf {
-    if let Ok(home) = std::env::var("ZBAR_CODEX_HOME") {
-        let home = home.trim();
-        if !home.is_empty() {
-            return PathBuf::from(home).join("sessions");
-        }
-    }
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    home.join(".codex").join("sessions")
+    codex_home().join("sessions")
 }
 
 /// 定位 Codex 会话目录。目录不存在返回友好中文错误（调用方按需容错降级）。
@@ -103,6 +106,9 @@ const SCHEMA_SQL: &str = "PRAGMA journal_mode=WAL;
         status TEXT,
         error_code TEXT,
         retry_count INTEGER NOT NULL DEFAULT 0,
+        service_tier TEXT,
+        quota_account_scope TEXT,
+        quota_pool_id TEXT,
         UNIQUE(session_id, event_seq)
      );
      CREATE INDEX IF NOT EXISTS idx_codex_model_usage_started ON model_usage(started_at);
@@ -110,7 +116,8 @@ const SCHEMA_SQL: &str = "PRAGMA journal_mode=WAL;
      CREATE TABLE IF NOT EXISTS file_progress (
         path   TEXT    PRIMARY KEY,
         offset INTEGER NOT NULL,
-        size   INTEGER NOT NULL
+        size   INTEGER NOT NULL,
+        quota_context TEXT
      );
      CREATE TABLE IF NOT EXISTS session_meta (
         session_id  TEXT PRIMARY KEY,
@@ -126,10 +133,37 @@ const SCHEMA_SQL: &str = "PRAGMA journal_mode=WAL;
         primary_reset_at   INTEGER,
         secondary_pct      REAL,
         secondary_reset_at INTEGER
+     );
+     CREATE TABLE IF NOT EXISTS codex_scoped_rollout_limits (
+        account_scope TEXT PRIMARY KEY,
+        observed_at INTEGER NOT NULL,
+        plan_type TEXT,
+        primary_pct REAL,
+        primary_reset_at INTEGER,
+        secondary_pct REAL,
+        secondary_reset_at INTEGER
+     );
+     CREATE TABLE IF NOT EXISTS codex_quota_observations (
+        account_scope TEXT NOT NULL,
+        window_minutes INTEGER NOT NULL,
+        observed_at INTEGER NOT NULL,
+        reset_at INTEGER NOT NULL,
+        plan_type TEXT NOT NULL,
+        used_pct REAL NOT NULL,
+        PRIMARY KEY (account_scope, window_minutes, observed_at)
+     );
+     CREATE TABLE IF NOT EXISTS codex_quota_rollout_observations (
+        account_scope TEXT NOT NULL,
+        window_minutes INTEGER NOT NULL,
+        observed_at INTEGER NOT NULL,
+        reset_at INTEGER NOT NULL,
+        plan_type TEXT,
+        used_pct REAL NOT NULL,
+        PRIMARY KEY (account_scope, window_minutes, observed_at)
      );";
 
 /// 打开（必要时创建）导入库并确保表结构就绪。这是自有库，读写均可用。
-fn open_codex_db() -> Result<Connection, String> {
+pub(crate) fn open_codex_db() -> Result<Connection, String> {
     let dir = config_dir()?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
     let path = codex_db_path()?;
@@ -141,6 +175,7 @@ fn open_codex_db() -> Result<Connection, String> {
         .map_err(|e| format!("初始化 Codex 导入库失败: {e}"))?;
     ensure_model_revision_column(&conn)?;
     ensure_timing_columns(&conn)?;
+    ensure_columns(&conn, "file_progress", &[("quota_context", "TEXT")])?;
     Ok(conn)
 }
 
@@ -191,19 +226,7 @@ fn ensure_model_revision_column(conn: &Connection) -> Result<(), String> {
 /// retry_count 带 NOT NULL DEFAULT 0 兜底。PRAGMA table_info 检查后
 /// ALTER TABLE，重复列名视为成功，幂等；新库已由建表语句直接带列。
 fn ensure_timing_columns(conn: &Connection) -> Result<(), String> {
-    let _guard = schema_migration_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut stmt = conn
-        .prepare("PRAGMA table_info(model_usage)")
-        .map_err(|e| format!("检查 Codex 导入库结构失败: {e}"))?;
-    let columns = stmt
-        .query_map([], |row| row.get::<_, String>(1))
-        .map_err(|e| format!("检查 Codex 导入库结构失败: {e}"))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("检查 Codex 导入库结构失败: {e}"))?;
-    drop(stmt);
-    const TIMING_COLUMNS: [(&str, &str); 9] = [
+    ensure_columns(conn, "model_usage", &[
         ("duration_ms", "REAL"),
         ("request_started_at", "INTEGER"),
         ("first_token_at", "INTEGER"),
@@ -213,13 +236,31 @@ fn ensure_timing_columns(conn: &Connection) -> Result<(), String> {
         ("status", "TEXT"),
         ("error_code", "TEXT"),
         ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
-    ];
-    for (name, decl) in TIMING_COLUMNS {
+        ("service_tier", "TEXT"),
+        ("quota_account_scope", "TEXT"),
+        ("quota_pool_id", "TEXT"),
+    ])
+}
+
+fn ensure_columns(conn: &Connection, table: &str, additions: &[(&str, &str)]) -> Result<(), String> {
+    let _guard = schema_migration_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| format!("检查 Codex 导入库结构失败: {e}"))?;
+    let columns = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| format!("检查 Codex 导入库结构失败: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("检查 Codex 导入库结构失败: {e}"))?;
+    drop(stmt);
+    for &(name, decl) in additions {
         if columns.iter().any(|c| c == name) {
             continue;
         }
         let result =
-            conn.execute(&format!("ALTER TABLE model_usage ADD COLUMN {name} {decl}"), []);
+            conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {name} {decl}"), []);
         if let Err(e) = result {
             // 另一个进程可能在本次 PRAGMA 与 ALTER 之间完成了迁移，
             // 此时重复列就是成功状态，后续查询可直接继续。
@@ -283,6 +324,8 @@ struct TokenUsage {
 /// ChatGPT 订阅额度快照（custom provider 模式全为 null → Option 化）
 #[derive(Debug, Deserialize)]
 struct RateLimitsPayload {
+    #[serde(default)]
+    limit_id: Option<String>,
     #[serde(default)]
     plan_type: Option<String>,
     #[serde(default)]
@@ -1071,24 +1114,32 @@ pub fn import_incremental_force() -> Result<(), String> {
     let mut conn = open_codex_db()?;
 
     // 预载全部文件进度（单次查询；文件数通常几百，内存开销可忽略）
-    let mut progress: HashMap<String, (u64, u64)> = HashMap::new();
+    let mut progress: HashMap<String, (u64, u64, bool)> = HashMap::new();
     {
         let mut stmt = conn
-            .prepare("SELECT path, offset, size FROM file_progress")
+            .prepare(
+                "SELECT path, offset, size,
+                    CASE WHEN json_valid(quota_context)
+                    THEN COALESCE(json_extract(quota_context, '$[0]') = offset
+                        AND json_extract(quota_context, '$[1].index_version') = ?1, 0)
+                    ELSE 0 END
+                 FROM file_progress",
+            )
             .map_err(|e| format!("读取导入进度失败: {e}"))?;
         let rows = stmt
-            .query_map([], |row| {
+            .query_map([QuotaContext::INDEX_VERSION], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, i64>(1)?,
                     row.get::<_, i64>(2)?,
+                    row.get::<_, bool>(3)?,
                 ))
             })
             .map_err(|e| format!("读取导入进度失败: {e}"))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("读取导入进度失败: {e}"))?;
-        for (p, off, sz) in rows {
-            progress.insert(p, (off.max(0) as u64, sz.max(0) as u64));
+        for (p, off, sz, quota_ready) in rows {
+            progress.insert(p, (off.max(0) as u64, sz.max(0) as u64, quota_ready));
         }
     }
 
@@ -1105,13 +1156,18 @@ pub fn import_incremental_force() -> Result<(), String> {
     // 就不导入，不处理。）
     let backfill_needed = timing_backfill_pending(&conn);
     let backfill_cutoff = now_ms_epoch() - TIMING_BACKFILL_WINDOW_MS;
+    let quota_cutoff = crate::codex_quota_analysis::training_cutoff(now_ms_epoch());
 
     run_import_files(&mut conn, &files, "导入", |tx, path| {
         let key = path.to_string_lossy().to_string();
-        let known = if backfill_needed && file_modified_after(path, backfill_cutoff) {
+        let previous = progress.get(&key);
+        let quota_backfill = previous.is_some_and(|(_, _, ready)| !ready);
+        let known = if (backfill_needed && file_modified_after(path, backfill_cutoff))
+            || (quota_backfill && file_modified_after(path, quota_cutoff))
+        {
             None
         } else {
-            progress.get(&key).copied()
+            previous.map(|&(off, size, _)| (off, size))
         };
         import_one_file(tx, path, known)
     })?;
@@ -1467,6 +1523,7 @@ fn import_one_file(
     let mut last_complete_end = start_offset;
     // 本文件内时间最新的非空额度快照（落库前与已存值比 observed_at 不回退）
     let mut latest_limits: Option<(CodexRateLimits, i64)> = None;
+    let mut latest_scoped_limits: Option<(CodexRateLimits, i64, String)> = None;
     // 仅在已有空模型行被补回时写入，供同步客户端补传修订行。取数据库中
     // 现有最大值 + 1，保证即使系统时钟回拨或同一毫秒发生多次修订，游标仍
     // 能按严格递增顺序工作。
@@ -1481,6 +1538,10 @@ fn import_one_file(
         .timestamp_millis()
         .max(max_model_revision.saturating_add(1));
     let mut pending_model_seqs: Vec<i64> = Vec::new();
+    let same_request = "(model_usage.started_at, model_usage.input_tokens, model_usage.output_tokens,
+        model_usage.cache_read_input_tokens, model_usage.reasoning_tokens, model_usage.computed_total_tokens)
+        = (excluded.started_at, excluded.input_tokens, excluded.output_tokens,
+        excluded.cache_read_input_tokens, excluded.reasoning_tokens, excluded.computed_total_tokens)";
 
     // 行级 INSERT 预编译一次，循环内仅绑定执行（prepare 保留不可变借用，
     // 与循环内低频的 tx.execute 互不冲突，commit 由调用方在语句析构后进行）。
@@ -1491,22 +1552,23 @@ fn import_one_file(
     //   新值（COALESCE 已入库优先）、retry_count 取较大者。token 不相等的
     //   行绝不动——防止文件被改写后把计时贴到别的行上。
     let mut insert_usage = tx
-        .prepare(
+        .prepare(&format!(
             "INSERT INTO model_usage
                 (session_id, event_seq, started_at, model_id, provider_id,
                  input_tokens, output_tokens, cache_read_input_tokens,
                  cache_creation_input_tokens, reasoning_tokens, computed_total_tokens,
                  duration_ms, request_started_at, first_token_at, completed_at,
                  time_to_first_token_ms, timing_estimated, status, error_code,
-                 retry_count, model_revision_at)
+                 retry_count, model_revision_at, service_tier, quota_account_scope, quota_pool_id)
              VALUES (?1, ?2, ?3, ?4, 'codex', ?5, ?6, ?7, 0, ?8, ?9,
-                     ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 0)
+                     ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 0, ?20, ?21, ?22)
              ON CONFLICT(session_id, event_seq) DO UPDATE SET
                  model_id = CASE
                      WHEN model_usage.model_id = '' AND excluded.model_id != ''
                      THEN excluded.model_id ELSE model_usage.model_id END,
                  model_revision_at = CASE
                      WHEN model_usage.model_id = '' AND excluded.model_id != ''
+                          OR ({same_request} AND model_usage.service_tier IS NOT excluded.service_tier)
                      THEN ?19 ELSE model_usage.model_revision_at END,
                  duration_ms = COALESCE(model_usage.duration_ms, excluded.duration_ms),
                  request_started_at = COALESCE(model_usage.request_started_at, excluded.request_started_at),
@@ -1516,6 +1578,9 @@ fn import_one_file(
                  timing_estimated = COALESCE(model_usage.timing_estimated, excluded.timing_estimated),
                  status = COALESCE(model_usage.status, excluded.status),
                  error_code = COALESCE(model_usage.error_code, excluded.error_code),
+                 service_tier = CASE WHEN {same_request} THEN excluded.service_tier ELSE model_usage.service_tier END,
+                 quota_account_scope = CASE WHEN {same_request} THEN excluded.quota_account_scope ELSE model_usage.quota_account_scope END,
+                 quota_pool_id = CASE WHEN {same_request} THEN excluded.quota_pool_id ELSE model_usage.quota_pool_id END,
                  retry_count = MAX(model_usage.retry_count, excluded.retry_count)
              WHERE (model_usage.model_id = '' AND excluded.model_id != '')
                 OR (model_usage.input_tokens = excluded.input_tokens
@@ -1523,12 +1588,37 @@ fn import_one_file(
                     AND model_usage.cache_read_input_tokens = excluded.cache_read_input_tokens
                     AND model_usage.reasoning_tokens = excluded.reasoning_tokens
                     AND model_usage.computed_total_tokens = excluded.computed_total_tokens)",
-        )
+        ))
         .map_err(|e| format!("预编译用量写入语句失败: {e}"))?;
 
     // 请求计时状态机：从事件序列取证耗时 / 首字 / 状态 / 重试（结算产物
     // 由主循环写库；回看区调用只重建上下文，产物丢弃）
     let mut timer = RequestTimer::default();
+    let quota_cutoff = crate::codex_quota_analysis::training_cutoff(now_ms_epoch());
+    let mut insert_observation = tx.prepare(
+        "INSERT OR IGNORE INTO codex_quota_rollout_observations
+         (account_scope, window_minutes, observed_at, reset_at, plan_type, used_pct)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    ).map_err(|e| format!("准备 Codex 日志额度写入失败: {e}"))?;
+    let progress_key = path.to_string_lossy();
+    let mut quota = if reparse {
+        QuotaContext::default()
+    } else {
+        let saved = tx
+            .query_row(
+                "SELECT quota_context FROM file_progress WHERE path = ?1",
+                [progress_key.as_ref()],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(|e| format!("读取额度解析进度失败: {e}"))?
+            .flatten();
+        saved
+            .and_then(|json| serde_json::from_str::<(u64, QuotaContext)>(&json).ok())
+            .filter(|(saved_offset, _)| *saved_offset == start_offset)
+            .map(|(_, context)| context)
+            .unwrap_or_default()
+    };
 
     // 续读回看（start_offset > 0）：请求的边界行可能在上次已读部分（用户
     // 输入之后等模型输出等了很久），从游标前最多 1MB 读到游标重建上下文
@@ -1552,15 +1642,22 @@ fn import_one_file(
         }
         pos += n as u64;
         // 只把"完整行"（带换行符）计入进度：末尾半行留待下次追加完整后重读
-        let complete = buf.last() == Some(&b'\n');
-        if complete {
-            last_complete_end = pos;
+        if buf.last() != Some(&b'\n') {
+            break;
         }
+        last_complete_end = pos;
 
         // 逐行容错：JSON 解析失败/字段异常只跳过该行（偏移仍推进）
         let Ok(line) = serde_json::from_slice::<RolloutLine>(&buf) else {
             continue;
         };
+        let timestamp = line.timestamp.as_deref().and_then(parse_ts_ms);
+        quota.feed(line.line_type.as_deref(), line.payload.as_ref(), &session_id, timestamp);
+        let token_count = line.payload.as_ref()
+            .filter(|p| line.line_type.as_deref() == Some("event_msg")
+                && p.get("type").and_then(|v| v.as_str()) == Some("token_count"))
+            .and_then(|p| serde_json::from_value::<TokenCountPayload>(p.clone()).ok());
+        let limits = token_count.as_ref().and_then(|p| p.rate_limits.as_ref());
         // 计时 / 状态状态机：所有类别都要喂（边界 / 工具结果 / 输出项都是
         // 耗时证据），产生结算产物时立即写库（一个 token_count 对应一行
         // model_usage 的契约不变）
@@ -1568,6 +1665,12 @@ fn import_one_file(
             match outcome {
                 TimerOutcome::Usage(settled) => {
                     seq += 1;
+                    let pool = if quota.inherited_at(settled.started_at) {
+                        None
+                    } else {
+                        limits.and_then(|limits| limits.limit_id.as_deref())
+                            .map(|id| if id == "codex" { "codex" } else { "other" })
+                    };
                     insert_usage
                         .execute(rusqlite::params![
                             session_id,
@@ -1589,6 +1692,9 @@ fn import_one_file(
                             settled.error_code,
                             settled.retry_count,
                             model_revision_at,
+                            quota.request_tier(),
+                            quota.account_at(settled.started_at),
+                            pool,
                         ])
                         .map_err(|e| format!("写入用量记录失败: {e}"))?;
                     if current_model.is_empty() {
@@ -1620,6 +1726,9 @@ fn import_one_file(
                             zero.error_code,
                             zero.retry_count,
                             0i64,
+                            None::<&str>,
+                            None::<&str>,
+                            None::<&str>,
                         ])
                         .map_err(|e| format!("写入中断用量记录失败: {e}"))?;
                     if current_model.is_empty() {
@@ -1656,13 +1765,7 @@ fn import_one_file(
             // 只负责提取额度快照（条件与旧实现一致：缺 last_token_usage /
             // 缺时间戳的行不更新快照）
             Some("event_msg") => {
-                let Some(v) = line.payload.as_ref() else { continue };
-                let Ok(p) = serde_json::from_value::<TokenCountPayload>(v.clone()) else {
-                    continue;
-                };
-                if p.msg_type.as_deref() != Some("token_count") {
-                    continue;
-                }
+                let Some(p) = token_count.as_ref() else { continue };
                 let has_usage = p
                     .info
                     .as_ref()
@@ -1672,14 +1775,31 @@ fn import_one_file(
                     continue;
                 }
                 // 没有时间戳无法归入统计区间，跳过（偏移仍推进）
-                let Some(started_at) = line.timestamp.as_deref().and_then(parse_ts_ms) else {
+                let Some(started_at) = timestamp else {
                     continue;
                 };
 
                 // 仅 ChatGPT 订阅登录模式 primary 非空；custom provider 全为 null
-                if let Some(limits) = p.rate_limits.as_ref() {
+                if let Some(limits) = limits {
                     if limits.primary.is_some() {
                         latest_limits = Some((to_rate_limits(limits), started_at));
+                    }
+                    if limits.limit_id.as_deref() == Some("codex") {
+                        if let Some(account) = quota.account_at(started_at) {
+                            latest_scoped_limits = Some((to_rate_limits(limits), started_at, account.to_owned()));
+                            if started_at >= quota_cutoff {
+                                for window in [&limits.primary, &limits.secondary].into_iter().flatten() {
+                                    if let (Some(minutes @ (300 | 10080)), Some(reset_at), Some(used_pct)) =
+                                        (window.window_minutes, window.resets_at, window.used_percent)
+                                    {
+                                        insert_observation.execute(rusqlite::params![
+                                            account, minutes, started_at, reset_at.saturating_mul(1000),
+                                            limits.plan_type.as_deref(), used_pct,
+                                        ]).map_err(|e| format!("写入 Codex 日志额度失败: {e}"))?;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1713,6 +1833,9 @@ fn import_one_file(
                 zero.error_code,
                 zero.retry_count,
                 0i64,
+                None::<&str>,
+                None::<&str>,
+                None::<&str>,
             ])
             .map_err(|e| format!("写入中断用量记录失败: {e}"))?;
         if current_model.is_empty() {
@@ -1723,11 +1846,13 @@ fn import_one_file(
 
     // 进度：对齐到最后一条完整行末尾（末尾半行下次重读，靠唯一键幂等）。
     // 与本文件数据行同事务提交，中途失败一起回滚（断点语义不变）。
-    let key = path.to_string_lossy().to_string();
+    quota.index_version = QuotaContext::INDEX_VERSION;
+    let context = serde_json::to_string(&(last_complete_end, quota))
+        .map_err(|e| format!("序列化额度解析进度失败: {e}"))?;
     tx.execute(
-        "INSERT INTO file_progress (path, offset, size) VALUES (?1, ?2, ?3)
-         ON CONFLICT(path) DO UPDATE SET offset = ?2, size = ?3",
-        rusqlite::params![key, last_complete_end as i64, size as i64],
+        "INSERT INTO file_progress (path, offset, size, quota_context) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(path) DO UPDATE SET offset = ?2, size = ?3, quota_context = ?4",
+        rusqlite::params![progress_key.as_ref(), last_complete_end as i64, size as i64, context],
     )
     .map_err(|e| format!("记录导入进度失败: {e}"))?;
 
@@ -1761,6 +1886,19 @@ fn import_one_file(
             )
             .map_err(|e| format!("写入额度快照失败: {e}"))?;
         }
+    }
+    if let Some((snap, observed_at, account)) = latest_scoped_limits {
+        tx.execute(
+            "INSERT INTO codex_scoped_rollout_limits VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(account_scope) DO UPDATE SET observed_at = excluded.observed_at,
+                plan_type = excluded.plan_type, primary_pct = excluded.primary_pct,
+                primary_reset_at = excluded.primary_reset_at, secondary_pct = excluded.secondary_pct,
+                secondary_reset_at = excluded.secondary_reset_at
+             WHERE excluded.observed_at >= codex_scoped_rollout_limits.observed_at",
+            rusqlite::params![account, observed_at, snap.plan_type, snap.primary_pct,
+                snap.primary_reset_at, snap.secondary_pct, snap.secondary_reset_at],
+        )
+        .map_err(|e| format!("写入账号额度快照失败: {e}"))?;
     }
 
     Ok(())
@@ -2042,33 +2180,67 @@ pub fn query_trend(
     to_ms: i64,
     bucket: &str,
 ) -> Result<Vec<db::TrendBucketRaw>, String> {
+    query_trend_and_modes(from_ms, to_ms, bucket, false).map(|(trend, _)| trend)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct ModeUsage {
+    pub requests: i64,
+    pub total_tokens: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct ModeUsageBucket {
+    label: String,
+    modes: std::collections::BTreeMap<&'static str, ModeUsage>,
+}
+
+pub(crate) fn query_trend_and_modes(
+    from_ms: i64,
+    to_ms: i64,
+    bucket: &str,
+    with_modes: bool,
+) -> Result<(Vec<db::TrendBucketRaw>, Vec<ModeUsageBucket>), String> {
     import_incremental()?;
     let conn = open_codex_db()?;
+    trend_and_modes(&conn, from_ms, to_ms, bucket, with_modes)
+}
+
+fn trend_and_modes(
+    conn: &Connection,
+    from_ms: i64,
+    to_ms: i64,
+    bucket: &str,
+    with_modes: bool,
+) -> Result<(Vec<db::TrendBucketRaw>, Vec<ModeUsageBucket>), String> {
     let width = if bucket == "hour" { 3_600_000 } else { 86_400_000 };
 
     let mut start = db::align_bucket_start(from_ms, bucket);
-    let sql = "SELECT
+    let tier = if with_modes { "service_tier" } else { "NULL" };
+    let sql = format!("SELECT
                 model_id,
                 provider_id,
                 COUNT(*),
                 COALESCE(SUM(input_tokens),0),
                 COALESCE(SUM(output_tokens),0),
                 COALESCE(SUM(cache_read_input_tokens),0),
-                COALESCE(SUM(computed_total_tokens),0)
+                COALESCE(SUM(computed_total_tokens),0),
+                {tier}
              FROM model_usage
              WHERE started_at >= ?1 AND started_at < ?2
-             GROUP BY provider_id, model_id";
+             GROUP BY provider_id, model_id, {tier}");
 
     let mut stmt = conn
-        .prepare(sql)
+        .prepare(&sql)
         .map_err(|e| format!("准备 Codex 趋势查询失败: {e}"))?;
 
     let mut out: Vec<db::TrendBucketRaw> = Vec::new();
+    let mut mode_buckets = Vec::new();
     while start < to_ms {
         let end = start + width;
-        let by_model: Vec<db::BucketModelStat> = stmt
+        let groups = stmt
             .query_map(rusqlite::params![start, end], |row| {
-                Ok(db::BucketModelStat {
+                Ok((db::BucketModelStat {
                     model_id: row.get(0)?,
                     provider_id: row.get(1)?,
                     requests: row.get(2)?,
@@ -2076,17 +2248,39 @@ pub fn query_trend(
                     output_tokens: row.get(4)?,
                     cache_read_tokens: row.get(5)?,
                     total_tokens: row.get(6)?,
-                })
+                }, row.get::<_, Option<String>>(7)?))
             })
-            .map_err(|e| format!("读取 Codex 趋势统计失败: {e}"))?
-            .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("读取 Codex 趋势统计失败: {e}"))?;
+        let label = db::bucket_label(start, bucket);
+        let mut models = std::collections::BTreeMap::new();
+        let mut modes: std::collections::BTreeMap<_, ModeUsage> = std::collections::BTreeMap::new();
+        for group in groups {
+            let (model, raw_tier) = group.map_err(|e| format!("读取 Codex 趋势统计失败: {e}"))?;
+            if let Some(tier) = raw_tier.as_deref().and_then(crate::codex_quota_analysis::normalized_tier) {
+                let usage = modes.entry(tier).or_default();
+                usage.requests += model.requests;
+                usage.total_tokens += model.total_tokens;
+            }
+            models.entry((model.provider_id.clone(), model.model_id.clone()))
+                .and_modify(|total: &mut db::BucketModelStat| {
+                    total.requests += model.requests;
+                    total.input_tokens += model.input_tokens;
+                    total.output_tokens += model.output_tokens;
+                    total.cache_read_tokens += model.cache_read_tokens;
+                    total.total_tokens += model.total_tokens;
+                })
+                .or_insert(model);
+        }
+        let by_model: Vec<_> = models.into_values().collect();
 
         let total_tokens = by_model.iter().map(|m| m.total_tokens).sum();
         let requests = by_model.iter().map(|m| m.requests).sum();
 
+        if !modes.is_empty() {
+            mode_buckets.push(ModeUsageBucket { label: label.clone(), modes });
+        }
         out.push(db::TrendBucketRaw {
-            label: db::bucket_label(start, bucket),
+            label,
             by_model,
             total_tokens,
             requests,
@@ -2095,7 +2289,7 @@ pub fn query_trend(
         start = end;
     }
 
-    Ok(out)
+    Ok((out, mode_buckets))
 }
 
 /// 查询 id > since 的明细记录（同步上传用）。source 固定 "codex"，local_rowid = id。
@@ -2145,13 +2339,18 @@ fn query_rows_since_id(
     let (status, error_code, retry_count, timing_estimated) = db::timing_columns(conn);
     // 事件时刻（speed_evidence 判定用；无列恒 NULL → evidence 走 None 回退）
     let (first_col, completed_col) = event_columns(conn);
+    let tier = if db::has_column(conn, "model_usage", "service_tier") {
+        "COALESCE(mu.service_tier, 'unknown')"
+    } else {
+        "NULL"
+    };
     let sql = format!(
         "SELECT mu.id, mu.started_at, mu.model_id, mu.provider_id,
                 mu.input_tokens, mu.output_tokens, mu.cache_read_input_tokens,
                 mu.cache_creation_input_tokens, mu.reasoning_tokens, mu.computed_total_tokens,
                 mu.model_revision_at, mu.session_id, sm.project_key, sm.cwd,
                 {duration}, {ttft}, {status}, {error_code}, {retry_count},
-                {timing_estimated}, {first_col}, {completed_col}
+                {timing_estimated}, {first_col}, {completed_col}, {tier}
          FROM model_usage mu
          LEFT JOIN session_meta sm ON sm.session_id = mu.session_id
          WHERE {where_clause}
@@ -2182,6 +2381,9 @@ fn query_rows_since_id(
                 };
                 Ok(ModelRevisionRow {
                     usage: db::UsageRow {
+                    service_tier: row.get::<_, Option<String>>(22)?.map(|raw| {
+                        crate::codex_quota_analysis::normalized_tier(&raw).unwrap_or("unknown").to_owned()
+                    }),
                     speed_evidence: crate::token_speed::import_evidence(&timing),
                     local_rowid: row.get(0)?,
                     started_at: row.get(1)?,
@@ -2219,6 +2421,15 @@ fn query_rows_since_id(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("读取 Codex {kind}记录失败: {e}"))?;
     Ok(rows)
+}
+
+pub(crate) fn query_mode_backlog(after_id: i64, limit: usize) -> Result<Vec<db::UsageRow>, String> {
+    import_incremental()?;
+    let conn = open_codex_db()?;
+    query_rows_since_id(
+        &conn, "mu.id > ?1 AND mu.service_tier IS NOT NULL", "mu.id ASC",
+        &[after_id], 2, limit, "请求模式补传",
+    ).map(|rows| rows.into_iter().map(|row| row.usage).collect())
 }
 
 /// 导入库的事件时刻列（first_token_at / completed_at）：无列时给 NULL 占位
@@ -2391,19 +2602,20 @@ pub fn list_models() -> Result<Vec<db::ModelInfo>, String> {
     Ok(models)
 }
 
-/// 最新一次非空额度快照（导入时存 rate_limits_state 单行表；custom provider 模式为 None）。
+/// 当前账号从明确归属的 rollout 提取的最近额度快照。
 /// 快照有天然时效：5 小时/周窗口的百分比只在对应 resets_at 之前有意义，
 /// 过期窗口（重置时间已过）直接剔除——否则两个月前切到 API 中转模式的
 /// 用户会看到早已失效的订阅额度，误以为数据错误。两窗口都过期返回 None。
 pub fn latest_rate_limits() -> Result<Option<CodexRateLimits>, String> {
+    let Some(account) = current_quota_account() else { return Ok(None) };
     import_incremental()?;
     let conn = open_codex_db()?;
     let row = conn
         .query_row(
             "SELECT plan_type, primary_pct, primary_reset_at,
                     secondary_pct, secondary_reset_at
-             FROM rate_limits_state WHERE id = 1",
-            [],
+             FROM codex_scoped_rollout_limits WHERE account_scope = ?1",
+            [account.as_str()],
             |row| {
                 Ok(CodexRateLimits {
                     plan_type: row.get(0)?,
@@ -2434,7 +2646,9 @@ pub fn latest_rate_limits() -> Result<Option<CodexRateLimits>, String> {
         snap.secondary_pct = None;
         snap.secondary_reset_at = None;
     }
-    if !primary_valid && !secondary_valid {
+    if (!primary_valid && !secondary_valid)
+        || current_quota_account().as_deref() != Some(account.as_str())
+    {
         return Ok(None);
     }
     Ok(Some(snap))
@@ -2673,19 +2887,14 @@ struct CodexAuth {
     account_id: Option<String>,
 }
 
+pub(crate) fn current_quota_account() -> Option<String> {
+    load_codex_auth().ok()?.account_id.as_deref().map(account_scope)
+}
+
 /// 读取 auth.json 的 access_token / account_id。
 /// 新版结构在 tokens 嵌套对象里，旧版扁平在顶层，两种都兼容。
 fn load_codex_auth() -> Result<CodexAuth, String> {
-    let root = std::env::var("ZBAR_CODEX_HOME")
-        .or_else(|_| std::env::var("CODEX_HOME"))
-        .ok()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            dirs::home_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join(".codex")
-        });
-    let path = root.join("auth.json");
+    let path = codex_home().join("auth.json");
     if !path.exists() {
         return Err("未找到 Codex 登录凭证（auth.json），请先 codex login".into());
     }
@@ -2947,9 +3156,19 @@ mod proxy_tests {
 /// get_codex_usage），防止打爆 wham/usage 端点。
 /// 失败负缓存：网络不通/未登录时同样会被高频触发，若不缓存，一轮内每个
 /// 范围都要各付满 10s 超时；短暂缓存失败结果可避免重试风暴拖慢查询。
-static LIVE_LIMITS_CACHE: OnceLock<
-    Mutex<Option<(std::time::Instant, Result<Option<CodexRateLimits>, String>)>>,
-> = OnceLock::new();
+struct LiveLimitsCacheEntry {
+    key: String,
+    at: std::time::Instant,
+    result: Result<Option<CodexRateLimits>, String>,
+}
+
+static LIVE_LIMITS_CACHE: OnceLock<Mutex<Option<LiveLimitsCacheEntry>>> = OnceLock::new();
+
+fn live_cache_key(auth: &CodexAuth) -> String {
+    auth.account_id.as_deref().map(account_scope)
+        // 无账号 ID 的旧凭证仍可查询实时额度，指纹只在本进程缓存中使用。
+        .unwrap_or_else(|| account_scope(&auth.access_token))
+}
 
 /// single-flight 在途标记：True = 有线程正在发真实 HTTP。
 /// 同一轮 4 个范围并发同时 cache miss 时，只有首个线程发请求，其余在
@@ -2977,14 +3196,16 @@ pub fn fetch_live_rate_limits() -> Result<Option<CodexRateLimits>, String> {
 pub fn fetch_live_rate_limits_with_freshness(
 ) -> Result<(Option<CodexRateLimits>, bool), String> {
     loop {
+        let auth = load_codex_auth()?;
+        let key = live_cache_key(&auth);
         // 1) 缓存命中（双 TTL）：Ok 60s / Err 15s（负缓存防重试风暴）
         let cache = LIVE_LIMITS_CACHE.get_or_init(|| Mutex::new(None));
         {
             let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some((at, val)) = guard.as_ref() {
-                let ttl = if val.is_ok() { 60 } else { 15 };
-                if at.elapsed() < std::time::Duration::from_secs(ttl) {
-                    return val.clone().map(|limits| (limits, false));
+            if let Some(entry) = guard.as_ref().filter(|entry| entry.key == key) {
+                let ttl = if entry.result.is_ok() { 60 } else { 15 };
+                if entry.at.elapsed() < std::time::Duration::from_secs(ttl) {
+                    return entry.result.clone().map(|limits| (limits, false));
                 }
             }
         }
@@ -3018,13 +3239,16 @@ pub fn fetch_live_rate_limits_with_freshness(
         }
 
         // 3) leader：执行真实 HTTP，写缓存后广播唤醒所有等待者
-        let result = fetch_live_rate_limits_uncached();
+        let result = fetch_live_rate_limits_uncached(&auth);
         *cache.lock().unwrap_or_else(|p| p.into_inner()) =
-            Some((std::time::Instant::now(), result.clone()));
+            Some(LiveLimitsCacheEntry { key: key.clone(), at: std::time::Instant::now(), result: result.clone() });
         {
             let mut inflight = lock.lock().unwrap_or_else(|p| p.into_inner());
             *inflight = false;
             cond.notify_all();
+        }
+        if live_cache_key(&load_codex_auth()?) != key {
+            return Err("Codex 账号在查询期间已切换".into());
         }
         return result.map(|limits| (limits, true));
     }
@@ -3032,8 +3256,7 @@ pub fn fetch_live_rate_limits_with_freshness(
 
 /// 真实发起 wham/usage HTTP 请求（无缓存、无并发去重，由
 /// fetch_live_rate_limits_with_freshness 统一调度）。
-fn fetch_live_rate_limits_uncached() -> Result<Option<CodexRateLimits>, String> {
-    let auth = load_codex_auth()?;
+fn fetch_live_rate_limits_uncached(auth: &CodexAuth) -> Result<Option<CodexRateLimits>, String> {
     let mut builder = ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs(10));
     if let Some(url) = resolve_proxy() {
@@ -3056,11 +3279,13 @@ fn fetch_live_rate_limits_uncached() -> Result<Option<CodexRateLimits>, String> 
         .map_err(|e| format!("实时额度请求失败: {e}"))?
         .into_json()
         .map_err(|e| format!("解析实时额度失败: {e}"))?;
+    let observed_at = now_ms_epoch();
 
     // 窗口按时长归类到 5h/周两个展示槽（≤1 天视为 5h 窗口，≥2 天视为周窗口），
     // 同槽后出现的覆盖先出现的（secondary 通常更长期）
     let mut hour5: Option<(Option<f64>, Option<i64>)> = None;
     let mut weekly: Option<(Option<f64>, Option<i64>)> = None;
+    let mut observations = Vec::new();
     for win in [resp.rate_limit.as_ref().and_then(|r| r.primary_window.as_ref()),
                 resp.rate_limit.as_ref().and_then(|r| r.secondary_window.as_ref())]
         .into_iter()
@@ -3068,10 +3293,22 @@ fn fetch_live_rate_limits_uncached() -> Result<Option<CodexRateLimits>, String> 
     {
         let slot = (win.used_percent, win.reset_at.map(|s| s * 1000));
         let secs = win.limit_window_seconds.unwrap_or(0);
+        if matches!(secs, 18_000 | 604_800) {
+            if let (Some(used_pct), Some(reset_at)) = slot {
+                observations.push(crate::codex_quota_analysis::Observation {
+                    window_minutes: secs / 60, observed_at, reset_at, used_pct,
+                });
+            }
+        }
         if secs >= 2 * 86_400 {
             weekly = Some(slot);
         } else {
             hour5 = Some(slot);
+        }
+    }
+    if let (Some(account), Some(plan)) = (&auth.account_id, &resp.plan_type) {
+        if let Err(error) = crate::codex_quota_analysis::record_live(&account_scope(account), plan, &observations) {
+            eprintln!("[agenthud-codex] 无法保存额度分析观测: {error}");
         }
     }
     Ok(if hour5.is_some() || weekly.is_some() {
@@ -3709,6 +3946,86 @@ mod tests {
             .expect("开启导入事务失败");
         import_one_file(&tx, file, known).expect("导入失败");
         tx.commit().expect("提交导入事务失败");
+    }
+
+    #[test]
+    fn codex_trend_mode_breakdown_preserves_totals_and_model_groups() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_SQL).unwrap();
+        let at = ms("2026-12-05T02:00:00.000Z");
+        for (seq, tier, total) in [
+            (1, Some("default"), 20),
+            (2, Some("priority"), 30),
+            (3, Some("fast"), 40),
+            (4, None, 10),
+            (5, Some("unrecognized"), 5),
+        ] {
+            conn.execute(
+                "INSERT INTO model_usage
+                 (session_id, event_seq, started_at, model_id, service_tier, computed_total_tokens)
+                 VALUES ('s', ?1, ?2, 'sol', ?3, ?4)",
+                rusqlite::params![seq, at, tier, total],
+            ).unwrap();
+        }
+
+        let (trend, mode_buckets) = trend_and_modes(&conn, at, at + 1, "hour", true).unwrap();
+        let (plain, no_modes) = trend_and_modes(&conn, at, at + 1, "hour", false).unwrap();
+        let bucket = &trend[0];
+        assert_eq!(bucket.total_tokens, 105);
+        assert_eq!(bucket.total_tokens, plain[0].total_tokens);
+        assert_eq!(bucket.requests, plain[0].requests);
+        assert_eq!(bucket.by_model.len(), 1);
+        assert_eq!(bucket.by_model[0].requests, 5);
+        assert_eq!(mode_buckets[0].modes["standard"].total_tokens, 20);
+        assert_eq!(mode_buckets[0].modes["fast"].total_tokens, 70);
+        assert_eq!(mode_buckets[0].modes["fast"].requests, 2);
+        assert_eq!(mode_buckets[0].modes.len(), 2);
+        assert!(no_modes.is_empty());
+    }
+
+    #[test]
+    fn import_codex_quota_tier_continues_across_offsets_without_relabeling_a_turn() {
+        let (tmp, mut conn, file) = setup_codex_case("quota-tier");
+        let session_id = session_id_from_filename(&file);
+        let settings = |ts: &str, tier: &str| ev(ts, &serde_json::json!({
+            "type": "thread_settings_applied",
+            "thread_id": session_id,
+            "thread_settings": { "service_tier": tier },
+        }).to_string());
+        let start = |ts: &str, turn_id: &str| ev(ts, &serde_json::json!({
+            "type": "task_started", "turn_id": turn_id,
+        }).to_string());
+        let usage = usage_json(100, 10, 5, 3, 115);
+        let mut lines = vec![
+            settings("2026-08-16T10:00:00.000Z", "priority"),
+            start("2026-08-16T10:00:01.000Z", "first"),
+            turn_context("2026-08-16T10:00:01.010Z"),
+            token_count("2026-08-16T10:00:02.000Z", &usage),
+        ];
+        write_session(&file, &lines);
+        run_import(&mut conn, &file, None);
+        let known = conn.query_row("SELECT offset, size FROM file_progress", [], |row| {
+            Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?))
+        }).unwrap();
+        lines.extend([
+            token_count("2026-08-16T10:00:03.000Z", &usage),
+            settings("2026-08-16T10:00:04.000Z", "default"),
+            token_count("2026-08-16T10:00:05.000Z", &usage),
+            start("2026-08-16T10:00:06.000Z", "second"),
+            token_count("2026-08-16T10:00:07.000Z", &usage),
+        ]);
+        write_session(&file, &lines);
+        run_import(&mut conn, &file, Some(known));
+        let read_tiers = |conn: &Connection| -> Vec<Option<String>> {
+            conn.prepare("SELECT service_tier FROM model_usage ORDER BY event_seq").unwrap()
+                .query_map([], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+        };
+        let expected = vec![Some("priority".into()), Some("priority".into()), None, Some("default".into())];
+        assert_eq!(read_tiers(&conn), expected);
+        run_import(&mut conn, &file, None);
+        assert_eq!(read_tiers(&conn), expected);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     /// 今日（0.171 布局）的完整顺序：文字回复请求 + 纯工具调用子请求 +

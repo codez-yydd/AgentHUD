@@ -50,6 +50,7 @@ import type {
   ReferenceTable,
   RequestLogModelCount,
   RequestLogRow,
+  CodexQuotaAnalysis,
   RequestLogScope,
   RequestLogSource,
   RequestLogsPage,
@@ -612,15 +613,20 @@ export async function fetchFxRate(): Promise<[number, string]> {
 
 // ===== Codex 用量统计 =====
 
+export function getCodexQuotaAnalysis(): Promise<CodexQuotaAnalysis | null> {
+  return invoke<CodexQuotaAnalysis | null>("get_codex_quota_analysis");
+}
+
 /** 拉取 Codex 用量快照（stats + trend + 速率限制）。
  *  Codex 未安装 / 无会话目录时后端返回 Err（中文提示），调用方需容错。 */
 export async function fetchCodexUsage(
   fromMs: number,
   toMs: number,
-  bucket: TrendBucket
+  bucket: TrendBucket,
+  withModes = false,
 ): Promise<CodexSnapshot> {
   return invoke<CodexSnapshot>("get_codex_usage", {
-    req: { from_ms: fromMs, to_ms: toMs, bucket },
+    req: { from_ms: fromMs, to_ms: toMs, bucket, with_modes: withModes },
   });
 }
 

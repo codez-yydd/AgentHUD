@@ -456,9 +456,20 @@ export function LogTable({
                   )}
                 </td>
                 <td className="db-logs__col-model">
-                  <span className="db-logs__model" title={row.model_id}>
-                    {row.model_id || "—"}
-                  </span>
+                  <div className="db-logs__model-line">
+                    <span className="db-logs__model" title={row.model_id}>
+                      {row.model_id || "—"}
+                    </span>
+                    {row.source === "codex" && row.service_tier === "fast" && (
+                      <span
+                        className="db-logs__tier"
+                        data-tier="fast"
+                        title={t("dashboard.logs.tierEvidence")}
+                      >
+                        {t("dashboard.logs.tier.fast")}
+                      </span>
+                    )}
+                  </div>
                 </td>
                 <td className="db-table__num db-logs__col-input num">
                   {formatTokensLocale(row.input_tokens, locale)}

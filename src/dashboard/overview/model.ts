@@ -15,12 +15,14 @@
  * 后端按「日 + 模型」聚合，走 useOverviewData 的 cursorByModelByDay 旁路。
  */
 import type {
+  CodexUsageByMode,
   CursorDailyEntry,
   PricingConfig,
   RemoteUsage,
   TrendPoint,
 } from "../../types";
 import { modelCost } from "../../merge";
+import { CODEX_MODES } from "../../codexUsage";
 import { AGENT_VISIBILITY_OPTIONS } from "../../agentVisibility";
 
 /** 支持用量统计的 Agent（顺序即默认展示顺序）。
@@ -115,6 +117,21 @@ export interface DayAgg {
   /** 按模型拆分（key = model_id）：模型用量表用。by_model 缺失的来源
    *  （Cursor daily / 旧数据）为空表，其用量只体现在 total / unsplit 上 */
   byModel: Map<string, DayModelAgg>;
+  /** 本机与远端已识别的 Codex 模式。其余用量可由总量扣减得出。 */
+  codexModes?: CodexUsageByMode;
+}
+
+function addCodexModes(day: DayAgg, source: CodexUsageByMode | undefined): void {
+  if (!source) return;
+  const modes = day.codexModes ??= {};
+  for (const mode of CODEX_MODES) {
+    const usage = source[mode];
+    if (!usage) continue;
+    modes[mode] = {
+      requests: (modes[mode]?.requests ?? 0) + usage.requests,
+      total_tokens: (modes[mode]?.total_tokens ?? 0) + usage.total_tokens,
+    };
+  }
 }
 
 export function emptyModelAgg(): DayModelAgg {
@@ -142,7 +159,11 @@ function cloneModelMap(
 
 /** 深拷贝单日聚合（含 byModel 表） */
 export function cloneDay(day: DayAgg): DayAgg {
-  return { ...day, byModel: cloneModelMap(day.byModel) };
+  return {
+    ...day,
+    byModel: cloneModelMap(day.byModel),
+    codexModes: day.codexModes ? { ...day.codexModes } : undefined,
+  };
 }
 
 /** 输入侧 token = 总量 - 输出（含缓存读，与项目「输入侧」口径一致） */
@@ -170,6 +191,7 @@ export function addDayInto(target: DayAgg, src: DayAgg): void {
   target.costUsd += src.costUsd;
   target.costCny += src.costCny;
   target.unsplit += src.unsplit;
+  addCodexModes(target, src.codexModes);
   for (const [modelId, agg] of src.byModel) {
     const hit = target.byModel.get(modelId);
     if (hit) addModelInto(hit, agg);
@@ -404,6 +426,7 @@ export function addRemoteTrendDays(
     day.total += bucket.total_tokens;
     day.output += output;
     day.requests += bucket.requests;
+    addCodexModes(day, bucket.codex_modes);
     day.costUsd += costUsd;
     day.costCny += costUsd * fxRate;
     // by_model 缺失（异常响应）时整桶计入输入侧，与本地 addTrendDays 同款兜底

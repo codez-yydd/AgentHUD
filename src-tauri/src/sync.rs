@@ -79,6 +79,9 @@ pub struct SyncConfig {
     /// 旧服务端再升级后仍能触发一次。
     #[serde(default)]
     pub timing_fields_version: u32,
+    /// Codex 模式历史补传状态：0 未探测，1 待补传，2 已完成。
+    #[serde(default)]
+    pub codex_modes_version: u32,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
@@ -162,6 +165,7 @@ impl Default for SyncConfig {
         Self {
             speed_evidence_version: 0,
             timing_fields_version: 0,
+            codex_modes_version: 0,
             enabled: false,
             mode: SyncMode::Manual,
             interval_seconds: default_interval(),
@@ -356,6 +360,8 @@ pub struct RemoteUsage {
     pub overall: RemoteOverall,
     pub by_model: Vec<RemoteModelStat>,
     pub trend: Vec<RemoteTrendBucket>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub codex_modes: std::collections::BTreeMap<String, crate::codex::ModeUsage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -430,6 +436,8 @@ pub struct RemoteTrendBucket {
     pub total_tokens: i64,
     #[serde(default)]
     pub requests: i64,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub codex_modes: std::collections::BTreeMap<String, crate::codex::ModeUsage>,
 }
 
 // 清理相关
@@ -639,6 +647,9 @@ pub fn upload_incremental() -> Result<SyncOutcome, String> {
     // proto 10 一次性重传（0 → 1：清 Claude 修订游标；Codex 走独立定向通道，
     // 见 prepare_timing_backfill / run_timing_backlog）。副作用只落在 cfg 上。
     prepare_timing_backfill(&mut cfg, zcode_proto);
+    if zcode_proto >= 11 && cfg.codex_modes_version == TIMING_FIELDS_NONE {
+        cfg.codex_modes_version = TIMING_FIELDS_TRIGGERED;
+    }
     if zcode_proto >= 9 && since > 0 {
         // Logging and SQLite commits are independent. Replay recently completed
         // rows so delayed first-content evidence can enrich an uploaded row.
@@ -887,6 +898,7 @@ fn merge_config_for_save(
     let mut merged = latest.clone();
     merged.speed_evidence_version = ran.speed_evidence_version;
     merged.timing_fields_version = ran.timing_fields_version;
+    merged.codex_modes_version = ran.codex_modes_version;
     merged.last_uploaded_rowid = ran.last_uploaded_rowid;
     merged.last_uploaded_codex_rowid = ran.last_uploaded_codex_rowid;
     merged.last_uploaded_claude_rowid = ran.last_uploaded_claude_rowid;
@@ -1077,6 +1089,7 @@ fn query_zcode_rows_with_sessions_at(
         .query_map(rusqlite::params![since, limit as i64], |row| {
             Ok((
                 UsageRow {
+                service_tier: None,
                 speed_evidence: None,
                     local_rowid: row.get(0)?,
                     started_at: row.get(1)?,
@@ -1373,7 +1386,8 @@ fn upload_derived_source_incremental(
                         1,
                     )?
                     .is_empty()
-                    || cfg.timing_fields_version == TIMING_FIELDS_TRIGGERED);
+                    || cfg.timing_fields_version == TIMING_FIELDS_TRIGGERED
+                    || cfg.codex_modes_version == TIMING_FIELDS_TRIGGERED);
             (dir, pending, cfg.last_uploaded_codex_rowid)
         }
         "claude" => {
@@ -1521,7 +1535,7 @@ fn upload_derived_source_incremental(
     )?;
     total += batch_uploaded;
 
-    // Codex 模型名回填不会产生新的 id，普通 rowid 游标选不出这些旧记录。
+    // Codex 模型名和请求模式修订不会产生新的 id，普通 rowid 游标选不出这些旧记录。
     // 参照 Claude 修订补传：不携带 last_rowid，只让服务端按同一主键做修正，
     // 同时独立维护修订时间游标，避免影响普通增量上传。
     if source == "codex" {
@@ -1566,6 +1580,21 @@ fn upload_derived_source_incremental(
             },
         )?;
         total += backlog_uploaded;
+        if probe.proto >= 11 {
+            let (uploaded, version) = run_timing_backlog(
+                cfg.codex_modes_version,
+                crate::codex::query_mode_backlog,
+                |records| {
+                    let resp = post_batch_with_fallback(&base, &token, records, None, with_projects)?;
+                    if resp.proto < 11 {
+                        return Err("同步服务暂不支持 Codex 请求模式".into());
+                    }
+                    Ok(resp.accepted)
+                },
+            )?;
+            cfg.codex_modes_version = version;
+            total += uploaded;
+        }
     }
 
     // Claude / DSH / OpenCode / Kimi / MiniMax Code 修订补传（扫描逻辑与水位口径见
@@ -1687,6 +1716,8 @@ pub fn fetch_remote_usage(req: RemoteUsageRequest) -> Result<RemoteUsage, String
 /// 旧记录缺少证据时只按总耗时展示请求均速，不通过 TTFT 猜造流式窗口。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteUsageRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed_evidence: Option<crate::token_speed::SpeedEvidence>,
     #[serde(default)]
@@ -2338,6 +2369,7 @@ fn reset_source_cursors(cfg: &mut SyncConfig) {
     // 与现状重连一致；唯一的额外量是定向通道会把带字段的行再多发一次
     //（服务端按主键去重，本机实测仅 6 行，量很小）。
     cfg.timing_fields_version = 0;
+    cfg.codex_modes_version = 0;
     cfg.last_sync_at = 0;
 }
 
@@ -2581,6 +2613,7 @@ mod tests {
     /// run_timing_backlog 测试用明细（只参与分页与计数，local_rowid 可控）。
     fn db_row(local_rowid: i64) -> crate::db::UsageRow {
         crate::db::UsageRow {
+            service_tier: None,
             speed_evidence: None,
             local_rowid,
             started_at: local_rowid * 1_000,
@@ -2626,6 +2659,7 @@ mod tests {
     /// 造一条明细（字段值不参与断言，只要 local_rowid 可控）。
     fn row(local_rowid: i64) -> UsageRow {
         UsageRow {
+                service_tier: None,
                 speed_evidence: None,
             local_rowid,
             started_at: local_rowid * 1_000,

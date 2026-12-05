@@ -120,6 +120,9 @@ pub struct RequestLogRow {
     pub retry_count: i64,
     /// 请求起点是推断值（true 时界面耗时 / 首字带 ≈；无该列恒 false）
     pub timing_estimated: bool,
+    /// Codex 溯源日志在轮次开始时记录的请求模式。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
 }
 
 impl crate::Billable for RequestLogRow {
@@ -199,6 +202,52 @@ pub struct UsageOverview {
     pub summary: RequestLogSummary,
     pub trend: Vec<UsageTrendBucket>,
     pub failed_sources: Vec<String>,
+    pub codex_modes: CodexModeBreakdown,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexModeBreakdown {
+    requests: i64,
+    total_tokens: i64,
+    modes: BTreeMap<String, crate::codex::ModeUsage>,
+}
+
+impl CodexModeBreakdown {
+    fn add_mode(&mut self, tier: &str, requests: i64, total_tokens: i64) {
+        if let Some(tier) = crate::codex_quota_analysis::normalized_tier(tier) {
+            let entry = self.modes.entry(tier.to_owned()).or_default();
+            entry.requests += requests;
+            entry.total_tokens += total_tokens;
+        }
+    }
+}
+
+fn query_codex_modes(
+    conn: &Connection, from_ms: i64, to_ms: i64,
+) -> rusqlite::Result<CodexModeBreakdown> {
+    let tier = if crate::db::has_column(conn, "model_usage", "service_tier") {
+        "service_tier"
+    } else {
+        "NULL"
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {tier}, COUNT(*), COALESCE(SUM(computed_total_tokens), 0)
+         FROM model_usage WHERE started_at >= ?1 AND started_at < ?2 GROUP BY {tier}",
+    ))?;
+    let groups = stmt.query_map(rusqlite::params![from_ms, to_ms], |row| {
+        Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
+    })?;
+    let mut result = CodexModeBreakdown::default();
+    for group in groups {
+        let (tier, requests, total_tokens) = group?;
+        result.requests += requests;
+        result.total_tokens += total_tokens;
+        if let Some(tier) = tier {
+            result.add_mode(&tier, requests, total_tokens);
+        }
+    }
+    Ok(result)
 }
 
 /// 单来源聚合的原始形态（区间内全部行；成本另按 by_model 分组折算）
@@ -469,13 +518,18 @@ fn select_list(conn: &Connection, source: &str) -> String {
     } else {
         "NULL"
     };
+    let service_tier = if source == "codex" && crate::db::has_column(conn, "model_usage", "service_tier") {
+        "service_tier"
+    } else {
+        "NULL"
+    };
     format!(
         "started_at, COALESCE(model_id,''), COALESCE(provider_id,''), \
          COALESCE(input_tokens,0), COALESCE(output_tokens,0), \
          COALESCE(cache_read_input_tokens,0), COALESCE(cache_creation_input_tokens,0), \
          COALESCE(reasoning_tokens,0), COALESCE(computed_total_tokens,0), \
          {session}, {project}, {duration}, {ttft}, {first_token}, {completed}, {status}, {raw_first_token}, {row_key}, \
-         {error_code}, {retry_count}, {timing_estimated}"
+         {error_code}, {retry_count}, {timing_estimated}, {service_tier}"
     )
 }
 
@@ -559,6 +613,7 @@ fn row_to_log(row: &rusqlite::Row<'_>, source: &str) -> rusqlite::Result<Request
     let error_code: Option<String> = row.get(18)?;
     let retry_count: i64 = row.get(19)?;
     let timing_estimated = matches!(row.get::<_, Option<i64>>(20)?, Some(flag) if flag != 0);
+    let raw_tier: Option<String> = row.get(21)?;
     Ok(RequestLogRow {
         source: source.to_string(),
         started_at,
@@ -586,6 +641,7 @@ fn row_to_log(row: &rusqlite::Row<'_>, source: &str) -> rusqlite::Result<Request
         error_code: error_code.filter(|code| !code.is_empty()),
         retry_count,
         timing_estimated,
+        service_tier: raw_tier.as_deref().and_then(crate::codex_quota_analysis::normalized_tier).map(str::to_owned),
     })
 }
 
@@ -719,6 +775,7 @@ fn remote_bucket_key(
 /// 与旧版 "MM-DD"/"HH:00"。
 fn merge_remote_usage(
     summary: &mut RequestLogSummary,
+    codex_modes: &mut CodexModeBreakdown,
     trend: &mut BTreeMap<String, UsageTrendBucket>,
     hit_numerator: &mut i64,
     hit_denominator: &mut i64,
@@ -792,12 +849,19 @@ fn merge_remote_usage(
         summary.cache_read_tokens += remote.overall.cache_read_tokens;
         summary.cache_write_tokens += remote.overall.cache_write_tokens;
         summary.total_tokens += remote.overall.total_tokens;
+        for (tier, usage) in &remote.codex_modes {
+            codex_modes.add_mode(tier, usage.requests, usage.total_tokens);
+        }
         for model in &remote.by_model {
             let source = if model.source.is_empty() {
                 "zcode"
             } else {
                 model.source.as_str()
             };
+            if source == "codex" {
+                codex_modes.requests += model.requests;
+                codex_modes.total_tokens += model.total_tokens;
+            }
             let tokens = ModelTokens {
                 model_id: model.model_id.clone(),
                 input_tokens: model.input_tokens,
@@ -1016,11 +1080,17 @@ pub fn collect_usage_overview(from_ms: i64, to_ms: i64, bucket: &str) -> UsageOv
     let Some(bucket_expr) = trend_bucket_expr(bucket) else {
         return UsageOverview::default();
     };
+    if crate::codex::sessions_dir().is_ok() {
+        if let Err(error) = crate::codex::import_incremental() {
+            eprintln!("[agenthud-request-logs] Codex 用量导入失败: {error}");
+        }
+    }
     let pricing = crate::load_pricing().unwrap_or_default();
     let fx = crate::load_fx_rate();
     let mut totals: Vec<(&'static str, SourceTotals)> = Vec::new();
     let mut trend: BTreeMap<String, UsageTrendBucket> = BTreeMap::new();
     let mut failed_sources: Vec<String> = Vec::new();
+    let mut codex_modes = CodexModeBreakdown::default();
 
     for source in SOURCES {
         let conn = match open_source(source) {
@@ -1032,6 +1102,15 @@ pub fn collect_usage_overview(from_ms: i64, to_ms: i64, bucket: &str) -> UsageOv
                 continue;
             }
         };
+        if source == "codex" {
+            match query_codex_modes(&conn, from_ms, to_ms) {
+                Ok(modes) => codex_modes = modes,
+                Err(e) => {
+                    eprintln!("[agenthud-request-logs] Codex 模式汇总失败: {e}");
+                    failed_sources.push("codex".into());
+                }
+            }
+        }
         match query_source_totals(&conn, from_ms, to_ms, None) {
             Ok(source_totals) => totals.push((source, source_totals)),
             Err(e) => {
@@ -1068,6 +1147,7 @@ pub fn collect_usage_overview(from_ms: i64, to_ms: i64, bucket: &str) -> UsageOv
     let (mut hit_numerator, mut hit_denominator) = cache_counts(&totals);
     merge_remote_usage(
         &mut summary,
+        &mut codex_modes,
         &mut trend,
         &mut hit_numerator,
         &mut hit_denominator,
@@ -1095,6 +1175,7 @@ pub fn collect_usage_overview(from_ms: i64, to_ms: i64, bucket: &str) -> UsageOv
         summary,
         trend,
         failed_sources,
+        codex_modes,
     }
 }
 
@@ -1304,6 +1385,7 @@ pub struct ModelUsageOverview {
     pub prev_summary: Option<ModelUsagePrevSummary>,
     pub trend: ModelUsageTrend,
     pub by_source: Vec<ModelUsageSourceRow>,
+    pub codex_modes: CodexModeBreakdown,
     pub projects: ModelUsageGroupList,
     pub sessions: ModelUsageGroupList,
     pub heat: Option<ModelUsageHeat>,
@@ -2420,6 +2502,7 @@ pub fn collect_model_usage(
     // 连续天数 = 截至今天的跨来源全历史日期键并集
     let mut streak_dates: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut trend_maps: Vec<(&'static str, BTreeMap<String, TrendAcc>)> = Vec::new();
+    let mut codex_modes = CodexModeBreakdown::default();
     let mut project_acc: BTreeMap<String, GroupAcc> = BTreeMap::new();
     let mut session_acc: BTreeMap<String, GroupAcc> = BTreeMap::new();
     let mut heat_cells: Vec<Vec<(String, usize, i64)>> = Vec::new();
@@ -2436,6 +2519,15 @@ pub fn collect_model_usage(
                 continue;
             }
         };
+        if source == "codex" {
+            match query_codex_modes(&conn, from_ms, to_ms) {
+                Ok(modes) => codex_modes = modes,
+                Err(e) => {
+                    eprintln!("[agenthud-request-logs] Codex 模式汇总失败: {e}");
+                    failed_sources.push("codex".into());
+                }
+            }
+        }
         match query_source_model_usage(&conn, source, from_ms, to_ms, &pricing.usd, fx) {
             Ok((mut rows, num, den)) => {
                 // 窗口跨度超过 31 天（只有「全部」档命中：from_ms = 0）时跳过
@@ -2640,6 +2732,7 @@ pub fn collect_model_usage(
         prev_summary,
         trend,
         by_source,
+        codex_modes,
         projects,
         sessions,
         heat,
@@ -2774,6 +2867,10 @@ fn remote_row_to_log(record: &crate::sync::RemoteUsageRecord) -> RequestLogRow {
         error_code: record.error_code.clone().filter(|code| !code.is_empty()),
         retry_count: record.retry_count,
         timing_estimated: record.timing_estimated.unwrap_or(false),
+        service_tier: record.service_tier.as_deref()
+            .filter(|_| record.source == "codex")
+            .and_then(crate::codex_quota_analysis::normalized_tier)
+            .map(str::to_owned),
     }
 }
 
@@ -3882,6 +3979,7 @@ mod tests {
             error_code: None,
             retry_count: 0,
             timing_estimated: false,
+            service_tier: None,
         };
         let (totals, rows, failed) =
             collect_sources(&["codex", "kimi", "dsh"], |source| match source {
@@ -3944,6 +4042,7 @@ mod tests {
         let make_resp = || crate::sync::RemoteUsageRecords {
             total: 1,
             rows: vec![crate::sync::RemoteUsageRecord {
+                service_tier: None,
                 speed_evidence: None,
                 device_id: "dev-x".into(),
                 source: "codex".into(),
@@ -4046,6 +4145,7 @@ mod tests {
             total: 3,
             rows: vec![
                 crate::sync::RemoteUsageRecord {
+                service_tier: None,
                 speed_evidence: None,
                     device_id: "dev-a".into(),
                     source: "claude".into(),
@@ -4070,6 +4170,7 @@ mod tests {
                     timing_estimated: None,
                 },
                 crate::sync::RemoteUsageRecord {
+                service_tier: None,
                 speed_evidence: None,
                     device_id: "dev-b".into(),
                     source: "cursor".into(), // 无本地来源路：应被跳过
@@ -4154,6 +4255,7 @@ mod tests {
             crate::sync::RemoteUsageRecords {
                 total: 2,
                 rows: vec![crate::sync::RemoteUsageRecord {
+                service_tier: None,
                 speed_evidence: None,
                     device_id: "dev-a".into(),
                     source: "codex".into(),
@@ -4254,6 +4356,7 @@ mod tests {
             error_code: None,
             retry_count: 0,
             timing_estimated: false,
+            service_tier: None,
         };
         let mut merged = vec![
             make(1000, "codex", Some("dev-b")),
@@ -4308,6 +4411,7 @@ mod tests {
             error_code: None,
             retry_count: 0,
             timing_estimated: false,
+            service_tier: None,
         };
         let mut first = vec![
             make("codex|dev-a|1"),
@@ -4334,6 +4438,7 @@ mod tests {
     #[test]
     fn remote_row_serialization_contract() {
         let mut local = crate::sync::RemoteUsageRecord {
+                service_tier: None,
                 speed_evidence: None,
             device_id: String::new(),
             source: "codex".into(),
@@ -4374,7 +4479,7 @@ mod tests {
     /// 稳定行键契约：本机行 = "{source}|{id}"（INTEGER / TEXT id 均按原值转
     /// 字符串，无 id 列的旧表回退 rowid 且不报错）；远端行 =
     /// "{source}|{device_id}|{local_rowid}"；select_list 的列数与 row_to_log
-    /// 的读取下标一致（行键在末列 17）。
+    /// 的读取下标一致（行键在下标 17）。
     #[test]
     fn row_key_is_stable_for_local_legacy_and_remote_rows() {
         // INTEGER id（claude 等导入库形态）：key = "claude|12"
@@ -4392,10 +4497,18 @@ mod tests {
         let sql = format!("SELECT {} FROM model_usage", select_list(&conn, "claude"));
         let row = conn.query_row(&sql, [], |r| row_to_log(r, "claude")).unwrap();
         assert_eq!(row.row_key, "claude|12");
-        // 列数 = 最大读取下标 + 1：行键在 17、状态扩展列在 18~20，select_list
-        // 增删列必须同步 row_to_log
-        let mut stmt = conn.prepare(&sql).unwrap();
-        assert_eq!(stmt.column_count(), 21);
+        // 行键在 17、状态扩展列在 18~20、请求模式在 21。
+        let stmt = conn.prepare(&sql).unwrap();
+        assert_eq!(stmt.column_count(), 22);
+        assert!(row.service_tier.is_none());
+        drop(stmt);
+
+        conn.execute_batch("ALTER TABLE model_usage ADD COLUMN service_tier TEXT;
+                            UPDATE model_usage SET service_tier = 'priority';").unwrap();
+        let sql = format!("SELECT {} FROM model_usage", select_list(&conn, "codex"));
+        let row = conn.query_row(&sql, [], |r| row_to_log(r, "codex")).unwrap();
+        assert_eq!(row.row_key, "codex|12");
+        assert_eq!(row.service_tier.as_deref(), Some("fast"));
 
         // TEXT id（ZCode 主库形态）：key 原样带文本，不被转成数字
         let zcode = Connection::open_in_memory().unwrap();
@@ -4432,6 +4545,7 @@ mod tests {
 
         // 远端行："{source}|{device_id}|{local_rowid}"
         let remote = crate::sync::RemoteUsageRecord {
+            service_tier: None,
             speed_evidence: None,
             device_id: "dev-a".into(),
             source: "codex".into(),
@@ -4467,6 +4581,7 @@ mod tests {
     fn remote_row_status_fields_flow_through_and_normalize() {
         let make = |status: Option<&str>, error_code: Option<&str>, evidence: Option<crate::token_speed::SpeedEvidence>| {
             crate::sync::RemoteUsageRecord {
+                service_tier: None,
                 speed_evidence: evidence,
                 device_id: "dev-a".into(),
                 source: "claude".into(),

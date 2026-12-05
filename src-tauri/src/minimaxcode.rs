@@ -1647,6 +1647,7 @@ fn query_rows_at(
     let rows = stmt
         .query_map(params, |row| {
             Ok(db::UsageRow {
+                service_tier: None,
                 speed_evidence: None,
                 local_rowid: row.get(0)?,
                 started_at: row.get(1)?,

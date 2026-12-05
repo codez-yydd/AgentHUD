@@ -8,6 +8,7 @@
  * （同步开启时；未启用 / 远端失败时退化为仅本机，远端贡献为 0）。
  */
 import type { Currency, PricingConfig } from "../../types";
+import { summarizeCodexModes, type CodexModeView } from "../../codexUsage";
 import { AGENT_COLOR } from "../../agentVisibility";
 import { modelCost } from "../../merge";
 import {
@@ -401,6 +402,7 @@ export interface AgentRow {
   /** 范围内远端（其他设备）贡献的 token（> 0 时行内加「含远端」标记） */
   remoteRangeTokens: number;
   quota: QuotaInfo | null;
+  codexModes?: CodexModeView;
 }
 
 /**
@@ -447,6 +449,9 @@ export function buildAgentRows(
       rangeCostCny: rangeSum.costCny,
       remoteRangeTokens,
       quota,
+      codexModes: id === "codex" && (rangeSum.requests > 0 || rangeSum.total > 0)
+        ? summarizeCodexModes(rangeSum.codexModes, rangeSum.requests, rangeSum.total)
+        : undefined,
     });
   }
   rows.sort(

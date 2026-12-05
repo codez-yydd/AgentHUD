@@ -619,6 +619,7 @@ mod tests {
             error_code: None,
             retry_count: 0,
             timing_estimated: false,
+            service_tier: None,
         }
     }
 

@@ -2931,6 +2931,25 @@ html.island-preview .island::after {
   text-overflow: ellipsis;
 }
 
+.usage-requests .db-logs__model-line {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.usage-requests .db-logs__tier {
+  flex: none;
+  padding: 0 3px;
+  border: 1px solid var(--hairline);
+  border-radius: 4px;
+  color: var(--text-soft);
+  font-size: 0.85em;
+}
+
+.usage-requests .db-logs__tier:is([data-tier="fast"], [data-tier="ultrafast"]) {
+  color: var(--warn);
+}
+
 .usage-requests .db-logs__status {
   max-width: 8em;
   color: var(--muted);
@@ -3045,6 +3064,46 @@ html.island-preview .island::after {
 }
 
 /* ---- 视图页签行（固定）：左 [总览 | 明细 | 时段]，右 当前视图控制项 ---- */
+.usage-codex-modes {
+  flex: none;
+  margin: 0 0 5px;
+  padding: 5px 8px;
+  border: 1px solid var(--hairline);
+  border-radius: 7px;
+  color: var(--text-soft);
+  font-size: calc(10px * var(--fs-scale, 1));
+}
+
+.usage-codex-modes summary {
+  cursor: pointer;
+}
+
+.usage-codex-modes summary span {
+  margin-inline-start: 8px;
+  color: var(--warn);
+}
+
+.usage-codex-modes dl {
+  display: grid;
+  gap: 3px;
+  margin: 5px 0 0;
+}
+
+.usage-codex-modes dl > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.usage-codex-modes dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-codex-modes__note {
+  margin: 5px 0 0;
+}
+
 .usage-viewbar {
   display: flex;
   align-items: center;

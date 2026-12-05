@@ -844,6 +844,7 @@ export interface ModelUsageOverview {
   prevSummary: ModelUsagePrevSummary | null;
   trend: ModelUsageTrend;
   bySource: ModelUsageSourceRow[];
+  codexModes?: import("../types").CodexModeBreakdown;
   projects: ModelUsageGroupList;
   sessions: ModelUsageGroupList;
   heat: ModelUsageHeat | null;

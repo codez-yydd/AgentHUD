@@ -2349,6 +2349,7 @@ fn query_rows_since(
                     completed: crate::token_speed::is_completed_status(status_raw.as_deref()),
                 };
                 Ok(db::UsageRow {
+                    service_tier: None,
                     // proto 9：流式速度证据（无事件时刻 → None，远端按耗时回退）
                     speed_evidence: crate::token_speed::import_evidence(&timing),
                     local_rowid: row.get(0)?,

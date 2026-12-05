@@ -9,6 +9,7 @@ mod alibaba;
 mod alibabatoken;
 mod claude;
 mod codex;
+mod codex_quota_analysis;
 mod cookie_util;
 mod credential_overview;
 mod cursor;
@@ -691,6 +692,13 @@ async fn get_agent_quota_history(
     .map_err(|e| format!("读取 Agent 额度快照任务失败: {e}"))?
 }
 
+#[tauri::command]
+async fn get_codex_quota_analysis() -> Result<Option<codex_quota_analysis::QuotaAnalysis>, String> {
+    tauri::async_runtime::spawn_blocking(codex_quota_analysis::analyze)
+        .await
+        .map_err(|e| format!("读取 Codex 额度分析任务失败: {e}"))?
+}
+
 /// 读取 provider 通道额度快照历史（provider_quota_history：11 个凭证型
 /// provider，每条凭证一条快照按 label 区分）。主窗口「额度驾驶舱」页
 /// （QuotaPage）的纯本地历史读取，不发 HTTP。复用 AgentQuotaHistoryRequest
@@ -712,6 +720,7 @@ async fn get_provider_quota_history(
 fn clear_quota_history() -> Result<(), String> {
     quota_history::clear_history()?;
     agent_quota_history::clear_history()?;
+    codex_quota_analysis::clear_history()?;
     provider_quota_history::clear_history()
 }
 
@@ -1220,6 +1229,8 @@ struct CodexUsageRequest {
     from_ms: i64,
     to_ms: i64,
     bucket: String,
+    #[serde(default)]
+    with_modes: bool,
 }
 
 /// get_codex_usage 返回的 Codex 快照：
@@ -1229,6 +1240,8 @@ struct CodexSnapshot {
     stats: db::Stats,
     trend: Vec<TrendBucket>,
     rate_limits: Option<codex::CodexRateLimits>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    mode_usage: Vec<codex::ModeUsageBucket>,
 }
 
 /// 拉取 Codex 用量快照（本地 sessions jsonl 增量导入 + 聚合查询）。
@@ -1241,6 +1254,7 @@ async fn get_codex_usage(req: CodexUsageRequest) -> Result<CodexSnapshot, String
         // stats/trend/花费折算无数据依赖：先起线程发 HTTP，本线程继续
         // 本地查询，最后 join 取结果——cache miss 时 HTTP（最坏 10s）不再
         // 串行阻塞本地聚合。采样写入只看 freshness，语义不变。
+        let quota_account = codex::current_quota_account();
         let live_handle = std::thread::spawn(codex::fetch_live_rate_limits_with_freshness);
         let stats = codex::query_stats(req.from_ms, req.to_ms)?;
         if let Ok(added) = codex::backfill_today_rate_limit_history() {
@@ -1248,14 +1262,22 @@ async fn get_codex_usage(req: CodexUsageRequest) -> Result<CodexSnapshot, String
                 eprintln!("[agenthud-codex] 已补齐今日 {added} 条额度快照");
             }
         }
-        let buckets = codex::query_trend(req.from_ms, req.to_ms, &req.bucket)?;
+        let (buckets, mode_usage) =
+            codex::query_trend_and_modes(req.from_ms, req.to_ms, &req.bucket, req.with_modes)?;
         let pricing = load_pricing().unwrap_or_default();
 
         // 额度：优先实时接口（wham/usage，参照 CodexBar，60s 缓存），
         // 失败（未登录/网络不通/接口变更）静默降级到本地快照（已滤过期窗口）
         let live_rate_limits = live_handle
             .join()
-            .unwrap_or_else(|_| Err("实时额度线程异常退出".to_string()));
+            .unwrap_or_else(|_| Err("实时额度线程异常退出".to_string()))
+            .and_then(|live| {
+                if quota_account == codex::current_quota_account() {
+                    Ok(live)
+                } else {
+                    Err("Codex 账号在查询期间已切换".into())
+                }
+            });
         let rate_limits = match &live_rate_limits {
             Ok((live, _)) => live
                 .clone()
@@ -1309,6 +1331,7 @@ async fn get_codex_usage(req: CodexUsageRequest) -> Result<CodexSnapshot, String
             stats,
             trend,
             rate_limits,
+            mode_usage,
         })
     })
     .await
@@ -3920,6 +3943,7 @@ pub fn run() {
             get_weekly_compare_for_snapshots,
             get_today_delta,
             get_agent_quota_history,
+            get_codex_quota_analysis,
             get_provider_quota_history,
             clear_quota_history,
             get_compare_tokens,
@@ -4463,6 +4487,7 @@ mod tests {
         ];
         let remote = vec![
             sync::RemoteTrendBucket {
+                codex_modes: Default::default(),
                 label: hour_ms(15).to_string(),
                 by_model: vec![sync::RemoteTrendBucketModel {
                     source: "zcode".into(),                    model_id: "glm-4.6".into(),
@@ -4478,6 +4503,7 @@ mod tests {
             },
             // 落在本地 24h 轴之外：丢弃，不新增柱
             sync::RemoteTrendBucket {
+                codex_modes: Default::default(),
                 label: hour_ms(23).to_string(),
                 by_model: vec![],
                 total_tokens: 999,
@@ -4506,6 +4532,7 @@ mod tests {
             .unwrap()
             .timestamp_millis();
         let remote = sync::RemoteTrendBucket {
+            codex_modes: Default::default(),
             label: ms.to_string(),
             by_model: vec![sync::RemoteTrendBucketModel {
                     source: "zcode".into(),                model_id: "glm-4.6".into(),

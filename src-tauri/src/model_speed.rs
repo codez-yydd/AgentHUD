@@ -871,6 +871,7 @@ mod tests {
         ttft_ms: Option<f64>,
     ) -> crate::sync::RemoteUsageRecord {
         crate::sync::RemoteUsageRecord {
+                service_tier: None,
                 speed_evidence: None,
             device_id: "dev-x".into(),
             source: source.into(),
