@@ -119,6 +119,8 @@ export interface DayAgg {
   byModel: Map<string, DayModelAgg>;
   /** 本机与远端已识别的 Codex 模式。其余用量可由总量扣减得出。 */
   codexModes?: CodexUsageByMode;
+  /** 该日含同步用量，服务端未返回模式统计字段。 */
+  codexModesUnavailableOnServer?: boolean;
 }
 
 function addCodexModes(day: DayAgg, source: CodexUsageByMode | undefined): void {
@@ -192,6 +194,9 @@ export function addDayInto(target: DayAgg, src: DayAgg): void {
   target.costCny += src.costCny;
   target.unsplit += src.unsplit;
   addCodexModes(target, src.codexModes);
+  if (src.codexModesUnavailableOnServer) {
+    target.codexModesUnavailableOnServer = true;
+  }
   for (const [modelId, agg] of src.byModel) {
     const hit = target.byModel.get(modelId);
     if (hit) addModelInto(hit, agg);

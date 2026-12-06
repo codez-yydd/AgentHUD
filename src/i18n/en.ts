@@ -1533,6 +1533,7 @@ export const en: typeof zh = {
     "dashboard.overview.codexFastShare": "Confirmed Fast share of all Codex tokens: {share}",
     "dashboard.overview.codexModeRequests": "{count} requests",
     "dashboard.overview.codexModeEvidenceMissing": "Requests without mode evidence: {count} · {tokens} tokens",
+    "dashboard.overview.codexServerModesUnavailable": "The sync server returned no mode data for {count} remote requests ({tokens} tokens). Update the sync server and sync again.",
     "dashboard.overview.colToday": "Tokens today",
     "dashboard.overview.colRange": "Tokens in range",
     "dashboard.overview.colCost": "Cost in range",

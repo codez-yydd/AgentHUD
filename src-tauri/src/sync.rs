@@ -360,8 +360,9 @@ pub struct RemoteUsage {
     pub overall: RemoteOverall,
     pub by_model: Vec<RemoteModelStat>,
     pub trend: Vec<RemoteTrendBucket>,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub codex_modes: std::collections::BTreeMap<String, crate::codex::ModeUsage>,
+    /// A present empty map means the server supports mode sync but has no evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_modes: Option<std::collections::BTreeMap<String, crate::codex::ModeUsage>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

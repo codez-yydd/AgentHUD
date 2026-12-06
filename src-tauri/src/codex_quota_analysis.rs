@@ -55,7 +55,7 @@ pub(crate) struct QuotaContext {
 }
 
 impl QuotaContext {
-    pub const INDEX_VERSION: u8 = 3;
+    pub const INDEX_VERSION: u8 = 4;
 
     pub fn request_tier(&self) -> Option<&str> {
         self.turn_tier.as_deref()
@@ -119,7 +119,9 @@ impl QuotaContext {
                     .as_str()
                     .filter(|tier| normalized_tier(tier).is_some());
                 let paired_with_opening = opening_context.is_some_and(|(at, model)| {
-                    timestamp == Some(at) && settings["model"].as_str() == Some(model.as_str())
+                    // The adjacent opening records can straddle a millisecond.
+                    timestamp.is_some_and(|ts| (0..=1).contains(&ts.saturating_sub(at)))
+                        && settings["model"].as_str() == Some(model.as_str())
                 });
                 if paired_with_opening {
                     self.turn_tier = next.map(str::to_owned);
@@ -721,19 +723,19 @@ mod tests {
             Some("event_msg"),
             Some(&settings("default")),
             "session",
-            Some(2),
+            Some(3),
         );
         assert_eq!(quota.request_tier(), Some("default"));
 
-        quota.feed(Some("turn_context"), Some(&context), "session", Some(3));
+        quota.feed(Some("turn_context"), Some(&context), "session", Some(4));
         quota.feed(
             Some("event_msg"),
             Some(&settings("priority")),
             "session",
-            Some(3),
+            Some(5),
         );
         assert_eq!(quota.request_tier(), None);
-        quota.feed(Some("event_msg"), Some(&start), "session", Some(4));
+        quota.feed(Some("event_msg"), Some(&start), "session", Some(6));
         assert_eq!(quota.request_tier(), Some("priority"));
     }
 

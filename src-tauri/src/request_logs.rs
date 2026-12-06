@@ -851,8 +851,10 @@ fn merge_remote_usage(
         summary.cache_read_tokens += remote.overall.cache_read_tokens;
         summary.cache_write_tokens += remote.overall.cache_write_tokens;
         summary.total_tokens += remote.overall.total_tokens;
-        for (tier, usage) in &remote.codex_modes {
-            codex_modes.add_mode(tier, usage.requests, usage.total_tokens);
+        if let Some(modes) = &remote.codex_modes {
+            for (tier, usage) in modes {
+                codex_modes.add_mode(tier, usage.requests, usage.total_tokens);
+            }
         }
         for model in &remote.by_model {
             let source = if model.source.is_empty() {

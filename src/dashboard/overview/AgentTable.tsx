@@ -167,7 +167,11 @@ export function AgentTable({
                       {modes && modesOpen && (
                         <tr id={modesId}>
                           <td colSpan={quotaOnly ? 3 : 6}>
-                            <CodexModes usage={modes} total={row.rangeTokens} />
+                            <CodexModes
+                              usage={modes}
+                              total={row.rangeTokens}
+                              unavailableOnServer={row.codexModesUnavailableOnServer}
+                            />
                           </td>
                         </tr>
                       )}
@@ -183,11 +187,21 @@ export function AgentTable({
   );
 }
 
-function CodexModes({ usage, total }: { usage: CodexModeView; total: number }) {
+function CodexModes({
+  usage,
+  total,
+  unavailableOnServer,
+}: {
+  usage: CodexModeView;
+  total: number;
+  unavailableOnServer: AgentRow["codexModesUnavailableOnServer"];
+}) {
   const { locale, t } = useI18n();
   const count = new Intl.NumberFormat(locale);
   const percent = new Intl.NumberFormat(locale, { style: "percent", maximumFractionDigits: 1 });
   const fastTokens = usage.modes.find((row) => row.mode === "fast")?.tokens ?? 0;
+  const remainingRequests = Math.max(0, (usage.unclassified?.requests ?? 0) - (unavailableOnServer?.requests ?? 0));
+  const remainingTokens = Math.max(0, (usage.unclassified?.tokens ?? 0) - (unavailableOnServer?.tokens ?? 0));
   return (
     <div className="db-agent-modes">
       <div className="db-agent-modes__head">
@@ -205,10 +219,16 @@ function CodexModes({ usage, total }: { usage: CodexModeView; total: number }) {
           </div>
         ))}
       </dl>
-      {usage.unclassified && (
+      {unavailableOnServer && (
+        <div>{t("dashboard.overview.codexServerModesUnavailable", {
+          count: count.format(unavailableOnServer.requests),
+          tokens: formatTokensLocale(unavailableOnServer.tokens, locale),
+        })}</div>
+      )}
+      {(remainingRequests > 0 || remainingTokens > 0) && (
         <div>{t("dashboard.overview.codexModeEvidenceMissing", {
-          count: count.format(usage.unclassified.requests),
-          tokens: formatTokensLocale(usage.unclassified.tokens, locale),
+          count: count.format(remainingRequests),
+          tokens: formatTokensLocale(remainingTokens, locale),
         })}</div>
       )}
     </div>

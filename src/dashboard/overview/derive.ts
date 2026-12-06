@@ -23,9 +23,7 @@ import {
   agentLabel,
   dayOf,
   inputSideOf,
-  addDayInto,
   addLocalDays,
-  emptyDay,
   localDaysBetween,
   mergeDayMaps,
   startOfLocalDay,
@@ -403,6 +401,7 @@ export interface AgentRow {
   remoteRangeTokens: number;
   quota: QuotaInfo | null;
   codexModes?: CodexModeView;
+  codexModesUnavailableOnServer?: { requests: number; tokens: number };
 }
 
 /**
@@ -429,15 +428,7 @@ export function buildAgentRows(
     // 保留条件：范围内有 token、今日有 token 或有额度快照；都空则整行都是
     // "—"，不出行
     if (rangeSum.total <= 0 && todayTokens <= 0 && !quota) continue;
-    let remoteRangeTokens = 0;
-    if (remoteDays) {
-      const remoteSum = emptyDay();
-      for (const key of keys) {
-        const day = remoteDays.get(key);
-        if (day) addDayInto(remoteSum, day);
-      }
-      remoteRangeTokens = remoteSum.total;
-    }
+    const remoteSum = remoteDays ? sumDays(remoteDays, keys) : undefined;
     rows.push({
       id,
       label: agentLabel(id),
@@ -447,10 +438,13 @@ export function buildAgentRows(
       rangeRequests: rangeSum.requests,
       rangeCostUsd: rangeSum.costUsd,
       rangeCostCny: rangeSum.costCny,
-      remoteRangeTokens,
+      remoteRangeTokens: remoteSum?.total ?? 0,
       quota,
       codexModes: id === "codex" && (rangeSum.requests > 0 || rangeSum.total > 0)
         ? summarizeCodexModes(rangeSum.codexModes, rangeSum.requests, rangeSum.total)
+        : undefined,
+      codexModesUnavailableOnServer: remoteSum?.codexModesUnavailableOnServer
+        ? { requests: remoteSum.requests, tokens: remoteSum.total }
         : undefined,
     });
   }

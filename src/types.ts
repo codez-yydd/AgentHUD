@@ -320,6 +320,8 @@ export interface RemoteUsage {
   overall: RemoteOverall;
   by_model: RemoteModelStat[];
   trend: RemoteTrendBucket[];
+  /** 旧同步服务不返回此字段。空对象表示支持模式同步，当前范围没有证据。 */
+  codex_modes?: CodexUsageByMode;
 }
 
 /** 清理状态 */

@@ -212,6 +212,7 @@ export const dashboard = {
   "dashboard.overview.codexFastShare": "已确认 Fast 占全部 Codex Token 的 {share}",
   "dashboard.overview.codexModeRequests": "{count} 次请求",
   "dashboard.overview.codexModeEvidenceMissing": "另有 {count} 次请求缺少模式证据 · {tokens} Token",
+  "dashboard.overview.codexServerModesUnavailable": "同步服务未返回模式数据 · 远端 {count} 次请求，{tokens} Token。请升级同步服务并重新同步。",
   "dashboard.overview.colToday": "今日 Token",
   "dashboard.overview.colRange": "范围内 Token",
   "dashboard.overview.colCost": "范围内花费",
