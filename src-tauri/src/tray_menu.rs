@@ -272,7 +272,7 @@ pub(crate) fn show_tray_menu(app: &AppHandle, click_pos: (f64, f64)) {
     // （只做 hide，不改 toggle_panel 内部的定位/重绘逻辑）
     if let Some(panel) = app.get_webview_window("panel") {
         if panel.is_visible().unwrap_or(false) {
-            let _ = panel.hide();
+            crate::panel::hide(&panel);
         }
     }
 

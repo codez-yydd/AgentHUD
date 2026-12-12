@@ -161,6 +161,7 @@ fn open_main_window_from_worker(app: &AppHandle, page: Option<&str>) -> Result<(
         // 秒开路径：显示 → 取消最小化 → 聚焦（顺序固定，最小化状态下
         // 直接 set_focus 在 Windows 上不会还原窗口）。预建的隐藏窗口与
         // 已打开的窗口都走这条分支。
+        crate::webview_args::set_idle(&win, false);
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
@@ -253,6 +254,9 @@ fn ensure_main_window(app: &AppHandle, visible: bool) -> Result<(), String> {
         .build()
         .map_err(|e| format!("创建主窗口失败: {e}"))?;
 
+    if !visible {
+        crate::webview_args::set_idle(&_window, true);
+    }
     #[cfg(target_os = "windows")]
     if let Err(error) = set_taskbar_icon(_window) {
         eprintln!("[agenthud-main-window] 设置任务栏图标失败: {error}");

@@ -204,15 +204,15 @@ fn try_append(snapshot: &AgentQuotaSnapshot) -> Result<(), String> {
     );
     let seen = LAST_TS_BY_KEY.get_or_init(|| {
         let mut values: HashMap<String, i64> = HashMap::new();
-        if let Ok(snapshots) = load_all() {
-            for old in snapshots {
+        let _ = crate::agent_quota_history::visit_history(&path, |old| {
+            if is_provider_snapshot_source(&old.source) {
                 let key = format!("{}|{}", old.source, old.label.as_deref().unwrap_or(""));
                 values
                     .entry(key)
                     .and_modify(|ts| *ts = (*ts).max(old.ts))
                     .or_insert(old.ts);
             }
-        }
+        });
         Mutex::new(values)
     });
     let mut seen = seen
@@ -329,51 +329,19 @@ fn try_cleanup(path: &std::path::Path) -> Result<(), String> {
     fs::rename(&tmp, path).map_err(|e| format!("替换 provider 额度快照文件失败: {e}"))
 }
 
-/// 读取全部快照，损坏行跳过并按时间升序返回（CLI 通道文件不混入）。
-pub fn load_all() -> Result<Vec<AgentQuotaSnapshot>, String> {
-    let path = history_path()?;
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let file = OpenOptions::new()
-        .read(true)
-        .open(&path)
-        .map_err(|e| format!("打开 provider 额度快照文件失败: {e}"))?;
-    let reader = BufReader::new(file);
-    let mut out = Vec::new();
-    for line in reader.lines() {
-        let line = match line {
-            Ok(line) if !line.trim().is_empty() => line,
-            _ => continue,
-        };
-        if let Ok(snapshot) = serde_json::from_str::<AgentQuotaSnapshot>(&line) {
-            if is_provider_snapshot_source(&snapshot.source) {
-                out.push(snapshot);
-            }
-        }
-    }
-    out.sort_by_key(|snapshot| snapshot.ts);
-    Ok(out)
+/// 按范围或上传游标筛选时仍只接收 provider 来源。
+fn load_matching(path: &std::path::Path, keep: impl Fn(i64) -> bool) -> Result<Vec<AgentQuotaSnapshot>, String> {
+    crate::agent_quota_history::collect_history(path, |s| {
+        keep(s.ts) && is_provider_snapshot_source(&s.source)
+    })
 }
 
-/// 读取指定时间范围内的本地快照（[from_ms, to_ms) 半开区间，升序）。
-/// 主窗口「额度驾驶舱」页（QuotaPage）的 90 天窗口取数用，与 CLI 通道的
-/// agent_quota_history::load_range 同构。
 pub fn load_range(from_ms: i64, to_ms: i64) -> Result<Vec<AgentQuotaSnapshot>, String> {
-    Ok(filter_range(load_all()?, from_ms, to_ms))
+    load_matching(&history_path()?, |ts| (from_ms..to_ms).contains(&ts))
 }
 
-/// 区间过滤的纯函数部分（便于单测注入：快照数组由测试直接构造，
-/// 不触碰真实的 ~/.agenthud/provider_quota_history.jsonl）。
-fn filter_range(
-    snapshots: Vec<AgentQuotaSnapshot>,
-    from_ms: i64,
-    to_ms: i64,
-) -> Vec<AgentQuotaSnapshot> {
-    snapshots
-        .into_iter()
-        .filter(|snapshot| snapshot.ts >= from_ms && snapshot.ts < to_ms)
-        .collect()
+pub fn load_after(cursor: i64) -> Result<Vec<AgentQuotaSnapshot>, String> {
+    load_matching(&history_path()?, |ts| ts > cursor)
 }
 
 /// 删除 provider 额度快照历史（与 CLI 通道的清理入口对称）。
@@ -496,7 +464,7 @@ mod tests {
         assert!(is_provider_snapshot_source("alibabatoken"));
     }
 
-    /// 区间过滤（load_range 的纯函数部分）：[from, to) 半开区间——
+    /// 区间过滤（临时历史文件）：[from, to) 半开区间——
     /// 恰好等于 from 的采样保留、恰好等于 to 的采样排除，与 CLI 通道
     /// agent_quota_history::load_range 的口径一致。
     #[test]
@@ -511,16 +479,23 @@ mod tests {
             balance: None,
             message: None,
         };
-        let snaps = vec![snap(1_000), snap(2_000), snap(3_000), snap(4_000)];
-        let out = filter_range(snaps, 2_000, 4_000);
+        let mut cli = snap(2_500);
+        cli.source = "codex".into();
+        let path = std::env::temp_dir().join(format!("provider-history-{}.jsonl", uuid::Uuid::new_v4()));
+        let lines = [snap(1_000), snap(3_000), cli, snap(2_000), snap(4_000)]
+            .iter().map(|s| serde_json::to_string(s).unwrap()).collect::<Vec<_>>();
+        fs::write(&path, lines.join("\n")).unwrap();
+        let out = load_matching(&path, |ts| (2_000..4_000).contains(&ts)).unwrap();
+        let empty = load_matching(&path, |ts| ts > 4_000).unwrap();
+        fs::remove_file(&path).unwrap();
         assert_eq!(
             out.iter().map(|s| s.ts).collect::<Vec<_>>(),
             vec![2_000, 3_000],
             "from 侧闭、to 侧开；界外采样剔除且保持升序"
         );
         // 空区间 / 全界外为空
-        assert!(filter_range(vec![snap(1_000)], 2_000, 3_000).is_empty());
-        assert!(filter_range(Vec::new(), 0, i64::MAX).is_empty());
+        assert!(empty.is_empty());
+        assert!(load_matching(&path, |_| true).unwrap().is_empty());
     }
 
     #[test]

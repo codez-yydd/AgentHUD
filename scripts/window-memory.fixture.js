@@ -1,0 +1,88 @@
+// Run the two entry points in separate profiles with no access to real Tauri data.
+import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
+import { emit } from "@tauri-apps/api/event";
+
+const dashboard = TEST_SURFACE === "dashboard";
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+const ranges = [];
+const historyModes = [];
+let visible = false;
+let error;
+window.isTauri = true;
+window.addEventListener("error", event => { error = event.message; });
+Object.defineProperties(document, {
+  hidden: { get: () => !visible },
+  visibilityState: { get: () => visible ? "visible" : "hidden" },
+});
+function show(value) {
+  visible = value;
+  document.dispatchEvent(new Event("visibilitychange"));
+  if (value) window.dispatchEvent(new Event("focus"));
+}
+function assert(ok, message) {
+  if (!ok || error) throw Error(error || message);
+}
+mockWindows(dashboard ? "main-window" : "panel");
+mockIPC(async (cmd, args) => {
+  if (cmd === "get_codex_usage") ranges.push(args.req.to_ms - args.req.from_ms);
+  if (cmd === "get_agent_quota_history") historyModes.push(args.req.latest_per_source);
+  if (cmd === "plugin:window|is_visible") return visible;
+  if (cmd === "take_pending_dashboard_page") return "settings";
+  if (cmd === "get_sync_config") return { enabled: false, device_token: "" };
+  if (cmd === "get_pricing") return { usd: {} };
+  if (cmd === "get_cursor_config") return { usd_cny_rate: 7.2 };
+  if (cmd === "get_currency_setting") return { mode: "follow", currency: "cny" };
+  if (cmd === "get_hud_bar_state") return { enabled: false };
+  if (cmd === "get_trend" || cmd.endsWith("_quota_history")) return [];
+  if (cmd.startsWith("plugin:window|") || cmd.startsWith("set_")) return false;
+  throw Error("No fixture for " + cmd);
+}, { shouldMockEvents: true });
+
+async function checkQuotaAnchors() {
+  const { calculateAgentQuotaDeltas, latestQuotaAnchors } = await import("../src/agentQuota");
+  const sample = (ts, key, used_pct, reset_at) => ({
+    source: "codex", ts, plan_type: "pro", windows: [{ key, used_pct, reset_at }],
+  });
+  const day = 10000;
+  const past = [sample(9800, "weekly", 40, 3), sample(9900, "hour5", 10, 1),
+    sample(9000, "weekly", 30, 3), sample(9990, "weekly", 101, 3)];
+  const today = [sample(10000, "weekly", 41, 3), sample(10000, "hour5", 12, 1),
+    sample(10300, "hour5", 8, 2), sample(10200, "hour5", 2, 2)];
+  const anchors = [...latestQuotaAnchors(past, day).values()];
+  assert(anchors.length === 2, "Expected one anchor per valid quota window");
+  const { codex } = calculateAgentQuotaDeltas([...anchors, ...today], day, 10400);
+  assert(codex.weekly.pct === 1 && codex.hour5.pct === 8 && codex.hour5.samples === 4,
+    "Incorrect midnight or reset delta");
+}
+
+async function run() {
+  if (dashboard) await import("../src/dashboard-main");
+  else await import("../src/main");
+  await pause(2600);
+  const shell = document.querySelector(dashboard ? ".db-main" : ".panel-shell");
+  assert(shell && !shell.textContent.trim() && !ranges.length, "Hidden window loaded content");
+  show(true);
+  await pause(1100);
+  if (dashboard) {
+    assert(shell.textContent.length > 20 && !ranges.length, "Direct navigation loaded overview");
+    await emit("zbar://dashboard-navigate", "overview");
+    await pause(2000);
+    assert(ranges.length === 1, "Expected one overview request");
+    assert(historyModes.length === 1 && historyModes[0], "Overview requested full quota history");
+  } else {
+    assert(shell.querySelector(".p-tabs") && ranges.length === 1, "Unexpected first request count");
+    show(false);
+    await pause(5000);
+    assert(ranges.length === 1, "Hidden panel continued prefetching");
+    show(true);
+    await pause(5500);
+    assert(ranges.length === 5 && new Set(ranges.slice(1)).size === 4, "Missing or repeated preset");
+    assert(historyModes.length && historyModes.every(mode => !mode), "Panel requires complete samples");
+    await checkQuotaAnchors();
+  }
+}
+const report = document.querySelector("#report");
+run().then(
+  () => { report.textContent = JSON.stringify({ ok: true, surface: TEST_SURFACE, requests: ranges.length }); },
+  e => { report.textContent = JSON.stringify({ ok: false, surface: TEST_SURFACE, error: String(e), ranges }); },
+);

@@ -389,6 +389,7 @@ fn ensure_window_on_main(app: &AppHandle) -> Result<WebviewWindow, String> {
     let _ = win.set_background_color(Some(Color(0, 0, 0, 0)));
     // 新窗口立刻跟上「截图 / 录屏排除」，否则共享画面里会先漏出通知正文
     apply_capture_flag_on_main(app);
+    crate::webview_args::set_idle(&win, true);
     Ok(win)
 }
 
@@ -489,7 +490,9 @@ pub(crate) fn prewarm_if_enabled(app: &AppHandle) {
 /// 主线程上下文里同步隐藏（岛总开关关闭 / 配置关掉弹窗时调用）。
 pub(crate) fn hide_on_main(app: &AppHandle) {
     if let Some(win) = app.get_webview_window(POPUP_WINDOW_LABEL) {
-        let _ = win.hide();
+        if win.hide().is_ok() {
+            crate::webview_args::set_idle(&win, true);
+        }
     }
 }
 
@@ -711,6 +714,7 @@ pub async fn notify_popup_resize(
         let win = ensure_window_on_main(&app_main)?;
         super::apply_window_frame_scaled(&win, x, y, w, h, scale)?;
         if !win.is_visible().unwrap_or(false) {
+            crate::webview_args::set_idle(&win, false);
             win.show().map_err(|e| format!("显示消息浮窗失败: {e}"))?;
         }
         Ok(())
@@ -732,6 +736,7 @@ async fn hide(app: AppHandle) -> Result<(), String> {
         if let Some(win) = app_main.get_webview_window(POPUP_WINDOW_LABEL) {
             // 窗口首次建出来还没显示过就 hide 也安全（Tauri 幂等）
             win.hide().map_err(|e| format!("隐藏消息浮窗失败: {e}"))?;
+            crate::webview_args::set_idle(&win, true);
         }
         Ok(())
     })

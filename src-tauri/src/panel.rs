@@ -144,9 +144,23 @@ pub fn ensure_panel_window(app: &AppHandle) -> Result<(), String> {
         let _ = win.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
         crate::tune_panel_vibrancy(&win);
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = win;
+    crate::webview_args::set_idle(&win, true);
     Ok(())
+}
+
+/// 保留 WebView 和后台任务，只在实际隐藏后调低内存目标。置顶和粘滞
+/// 模式下失焦仍可见，不能仅根据焦点事件切换。
+pub(crate) fn show(win: &tauri::WebviewWindow) {
+    crate::webview_args::set_idle(win, false);
+    if win.show().is_err() && matches!(win.is_visible(), Ok(false)) {
+        crate::webview_args::set_idle(win, true);
+    }
+}
+
+pub(crate) fn hide(win: &tauri::WebviewWindow) {
+    if win.hide().is_ok() {
+        crate::webview_args::set_idle(win, true);
+    }
 }
 
 /// 应用启动挂点：开关开启时按需建窗（隐藏出生，首次呼出才 show）；
@@ -189,7 +203,7 @@ pub async fn set_panel_enabled(app: AppHandle, enabled: bool) -> Result<(), Stri
         let outcome = if enabled {
             ensure_panel_window(&app_main).and_then(|()| {
                 if let Some(win) = app_main.get_webview_window(PANEL_WINDOW_LABEL) {
-                    let _ = win.show();
+                    show(&win);
                     let _ = win.set_focus();
                 }
                 Ok(())

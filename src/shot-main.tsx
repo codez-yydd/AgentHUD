@@ -14,4 +14,7 @@ document.addEventListener(
   true
 );
 
-ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(<ShotApp />);
+// 待命页只预热模块。会话开启后整页导航，届时再挂载编辑器、读设置和订阅事件。
+if (new URLSearchParams(location.search).get("warm") !== "1") {
+  ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(<ShotApp />);
+}

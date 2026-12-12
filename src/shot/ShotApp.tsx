@@ -470,12 +470,6 @@ export default function ShotApp() {
 
   useEffect(() => {
     let dead = false;
-    // ?warm=1：HUD 截图页预热的空窗口，等真正的截图会话再导航过来
-    if (new URLSearchParams(window.location.search).get("warm") === "1") {
-      return () => {
-        dead = true;
-      };
-    }
     void (async () => {
       try {
         if (!idFromUrl) throw new Error("截图会话参数缺失");

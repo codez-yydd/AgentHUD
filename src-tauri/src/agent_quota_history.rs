@@ -107,14 +107,12 @@ fn try_append(snapshot: &AgentQuotaSnapshot) -> Result<(), String> {
 
     let seen = LAST_TS_BY_SOURCE.get_or_init(|| {
         let mut values: HashMap<String, i64> = HashMap::new();
-        if let Ok(snapshots) = load_all() {
-            for old in snapshots {
-                values
-                    .entry(old.source)
-                    .and_modify(|ts| *ts = (*ts).max(old.ts))
-                    .or_insert(old.ts);
-            }
-        }
+        let _ = visit_history(&path, |old| {
+            values
+                .entry(old.source)
+                .and_modify(|ts| *ts = (*ts).max(old.ts))
+                .or_insert(old.ts);
+        });
         Mutex::new(values)
     });
     let mut seen = seen
@@ -340,37 +338,69 @@ fn try_remove_inflated_cursor_samples(
     Ok(())
 }
 
-/// 读取全部快照，损坏行跳过并按时间升序返回。
-pub fn load_all() -> Result<Vec<AgentQuotaSnapshot>, String> {
-    let path = history_path()?;
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let file = OpenOptions::new()
-        .read(true)
-        .open(&path)
-        .map_err(|e| format!("打开 Agent 额度快照文件失败: {e}"))?;
-    let reader = BufReader::new(file);
-    let mut out = Vec::new();
-    for line in reader.lines() {
-        let line = match line {
-            Ok(line) if !line.trim().is_empty() => line,
-            _ => continue,
-        };
-        if let Ok(snapshot) = serde_json::from_str::<AgentQuotaSnapshot>(&line) {
-            out.push(snapshot);
+/// 两类额度历史共用逐行读取。按需保留匹配项，不为今日查询、去重或同步
+/// 游标后的几条记录分配整份 90 天历史。补录可能乱序，不能按时间提前结束。
+pub(crate) fn visit_history(
+    path: &std::path::Path,
+    mut visit: impl FnMut(AgentQuotaSnapshot),
+) -> Result<(), String> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("打开额度快照文件失败: {e}")),
+    };
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::with_capacity(1024);
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line).map_err(|e| format!("读取额度快照失败: {e}"))? == 0 {
+            return Ok(());
+        }
+        if let Ok(snapshot) = serde_json::from_slice(&line) {
+            visit(snapshot);
         }
     }
+}
+
+pub(crate) fn collect_history(
+    path: &std::path::Path,
+    keep: impl Fn(&AgentQuotaSnapshot) -> bool,
+) -> Result<Vec<AgentQuotaSnapshot>, String> {
+    let mut out = Vec::new();
+    visit_history(path, |snapshot| {
+        if keep(&snapshot) {
+            out.push(snapshot);
+        }
+    })?;
     out.sort_by_key(|snapshot| snapshot.ts);
     Ok(out)
 }
 
-/// 读取指定时间范围内的本地快照。
 pub fn load_range(from_ms: i64, to_ms: i64) -> Result<Vec<AgentQuotaSnapshot>, String> {
-    Ok(load_all()?
-        .into_iter()
-        .filter(|snapshot| snapshot.ts >= from_ms && snapshot.ts < to_ms)
-        .collect())
+    collect_history(&history_path()?, |s| (from_ms..to_ms).contains(&s.ts))
+}
+
+/// 总览只显示各来源最新快照。乱序补录不能覆盖较新的采样，同毫秒沿用文件首条。
+pub(crate) fn latest_by_source(
+    path: &std::path::Path,
+    from_ms: i64,
+    to_ms: i64,
+) -> Result<Vec<AgentQuotaSnapshot>, String> {
+    let mut latest = HashMap::<String, AgentQuotaSnapshot>::new();
+    visit_history(path, |s| {
+        if (from_ms..to_ms).contains(&s.ts)
+            && latest.get(&s.source).is_none_or(|previous| s.ts > previous.ts)
+        {
+            latest.insert(s.source.clone(), s);
+        }
+    })?;
+    let mut rows: Vec<_> = latest.into_values().collect();
+    rows.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.source.cmp(&b.source)));
+    Ok(rows)
+}
+
+pub fn load_after(cursor: i64) -> Result<Vec<AgentQuotaSnapshot>, String> {
+    collect_history(&history_path()?, |s| s.ts > cursor)
 }
 
 /// 删除 Agent 额度快照历史。
@@ -422,6 +452,25 @@ mod tests {
             balance: None,
             message: None,
         }
+    }
+
+    #[test]
+    fn history_filters_before_sorting_and_preserves_equal_timestamp_order() {
+        let path = std::env::temp_dir().join(format!("agenthud-history-{}.jsonl", uuid::Uuid::new_v4()));
+        let json = |ts, pct| serde_json::to_string(&sample(ts, pct, None)).unwrap();
+        let mut data = format!("{}\n{}\n\ninvalid\n", json(3000, 1.), json(2000, 2.)).into_bytes();
+        data.extend_from_slice(b"\xff\n");
+        data.extend_from_slice(format!("{}\r\n{}\n{}", json(1000, 3.), json(4000, 4.), json(2000, 5.)).as_bytes());
+        fs::write(&path, data).unwrap();
+        let rows = collect_history(&path, |s| (2000..4000).contains(&s.ts)).unwrap();
+        let tail = collect_history(&path, |s| s.ts > 3000).unwrap();
+        let latest = latest_by_source(&path, 1000, 3000).unwrap();
+        assert_eq!(latest, vec![sample(2000, 2., None)]);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(rows.iter().map(|s| s.windows[0].used_pct).collect::<Vec<_>>(), [2., 5., 1.]);
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].ts, 4000);
+        assert!(collect_history(&path, |_| true).unwrap().is_empty());
     }
 
     #[test]

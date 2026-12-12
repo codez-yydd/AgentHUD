@@ -74,9 +74,7 @@ export function mergeAgentQuotaSnapshots(
 
     const windowMap = new Map<AgentQuotaWindowKey, AgentQuotaWindow>();
     for (const window of previous.windows) windowMap.set(window.key, { ...window });
-    for (const window of snapshot.windows.filter((item) =>
-      isValidWindow(snapshot.source, item)
-    )) {
+    for (const window of validWindows) {
       const old = windowMap.get(window.key);
       if (!old || window.used_pct > old.used_pct) {
         windowMap.set(window.key, { ...window });
@@ -140,6 +138,24 @@ export function filterInflatedRemoteCursorSnapshots(
   return out;
 }
 
+/** 合并后只缓存零点前每个来源、每个有效窗口的最新样本。
+ * 同一来源的不同窗口可能在不同时间采样，不能只取最后一条快照。 */
+export function latestQuotaAnchors(snapshots: AgentQuotaSnapshot[], dayStartMs: number) {
+  const anchors = new Map<string, AgentQuotaSnapshot>();
+  for (const snapshot of snapshots) {
+    if (snapshot.ts >= dayStartMs || !isAgentQuotaSource(snapshot.source)) continue;
+    for (const window of snapshot.windows) {
+      if (!isValidWindow(snapshot.source, window)) continue;
+      const key = `${snapshot.source}:${window.key}`;
+      const previous = anchors.get(key);
+      if (!previous || snapshot.ts > previous.ts) {
+        anchors.set(key, { ...snapshot, windows: [window] });
+      }
+    }
+  }
+  return anchors;
+}
+
 /**
  * 计算“今日首个快照到今日峰值”的增量。
  * 每个来源/窗口独立处理；reset_at 变化时分段重新起算，并汇总当天各段的正增量。
@@ -161,41 +177,16 @@ export function calculateAgentQuotaDeltas(
   dayStartMs: number,
   nowMs = Date.now()
 ): AgentQuotaDeltaMap {
-  const grouped = new Map<string, AgentQuotaSnapshot[]>();
-  // 锚点候选：0 点前的快照按分组键各保留 ts 最大的一条（快照 windows 需按
-  // 分组键拆开包装成单项，与今日条目的结构一致，保证取到对应窗口的值）
-  const anchors = new Map<string, AgentQuotaSnapshot>();
+  const grouped = new Map<string, { ts: number; window: AgentQuotaWindow }[]>();
+  const anchors = latestQuotaAnchors(snapshots, dayStartMs);
   for (const snapshot of snapshots) {
-    if (snapshot.ts > nowMs || !isAgentQuotaSource(snapshot.source)) continue;
-    const validWindows = snapshot.windows.filter((window) =>
-      isValidWindow(snapshot.source, window)
-    );
-    if (validWindows.length === 0) continue;
-    if (snapshot.ts < dayStartMs) {
-      for (const window of validWindows) {
-        const key = `${snapshot.source}:${window.key}`;
-        const previous = anchors.get(key);
-        if (!previous || snapshot.ts > previous.ts) {
-          anchors.set(key, {
-            source: snapshot.source,
-            ts: snapshot.ts,
-            plan_type: snapshot.plan_type,
-            windows: [{ ...window }],
-          });
-        }
-      }
-      continue;
-    }
-    for (const window of validWindows) {
+    if (snapshot.ts < dayStartMs || snapshot.ts > nowMs || !isAgentQuotaSource(snapshot.source)) continue;
+    for (const window of snapshot.windows) {
+      if (!isValidWindow(snapshot.source, window)) continue;
       const key = `${snapshot.source}:${window.key}`;
-      const item = grouped.get(key) ?? [];
-      item.push({
-        source: snapshot.source,
-        ts: snapshot.ts,
-        plan_type: snapshot.plan_type,
-        windows: [{ ...window }],
-      });
-      grouped.set(key, item);
+      const items = grouped.get(key) ?? [];
+      items.push({ ts: snapshot.ts, window });
+      grouped.set(key, items);
     }
   }
 
@@ -209,43 +200,31 @@ export function calculateAgentQuotaDeltas(
     // 不前置与无锚点时完全一致。
     const anchor = anchors.get(key);
     const anchorPct = anchor?.windows[0]?.used_pct ?? 0;
-    const firstPct = items[0].windows[0]?.used_pct ?? 0;
+    const firstPct = items[0].window.used_pct;
     if (
       anchor &&
       anchorPct <= firstPct &&
       items[0].ts - anchor.ts <= ANCHOR_MAX_AGE_MS
     ) {
-      items.unshift(anchor);
+      items.unshift({ ts: anchor.ts, window: anchor.windows[0] });
     }
-    const [, windowKey] = key.split(":") as [string, AgentQuotaWindowKey];
-    let segment: AgentQuotaSnapshot[] = [];
+    const [source, windowKey] = key.split(":") as [AgentQuotaSource, AgentQuotaWindowKey];
+    // 每段只需起点与峰值，不再复制整段窗口或展开为 Math.max 的参数。
+    let start = items[0].window.used_pct;
+    let peak = start;
     let deltaPct = 0;
-    let validSamples = 0;
-    let previousReset: number | null = null;
-    let hasPreviousReset = false;
-    const finishSegment = () => {
-      if (segment.length < 2) return;
-      const values = segment.map((item) => item.windows[0]?.used_pct ?? 0);
-      const start = values[0];
-      const peak = Math.max(...values);
-      deltaPct += Math.max(0, peak - start);
-      validSamples += segment.length;
-    };
-    for (const item of items) {
-      const resetAt = item.windows[0]?.reset_at ?? null;
-      if (hasPreviousReset && !sameResetAt(previousReset, resetAt)) {
-        finishSegment();
-        segment = [];
+    for (let i = 1; i < items.length; i++) {
+      const current = items[i].window;
+      if (!sameResetAt(items[i - 1].window.reset_at, current.reset_at)) {
+        deltaPct += peak - start;
+        start = current.used_pct;
+        peak = start;
+      } else {
+        peak = Math.max(peak, current.used_pct);
       }
-      segment.push(item);
-      previousReset = resetAt;
-      hasPreviousReset = true;
     }
-    finishSegment();
-
-    if (validSamples < 2 || deltaPct <= 0) continue;
-
-    const source = items[0].source as keyof AgentQuotaDeltaMap;
+    deltaPct += peak - start;
+    if (deltaPct <= 0) continue;
     const sourceResult = result[source] ?? {};
     sourceResult[windowKey] = {
       pct: Math.round(deltaPct * 100) / 100,

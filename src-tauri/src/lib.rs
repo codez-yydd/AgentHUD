@@ -679,6 +679,8 @@ async fn get_today_delta() -> Result<(u32, u32), String> {
 struct AgentQuotaHistoryRequest {
     from_ms: i64,
     to_ms: i64,
+    #[serde(default)]
+    latest_per_source: bool,
 }
 
 #[tauri::command]
@@ -686,6 +688,13 @@ async fn get_agent_quota_history(
     req: AgentQuotaHistoryRequest,
 ) -> Result<Vec<agent_quota_history::AgentQuotaSnapshot>, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        if req.latest_per_source {
+            return agent_quota_history::latest_by_source(
+                &agent_quota_history::history_path()?,
+                req.from_ms,
+                req.to_ms,
+            );
+        }
         agent_quota_history::load_range(req.from_ms, req.to_ms)
     })
     .await
@@ -2045,7 +2054,7 @@ fn set_pin(enabled: bool, app: AppHandle) -> Result<(), String> {
         let _ = window.set_always_on_top(enabled);
         if enabled {
             // 开启常驻：立即显示并聚焦，让用户切换后即刻可见
-            let _ = window.show();
+            panel::show(&window);
             let _ = window.set_focus();
         }
     }
@@ -2213,7 +2222,7 @@ mod panel_focus_guard {
                     // 确定要隐藏才走 tauri：此刻模态循环已结束，主线程空闲，
                     // hide 不会被循环阻塞
                     if let Some(panel) = app.get_webview_window("panel") {
-                        let _ = panel.hide();
+                        crate::panel::hide(&panel);
                     }
                 }
             }
@@ -2582,7 +2591,7 @@ fn toggle_panel(app: &AppHandle, click_pos: Option<(f64, f64)>) {
         return;
     };
     if window.is_visible().unwrap_or(false) {
-        let _ = window.hide();
+        panel::hide(&window);
         return;
     }
 
@@ -2655,7 +2664,7 @@ fn toggle_panel(app: &AppHandle, click_pos: Option<(f64, f64)>) {
         let _ = window.set_position(LogicalPosition::new(x, y));
     }
 
-    let _ = window.show();
+    panel::show(&window);
     let _ = window.set_focus();
     // 面板与灵动岛在屏幕上缘重叠：面板打开时若岛正展开，它会盖在面板前面。
     // 主动收起一次；岛的悬停判定在面板可见期间也会被暂停（见
@@ -3527,7 +3536,7 @@ pub fn run() {
                 if let Some(win) =
                     app_main.get_webview_window(panel::PANEL_WINDOW_LABEL)
                 {
-                    let _ = win.show();
+                    panel::show(&win);
                     let _ = win.unminimize();
                     let _ = win.set_focus();
                 }
@@ -3830,7 +3839,7 @@ pub fn run() {
                 if load_pin().unwrap_or(false) {
                     if let Some(panel) = app.get_webview_window("panel") {
                         let _ = panel.set_always_on_top(true);
-                        let _ = panel.show();
+                        panel::show(&panel);
                         let _ = panel.set_focus();
                     }
                 }
@@ -4127,6 +4136,7 @@ pub fn run() {
             island::island_model_usage,
             // 媒体（Windows SMTC）
             island::media::island_media,
+            island::media::island_media_cover,
             island::media::island_media_action,
             // 真实音频峰值（收起态音乐律动条；0..1，失败/非 Windows 返回 0）
             island::audio_peak::island_audio_peak,
@@ -4145,6 +4155,9 @@ pub fn run() {
             island::clash::island_clash_set_mode,
             // 剪贴板
             island::clipboard::island_clipboard,
+            island::clipboard::island_clipboard_thumbnail,
+            island::clipboard::island_clipboard_ocr,
+            island::clipboard::island_clipboard_search,
             island::clipboard::island_clipboard_copy,
             island::clipboard::island_clipboard_clear,
             // 剪贴板增强：钉住 / 删除 / 条数上限

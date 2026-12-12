@@ -39,3 +39,33 @@ impl<'a, R: Runtime, M: Manager<R>> MergedRendererBuilder<R> for WebviewWindowBu
         self.additional_browser_args(WEBVIEW2_BROWSER_ARGS)
     }
 }
+
+/// 隐藏待命的窗口允许 WebView2 回收缓存，显示或导航到工作页前恢复。
+/// 不挂起脚本，通知监听、热键和预热窗口都继续工作。旧版运行时不支持就跳过。
+pub(crate) fn set_idle(window: &tauri::WebviewWindow, idle: bool) {
+    #[cfg(windows)]
+    {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        };
+        use windows::core::Interface;
+
+        // COM 对象只在 WebView 所在的 UI 线程访问，不跨线程保存。
+        let _ = window.with_webview(move |webview| unsafe {
+            let Ok(core) = webview.controller().CoreWebView2() else {
+                return;
+            };
+            let Ok(view) = core.cast::<ICoreWebView2_19>() else {
+                return;
+            };
+            let _ = view.SetMemoryUsageTargetLevel(if idle {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+            } else {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+            });
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = (window, idle);
+}

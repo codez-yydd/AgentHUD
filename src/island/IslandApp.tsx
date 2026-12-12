@@ -16,6 +16,8 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ocrShot } from "../shot/api";
+import type { OcrResult } from "../shot/types";
+import { useBinaryImage } from "./useBinaryImage";
 import {
   addWeatherCity,
   addWeatherCityExact,
@@ -284,11 +286,10 @@ function clearSettledConfigPatch(
  * 生命周期。Neighbor 帧（未开排除）的亮度由 Rust 随帧算好下发
  * （captured.luminance），前端不再为采样而解码——那是渲染进程原生内存
  * 无上限堆积的旧通路。 */
-function sampleBackdropLuminance(image: HTMLImageElement): number | null {
+function sampleBackdropLuminance(image: HTMLImageElement, canvas: HTMLCanvasElement): number | null {
   try {
-    const canvas = document.createElement("canvas");
-    canvas.width = 32;
-    canvas.height = 32;
+    if (canvas.width !== 32) canvas.width = 32;
+    if (canvas.height !== 32) canvas.height = 32;
     const context = canvas.getContext("2d", { willReadFrequently: true });
     if (!context) return null;
     context.drawImage(image, 0, 0, canvas.width, canvas.height);
@@ -355,7 +356,6 @@ import {
   Slider,
   WeatherGlyph,
 } from "./ui";
-import { UsageActivityPage } from "./UsageActivityPage";
 import { IslandHoverHints } from "./overlays";
 import {
   COMPACT_HEIGHT,
@@ -418,17 +418,21 @@ import {
   StocksPage,
   WeatherPage,
 } from "./pages";
-import { TranslatePanel } from "./TranslatePanel";
-// 重页拆独立 chunk（内存压降专项 5）：截图编辑器与工具箱（连带其内部的
-// 会议录音面板）代码量大且非首屏，React.lazy 拆出去后 island 主 chunk 不
-// 再包含；首次点击对应 tab 时按需加载（挂载后有空闲期预取，见下方 effect）。
-// 首页保持同步 import，保证展开首帧零延迟。
-const ScreenshotPage = lazy(() =>
-  import("./ShotPage").then((m) => ({ default: m.ScreenshotPage }))
-);
-const ToolboxPage = lazy(() =>
-  import("./ToolboxPage").then((m) => ({ default: m.ToolboxPage }))
-);
+// 胶囊和主页同步加载。只在展开或指向对应标签时预取其余重页。
+const tabModules = {
+  usage: () => import("./UsageActivityPage"),
+  translate: () => import("./TranslatePanel"),
+  shot: () => import("./ShotPage"),
+  tool: () => import("./ToolboxPage"),
+};
+const UsageActivityPage = lazy(() => tabModules.usage().then(m => ({ default: m.UsageActivityPage })));
+const TranslatePanel = lazy(() => tabModules.translate().then(m => ({ default: m.TranslatePanel })));
+const ScreenshotPage = lazy(() => tabModules.shot().then(m => ({ default: m.ScreenshotPage })));
+const ToolboxPage = lazy(() => tabModules.tool().then(m => ({ default: m.ToolboxPage })));
+
+function warmTab(key: TabKey) {
+  if (key in tabModules) void tabModules[key as keyof typeof tabModules]().catch(() => {});
+}
 
 const WINDOWS_TAURI = IS_TAURI && typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
 /** Windows 采集桌面，浏览器预览可用 ?backdrop=1 查看折射。 */
@@ -450,6 +454,7 @@ const CAN_CAPTURE_BACKDROP = WINDOWS_TAURI ||
  * 输入态（搜索词、设置项草稿），10 分钟无交互后可接受。
  */
 const PANEL_UNMOUNT_DELAY_MS = 10 * 60_000;
+const USAGE_CACHE_MS = 30_000;
 
 const TABS: { key: TabKey; label: string; icon: IconName }[] = [
   { key: "home", label: "主页", icon: "home" },
@@ -556,11 +561,16 @@ export default function IslandApp() {
   const modelUsageCacheRef = useRef<{ range: ModelUsageRange; device: string; at: number } | null>(null);
   const [weather, setWeather] = useState<WeatherState | null>(null);
   const [stocks, setStocks] = useState<StocksState | null>(null);
-  const [media, setMedia] = useState<MediaState>(EMPTY_MEDIA);
+  const [mediaState, setMedia] = useState<MediaState>(EMPTY_MEDIA);
+  const coverUrl = useBinaryImage("island_media_cover", enabled ? mediaState.coverId : undefined);
+  const media = useMemo(() => mediaState.coverId == null
+    ? mediaState
+    : { ...mediaState, cover: coverUrl }, [mediaState, coverUrl]);
   const [lyrics, setLyrics] = useState<LyricsState | null>(null);
   const [system, setSystem] = useState<SystemState>(EMPTY_SYSTEM);
   const [clipboard, setClipboard] = useState<ClipItem[]>([]);
-  /** 剪贴板保留条数上限（后端状态，页面首次渲染读一次） */
+  const [clipboardRevision, refreshClipboard] = useState(0);
+  const invalidateClipboard = () => refreshClipboard((n) => n + 1);
   const [clipLimit, setClipLimit] = useState(10);
   const [notify, setNotify] = useState<NotifyState>({ items: [], unread: 0 });
   /** 会议录音会话快照（null = 空闲）：收起胶囊上的录音指示数据源 */
@@ -592,7 +602,7 @@ export default function IslandApp() {
     async (targetRange: ModelUsageRange, device: string, force = false) => {
       const reqId = ++modelUsageReqId.current;
       const cached = modelUsageCacheRef.current;
-      if (!force && cached?.range === targetRange && cached.device === device && Date.now() - cached.at < 30_000) {
+      if (!force && cached?.range === targetRange && cached.device === device && Date.now() - cached.at < USAGE_CACHE_MS) {
         setModelUsageLoading(false);
         setModelUsageError(null);
         return;
@@ -636,8 +646,8 @@ export default function IslandApp() {
   const [liveBusy, setLiveBusy] = useState(false);
   const liveRunning = Boolean(liveStatus?.running);
   // 面板子树挂载开关（内存压降专项 3a）：收起 10 分钟后卸载、expand 入口
-  // 预挂，见 PANEL_UNMOUNT_DELAY_MS 注释。初始挂载保持首帧行为与原版一致。
-  const [panelMounted, setPanelMounted] = useState(true);
+  // 预挂，见 PANEL_UNMOUNT_DELAY_MS 注释。启动时只挂载收起态。
+  const [panelMounted, setPanelMounted] = useState(false);
 
   // 用户自定义顺序（设置页里上下挪）：不在表里的条目保持数据源原顺序排在后面。
   // 必须放在 config 的早退分支之前——hooks 不能有条件地跳过。
@@ -709,6 +719,7 @@ export default function IslandApp() {
   /** liquid 引擎唤醒钩子：输入在事件回调 / 渲染期变化时调用，休眠中立即恢复 rAF。
    *  主循环 effect 内赋真实实现（见该处事故注释），未挂载时是空操作。 */
   const liquidWakeRef = useRef(() => {});
+  const checkLiquidInputsRef = useRef(() => {});
   const bodyTargetRef = useRef({ ...DEFAULT_QUOTA_SIZES.horizontal, open: false });
   const liquidPokeRef = useRef({ x: CANVAS_W / 2, y: CANVAS_INSET });
   const liquidPreviewRef = useRef(parseLiquidPreview());
@@ -921,8 +932,6 @@ export default function IslandApp() {
           systemRef.current = data;
           setSystem(data);
         });
-        void getClipboard().then((data) => alive && setClipboard(data));
-        void clipboardLimit().then((value) => alive && setClipLimit(value));
         void getNotify().then((data) => {
           if (!alive || !data || notifyBaselineReady.current) return;
           applyNotifyState(data);
@@ -1018,11 +1027,19 @@ export default function IslandApp() {
     let capturing = false;
     let refreshOnFinish = false;
     let frame: HTMLImageElement | null = null;
+    let sampleCanvas: HTMLCanvasElement | undefined;
+    const releaseFrame = (image: HTMLImageElement | null) => {
+      if (!image) return;
+      if (image.src.startsWith("blob:")) URL.revokeObjectURL(image.src);
+      image.removeAttribute("src");
+    };
     let knownRevision: number | undefined;
     let luminance: number | null = null;
     glassBackdropRef.current = wantsRefraction ? createGlassBackdrop(canvas) : null;
 
     const clearBackdrop = () => {
+      releaseFrame(frame);
+      frame = null;
       canvas.classList.remove("is-ready");
       fallback.removeAttribute("src");
     };
@@ -1044,9 +1061,7 @@ export default function IslandApp() {
         }
       }
       canvas.classList.remove("is-ready");
-      // 同值跳过：Rust revision 协议已保证 url 变化才下发，这里再防御一层，
-      // 避免异常重放时每拍把同一 data URL 重新解码成光栅（旧光栅释放靠
-      // GC，正是原生内存堆积的通路之一）。
+      // 复用当前帧，WebGL 恢复前由图片兜底。
       if (fallback.getAttribute("src") !== frame.src) fallback.src = frame.src;
     };
     const onLost = (event: Event) => {
@@ -1090,25 +1105,27 @@ export default function IslandApp() {
         const captured = await getIslandBackdrop(knownRevision, sampleNeighbor);
         if (!alive || !canCapture()) return;
         if (captured) {
-          const showFrame = wantsRefraction && captured.aligned && Boolean(captured.url);
           let sampled: number | null = null;
-          if (showFrame && captured.url) {
-            // 唯一保留的解码路径：Aligned 帧真要上屏折射。Neighbor 帧的
-            // 亮度由 Rust 随帧算好（captured.luminance），不再
-            // new Image()+decode()——那条链每拍丢弃解码位图、释放全靠
-            // GC，页面空闲时 GC 极少触发，是渲染进程原生内存无上限堆积
-            // （6.4GB 事故）的来源。
+          if (wantsRefraction && captured.aligned && captured.image) {
             const incoming = new Image();
-            incoming.src = captured.url;
-            await incoming.decode();
-            if (!alive || !canCapture()) return;
-            frame = incoming;
-            uploadFrame();
-            // Aligned 帧 + auto 主题：复用这张已解码的图采样正下方画面
-            // 亮度（见 sampleBackdropLuminance 的说明），保持旧版语义。
-            if (sampleNeighbor) sampled = sampleBackdropLuminance(incoming);
-          } else {
-            frame = null;
+            incoming.src = typeof captured.image === "string"
+              ? captured.image : URL.createObjectURL(captured.image);
+            try {
+              await incoming.decode();
+              if (!alive || !canCapture()) return;
+              const previous = frame;
+              frame = incoming;
+              uploadFrame();
+              releaseFrame(previous);
+              if (sampleNeighbor) {
+                sampleCanvas ??= document.createElement("canvas");
+                sampled = sampleBackdropLuminance(incoming, sampleCanvas);
+              }
+            } finally {
+              // 解码失败或等待期间切换采集模式时，也不能泄漏刚创建的地址。
+              if (incoming !== frame) releaseFrame(incoming);
+            }
+          } else if (frame) {
             clearBackdrop();
           }
           // Neighbor 帧优先用 Rust 算好的值；Aligned 帧（luminance=null）
@@ -1170,7 +1187,9 @@ export default function IslandApp() {
       onEvent<StocksState>("zbar://island-stocks", setStocks),
       onEvent<MediaState>("zbar://island-media", handleMedia),
       onEvent<SystemState>("zbar://island-system", handleSystem),
-      onEvent<ClipItem[]>("zbar://island-clipboard", setClipboard),
+      onEvent("zbar://island-clipboard", () => {
+        if (openRef.current && tabRef.current === "clip") invalidateClipboard();
+      }),
       onEvent<NotifyState>("zbar://island-notify", handleNotify),
       // 实时字幕：状态快照 + 单条字幕（草稿覆盖同 id）
       onLiveStatus((next) => {
@@ -1200,6 +1219,7 @@ export default function IslandApp() {
       onEvent<{ enabled?: boolean; expanded?: boolean }>("zbar://island-state", (payload) => {
         if (typeof payload?.enabled === "boolean") setEnabled(payload.enabled);
         if (typeof payload?.expanded === "boolean") {
+          if (payload.expanded) setPanelMounted(true);
           backendExpandedRef.current = payload.expanded;
           openRef.current = payload.expanded;
           setOpen(payload.expanded);
@@ -1363,27 +1383,24 @@ export default function IslandApp() {
   // 进入收起态后启动 10 分钟倒计时，到期卸载 island-panel 子树省内存；
   // 展开立即清表（expand() 里还有同步预挂，二者叠加保证展开时已挂载）。
   useEffect(() => {
-    if (open) return;
-    const timer = window.setTimeout(() => setPanelMounted(false), PANEL_UNMOUNT_DELAY_MS);
+    if (open || !panelMounted) return;
+    const timer = window.setTimeout(() => {
+      if (!openRef.current && !pendingExpand.current) setPanelMounted(false);
+    }, PANEL_UNMOUNT_DELAY_MS);
     return () => window.clearTimeout(timer);
-  }, [open]);
+  }, [open, panelMounted]);
 
-  // ===== lazy 页 chunk 空闲期预取（内存压降专项 5）=====
-  // ShotPage / ToolboxPage 拆独立 chunk 后，首次点击对应 tab 才加载会有
-  // 一帧 Suspense 占位；启动后空闲期预取（只下载执行模块顶层，不渲染
-  // 组件）让首次点击零等待。
+  // 面板卸载后解除根组件对明细的引用。使晚到的旧请求失效，保留时间范围。
   useEffect(() => {
-    const warm = () => {
-      void import("./ShotPage");
-      void import("./ToolboxPage");
-    };
-    if (typeof window.requestIdleCallback === "function") {
-      const id = window.requestIdleCallback(warm, { timeout: 5000 });
-      return () => window.cancelIdleCallback(id);
-    }
-    const t = window.setTimeout(warm, 1500);
-    return () => window.clearTimeout(t);
-  }, []);
+    if (panelMounted) return;
+    setClipboard([]);
+    modelUsageReqId.current++;
+    modelUsageCacheRef.current = null;
+    setModelUsage(null);
+    setModelUsageDevice(null);
+    setModelUsageLoading(false);
+    setModelUsageError(null);
+  }, [panelMounted]);
 
   // ===== 会议录音指示（收起胶囊）=====
   // 只在收起态轮询：展开时工具页自己的 meet-tab-live 红点与提示行已经承担
@@ -1398,7 +1415,7 @@ export default function IslandApp() {
     ? !config.hiddenTabs.includes("tool")
     : true;
   useEffect(() => {
-    if (open || !meetingEntryAvailable) return;
+    if (!enabled || !pageVisible || open || !meetingEntryAvailable) return;
     let cancelled = false;
     const check = () => {
       meetingState()
@@ -1415,7 +1432,7 @@ export default function IslandApp() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [open, meetingEntryAvailable]);
+  }, [enabled, pageVisible, open, meetingEntryAvailable]);
 
   // ===== 歌词：换曲后按「曲名 + 歌手（+ 专辑 / 时长）」取一次，失败静默 =====
   // media.lyrics 关掉时一次都不请求（省掉网易云 / lrclib 的网络往返）。
@@ -1551,6 +1568,7 @@ export default function IslandApp() {
     // 面板子树预挂（内存压降专项 3a）：收起 10 分钟后面板被卸载，展开入口
     // 先同步挂回，距 showExpanded() 还有 setIslandExpanded → 视口等待 →
     // 双 rAF 的帧余量，面板已在 DOM，展开 CSS 过渡与常驻 DOM 时代完全一致
+    if (!panelMounted) warmTab(tabRef.current);
     setPanelMounted(true);
     cancelHover();
     cancelCollapse();
@@ -2375,7 +2393,6 @@ export default function IslandApp() {
     // 统一走事件同款 handler，保证同步 ref、activity / 自动切视图不重复触发
     void getMedia().then(handleMedia).catch(() => {});
     void getSystem().then(handleSystem).catch(() => {});
-    void getClipboard().then(setClipboard).catch(() => {});
     void getNotify().then(applyNotifyState).catch(() => {});
     void getTodayUsage().then((data) => data && setTodayUsage(data)).catch(() => {});
     window.setTimeout(() => setRefreshing(false), 900);
@@ -2994,21 +3011,22 @@ export default function IslandApp() {
       }
     };
     liquidWakeRef.current = wake;
+    checkLiquidInputsRef.current = () => {
+      if (sleeping && inputFingerprint() !== sleepSnapshot) wake();
+    };
     tick(lastNow + 30);
     return () => {
       liquidWakeRef.current = () => {};
+      checkLiquidInputsRef.current = () => {};
       root.classList.remove("is-idle");
       window.cancelAnimationFrame(raf);
       window.clearTimeout(pollTimer);
     };
   }, [Boolean(config), updateNativeGlassGeometry]);
 
-  // 渲染期写入的 liquid 输入（bodyTargetRef 在 render 里赋值、edgeRef 跟随
-  // edge state）不经过事件回调，任何重渲染后都唤醒一次引擎：已活跃时是空
-  // 操作，休眠中则立即恢复 rAF——展开/收起、切标签改面板高度、收起视图换
-  // 宽度、媒体起播/暂停（media state）等都走这条路。
+  // 只在实际几何或律动发生变化时唤醒。拖拽、按压仍从事件回调立即唤醒。
   useLayoutEffect(() => {
-    liquidWakeRef.current();
+    checkLiquidInputsRef.current();
   });
 
   // 静止时上报当前本体尺寸，拖拽与吸附期间由原生帧提供尺寸。
@@ -3047,6 +3065,18 @@ export default function IslandApp() {
   // 事件回调里读当前页（见 zbar://island-expand 的剪贴板热键切页）
   tabRef.current = activeTab;
 
+  const clipboardActive = enabled && pageVisible && open && activeTab === "clip";
+  useEffect(() => {
+    if (!clipboardActive) return;
+    let current = true;
+    void Promise.all([getClipboard(), clipboardLimit()]).then(([items, limit]) => {
+      if (!current) return;
+      setClipboard(items);
+      setClipLimit(limit);
+    }).catch(() => {});
+    return () => { current = false; };
+  }, [clipboardActive, clipboardRevision]);
+
   // 切页后记住 lastTab：独立命令落盘（不整份写配置），失败静默。
   // 本地 config 也要同步 lastTab：否则之后任何 updateConfig 整份保存都会把
   // 旧 lastTab 回写给 Rust，「记住上次标签」失效（code-reviewer P1-2）。
@@ -3078,6 +3108,10 @@ export default function IslandApp() {
   const lyricLines = useMemo(
     () => (lyrics?.ok ? parseLyrics(lyrics.lrc, lyrics.translation) : []),
     [lyrics]
+  );
+  const widestLyric = useMemo(
+    () => longestLyricText(lyricLines, config?.fontFamily),
+    [lyricLines, config?.fontFamily]
   );
   const lyricNow = useMemo(
     () => currentLyricLine(lyricLines, media.position),
@@ -3149,7 +3183,7 @@ export default function IslandApp() {
   const compactMaxWidth = PANEL_W - horizontalUpdateSlot;
   const sideContentMaxHeight = MAX_PANEL_H - verticalUpdateSlot;
   // 按整首最长歌词留出空间，换行时胶囊大小保持稳定。
-  const musicWidthText = longestLyricText(lyricLines, config.fontFamily) || compactText(media, lyricNow);
+  const musicWidthText = widestLyric || compactText(media, lyricNow);
   const compactOptions = {
     badges: badgeCounts,
     hasWeather: Boolean(weather),
@@ -3328,6 +3362,7 @@ export default function IslandApp() {
       case "stock":
         return (
           <StocksPage
+            active={enabled && open && pageVisible}
             stocks={stocks}
             config={config}
             onAdd={(code) => {
@@ -3435,37 +3470,27 @@ export default function IslandApp() {
       case "clip":
         return (
           <ClipboardPage
+            active={clipboardActive}
             items={clipboard}
             limit={clipLimit}
             onCopy={(id) => {
               void copyClipboard(id).catch((e) => showToast(String(e)));
             }}
             onPin={(id, pinned) => {
-              void clipboardPin(id, pinned)
-                .then(setClipboard)
-                .catch((e) => showToast(String(e)));
+              void clipboardPin(id, pinned).then(invalidateClipboard).catch((e) => showToast(String(e)));
             }}
             onDelete={(id) => {
-              void clipboardDelete(id)
-                .then(setClipboard)
-                .catch((e) => showToast(String(e)));
+              void clipboardDelete(id).then(invalidateClipboard).catch((e) => showToast(String(e)));
             }}
             onClear={() => {
-              void clearClipboard()
-                .then(() => getClipboard().then(setClipboard).catch(() => {}))
-                .catch((e) => showToast(String(e)));
+              void clearClipboard().then(invalidateClipboard).catch((e) => showToast(String(e)));
             }}
             onLimit={(limit) => {
-              void clipboardSetLimit(limit)
-                .then((next) => {
-                  setClipboard(next);
-                  setClipLimit(limit);
-                })
-                .catch((e) => showToast(String(e)));
+              void clipboardSetLimit(limit).then(invalidateClipboard).catch((e) => showToast(String(e)));
             }}
             onOcr={(item) => {
               // 图片转文字：走截图 OCR，识别结果直接写回剪贴板
-              void ocrShot(item.image)
+              void (IS_TAURI ? invoke<OcrResult>("island_clipboard_ocr", { id: item.id }) : ocrShot(item.image ?? ""))
                 .then((result) => {
                   if (!result.ok || !result.text.trim()) {
                     showToast(result.error || "没识别到文字");
@@ -4166,6 +4191,8 @@ export default function IslandApp() {
                   key={item.key}
                   type="button"
                   className={`nav-tab ${activeTab === item.key ? "active" : ""}`}
+                  onPointerEnter={() => warmTab(item.key)}
+                  onFocus={() => warmTab(item.key)}
                   onClick={() => setTab(item.key)}
                   title={item.label}
                 >
@@ -4202,8 +4229,7 @@ export default function IslandApp() {
               </button>
             </nav>
             <div ref={contentRef} className={`island-content tab-${activeTab}`}>
-              {/* lazy 页（截图 / 工具箱）的 Suspense 边界：chunk 毫秒级加载 +
-                  空闲期预取都靠它兜底，fallback 保持空占位不引入额外样式 */}
+              {/* 懒加载只影响内容区，保留导航和展开动画。 */}
               <Suspense fallback={null}>{renderPage()}</Suspense>
             </div>
           </div>

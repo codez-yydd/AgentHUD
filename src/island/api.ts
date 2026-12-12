@@ -120,6 +120,7 @@ function mocks(): Promise<MockModule> {
 // 浏览器预览用的可变状态（真机上不参与：全部走 invoke）。种子数据依赖
 // mock 模块，首次进入预览回退分支时才惰性初始化。
 let mockClipState: ClipItem[] | null = null;
+let mockClipLimit = 10;
 let mockSnippetState: Snippet[] | null = null;
 
 // ===== 实时字幕：浏览器预览用的空闲快照 / 空字幕 / 示例设备 =====
@@ -588,13 +589,31 @@ export async function endIslandDrag(): Promise<IslandDragEnd> {
 /** null 表示版本未变；帧的 url 为 null 表示当前没有可用画面。
  * luminance 是 Rust 侧随邻域帧算好的平均亮度（0..=1，其余帧为 null），
  * 自动主题直接读它，前端不再走解码-采样链。 */
+interface BackdropFrame {
+  revision: number;
+  aligned: boolean;
+  luminance: number | null;
+  image?: Blob | string;
+}
+
 export async function getIslandBackdrop(
   knownRevision: number | undefined,
   sampleNeighbor: boolean,
-): Promise<
-  { revision: number; url: string | null; aligned: boolean; luminance: number | null } | null
-> {
-  if (IS_TAURI) return invoke("island_backdrop", { knownRevision, sampleNeighbor });
+): Promise<BackdropFrame | null> {
+  if (IS_TAURI) {
+    const reply = await invoke<BackdropFrame | ArrayBuffer | null>("island_backdrop", {
+      knownRevision, sampleNeighbor,
+    });
+    // 对应 backdrop::response。无变化、相邻亮度和无图状态不需要分配 Blob。
+    if (!(reply instanceof ArrayBuffer)) return reply;
+    if (reply.byteLength <= 4) throw new Error("底板数据不完整");
+    return {
+      revision: new DataView(reply).getUint32(0, true),
+      aligned: true,
+      luminance: null,
+      image: new Blob([new Uint8Array(reply, 4)], { type: "image/jpeg" }),
+    };
+  }
   if (knownRevision === 1 || new URLSearchParams(window.location.search).get("backdrop") !== "1") return null;
 
   // 预览中的条纹便于观察边缘对采样坐标的位移。
@@ -612,7 +631,7 @@ export async function getIslandBackdrop(
     {
       revision: 1,
       aligned: true,
-      url: "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg),
+      image: "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg),
       luminance: null,
     },
     35,
@@ -1334,45 +1353,46 @@ export async function toolboxImageSave(
 
 // ===== 剪贴板增强 =====
 
-/** 钉住 / 取消钉住（返回调整后的完整列表） */
+/** 钉住 / 取消钉住 */
 export async function clipboardPin(
   id: number,
   pinned: boolean
-): Promise<ClipItem[]> {
+): Promise<void> {
   if (!IS_TAURI) {
     mockClipState ??= clone((await mocks()).mockClipboardWithImage());
     const next = mockClipState.map((item) =>
       item.id === id ? { ...item, pinned } : item
     );
     mockClipState = sortPinnedFirst(next);
-    return delay(mockClipState);
+    return;
   }
-  return invoke<ClipItem[]>("island_clipboard_pin", { id, pinned });
+  return invoke<void>("island_clipboard_pin", { id, pinned });
 }
 
 /** 删除单条（钉住的也能删） */
-export async function clipboardDelete(id: number): Promise<ClipItem[]> {
+export async function clipboardDelete(id: number): Promise<void> {
   if (!IS_TAURI) {
     mockClipState ??= clone((await mocks()).mockClipboardWithImage());
     mockClipState = mockClipState.filter((item) => item.id !== id);
-    return delay(mockClipState);
+    return;
   }
-  return invoke<ClipItem[]>("island_clipboard_delete", { id });
+  return invoke<void>("island_clipboard_delete", { id });
 }
 
 /** 调整条数上限（后端夹到 5–100 并立即淘汰） */
-export async function clipboardSetLimit(limit: number): Promise<ClipItem[]> {
+export async function clipboardSetLimit(limit: number): Promise<void> {
   if (!IS_TAURI) {
     mockClipState ??= clone((await mocks()).mockClipboardWithImage());
-    mockClipState = mockClipState.slice(0, Math.max(5, Math.min(100, limit)));
-    return delay(mockClipState);
+    mockClipLimit = Math.max(5, Math.min(100, limit));
+    mockClipState = mockClipState.filter((item, idx) => item.pinned || idx < mockClipLimit);
+    return;
   }
-  return invoke<ClipItem[]>("island_clipboard_set_limit", { limit });
+  return invoke<void>("island_clipboard_set_limit", { limit });
 }
 
 /** 当前条数上限（页面首次渲染读一次） */
 export async function clipboardLimit(): Promise<number> {
-  if (!IS_TAURI) return delay(10, 0);
+  if (!IS_TAURI) return delay(mockClipLimit, 0);
   return invoke<number>("island_clipboard_limit");
 }
 

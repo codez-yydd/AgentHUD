@@ -299,7 +299,7 @@ Rust 和 React。许可证见 [第三方声明](../THIRD_PARTY_NOTICES.md)。
 | 股票 | 腾讯财经 A/港/美股行情、分时、搜索添加、删除、涨跌提醒（阈值可调） |
 | 天气 | OpenWeather（填 Key）与 Open-Meteo（免费免 Key）双数据源，`units` 温度单位（°C / °F）与 `interval_min` 刷新间隔（5–180 分钟）均已接线，OpenWeather 失败自动回退 Open-Meteo：顶部城市胶囊（主城市 / 绑定时当前 IP 城市 / 自定义城市，可横向滚动、带温度）、点选切换详情、`+` 内嵌搜索添加（城市名或「纬度,经度」）、右键胶囊绑定主城市 / 取消绑定 / 删除自定义城市；当前天气、8 项指标、5 天温度区间与逐小时（前 8 小时）；主城市默认跟随公网 IP（城市名经 geocoding 反查中文，失败保留英文），IP 不可用时取第一个自定义城市，没有城市显示空态；收起态胶囊显示主城市天气；设置窗可维护数据源、绑定城市（留空跟随 IP）与自定义城市列表 |
 | 控制 | 音量 / 静音、亮度、Wi-Fi / 蓝牙、主窗口与 Clash Verge。Windows 上亮度可填 Twinkle Tray 可执行文件，走 Twinkle 命令行（`--All --Set`），留空或失败回退 DDC/CI → WMI；显示订阅流量、上传 / 下载速率、出口 IP / 地区，支持切换代理模式（规则 / 全局 / 直连）、系统代理和 TUN |
-| 剪贴板 | 最近 10 条文本/图片，内存历史，点击写回剪贴板 |
+| 剪贴板 | 默认保留最近 10 条文本/图片，支持设置上限、钉住、全文搜索、原图复制和 OCR。历史仅存于内存 |
 | 截图 | 区域/窗口/全屏/延时截图、滚动长截图、标注器、贴图窗口、本地 OCR/二维码、录屏（MP4 最长 1 小时 / GIF 最长 5 分钟，可裁剪）、PNG/JPG 保存、自动复制/贴图、历史打开/编辑/复制/贴图/删除；详见「截图工作台」 |
 | 媒体 | Windows SMTC、网易云本地播放日志和自定义播放日志；主页媒体卡与收起态 music 共用，播放控制由系统媒体会话提供 |
 | 歌词 | 网易云公开接口按曲名+歌手取 LRC 与翻译；收起态 music 优先显示当前歌词并跑马灯滚动 |
@@ -541,7 +541,8 @@ Rust 和 React。许可证见 [第三方声明](../THIRD_PARTY_NOTICES.md)。
 - **股票**：`island/stocks.rs` 按配置间隔轮询（3–60s）；GBK 解码腾讯接口；
   `zbar://island-stocks` / `zbar://island-stock-alert`。
 - **媒体**：`island/media.rs` 每 1.5s 读 Windows SMTC 与已启用的本地播放日志；
-  更新经 `zbar://island-media` 广播。日志与系统会话共用播放器优先级；同优先级时优先显示正在播放的系统会话。
+  更新经 `zbar://island-media` 广播。SMTC 封面只广播 `coverId`，岛按 ID 调用 `island_media_cover` 取二进制图片，换图后释放旧 URL。播放日志仍可提供封面 URL。
+  日志与系统会话共用播放器优先级；同优先级时优先显示正在播放的系统会话。
 - **音频峰值**：`island/audio_peak.rs` 独立采样线程持有 Core Audio
   `IAudioMeterInformation`（Windows，约 60Hz），命令 `island_audio_peak`
   读原子值、微秒级返回 0–1；无设备 / 非 Windows 固定 0。前端 music 视图
@@ -554,7 +555,7 @@ Rust 和 React。许可证见 [第三方声明](../THIRD_PARTY_NOTICES.md)。
   5s 且超时不 kill（便携版首次可能在解包），启动失败或退出码非 0 回退 DDC/CI → WMI；
   路径每次调用都从 `settings.json` 重读，保存后下一拍生效。回读仍走 DDC/CI，读到的是
   显示器真实亮度。
-- **剪贴板**：`island/clipboard.rs` 每 0.8s 轮询 arboard；`zbar://island-clipboard`。
+- **剪贴板** 每 0.8 秒检查一次。Windows 跳过已成功读取且序号未变的内容。`zbar://island-clipboard` 只通知变更，剪贴板页可见时读取摘要，前六条中的图片立即加载缩略图，其余随滚动加载。全文检索、原图复制和 OCR 都在 Rust 侧完成。
 - **消息**：`island/notify.rs` 每 2s 读通知库；飞书/钉钉浮窗线程每 1s 扫描；
   HSHELL_FLASH 独立隐藏窗口；`zbar://island-notify`。启动探测
   （`island::settings::seed_detected_paths`，`setup` 里放后台线程）给「打开应用」
@@ -665,7 +666,7 @@ src/dashboard/islandSettings/wset/  # 设置控件库 / 草稿态 / schema / set
 src-tauri/src/island/mod.rs       # 窗口/配置/展开收起/拖拽吸附/全屏/命令
 src-tauri/src/island/store.rs     # 内部 SQLite 配置库 + 旧 JSON 迁移
 src-tauri/src/island/app_paths.rs # 本机程序路径自动探测（运行进程 → 卸载表 → 常见目录，Windows）
-src-tauri/src/island/backdrop.rs  # 桌面缩略图抓取（窗口旁邻域 + GDI + PNG）
+src-tauri/src/island/backdrop.rs  # 桌面缩略图抓取（GDI 邻域亮度与 DXGI 折射帧）
 src-tauri/src/island/audio_peak.rs # 真实音频峰值（Windows Core Audio，命令 island_audio_peak）
 src-tauri/src/island/passthrough.rs # 可穿透：WS_EX_TRANSPARENT + WH_MOUSE_LL + 2s grace
 src-tauri/src/island/popup.rs     # 消息浮窗：波次合并 / 1.2s 延迟 / 贴边几何 / 窗口生命周期
@@ -837,7 +838,7 @@ patch 写入。文件用 tmp + rename 原子落盘（pretty JSON），读入时�
   滚动条。字号 >1.2× 时 fit 允许下探到约 0.78 兜底，不属于默认视图。
 - **`never` 语义**：悬停不展开、单击仍展开（有意差异，见上）。
 - **`blurFps`**：已驱动底板抓屏节奏（默认 8fps → 展开约 125ms 一拍）；实际
-  抓屏是缩略图 + PNG，频率越高 CPU / IPC 越贵。
+  自动主题只接收相邻区域的平均亮度。需要正下方折射图像时，WebView 回退路径用小端 u32 版本号加 JPEG 原始字节传输。
 - **macOS Wi-Fi / 蓝牙**：系统没有公开开关接口；磁贴显示“未检测到 · 打开设置”，
   点击跳系统设置。音量、静音、亮度、显示器亮度在 macOS 可用。
 - **跨平台抓屏 / 桌面模糊**：抓屏 Windows 走 GDI；macOS 走系统
@@ -878,3 +879,27 @@ patch 写入。文件用 tmp + rename 原子落盘（pretty JSON），读入时�
 - **启动器面板仍会列出隐藏板块**：`LauncherPanel` 的岛内页面入口是静态列表，
   隐藏板块后仍能搜到并跳到该页（页面渲染本身未按 `hiddenTabs` 拦截），属既有
   行为，未纳入本轮。
+
+## 灵动岛内存回归
+
+收起启动时先挂载胶囊，首次展开前再挂载面板。截图与工具箱标签在指针移入、键盘聚焦或打开时加载。展开过的面板仍保留原有的 10 分钟输入状态。
+
+Windows 主窗口预热、消息浮窗隐藏、截图及录制待命时会请求 WebView2 降低内存占用，重新使用前恢复正常。运行时不支持该接口时跳过。截图或录制会话结束后，隐藏的窗口导航回待命页，释放旧文档持有的图片和视频。取消录制回到选区时只清理录制窗口。
+
+复测截图和录屏时，先连续截图并标注，再取消录制重选区域，最后完成一次录制并关闭预览。检查快捷键再次唤起、图像清晰度、通知弹出和主窗口首次打开。记录每次回到待命状态后的内存，区分私有内存与整个工作集。
+
+在仓库根目录运行 `npm run test:island-memory`。脚本使用临时浏览器配置、模拟 Tauri 接口和合成数据，覆盖收起时的剪贴板更新、展开、搜索、复制、OCR、钉住、清空、删除、快速换歌和图片 URL 回收。找不到浏览器时可用环境变量 `AGENTHUD_BROWSER` 指定 Edge 或 Chrome 的可执行文件。
+
+`npm run test:island-memory -- --soak` 通过 Chromium 虚拟时钟推进 8 小时，每 1.5 秒发一次播放进度，每 30 秒发一次剪贴板变更。每小时记录 JS 堆字节数、DOM 节点数和未回收的图片 URL 数。此测试覆盖前端生命周期，无法衡量系统剪贴板、真实播放器和 WebView2 进程的总内存。
+
+### 主窗口与托盘悬浮窗
+
+运行 `npm run test:window-memory` 分别检查两个窗口。测试模拟 Tauri 可见性与接口，检查预热时没有挂载业务页或查询 Codex 用量、直接进入设置时跳过总览、切回总览时只查询一次。托盘面板首次显示后检查当前范围，隐藏时取消待执行的预取，重新显示后检查四个预设范围。此外还会检查总览只请求各来源最新快照、托盘仍取完整区间，以及跨零点和窗口重置后的增量计算。
+
+对照任务管理器时，把「启动后从未打开」「首次打开」「打开再收起」分开记录。主窗口网页标题为 AgentHUD，托盘悬浮窗网页标题为 AgentHUD Panel，原生窗口标题保持不变。主窗口和托盘面板首次显示后会保留已挂载的界面状态，收起后的内存不一定回到初始值。
+
+### 本机复测
+
+在 PowerShell 中设置 `$env:AGENTHUD_PERF="1"` 后运行 `npm run tauri dev`。每个窗口每分钟输出一次统计，也可在对应窗口控制台执行 `window.agentHudPerf()`。按接口累计调用次数与估算字节数，只统计应用直接调用的 invoke 和 listen，不保存报文内容。诊断会产生额外序列化开销，正式构建不启用。
+
+对比内存时使用同配置的两个正式构建，分别记录启动稳定后、连续复制图片和文本后、切歌后、面板收起超过 10 分钟后和实际运行 8 小时后的任务管理器数据。单独记录 Island、主进程及进程组总量。复查原图粘贴尺寸、OCR 识别、剪贴板热键、切歌封面、展开动画和用量页重新加载。

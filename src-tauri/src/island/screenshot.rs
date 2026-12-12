@@ -451,7 +451,7 @@ fn freeze_screen(monitor: ShotMonitor) -> Result<FrozenScreen, String> {
 // 基础工具
 // ============================================================
 
-fn encode_png(image: &image::RgbaImage) -> Result<Vec<u8>, String> {
+pub(super) fn encode_png(image: &image::RgbaImage) -> Result<Vec<u8>, String> {
     let mut png = Vec::new();
     // 默认的 Adaptive 过滤在 5MP 截图上要 2 秒以上（debug 构建更慢），
     // 换成 Sub + Fast：编码快一个数量级，体积只大一点。
@@ -1966,6 +1966,7 @@ pub async fn shot_prewarm(app: AppHandle) -> Result<(), String> {
         .build()
         .map_err(|e| format!("预热截图窗口失败: {e}"))?;
         configure_overlay(&win, &monitor)?;
+        crate::webview_args::set_idle(&win, true);
         Ok(())
     })
     .await
@@ -2029,6 +2030,7 @@ fn reuse_overlay(app: &AppHandle, monitor: &ShotMonitor, id: u64) -> Result<(), 
         build_overlay(app, monitor, id)?;
         return Ok(());
     };
+    crate::webview_args::set_idle(&win, false);
     let _ = win.hide();
     place_overlay(&win, monitor)?;
     let mut url = win
@@ -2116,7 +2118,25 @@ fn release_overlay_after_session(app: &AppHandle) {
         destroy_overlay(app);
     } else {
         hide_overlay(app);
+        if let Some(win) = app.get_webview_window(SHOT_WINDOW_LABEL) {
+            return_to_standby(&win, Some("warm=1"));
+        }
     }
+}
+
+// 仅在会话结束后退回预热页，释放上一次截图的整屏 Blob、标注画布和录制预览。
+// 区域重选、临时隐藏、录制倒计时期间仍需使用原页面，不能提前释放。
+fn return_to_standby(win: &WebviewWindow, query: Option<&str>) {
+    if win.is_visible().unwrap_or(true) {
+        return;
+    }
+    if let Ok(mut url) = win.url() {
+        if url.query() != query {
+            url.set_query(query);
+            let _ = win.navigate(url);
+        }
+    }
+    crate::webview_args::set_idle(win, true);
 }
 
 fn build_overlay(app: &AppHandle, monitor: &ShotMonitor, id: u64) -> Result<WebviewWindow, String> {
@@ -3424,7 +3444,7 @@ pub fn on_pin_close_requested(app: &AppHandle, label: &str) {
 // 本地 OCR / 二维码
 // ============================================================
 
-fn ocr_image(image: image::RgbaImage) -> Result<OcrResult, String> {
+pub(super) fn ocr_image(image: image::RgbaImage) -> Result<OcrResult, String> {
     #[cfg(target_os = "windows")]
     {
         use windows::core::HSTRING;

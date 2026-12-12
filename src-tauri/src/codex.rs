@@ -366,7 +366,7 @@ fn cwd_from_session_meta(line: &RolloutLine) -> Option<String> {
         return None;
     }
     let value = line.payload.as_ref()?;
-    serde_json::from_value::<SessionMetaPayload>(value.clone())
+    SessionMetaPayload::deserialize(value)
         .ok()?
         .cwd
         .map(|c| c.trim().to_string())
@@ -424,7 +424,7 @@ fn model_from_turn_context(line: &RolloutLine) -> Option<String> {
         return None;
     }
     let value = line.payload.as_ref()?;
-    let context = serde_json::from_value::<TurnContextPayload>(value.clone()).ok()?;
+    let context = TurnContextPayload::deserialize(value).ok()?;
     context.model.filter(|model| !model.is_empty())
 }
 
@@ -643,7 +643,7 @@ fn classify_line(line: &RolloutLine) -> Option<LineEvent> {
             }
         }
         Some("token_usage_record") => {
-            let usage = serde_json::from_value::<TokenUsage>(payload.get("usage")?.clone()).ok()?;
+            let usage = TokenUsage::deserialize(payload.get("usage")?).ok()?;
             Some(LineEvent::UsageRecord(usage))
         }
         Some("event_msg") => {
@@ -657,7 +657,7 @@ fn classify_line(line: &RolloutLine) -> Option<LineEvent> {
                 "token_count" => {
                     let info = payload.get("info")?;
                     let last = info.get("last_token_usage")?;
-                    let usage = serde_json::from_value::<TokenUsage>(last.clone()).ok()?;
+                    let usage = TokenUsage::deserialize(last).ok()?;
                     Some(LineEvent::Settle(usage))
                 }
                 "item_completed" => {
@@ -1333,6 +1333,23 @@ pub fn backfill_session_meta() -> Result<usize, String> {
     backfill_session_meta_locked(&mut conn)
 }
 
+/// 补录只读取额度事件，不为其它行构造包含正文、工具输出和图片的 JSON 树。
+fn backfill_event(bytes: &[u8]) -> Option<(i64, RateLimitsPayload)> {
+    #[derive(Deserialize)]
+    struct Event {
+        timestamp: String,
+        #[serde(rename = "type")]
+        kind: String,
+        payload: TokenCountPayload,
+    }
+
+    let event: Event = serde_json::from_slice(bytes).ok()?;
+    if event.kind != "event_msg" || event.payload.msg_type.as_deref() != Some("token_count") {
+        return None;
+    }
+    Some((parse_ts_ms(&event.timestamp)?, event.payload.rate_limits?))
+}
+
 /// 把今天 Codex CLI 会话中已经记录的有效额度快照补入 Agent 历史。
 ///
 /// 额度历史功能可能在用户当天已经使用了一段时间后才启动；如果只从
@@ -1341,17 +1358,16 @@ pub fn backfill_session_meta() -> Result<usize, String> {
 /// 这些是有效的提供方快照，不是网络失败时的旧回退值，因此可以安全补齐。
 /// 每个本地日期最多扫描一次，重复启动通过历史中的“来源 + 同秒”集合去重。
 pub fn backfill_today_rate_limit_history() -> Result<usize, String> {
+    // 同时打开多个窗口或时间范围时只允许一轮扫描。失败不记日期，可重试。
+    let mut guard = LAST_RATE_LIMIT_BACKFILL_DAY
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let now = Local::now();
     let day = now.date_naive();
     let day_key = day.num_days_from_ce();
-    let backfill_day = LAST_RATE_LIMIT_BACKFILL_DAY.get_or_init(|| Mutex::new(None));
-    {
-        let guard = backfill_day
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if *guard == Some(day_key) {
-            return Ok(0);
-        }
+    if *guard == Some(day_key) {
+        return Ok(0);
     }
 
     let Some(day_start) = day
@@ -1381,32 +1397,23 @@ pub fn backfill_today_rate_limit_history() -> Result<usize, String> {
         let Ok(file) = std::fs::File::open(&path) else {
             continue;
         };
-        for line in std::io::BufReader::new(file).lines().flatten() {
-            let Ok(rollout) = serde_json::from_str::<RolloutLine>(&line) else {
-                continue;
-            };
-            if rollout.line_type.as_deref() != Some("event_msg") {
-                continue;
+        let mut reader = std::io::BufReader::new(file);
+        let mut line = Vec::with_capacity(4096);
+        loop {
+            line.clear();
+            if line.capacity() > 256 * 1024 {
+                line.shrink_to(4096);
             }
-            let Some(payload) = rollout.payload else {
-                continue;
-            };
-            let Ok(token_count) = serde_json::from_value::<TokenCountPayload>(payload) else {
-                continue;
-            };
-            if token_count.msg_type.as_deref() != Some("token_count") {
-                continue;
+            if reader.read_until(b'\n', &mut line).map_err(|e| format!("读取额度日志失败: {e}"))? == 0 {
+                break;
             }
-            let Some(limits) = token_count.rate_limits.as_ref() else {
-                continue;
-            };
-            let Some(ts) = rollout.timestamp.as_deref().and_then(parse_ts_ms) else {
+            let Some((ts, limits)) = backfill_event(&line) else {
                 continue;
             };
             if ts < day_start || ts > now.timestamp_millis() {
                 continue;
             }
-            let windows = agent_windows_from_rate_limits(limits);
+            let windows = agent_windows_from_rate_limits(&limits);
             if windows.is_empty() {
                 continue;
             }
@@ -1424,11 +1431,12 @@ pub fn backfill_today_rate_limit_history() -> Result<usize, String> {
     }
     snapshots.sort_by_key(|snapshot| snapshot.ts);
 
-    let mut existing_seconds: HashSet<i64> = agent_quota_history::load_all()?
-        .into_iter()
-        .filter(|snapshot| snapshot.source == "codex")
-        .map(|snapshot| snapshot.ts / 1000)
-        .collect();
+    let mut existing_seconds = HashSet::new();
+    agent_quota_history::visit_history(&agent_quota_history::history_path()?, |s| {
+        if s.source == "codex" && s.ts / 1000 >= day_start / 1000 {
+            existing_seconds.insert(s.ts / 1000);
+        }
+    })?;
     let mut added = 0usize;
     for snapshot in snapshots {
         let second = snapshot.ts / 1000;
@@ -1439,9 +1447,6 @@ pub fn backfill_today_rate_limit_history() -> Result<usize, String> {
         added += 1;
     }
 
-    let mut guard = backfill_day
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     *guard = Some(day_key);
     Ok(added)
 }
@@ -1656,7 +1661,7 @@ fn import_one_file(
         let token_count = line.payload.as_ref()
             .filter(|p| line.line_type.as_deref() == Some("event_msg")
                 && p.get("type").and_then(|v| v.as_str()) == Some("token_count"))
-            .and_then(|p| serde_json::from_value::<TokenCountPayload>(p.clone()).ok());
+            .and_then(|p| TokenCountPayload::deserialize(p).ok());
         let limits = token_count.as_ref().and_then(|p| p.rate_limits.as_ref());
         // 计时 / 状态状态机：所有类别都要喂（边界 / 工具结果 / 输出项都是
         // 耗时证据），产生结算产物时立即写库（一个 token_count 对应一行
@@ -3377,6 +3382,26 @@ pub fn debug_info() -> Result<CodexDebugInfo, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backfill_extracts_only_quota_events() {
+        let body = "x".repeat(1024 * 1024);
+        let mut event = serde_json::json!({
+            "type": "event_msg", "timestamp": "2026-11-30T00:00:01Z",
+            "payload": {"type":"token_count", "extra": body,
+                "rate_limits":{"plan_type":"pro","primary":{"used_percent":42.5}}}
+        });
+        let parse = |e: &serde_json::Value| backfill_event(&serde_json::to_vec(e).unwrap());
+        let (ts, limits) = parse(&event).unwrap();
+        assert_eq!(Some(ts), parse_ts_ms("2026-11-30T00:00:01Z"));
+        assert_eq!(limits.primary.unwrap().used_percent, Some(42.5));
+        event["type"] = "response_item".into();
+        assert!(parse(&event).is_none());
+        event["type"] = "event_msg".into();
+        event["payload"]["type"] = "other".into();
+        assert!(parse(&event).is_none());
+        assert!(backfill_event(b"{").is_none());
+    }
 
     /// 冒烟测试：对本机真实 sessions 目录执行增量导入并做全范围查询，
     /// 打印结果供人工核对（无 Codex 环境时跳过，不视为失败）。

@@ -4101,7 +4101,7 @@ pub async fn island_backdrop(
     app: AppHandle,
     known_revision: Option<u32>,
     sample_neighbor: Option<bool>,
-) -> Result<Option<backdrop::BackdropFrame>, String> {
+) -> Result<tauri::ipc::Response, String> {
     #[cfg(target_os = "windows")]
     {
         let win = app
@@ -4126,7 +4126,7 @@ pub async fn island_backdrop(
                 size.height,
                 known_revision,
                 sample_neighbor.unwrap_or(true),
-            )
+            ).and_then(backdrop::response)
         })
         .await
         .map_err(|e| format!("背景抓取任务失败: {e}"))?;

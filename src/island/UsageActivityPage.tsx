@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useId, useState, type ComponentProps } from "react";
+import { memo, lazy, Suspense, useEffect, useId, useState, type ComponentProps } from "react";
 import { readSyncConfigCached } from "../dashboard/syncConfig";
 import type { Currency, DeviceInfo } from "../types";
 import { getIslandLogDevices, IS_TAURI } from "./api";
@@ -20,7 +20,7 @@ type Props = Omit<ComponentProps<typeof ModelUsagePage>, "onRefresh" | "device" 
   dataDevice: string | null;
 };
 
-export function UsageActivityPage({ active, currency, loadUsage, dataDevice, ...usage }: Props) {
+export const UsageActivityPage = memo(function UsageActivityPage({ active, currency, loadUsage, dataDevice, ...usage }: Props) {
   const [view, setView] = useState<UsageView>("usage");
   const [logsOpened, setLogsOpened] = useState(false);
   const [device, setDevice] = useState("all");
@@ -153,4 +153,4 @@ export function UsageActivityPage({ active, currency, loadUsage, dataDevice, ...
       </div>
     </div>
   );
-}
+});

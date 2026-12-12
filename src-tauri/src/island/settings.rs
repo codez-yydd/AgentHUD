@@ -1451,7 +1451,7 @@ pub(crate) fn ensure_document(app: &tauri::AppHandle) {
     }
     let want = doc.clipboard.max.clamp(1, 100) as u32;
     if super::clipboard::island_clipboard_limit() != want {
-        if let Err(e) = super::clipboard::island_clipboard_set_limit(want) {
+        if let Err(e) = super::clipboard::apply_settings_limit(want) {
             eprintln!("[zbar-island-settings] 应用剪贴板条数上限失败: {e}");
         }
     }
@@ -1843,7 +1843,7 @@ pub(crate) async fn sync_to_island(
     // 剪贴板条数上限不在 IslandConfig：单独应用到内存态（5–100，模块内夹取）。
     let want = doc.clipboard.max.clamp(1, 100) as u32;
     if super::clipboard::island_clipboard_limit() != want {
-        if let Err(e) = super::clipboard::island_clipboard_set_limit(want) {
+        if let Err(e) = super::clipboard::apply_settings_limit(want) {
             eprintln!("[zbar-island-settings] 应用剪贴板条数上限失败: {e}");
         }
     }

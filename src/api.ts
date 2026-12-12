@@ -294,10 +294,11 @@ export async function remoteSnapshots(
 /** 读取本地 Codex / Claude / Cursor 额度快照。 */
 export async function getAgentQuotaHistory(
   fromMs: number,
-  toMs: number
+  toMs: number,
+  mode: "all" | "latestPerSource" = "all"
 ): Promise<AgentQuotaSnapshot[]> {
   return invoke<AgentQuotaSnapshot[]>("get_agent_quota_history", {
-    req: { from_ms: fromMs, to_ms: toMs },
+    req: { from_ms: fromMs, to_ms: toMs, latest_per_source: mode === "latestPerSource" },
   });
 }
 

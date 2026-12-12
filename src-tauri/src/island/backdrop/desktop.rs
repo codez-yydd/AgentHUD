@@ -1,9 +1,8 @@
 //! Capture a canvas-aligned desktop texture when the island is already excluded.
 
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use image::{codecs::jpeg::JpegEncoder, ExtendedColorType, ImageEncoder, RgbImage};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Win32::Foundation::{HMODULE, RECT};
@@ -45,7 +44,7 @@ struct Desktop {
     rotation: DXGI_MODE_ROTATION,
     mirror: Option<Texture>,
     staging: Option<Texture>,
-    encoded: Option<(RECT, String)>,
+    encoded: Option<(RECT, Arc<Vec<u8>>)>,
 }
 
 #[derive(Default)]
@@ -98,7 +97,7 @@ pub(super) fn reset() {
     }
 }
 
-pub(super) fn capture(monitor: Monitor, canvas: RECT) -> Option<String> {
+pub(super) fn capture(monitor: Monitor, canvas: RECT) -> Option<Arc<Vec<u8>>> {
     let mut state = CAPTURE.lock().ok()?;
     if RESERVED_FOR_NATIVE.load(Ordering::Acquire) {
         return None;
@@ -189,7 +188,7 @@ impl Desktop {
         }
     }
 
-    fn capture(&mut self, canvas: RECT, bounds: RECT) -> Result<Option<String>, ()> {
+    fn capture(&mut self, canvas: RECT, bounds: RECT) -> Result<Option<Arc<Vec<u8>>>, ()> {
         let Some(crop) = Crop::new(canvas, bounds, self.rotation) else {
             return Ok(None);
         };
@@ -211,8 +210,8 @@ impl Desktop {
                 Err(_) => return Err(()),
             }
         }
-        if let Some((_, url)) = self.encoded.as_ref().filter(|(rect, _)| *rect == canvas) {
-            return Ok(Some(url.clone()));
+        if let Some((_, jpeg)) = self.encoded.as_ref().filter(|(rect, _)| *rect == canvas) {
+            return Ok(Some(jpeg.clone()));
         }
         let Some(mirror) = &self.mirror else {
             return Ok(None);
@@ -254,9 +253,9 @@ impl Desktop {
                 ExtendedColorType::Rgb8,
             )
             .map_err(|_| ())?;
-        let url = format!("data:image/jpeg;base64,{}", STANDARD.encode(&bytes));
-        self.encoded = Some((canvas, url.clone()));
-        Ok(Some(url))
+        let jpeg = Arc::new(bytes);
+        self.encoded = Some((canvas, jpeg.clone()));
+        Ok(Some(jpeg))
     }
 
     fn snapshot(&mut self, resource: Option<IDXGIResource>) -> Result<(), ()> {

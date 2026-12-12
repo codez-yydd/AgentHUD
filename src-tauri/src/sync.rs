@@ -602,11 +602,9 @@ pub fn upload_incremental() -> Result<SyncOutcome, String> {
         .collect::<Vec<_>>();
     let snap_max_ts = pending_snaps.iter().map(|s| s.ts).max();
     let mut snapshot_cursor_advanced = false;
-    let mut pending_agent_quota_snapshots = agent_quota_history::load_all()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|snapshot| snapshot.ts > cfg.last_uploaded_agent_quota_snapshot_ts)
-        .collect::<Vec<_>>();
+    let mut pending_agent_quota_snapshots =
+        agent_quota_history::load_after(cfg.last_uploaded_agent_quota_snapshot_ts)
+            .unwrap_or_default();
     let agent_quota_snapshot_max_ts = pending_agent_quota_snapshots
         .iter()
         .map(|snapshot| snapshot.ts)
@@ -623,11 +621,9 @@ pub fn upload_incremental() -> Result<SyncOutcome, String> {
     let mut pending_provider_quota_snapshots = Vec::new();
     let provider_quota_max_ts;
     if should_attach_provider_snapshots() {
-        pending_provider_quota_snapshots = crate::provider_quota_history::load_all()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|snapshot| snapshot.ts > cfg.last_uploaded_provider_quota_ts)
-            .collect::<Vec<_>>();
+        pending_provider_quota_snapshots =
+            crate::provider_quota_history::load_after(cfg.last_uploaded_provider_quota_ts)
+                .unwrap_or_default();
     }
     provider_quota_max_ts = pending_provider_quota_snapshots
         .iter()

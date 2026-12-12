@@ -6,13 +6,11 @@
 //! 刻意不落盘：剪贴板里经常是密码 / token / 私密内容，写进
 //! `~/.agenthud/` 属于凭空多出来的泄漏面。条数上限可调（5–100，默认 10），
 //! 钉住的条目不会被新内容挤出、也不会被「清空」清掉；图片条目可转文字
-//! （前端复用截图 OCR 命令，本模块不管）。
+//! （按 ID 复用截图 OCR，原图不进 WebView）。
 
-use base64::Engine;
-use serde::{Serialize, Serializer};
+use serde::Serialize;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -31,6 +29,8 @@ static APP: OnceLock<Mutex<Option<AppHandle>>> = OnceLock::new();
 /// 历史容器存 Arc 条目：emit / 命令拉取只克隆指针列表（条数 ≤ 上限），
 /// png 大缓冲与文本长串不再随每次推送/拉取整份复制。
 static ITEMS: OnceLock<Mutex<Vec<Arc<ClipItem>>>> = OnceLock::new();
+// 隐藏板块后重启采集线程也不复用 ID，避免缩略图和 OCR 读到另一条记录。
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static LAST_HASH: AtomicU64 = AtomicU64::new(0);
 /// 当前条数上限（AtomicUsize 读多写少：轮询线程每拍都要读）
 static LIMIT: AtomicUsize = AtomicUsize::new(DEFAULT_LIMIT);
@@ -86,14 +86,12 @@ fn items_slot() -> &'static Mutex<Vec<Arc<ClipItem>>> {
     ITEMS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-/// 剪贴板历史条目。图片只存一份 PNG 原始字节（png 字段）；此前的 base64
-/// data URL 副本（1.33 倍膨胀）已移除，改为序列化出口按需生成——emit /
-/// 命令响应是人工触发的低频路径，几毫秒编码换掉常驻的双份大缓冲。
-/// 历史容器以 Arc 共享（ITEMS），emit / 拉取只克隆指针列表，不复制大缓冲。
-#[derive(Debug, Clone)]
+/// 列表与事件只传摘要。原文和图片仅供本地搜索、复制、缩略图及 OCR。
+#[derive(Debug, Clone, Serialize)]
 pub struct ClipItem {
     pub id: u64,
     pub kind: String,
+    #[serde(skip)]
     pub text: String,
     pub preview: String,
     pub time: i64,
@@ -102,33 +100,10 @@ pub struct ClipItem {
     /// 钉住：不会被新内容挤出、也不会被「清空」清掉
     pub pinned: bool,
     /// 图片条目的 PNG 原始字节（唯一内存副本；文本条目为空）
-    pub png: Vec<u8>,
-}
-
-impl Serialize for ClipItem {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        use serde::ser::SerializeStruct;
-        // 字段名与前端既有契约一致（原 serde rename_all = "camelCase" 下的字段）
-        let image = if self.kind == "image" {
-            png_data_url(&self.png)
-        } else {
-            String::new()
-        };
-        let mut s = serializer.serialize_struct("ClipItem", 9)?;
-        s.serialize_field("id", &self.id)?;
-        s.serialize_field("kind", &self.kind)?;
-        s.serialize_field("text", &self.text)?;
-        s.serialize_field("preview", &self.preview)?;
-        s.serialize_field("image", &image)?;
-        s.serialize_field("time", &self.time)?;
-        s.serialize_field("width", &self.width)?;
-        s.serialize_field("height", &self.height)?;
-        s.serialize_field("pinned", &self.pinned)?;
-        s.end()
-    }
+    #[serde(skip)]
+    png: Arc<Vec<u8>>,
+    #[serde(skip)]
+    thumb: Arc<Vec<u8>>,
 }
 
 fn hash_bytes(bytes: &[u8]) -> u64 {
@@ -162,12 +137,9 @@ fn clamp_limit(limit: usize) -> usize {
     limit.clamp(MIN_LIMIT, MAX_LIMIT)
 }
 
+// 事件只传失效通知。收起时不推送任何历史，展开剪贴板页后再拉最新摘要。
 fn emit(app: &AppHandle) {
-    // 锁内只克隆 Arc 指针列表（≤ 上限 100 条），png / 文本大缓冲零复制；
-    // 排序在克隆列表上进行，不改动存储顺序（与事件推送同口径）
-    let mut items = items_slot().lock().map(|g| g.clone()).unwrap_or_default();
-    sort_for_display(&mut items);
-    let _ = app.emit(CLIPBOARD_EVENT, items);
+    let _ = app.emit(CLIPBOARD_EVENT, ());
 }
 
 fn push_item(item: ClipItem) {
@@ -180,80 +152,95 @@ fn push_item(item: ClipItem) {
     prune_to_limit(&mut guard, LIMIT.load(Ordering::Relaxed));
 }
 
-fn png_data_url(png: &[u8]) -> String {
-    format!(
-        "data:image/png;base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(png)
-    )
+fn clipboard_sequence() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        clipboard_win::seq_num().map(|n| n.get())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }
 
-fn poll_once(clip: &mut arboard::Clipboard, next_id: &mut u64) -> bool {
-    // 图片优先：部分播放器复制图片时同时带一个空文本
+// 只确认成功读取且前后序号一致的快照。独占冲突、延迟渲染、读取期间再次复制均重试。
+fn confirmed_sequence(before: Option<u32>, after: Option<u32>, success: bool) -> Option<u32> {
+    before.filter(|_| success && before == after)
+}
+
+fn image_item(image: image::RgbaImage) -> Result<ClipItem, String> {
+    let (width, height) = image.dimensions();
+    let png = Arc::new(super::screenshot::encode_png(&image)?);
+    // 42×30 CSS 像素，采集时复用解码好的像素，避免打开历史时并发解码多张 4K 图片。
+    let thumb = if width <= 144 && height <= 144 {
+        png.clone()
+    } else {
+        let small = image::DynamicImage::ImageRgba8(image).thumbnail(144, 144);
+        Arc::new(super::screenshot::encode_png(&small.into_rgba8())?)
+    };
+    Ok(ClipItem {
+        id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        kind: "image".into(),
+        text: String::new(),
+        preview: format!("图片 {width}×{height}"),
+        time: chrono::Utc::now().timestamp_millis(),
+        width,
+        height,
+        pinned: false,
+        png,
+        thumb,
+    })
+}
+
+fn text_preview(text: &str) -> String {
+    // 预览只取 80 字，避免为整份源代码分词和拼接。
+    text.split_whitespace()
+        .flat_map(|word| std::iter::once(' ').chain(word.chars()))
+        .skip(1)
+        .take(80)
+        .collect()
+}
+
+/// Some(true) 新条目，Some(false) 已读取的重复内容，None 读取失败。
+fn poll_once(clip: &mut arboard::Clipboard) -> Option<bool> {
     if let Ok(img) = clip.get_image() {
-        let rgba = img.bytes.to_vec();
-        if !rgba.is_empty() {
-            let hash = hash_bytes(&rgba);
-            if LAST_HASH.swap(hash, Ordering::SeqCst) != hash {
-                let width = img.width as u32;
-                let height = img.height as u32;
-                if let Some(buffer) =
-                    image::RgbaImage::from_raw(width, height, rgba.clone())
-                        .map(image::DynamicImage::ImageRgba8)
-                {
-                    let mut png = Cursor::new(Vec::new());
-                    if buffer.write_to(&mut png, image::ImageFormat::Png).is_ok() {
-                        let bytes = png.into_inner();
-                        *next_id += 1;
-                        // data URL 不再在此生成常驻（旧实现与 png 双份存储），
-                        // 序列化出口按需编码，见 ClipItem 的 Serialize
-                        let item = ClipItem {
-                            id: *next_id,
-                            kind: "image".into(),
-                            text: String::new(),
-                            preview: format!("图片 {width}×{height}"),
-                            time: chrono::Utc::now().timestamp_millis(),
-                            width,
-                            height,
-                            pinned: false,
-                            png: bytes,
-                        };
-                        push_item(item);
-                        return true;
-                    }
-                }
+        if !img.bytes.is_empty() {
+            let hash = hash_bytes(img.bytes.as_ref());
+            if LAST_HASH.load(Ordering::SeqCst) == hash {
+                return Some(false);
             }
+            let rgba = image::RgbaImage::from_raw(
+                img.width as u32,
+                img.height as u32,
+                img.bytes.into_owned(),
+            )?;
+            push_item(image_item(rgba).ok()?);
+            LAST_HASH.store(hash, Ordering::SeqCst);
+            return Some(true);
         }
     }
-    if let Ok(text) = clip.get_text() {
-        let text = text.trim_end().to_string();
-        if !text.trim().is_empty() {
-            let hash = hash_bytes(text.as_bytes());
-            if LAST_HASH.swap(hash, Ordering::SeqCst) != hash {
-                *next_id += 1;
-                let preview = text
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(80)
-                    .collect::<String>();
-                let item = ClipItem {
-                    id: *next_id,
-                    kind: "text".into(),
-                    text,
-                    preview,
-                    time: chrono::Utc::now().timestamp_millis(),
-                    width: 0,
-                    height: 0,
-                    pinned: false,
-                    png: Vec::new(),
-                };
-                push_item(item);
-                return true;
-            }
-        }
+    let mut text = clip.get_text().ok()?;
+    text.truncate(text.trim_end().len());
+    if text.is_empty() {
+        return Some(false);
     }
-    false
+    let hash = hash_bytes(text.as_bytes());
+    if LAST_HASH.swap(hash, Ordering::SeqCst) == hash {
+        return Some(false);
+    }
+    push_item(ClipItem {
+        id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        kind: "text".into(),
+        preview: text_preview(&text),
+        text,
+        time: chrono::Utc::now().timestamp_millis(),
+        width: 0,
+        height: 0,
+        pinned: false,
+        png: Arc::default(),
+        thumb: Arc::default(),
+    });
+    Some(true)
 }
 
 pub fn start(app: AppHandle) {
@@ -272,21 +259,30 @@ pub fn start(app: AppHandle) {
                     return;
                 }
             };
-            let mut next_id = 0u64;
+            let mut last_sequence = None;
             while !STOP.load(Ordering::Relaxed) && GEN.load(Ordering::SeqCst) == gen {
                 // 首拍也捕获当前剪贴板，页面打开就有内容可点；正在写剪贴板
                 // 或有写入方请求让行时跳拍，下一拍再读——否则会把用户刚复制
                 // 的内容卡在 ClipboardOccupied 上。
-                let changed = if is_writing() || PAUSED.load(Ordering::SeqCst) {
+                let seq = clipboard_sequence();
+                let changed = if is_writing()
+                    || PAUSED.load(Ordering::SeqCst)
+                    || (seq.is_some() && seq == last_sequence)
+                {
                     false
                 } else {
                     POLLING.store(true, Ordering::SeqCst);
-                    let changed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        poll_once(&mut clip, &mut next_id)
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if is_writing() || PAUSED.load(Ordering::SeqCst) {
+                            return None;
+                        }
+                        poll_once(&mut clip)
                     }))
-                    .unwrap_or(false);
+                    .ok()
+                    .flatten();
+                    last_sequence = confirmed_sequence(seq, clipboard_sequence(), result.is_some());
                     POLLING.store(false, Ordering::SeqCst);
-                    changed
+                    result == Some(true)
                 };
                 if changed {
                     if let Some(app) = app_slot().lock().ok().and_then(|g| g.clone()) {
@@ -307,20 +303,66 @@ pub fn stop() {
 #[tauri::command]
 pub fn island_clipboard() -> Vec<Arc<ClipItem>> {
     let mut items = items_slot().lock().map(|g| g.clone()).unwrap_or_default();
-    // 与事件推送同一口径：钉住的在前，保证启动后首次拉取顺序一致
+    // 钉住的在前，与用户操作后的排序一致。
     sort_for_display(&mut items);
     items
 }
 
-#[tauri::command]
-pub fn island_clipboard_copy(id: u64) -> Result<(), String> {
-    let item = items_slot()
+fn find_item(id: u64) -> Result<Arc<ClipItem>, String> {
+    items_slot()
         .lock()
         .map_err(|_| "剪贴板历史不可用".to_string())?
         .iter()
         .find(|i| i.id == id)
         .cloned()
-        .ok_or_else(|| "剪贴板记录不存在".to_string())?;
+        .ok_or_else(|| "剪贴板记录不存在".to_string())
+}
+
+fn find_image(id: u64) -> Result<Arc<ClipItem>, String> {
+    let item = find_item(id)?;
+    if item.png.is_empty() {
+        return Err("剪贴板记录不是图片".into());
+    }
+    Ok(item)
+}
+
+#[tauri::command]
+pub fn island_clipboard_thumbnail(id: u64) -> Result<tauri::ipc::Response, String> {
+    Ok(tauri::ipc::Response::new(find_image(id)?.thumb.to_vec()))
+}
+
+#[tauri::command]
+pub async fn island_clipboard_ocr(id: u64) -> Result<super::screenshot::OcrResult, String> {
+    let item = find_image(id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let img = image::load_from_memory(&item.png).map_err(|e| format!("图片解码失败: {e}"))?;
+        super::screenshot::ocr_image(img.into_rgba8())
+    })
+    .await
+    .map_err(|e| super::screenshot::join_error_message("OCR", e))?
+}
+
+fn matches_query(item: &ClipItem, keyword: &str) -> bool {
+    item.preview.to_lowercase().contains(keyword) || item.text.to_lowercase().contains(keyword)
+}
+
+#[tauri::command]
+pub async fn island_clipboard_search(keyword: String) -> Result<Vec<u64>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let items = island_clipboard();
+        items
+            .iter()
+            .filter(|item| matches_query(item, &keyword))
+            .map(|item| item.id)
+            .collect()
+    })
+    .await
+    .map_err(|e| format!("剪贴板搜索失败: {e}"))
+}
+
+#[tauri::command]
+pub fn island_clipboard_copy(id: u64) -> Result<(), String> {
+    let item = find_item(id)?;
     // 回写期间让轮询线程停一拍，避免它正读着剪贴板时这里打不开。
     let _writing = begin_write();
     // 图片只解码一次，重试时只重写剪贴板
@@ -328,7 +370,7 @@ pub fn island_clipboard_copy(id: u64) -> Result<(), String> {
         Some(
             image::load_from_memory(&item.png)
                 .map_err(|e| format!("图片解码失败: {e}"))?
-                .to_rgba8(),
+                .into_rgba8(),
         )
     } else {
         None
@@ -379,57 +421,41 @@ pub fn island_clipboard_clear() -> Result<(), String> {
         guard.retain(|item| item.pinned);
     }
     LAST_HASH.store(0, Ordering::SeqCst);
-    notify_changed();
     Ok(())
 }
 
-/// 钉住 / 取消钉住，返回调整后的完整列表（前端直接替换，省一次全量拉取）。
+/// 岛内操作成功后统一重读摘要，避免并发命令用旧列表覆盖新状态。
 #[tauri::command]
-pub fn island_clipboard_pin(id: u64, pinned: bool) -> Result<Vec<Arc<ClipItem>>, String> {
-    let list = {
-        let mut guard = items_slot()
-            .lock()
-            .map_err(|_| "剪贴板历史不可用".to_string())?;
-        let item = guard
-            .iter_mut()
-            .find(|item| item.id == id)
-            .ok_or_else(|| "剪贴板记录不存在".to_string())?;
-        // 修改共享条目走写时复制：只有该条目被克隆，其余条目仍共享
-        Arc::make_mut(item).pinned = pinned;
-        guard.clone()
-    };
-    notify_changed();
-    Ok(display_list(list))
+pub fn island_clipboard_pin(id: u64, pinned: bool) -> Result<(), String> {
+    let mut guard = items_slot()
+        .lock()
+        .map_err(|_| "剪贴板历史不可用".to_string())?;
+    let item = guard
+        .iter_mut()
+        .find(|item| item.id == id)
+        .ok_or_else(|| "剪贴板记录不存在".to_string())?;
+    Arc::make_mut(item).pinned = pinned;
+    Ok(())
 }
 
-/// 删除单条（钉住的也能删——这是显式操作）。
 #[tauri::command]
-pub fn island_clipboard_delete(id: u64) -> Result<Vec<Arc<ClipItem>>, String> {
-    let list = {
-        let mut guard = items_slot()
-            .lock()
-            .map_err(|_| "剪贴板历史不可用".to_string())?;
-        guard.retain(|item| item.id != id);
-        guard.clone()
-    };
-    notify_changed();
-    Ok(display_list(list))
+pub fn island_clipboard_delete(id: u64) -> Result<(), String> {
+    let mut guard = items_slot()
+        .lock()
+        .map_err(|_| "剪贴板历史不可用".to_string())?;
+    guard.retain(|item| item.id != id);
+    Ok(())
 }
 
-/// 调整条数上限（5–100）：立即按新上限淘汰最旧的未钉住条目。
 #[tauri::command]
-pub fn island_clipboard_set_limit(limit: u32) -> Result<Vec<Arc<ClipItem>>, String> {
+pub fn island_clipboard_set_limit(limit: u32) -> Result<(), String> {
     let next = clamp_limit(limit as usize);
+    let mut guard = items_slot()
+        .lock()
+        .map_err(|_| "剪贴板历史不可用".to_string())?;
     LIMIT.store(next, Ordering::Relaxed);
-    let list = {
-        let mut guard = items_slot()
-            .lock()
-            .map_err(|_| "剪贴板历史不可用".to_string())?;
-        prune_to_limit(&mut guard, next);
-        guard.clone()
-    };
-    notify_changed();
-    Ok(display_list(list))
+    prune_to_limit(&mut guard, next);
+    Ok(())
 }
 
 /// 当前条数上限（页面首次渲染读一次）。
@@ -438,15 +464,13 @@ pub fn island_clipboard_limit() -> u32 {
     LIMIT.load(Ordering::Relaxed) as u32
 }
 
-fn display_list(mut items: Vec<Arc<ClipItem>>) -> Vec<Arc<ClipItem>> {
-    sort_for_display(&mut items);
-    items
-}
-
-fn notify_changed() {
+/// 只有独立设置窗口改上限时才需要跨窗口通知。
+pub(super) fn apply_settings_limit(limit: u32) -> Result<(), String> {
+    island_clipboard_set_limit(limit)?;
     if let Some(app) = app_slot().lock().ok().and_then(|slot| slot.clone()) {
         emit(&app);
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -463,7 +487,8 @@ mod tests {
             width: 0,
             height: 0,
             pinned,
-            png: Vec::new(),
+            png: Arc::default(),
+            thumb: Arc::default(),
         }
     }
 
@@ -530,31 +555,36 @@ mod tests {
         assert!(!is_writing(), "guard drop 后写计数必须归零");
     }
 
-    /// 图片的 base64 data URL 只在序列化出口按需生成：内存条目只存一份
-    /// png 原始字节；文本条目 image 序列化为空串（前端契约不变）。
     #[test]
-    fn serialization_builds_image_data_url_on_demand() {
-        let png = b"not-a-real-png".to_vec();
-        let image_item = ClipItem {
-            id: 1,
-            kind: "image".into(),
-            text: String::new(),
-            preview: "图片".into(),
-            time: 1,
-            width: 2,
-            height: 3,
-            pinned: false,
-            png: png.clone(),
-        };
-        let json = serde_json::to_string(&image_item).unwrap();
-        let expected = format!(
-            "data:image/png;base64,{}",
-            base64::engine::general_purpose::STANDARD.encode(&png)
-        );
-        assert!(json.contains(&expected), "序列化应输出按需生成的 data URL");
+    fn history_wire_excludes_full_text_and_image_bytes() {
+        let mut text = item(1, false);
+        text.text = format!("{} 附件 MixedCase", "文".repeat(10000));
+        text.preview = text_preview(&text.text);
+        assert!(matches_query(&text, "附件 mixedcase"));
+        assert_eq!(text.preview.chars().count(), 80);
+        assert_eq!(text_preview("   abc  \n  def "), "abc def");
+        let img = image_item(image::RgbaImage::from_pixel(
+            400,
+            300,
+            image::Rgba([3, 7, 11, 255]),
+        ))
+        .unwrap();
+        assert_eq!(image::load_from_memory(&img.thumb).unwrap().width(), 144);
+        assert_eq!(image::load_from_memory(&img.png).unwrap().width(), 400);
+        let wire = serde_json::to_value([text, img]).unwrap();
+        for row in wire.as_array().unwrap() {
+            for key in ["text", "image", "png", "thumb"] {
+                assert!(row.get(key).is_none());
+            }
+        }
+        assert!(wire.to_string().len() < 1024);
+    }
 
-        let text_item = item(2, false);
-        let json = serde_json::to_string(&text_item).unwrap();
-        assert!(json.contains("\"image\":\"\""), "文本条目 image 应为空串");
+    #[test]
+    fn retry_busy_clipboard_or_concurrent_update() {
+        assert_eq!(confirmed_sequence(None, None, true), None);
+        assert_eq!(confirmed_sequence(Some(5), Some(5), false), None);
+        assert_eq!(confirmed_sequence(Some(5), Some(6), true), None);
+        assert_eq!(confirmed_sequence(Some(5), Some(5), true), Some(5));
     }
 }

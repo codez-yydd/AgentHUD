@@ -1102,6 +1102,7 @@ fn build_recorder_window(
         // 再 navigate 到新参数整页重载（RecApp 挂新 id/format 重新初始化），
         // 最后 show。navigate 后旧文档还会画到新文档就绪为止，预览态内容
         // 缩在条形窗口里最多闪零点几秒，与冷启动白屏等待基本等价。
+        crate::webview_args::set_idle(&win, false);
         let _ = win.hide();
         win.set_size(LogicalSize::new(REC_BAR_W, REC_BAR_H))
             .map_err(|e| format!("调整录制窗口尺寸失败: {e}"))?;
@@ -1171,6 +1172,7 @@ async fn hide_recorder_window(app: &AppHandle) {
                 let _ = win.destroy();
             } else {
                 let _ = win.hide();
+                super::return_to_standby(&win, None);
             }
         }
         Ok(())
@@ -1230,6 +1232,7 @@ pub async fn prewarm_recorder_window(app: AppHandle) -> Result<(), String> {
         .merged_renderer()
         .build()
         .map_err(|e| format!("预热录制窗口失败: {e}"))?;
+        crate::webview_args::set_idle(&win, true);
         let _ = win.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
         let _ = win.set_position(PhysicalPosition::new(x, y));
         Ok(())

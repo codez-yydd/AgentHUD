@@ -1,6 +1,8 @@
 /** 灵动岛各页面：主页 / 消息 / 股票 / 天气 / 控制 / 剪贴板（设置已迁到独立窗口） */
 
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -10,8 +12,10 @@ import {
   type MouseEvent as ReactMouseEvent,
   type WheelEvent as ReactWheelEvent,
 } from "react";
-import { copyText, getStockMinute, searchStock } from "./api";
-import { CityPickerModal, type CityPick } from "./cityPickerModal";
+import { invoke } from "@tauri-apps/api/core";
+import { copyText, getStockMinute, searchStock, IS_TAURI } from "./api";
+import { useBinaryImage } from "./useBinaryImage";
+import type { CityPick } from "./cityPickerModal";
 import { ClashPanel } from "./ClashPanel";
 import { IslandSelect } from "./IslandSelect";
 import { StockTrend } from "./StockTrend";
@@ -1050,12 +1054,14 @@ function sameStock(a: string, b: string): boolean {
 }
 
 export function StocksPage({
+  active,
   stocks,
   config,
   onAdd,
   onRemove,
   onRefresh,
 }: {
+  active: boolean;
   stocks: StocksState | null;
   config: IslandConfig;
   onAdd: (code: string) => void;
@@ -1090,7 +1096,7 @@ export function StocksPage({
   }, [selected, stocks, config.stocks]);
 
   useEffect(() => {
-    if (!selected) return;
+    if (!active || !selected) return;
     const id = ++requestId.current;
     getStockMinute(selected)
       .then((data) => {
@@ -1100,7 +1106,7 @@ export function StocksPage({
         // 同一标的刷新失败时保留上一份分时，切股时按代码筛掉旧图。
       });
     return () => { requestId.current++; };
-  }, [selected, stocks?.updatedAt]);
+  }, [active, selected, stocks?.updatedAt]);
 
   const search = async () => {
     if (!query.trim()) return;
@@ -1276,6 +1282,11 @@ export function StocksPage({
 // ============================================================
 // 天气
 // ============================================================
+
+// 城市选择器依赖完整省市数据，普通天气浏览和收起状态无需加载。
+const CityPickerModal = lazy(() =>
+  import("./cityPickerModal").then(m => ({ default: m.CityPickerModal }))
+);
 
 export function WeatherPage({
   weather,
@@ -1616,11 +1627,13 @@ export function WeatherPage({
       ) : null}
 
       {pickerOpen ? (
-        <CityPickerModal
-          onPick={(city) => void pickExact(city)}
-          onManual={(value) => submitManual(value)}
-          onClose={closePicker}
-        />
+        <Suspense fallback={null}>
+          <CityPickerModal
+            onPick={(city) => void pickExact(city)}
+            onManual={(value) => submitManual(value)}
+            onClose={closePicker}
+          />
+        </Suspense>
       ) : null}
     </div>
   );
@@ -1822,7 +1835,30 @@ export function ControlsPage({
 // 剪贴板
 // ============================================================
 
+function ClipboardThumbnail({ item, active, eager }: { item: ClipItem; active: boolean; eager: boolean }) {
+  const ref = useRef<HTMLSpanElement>(null);
+  const [nearby, setNearby] = useState(false);
+  useEffect(() => {
+    // 首屏不等交叉观测器，展开动画期间也能及时显示。
+    if (eager || !active || !ref.current || !IS_TAURI) return;
+    const observer = new IntersectionObserver(([entry]) => setNearby(entry.isIntersecting), {
+      root: ref.current.closest(".clip-list"),
+      rootMargin: "96px",
+    });
+    observer.observe(ref.current);
+    return () => observer.disconnect();
+  }, [active, eager]);
+  const url = useBinaryImage("island_clipboard_thumbnail", active && (eager || nearby) ? item.id : undefined);
+  const src = item.image || url;
+  return (
+    <span className="clip-thumb" ref={ref}>
+      {src && <img src={src} alt={item.preview} />}
+    </span>
+  );
+}
+
 export function ClipboardPage({
+  active,
   items,
   limit,
   onCopy,
@@ -1833,6 +1869,7 @@ export function ClipboardPage({
   onOcr,
   onToast,
 }: {
+  active: boolean;
   items: ClipItem[];
   limit: number;
   onCopy: (id: number) => void;
@@ -1846,12 +1883,27 @@ export function ClipboardPage({
   const now = useNow();
   const [query, setQuery] = useState("");
   const keyword = query.trim().toLowerCase();
+  const [matches, setMatches] = useState<{ keyword: string; ids: Set<number> } | null>(null);
+  useEffect(() => {
+    if (!IS_TAURI || !keyword || !active) return;
+    let current = true;
+    const timer = window.setTimeout(() => {
+      void invoke<number[]>("island_clipboard_search", { keyword }).then((ids) => {
+        if (current) setMatches({ keyword, ids: new Set(ids) });
+      }).catch(() => {
+        if (current) setMatches(null);
+      });
+    }, 100);
+    return () => {
+      current = false;
+      window.clearTimeout(timer);
+    };
+  }, [active, items, keyword]);
   const visible = keyword
-    ? items.filter(
-        (item) =>
-          item.text.toLowerCase().includes(keyword) ||
-          item.preview.toLowerCase().includes(keyword)
-      )
+    ? items.filter((item) =>
+        item.preview.toLowerCase().includes(keyword) ||
+        item.text?.toLowerCase().includes(keyword) ||
+        (matches?.keyword === keyword && matches.ids.has(item.id)))
     : items;
   const pinnedCount = items.filter((item) => item.pinned).length;
   const searchable = items.some((item) => item.kind === "text");
@@ -1913,7 +1965,7 @@ export function ClipboardPage({
         <EmptyState icon="search" title="没有匹配的条目" hint="换个关键词试试" />
       ) : (
         <div className="clip-list">
-          {visible.map((item) => (
+          {visible.map((item, index) => (
             <div
               className={`clip-item ${item.kind} ${item.pinned ? "pinned" : ""}`}
               key={item.id}
@@ -1931,9 +1983,7 @@ export function ClipboardPage({
               }}
             >
               {item.kind === "image" ? (
-                <span className="clip-thumb">
-                  <img src={item.image} alt={item.preview} />
-                </span>
+                <ClipboardThumbnail item={item} active={active} eager={index < 6} />
               ) : (
                 <span className="clip-icon">
                   <Icon name="note" size={15} />

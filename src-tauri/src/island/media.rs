@@ -11,8 +11,6 @@ mod netease;
 #[path = "media/playback_log.rs"]
 mod playback_log;
 
-#[cfg(target_os = "windows")]
-use base64::Engine;
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -26,7 +24,35 @@ static STOP: AtomicBool = AtomicBool::new(false);
 static GEN: AtomicU64 = AtomicU64::new(0);
 static APP: OnceLock<Mutex<Option<AppHandle>>> = OnceLock::new();
 static CACHE: OnceLock<Mutex<Option<MediaState>>> = OnceLock::new();
-static COVER_CACHE: OnceLock<Mutex<(String, String)>> = OnceLock::new();
+// SMTC 图片仅保留当前一份。进度事件传 ID，WebView 换图时再取原始字节。
+#[derive(Default)]
+struct CoverCache {
+    key: String,
+    id: u64,
+    bytes: Vec<u8>,
+}
+
+impl CoverCache {
+    fn current_id(&self) -> Option<u64> {
+        (!self.bytes.is_empty()).then_some(self.id)
+    }
+
+    fn replace(&mut self, key: String, bytes: Vec<u8>) -> Option<u64> {
+        self.key = key;
+        self.id += 1;
+        self.bytes = bytes;
+        self.current_id()
+    }
+
+    fn get(&self, id: u64) -> Result<Vec<u8>, String> {
+        if self.current_id() != Some(id) {
+            return Err("封面已更新".into());
+        }
+        Ok(self.bytes.clone())
+    }
+}
+
+static COVER_CACHE: OnceLock<Mutex<CoverCache>> = OnceLock::new();
 
 fn app_slot() -> &'static Mutex<Option<AppHandle>> {
     APP.get_or_init(|| Mutex::new(None))
@@ -34,8 +60,16 @@ fn app_slot() -> &'static Mutex<Option<AppHandle>> {
 fn cache_slot() -> &'static Mutex<Option<MediaState>> {
     CACHE.get_or_init(|| Mutex::new(None))
 }
-fn cover_slot() -> &'static Mutex<(String, String)> {
-    COVER_CACHE.get_or_init(|| Mutex::new((String::new(), String::new())))
+fn cover_slot() -> &'static Mutex<CoverCache> {
+    COVER_CACHE.get_or_init(|| Mutex::new(CoverCache::default()))
+}
+
+#[tauri::command]
+pub async fn island_media_cover(id: u64) -> Result<tauri::ipc::Response, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cache = cover_slot().lock().unwrap_or_else(|e| e.into_inner());
+        cache.get(id).map(tauri::ipc::Response::new)
+    }).await.map_err(|e| format!("读取封面失败: {e}"))?
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -54,6 +88,8 @@ pub struct MediaState {
     pub can_prev: bool,
     pub can_next: bool,
     pub cover: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover_id: Option<u64>,
     pub source: String,
 }
 
@@ -109,54 +145,22 @@ fn ticks_to_secs(ticks: i64) -> f64 {
 #[cfg(target_os = "windows")]
 fn read_cover(
     props: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties,
-    key: &str,
-) -> String {
-    let mut cache = match cover_slot().lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
+    key: String,
+) -> Option<u64> {
+    let mut cache = cover_slot().lock().unwrap_or_else(|e| e.into_inner());
+    if cache.key == key {
+        return cache.current_id();
+    }
+    let read = || -> Option<Vec<u8>> {
+        let stream = props.Thumbnail().ok()?.OpenReadAsync().ok()?.get().ok()?;
+        let size = stream.Size().ok()?.min(8 * 1024 * 1024) as u32;
+        let reader = windows::Storage::Streams::DataReader::CreateDataReader(&stream).ok()?;
+        let loaded = reader.LoadAsync(size).ok()?.get().ok()?;
+        let mut buf = vec![0; loaded as usize];
+        reader.ReadBytes(&mut buf).ok()?;
+        Some(buf)
     };
-    if cache.0 == key {
-        return cache.1.clone();
-    }
-    let mut cover = String::new();
-    if let Ok(thumb) = props.Thumbnail() {
-        if let Ok(op) = thumb.OpenReadAsync() {
-            if let Ok(stream) = op.get() {
-                if let Ok(size) = stream.Size() {
-                    let size = size.min(8 * 1024 * 1024) as u32;
-                    if let Ok(reader) =
-                        windows::Storage::Streams::DataReader::CreateDataReader(&stream)
-                    {
-                        if let Ok(load) = reader.LoadAsync(size) {
-                            if load.get().is_ok() {
-                                let mut buf = vec![0u8; size as usize];
-                                if reader.ReadBytes(&mut buf).is_ok() {
-                                    let mime = if buf.starts_with(&[0x89, b'P', b'N', b'G']) {
-                                        "image/png"
-                                    } else if buf.starts_with(&[0xFF, 0xD8]) {
-                                        "image/jpeg"
-                                    } else if buf.starts_with(b"GIF8") {
-                                        "image/gif"
-                                    } else if buf.starts_with(b"RIFF") {
-                                        "image/webp"
-                                    } else {
-                                        "image/jpeg"
-                                    };
-                                    cover = format!(
-                                        "data:{mime};base64,{}",
-                                        base64::engine::general_purpose::STANDARD.encode(&buf)
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    cache.0 = key.to_string();
-    cache.1 = cover.clone();
-    cover
+    cache.replace(key, read().unwrap_or_default())
 }
 
 #[cfg(target_os = "windows")]
@@ -218,8 +222,8 @@ fn snapshot_from(
             .AlbumTitle()
             .map(|s| s.to_string())
             .unwrap_or_default();
-        let key = format!("{}|{}|{}", state.app_id, state.title, state.artist);
-        state.cover = read_cover(&props, &key);
+        let key = format!("{}|{}|{}|{}", state.app_id, state.title, state.artist, state.album);
+        state.cover_id = read_cover(&props, key);
     }
     if let Ok(info) = session.GetPlaybackInfo() {
         state.playing = info
@@ -284,7 +288,7 @@ fn snapshot() -> MediaState {
             if system.album.is_empty() {
                 system.album.clone_from(&log.album);
             }
-            if system.cover.is_empty() {
+            if system.cover_id.is_none() && system.cover.is_empty() {
                 system.cover.clone_from(&log.cover);
             }
             netease = None;
@@ -326,6 +330,9 @@ fn snapshot() -> MediaState {
 }
 
 fn publish(app: &AppHandle, state: MediaState) {
+    if !state.has_session {
+        release_cover();
+    }
     let changed = if let Ok(mut guard) = cache_slot().lock() {
         let changed = guard.as_ref().is_none_or(|old| {
             old.has_session != state.has_session
@@ -336,6 +343,7 @@ fn publish(app: &AppHandle, state: MediaState) {
                 || old.artist != state.artist
                 || old.album != state.album
                 || old.playing != state.playing
+                || old.cover_id != state.cover_id
                 || old.cover != state.cover
                 || old.can_toggle != state.can_toggle
                 || old.can_prev != state.can_prev
@@ -374,7 +382,15 @@ pub fn start(app: AppHandle) {
         .ok();
 }
 
+fn release_cover() {
+    if let Ok(mut cache) = cover_slot().try_lock() {
+        cache.key.clear();
+        cache.bytes = Vec::new();
+    }
+}
+
 pub fn stop() {
+    release_cover();
     STOP.store(true, Ordering::SeqCst);
     GEN.fetch_add(1, Ordering::SeqCst);
     #[cfg(target_os = "windows")]
@@ -470,6 +486,22 @@ pub async fn island_media_action(action: String, app_id: String) -> Result<(), S
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_events_keep_cover_bytes_out_of_json_and_reject_stale_ids() {
+        let mut cache = CoverCache::default();
+        let id = cache.replace("A".into(), vec![7; 1024 * 1024]).unwrap();
+        let state = MediaState { cover_id: Some(id), position: 2.0, ..Default::default() };
+        let wire = serde_json::to_string(&state).unwrap();
+        assert!(wire.len() < 512);
+        assert!(wire.contains("\"coverId\":1"));
+        assert_eq!(cache.get(id).unwrap().len(), 1024 * 1024);
+        let next = cache.replace("B".into(), vec![8]).unwrap();
+        assert!(cache.get(id).is_err());
+        assert_eq!(cache.get(next).unwrap(), vec![8]);
+        assert_eq!(cache.replace("C".into(), vec![]), None);
+        assert!(cache.get(next).is_err());
+    }
 
     #[test]
     fn playing_log_obeys_priority_and_does_not_take_controls_from_system_on_tie() {

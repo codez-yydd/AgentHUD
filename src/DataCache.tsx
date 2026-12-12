@@ -87,6 +87,7 @@ import {
   calculateAgentQuotaDeltas,
   filterInflatedRemoteCursorSnapshots,
   mergeAgentQuotaSnapshots,
+  latestQuotaAnchors,
   todayStartMs,
 } from "./agentQuota";
 import { foldByModelStats, foldCursorModelRows } from "./modelName";
@@ -100,8 +101,7 @@ import { foldByModelStats, foldCursorModelRows } from "./modelName";
  *  - 后台独立定时任务：定期把各预设范围（today/1d/7d/30d）的数据刷新进缓存，
  *    与范围切换完全解耦——切回来时数据已在缓存里；用户停留在自定义视图时，
  *    当前 custom 范围（z.ai + Codex + Claude + Cursor）也顺带刷新，保证 lastUpdate 常新。
- *  - 按需补刷：切到无缓存/过期范围（如全新 custom、首次进入、数据老化、配置
- *    就绪）才触发一次加载，之后也进缓存。
+ *  - 按需补刷：切到无缓存或过期的日期范围时加载，首显与配置变更由定时任务负责。
  *  - 刷新期间不清空旧值（只设 refreshing），新数据到达后平滑替换 → 无闪烁。
  *  - pricing 未就绪时保留旧 cost，避免空价格表把花费覆盖成 0。
  *  - localStorage 持久化：进程重启后各范围仍秒显。
@@ -935,7 +935,47 @@ function loadTodayDeltaCache(): [number, number] | null {
 
 const Ctx = createContext<DataCacheValue | null>(null);
 
+// 同一窗口里同时启动 4 个范围会让多份 SQLite 聚合结果和 IPC 响应一起驻留。
+// 当前范围优先，其余范围错开预取。隐藏或切换设备时取消尚未开始的批次。
+function useRangeRefresh(
+  enabled: boolean,
+  current: () => RangePreset,
+  refresh: (range: RangePreset) => void,
+  intervalMs: number,
+  firstDelayMs: number,
+) {
+  useEffect(() => {
+    if (!enabled) return;
+    const pending: number[] = [];
+    const cancelPending = () => {
+      pending.forEach(id => window.clearTimeout(id));
+      pending.length = 0;
+    };
+    const tick = () => {
+      cancelPending();
+      if (isDocHidden()) return;
+      const active = current();
+      refresh(active);
+      PRESET_RANGES.filter(p => p !== active).forEach((range, i) => {
+        pending.push(window.setTimeout(() => {
+          if (!isDocHidden()) refresh(range);
+        }, (i + 1) * 1200));
+      });
+      // 从本轮开始计时，避免重新显示时补刷与旧定时器连续触发。
+      pending.push(window.setTimeout(tick, intervalMs));
+    };
+    if (!isDocHidden()) pending.push(window.setTimeout(tick, firstDelayMs));
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      cancelPending();
+      document.removeEventListener("visibilitychange", tick);
+    };
+  }, [enabled, current, refresh, intervalMs, firstDelayMs]);
+}
+
 interface ProviderProps {
+  /** 不影响后台账号、额度与更新服务，只延迟用量范围查询。 */
+  rangesEnabled: boolean;
   /** 价格表（合并远程花费时需要） */
   pricing: PricingConfig;
   /** 凭证驱动 provider 的「已有凭证」状态（App 层探测；120s 额度轮询
@@ -944,7 +984,7 @@ interface ProviderProps {
   children: ReactNode;
 }
 
-export function DataProvider({ pricing, credentialPresence, children }: ProviderProps) {
+export function DataProvider({ pricing, credentialPresence, rangesEnabled, children }: ProviderProps) {
   // ===== i18n：t 走 ref 镜像读取，避免把 t 列进刷新回调依赖导致
   //      语言切换重建全部定时器 / 触发全范围刷新 =====
   const { t } = useI18n();
@@ -2311,7 +2351,8 @@ export function DataProvider({ pricing, credentialPresence, children }: Provider
     const reqId = ++agentQuotaReqId.current;
     const from = todayStartMs();
     const to = Date.now() + 1;
-    const localPromise = getAgentQuotaHistory(from, to);
+    const includeLocal = deviceFilter === "local" || deviceFilter === "all";
+    const localPromise = includeLocal ? getAgentQuotaHistory(from, to) : Promise.resolve([]);
     const wantRemote = syncEnabled && deviceFilter !== "local" && !!syncConfig;
     const remotePromise = wantRemote
       ? remoteAgentQuotaSnapshots(from, to, deviceFilter === "all"
@@ -2336,16 +2377,17 @@ export function DataProvider({ pricing, credentialPresence, children }: Provider
             ? { excludeDevice: syncConfig!.device_id }
             : { devices: deviceFilter })
         : Promise.resolve([]);
-      const anchorLocalPromise = deviceFilter === "local" || deviceFilter === "all"
+      const anchorLocalPromise = includeLocal
         ? getAgentQuotaHistory(anchorFrom, from - 1)
         : Promise.resolve<AgentQuotaSnapshot[]>([]);
       anchorsPromise = Promise.all([
         anchorLocalPromise,
         anchorRemotePromise.catch(() => []),
       ])
-        // 锚点先走同一套多端合并：窗口内远端本机同秒采样合并且升序，
-        // calculateAgentQuotaDeltas 按 ts < dayStartMs 自行筛选锚点候选
-        .then(([local, remote]) => mergeAgentQuotaSnapshots(local, remote))
+        // 先按同源同秒合并，再按窗口保留锚点，不在 Promise 中常驻整天的采样。
+        .then(([local, remote]) =>
+          Array.from(latestQuotaAnchors(mergeAgentQuotaSnapshots(local, remote), from).values())
+        )
         // 整体失败按空处理：增量退回"今日首条起算"的旧口径；同时把锚点缓存
         // 重置回 null（仅当缓存仍指向本轮 promise），空结果不缓存一整天、
         // 下一轮可重试（远端分支单独失败不重置——此时本机锚点仍可用，属合理降级）
@@ -2365,9 +2407,6 @@ export function DataProvider({ pricing, credentialPresence, children }: Provider
     ])
       .then(([local, remote, anchors]) => {
         if (reqId !== agentQuotaReqId.current) return;
-        const localSelected = deviceFilter === "local" || deviceFilter === "all"
-          ? local
-          : [];
         // 旧版本设备可能仍在上传「美元/百分比口径混用」的失真 Cursor 快照
         // （如 cursor_auto=65.02），合并前先用本机最新实时 plan 百分比作锚点过滤。
         // cursorCacheRef 读最新值，避免把 cache 加进本回调的依赖。
@@ -2377,7 +2416,7 @@ export function DataProvider({ pricing, credentialPresence, children }: Provider
               buildCursorQuotaAnchors(cursorCacheRef.current)
             )
           : remote;
-        const merged = mergeAgentQuotaSnapshots(localSelected, filteredRemote);
+        const merged = mergeAgentQuotaSnapshots(local, filteredRemote);
         // 锚点快照（0 点前 24h 窗口）与今日序列同一数组传入：
         // calculateAgentQuotaDeltas 把 ts < dayStartMs 的条目按分组键各取
         // 最后一条作锚点前置，今日条目不受影响（请求序号守卫不变）
@@ -2410,92 +2449,35 @@ export function DataProvider({ pricing, credentialPresence, children }: Provider
       .catch(() => {});
   }, []);
 
-  // ===== 后台定时刷新 z.ai + Codex + Claude：当前 deviceFilter 的所有预设范围（与 preset/custom 解耦）。
-  //      每 30s 刷一遍 today/1d/7d/30d → 切换预设范围时缓存命中、秒显。
-  //      用户停留在自定义视图时，当前 custom 范围也顺带刷一轮（复用既有
-  //      refreshZaiRange/refreshAgentRange 路径与 inflight 去重；custom 缓存 key 独立，
-  //      不混淆预设缓存）。Codex/Claude 与 z.ai 同一轮刷新，无需单独定时器错峰。
-  //      依赖不含 preset/custom：预设范围的 resolveRange 忽略 custom，custom 经 ref 读最新值。 =====
-  useEffect(() => {
-    const df = deviceFilter;
-    const tick = () => {
-      // 窗口隐藏时跳过本轮刷新（内存压降专项）：隐藏窗口里的 IPC 拉取 +
-      // 解析 + 写盘是纯浪费；恢复可见由下方 visibilitychange 补刷 effect
-      // 立即补一轮，数据不缺失
-      if (isDocHidden()) return;
-      for (const p of PRESET_RANGES) {
-        const [f, t] = resolveRange(p, custom);
-        refreshZaiRange(df, `${df}|${p}`, f, t, bucketOf(p));
-        refreshCodexRange(df, `${df}|${p}`, f, t, bucketOf(p));
-        refreshClaudeRange(df, `${df}|${p}`, f, t, bucketOf(p));
-        refreshKimiRange(df, `${df}|${p}`, f, t, bucketOf(p));
-        refreshDshRange(df, `${df}|${p}`, f, t, bucketOf(p));
-        refreshOpencodeRange(df, `${df}|${p}`, f, t, bucketOf(p));
-        refreshMinimaxcodeRange(df, `${df}|${p}`, f, t, bucketOf(p));
-      }
-      // 自定义视图当前展示的范围纳入本轮刷新：custom 无法预缓存（日期区间任意），
-      // 不顺带刷的话该视图只能靠按需补刷，lastUpdate 会长期显示旧时间
-      if (presetRef.current === "custom") {
-        const key = `${df}|${rangeKey("custom", customRef.current)}`;
-        const [f, t] = resolveRange("custom", customRef.current);
-        refreshZaiRange(df, key, f, t, bucketOf("custom"));
-        refreshCodexRange(df, key, f, t, bucketOf("custom"));
-        refreshClaudeRange(df, key, f, t, bucketOf("custom"));
-        refreshKimiRange(df, key, f, t, bucketOf("custom"));
-        refreshDshRange(df, key, f, t, bucketOf("custom"));
-        refreshOpencodeRange(df, key, f, t, bucketOf("custom"));
-        refreshMinimaxcodeRange(df, key, f, t, bucketOf("custom"));
-      }
-    };
-    // 延后首刷（500ms）：WebView 重载（首次打开 / 长期隐藏后被系统回收）后，
-    // 首屏先靠 localStorage 缓存渲染；挂载即并发发起十几个数据命令的话，
-    // 响应陆续回来的主线程处理（IPC 解析 + 全量缓存写盘）会推迟首帧，造成白屏
-    const first = setTimeout(tick, 500);
-    const timer = setInterval(tick, 30_000);
-    return () => {
-      clearTimeout(first);
-      clearInterval(timer);
-    };
-    // 故意不把 preset/custom 列入依赖：后台刷预设范围与二者无关（custom 仅在
-    // 自定义视图时经 ref 顺带刷新），列入会导致每次切范围重建定时器
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [deviceFilter, syncConfig, syncEnabled, pricing, refreshZaiRange, refreshCodexRange, refreshClaudeRange, refreshKimiRange, refreshDshRange, refreshOpencodeRange, refreshMinimaxcodeRange]);
+  const currentPreset = useCallback(() => presetRef.current, []);
+  const refreshLocalPreset = useCallback((range: RangePreset) => {
+    const customRange = customRef.current;
+    const [from, to] = resolveRange(range, customRange);
+    const key = `${deviceFilter}|${rangeKey(range, customRange)}`;
+    const bucket = bucketOf(range);
+    for (const refresh of [
+      refreshZaiRange, refreshCodexRange, refreshClaudeRange, refreshKimiRange,
+      refreshDshRange, refreshOpencodeRange, refreshMinimaxcodeRange,
+    ]) {
+      void refresh(deviceFilter, key, from, to, bucket);
+    }
+  }, [deviceFilter, refreshZaiRange, refreshCodexRange, refreshClaudeRange, refreshKimiRange,
+    refreshDshRange, refreshOpencodeRange, refreshMinimaxcodeRange]);
 
-  // ===== 后台定时刷新 Cursor：所有预设范围，降频 180s（网络慢，4 范围并行）。
-  //      账号级，不受 deviceFilter 影响。汇率每 tick 只读一次（与范围循环解耦）。
-  //      用户停留在自定义视图时，当前 custom 范围也顺带刷一轮（与 z.ai 后台
-  //      tick 同款 ref 模式；cursorCache 的 inflight 去重复用）。 =====
-  useEffect(() => {
-    const tick = () => {
-      // 窗口隐藏时跳过本轮刷新（内存压降专项，恢复可见由下方补刷 effect 兜底）
-      if (isDocHidden()) return;
-      // 每 tick 读一次汇率（用户可能在设置页改过），避免每个范围重复读。
-      // >0 校验：非法值（手改文件等）保持现值，与后端 load_fx_rate 的 7.2 兜底口径一致
-      getCursorConfig()
-        .then((cfg) => {
-          if (cfg.usd_cny_rate > 0) setFxRate(cfg.usd_cny_rate);
-        })
-        .catch(() => {});
-      for (const p of PRESET_RANGES) {
-        const [f, t] = resolveRange(p, custom);
-        refreshCursorRange(p, f, t);
-      }
-      // 自定义视图当前范围纳入本轮：lastUpdate 取 zai/cursor 两者较旧值，
-      // 只刷 z.ai 不刷 cursor 的话仍会被旧 cursor 条目拉低
-      if (presetRef.current === "custom") {
-        const [f, t] = resolveRange("custom", customRef.current);
-        refreshCursorRange(rangeKey("custom", customRef.current), f, t);
-      }
-    };
-    // 延后首刷（1.5s）错峰：避免与 z.ai 首刷、首屏渲染竞争主线程
-    const first = setTimeout(tick, 1_500);
-    const timer = setInterval(tick, 180_000);
-    return () => {
-      clearTimeout(first);
-      clearInterval(timer);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+  const refreshCursorPreset = useCallback((range: RangePreset) => {
+    // 每轮只在当前范围读一次汇率。
+    if (range === presetRef.current) {
+      void getCursorConfig().then(cfg => {
+        if (cfg.usd_cny_rate > 0) setFxRate(cfg.usd_cny_rate);
+      }).catch(() => {});
+    }
+    const customRange = customRef.current;
+    const [from, to] = resolveRange(range, customRange);
+    void refreshCursorRange(rangeKey(range, customRange), from, to);
   }, [refreshCursorRange]);
+
+  useRangeRefresh(rangesEnabled, currentPreset, refreshLocalPreset, 30_000, 500);
+  useRangeRefresh(rangesEnabled, currentPreset, refreshCursorPreset, 180_000, 1_500);
 
   // Quota 定时 30s（与范围无关）。延后首刷（2.5s）错峰，避免与首屏渲染竞争。
   // 隐藏态跳 tick、恢复可见立即补一轮（useHiddenAwareTimer，内存压降专项）
@@ -2551,18 +2533,20 @@ export function DataProvider({ pricing, credentialPresence, children }: Provider
     return () => document.removeEventListener("visibilitychange", onVisible);
   }, [refreshProviderQuota]);
 
-  // ===== 按需补刷：切到无缓存/过期范围，或配置就绪后补一次。
-  //      预设范围通常已被后台任务刷新 → 命中新鲜缓存 → 不请求、秒显。
-  //      依赖含 refreshZaiRange/refreshCursorRange/refreshCodexRange：pricing/syncConfig
-  //      就绪后函数重建，本 effect 重跑 → custom 范围用就绪配置重刷自愈（修复冷启动覆盖问题）。 =====
+  // 首显、恢复可见、设备和配置变更由上面的范围轮负责。这里只处理用户
+  // 切换日期，避免首显时快速返回的查询在首轮定时器触发后又请求一遍。
+  const previousRange = useRef(rangeKey(preset, custom));
   useEffect(() => {
+    const cKey = rangeKey(preset, custom);
+    if (previousRange.current === cKey) return;
+    previousRange.current = cKey;
+    if (!rangesEnabled || isDocHidden()) return;
     const [f, t] = resolveRange(preset, custom);
-    const zKey = `${deviceFilter}|${rangeKey(preset, custom)}`;
+    const zKey = `${deviceFilter}|${cKey}`;
     const zEntry = zaiCacheRef.current[zKey];
     if (!zEntry || Date.now() - zEntry.ts > ZAI_STALE_MS) {
       refreshZaiRange(deviceFilter, zKey, f, t, trendBucket);
     }
-    const cKey = rangeKey(preset, custom);
     const cEntry = cursorCacheRef.current[cKey];
     if (!cEntry || Date.now() - cEntry.ts > CURSOR_STALE_MS) {
       refreshCursorRange(cKey, f, t);
@@ -2591,45 +2575,7 @@ export function DataProvider({ pricing, credentialPresence, children }: Provider
     if (!mEntry || Date.now() - mEntry.ts > MINIMAXCODE_STALE_MS) {
       refreshMinimaxcodeRange(deviceFilter, zKey, f, t, trendBucket);
     }
-    // 仅在范围/设备/刷新函数变化时触发；不依赖 cache 内容（靠 ref 读最新值）
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [preset, custom, deviceFilter, trendBucket, refreshZaiRange, refreshCursorRange, refreshCodexRange, refreshClaudeRange, refreshKimiRange, refreshDshRange, refreshOpencodeRange, refreshMinimaxcodeRange]);
-
-  // ===== 窗口恢复可见时主动补刷：隐藏期间 setInterval 常被节流，恢复后立即补齐
-  //      当前 deviceFilter 的预设范围，保证"常驻新鲜"。
-  //      用户停留在自定义视图时，当前 custom 范围（z.ai + Codex + Cursor）同样补刷。 =====
-  useEffect(() => {
-    const onVisible = () => {
-      if (document.visibilityState !== "visible") return;
-      const df = deviceFilter;
-      for (const p of PRESET_RANGES) {
-        const [f, t] = resolveRange(p, custom);
-        refreshZaiRange(df, `${df}|${p}`, f, t, bucketOf(p));
-        refreshCodexRange(df, `${df}|${p}`, f, t, bucketOf(p));
-        refreshClaudeRange(df, `${df}|${p}`, f, t, bucketOf(p));
-        refreshKimiRange(df, `${df}|${p}`, f, t, bucketOf(p));
-        refreshDshRange(df, `${df}|${p}`, f, t, bucketOf(p));
-        refreshOpencodeRange(df, `${df}|${p}`, f, t, bucketOf(p));
-        refreshMinimaxcodeRange(df, `${df}|${p}`, f, t, bucketOf(p));
-        refreshCursorRange(p, f, t);
-      }
-      if (presetRef.current === "custom") {
-        const cKey = rangeKey("custom", customRef.current);
-        const [f, t] = resolveRange("custom", customRef.current);
-        refreshZaiRange(df, `${df}|${cKey}`, f, t, bucketOf("custom"));
-        refreshCodexRange(df, `${df}|${cKey}`, f, t, bucketOf("custom"));
-        refreshClaudeRange(df, `${df}|${cKey}`, f, t, bucketOf("custom"));
-        refreshKimiRange(df, `${df}|${cKey}`, f, t, bucketOf("custom"));
-        refreshDshRange(df, `${df}|${cKey}`, f, t, bucketOf("custom"));
-        refreshOpencodeRange(df, `${df}|${cKey}`, f, t, bucketOf("custom"));
-        refreshMinimaxcodeRange(df, `${df}|${cKey}`, f, t, bucketOf("custom"));
-        refreshCursorRange(cKey, f, t);
-      }
-    };
-    document.addEventListener("visibilitychange", onVisible);
-    return () => document.removeEventListener("visibilitychange", onVisible);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [deviceFilter, refreshZaiRange, refreshCursorRange, refreshCodexRange, refreshClaudeRange, refreshKimiRange, refreshDshRange, refreshOpencodeRange, refreshMinimaxcodeRange]);
+  }, [rangesEnabled, preset, custom, deviceFilter, trendBucket, refreshZaiRange, refreshCursorRange, refreshCodexRange, refreshClaudeRange, refreshKimiRange, refreshDshRange, refreshOpencodeRange, refreshMinimaxcodeRange]);
 
   // ===== 持久化：小对象（体积小，序列化无感知）state 变化即同步落盘；
   //      大缓存（zai/cursor/codex/claude/kimi/dsh/opencode/minimaxcode/

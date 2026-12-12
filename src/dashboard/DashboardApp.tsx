@@ -12,7 +12,8 @@
  * 同步与设备 / 凭证与账号 / 价格设置 / Agent 与 Skill / 皮肤中心 / 设置 /
  * 关于 十四个页面各自独立取数渲染。
  */
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { useFirstShow } from "../useFirstShow";
 import type { ComponentType } from "react";
 import type { MouseEvent as ReactMouseEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -50,23 +51,25 @@ import {
 import { CloseIcon, MaximizeIcon, MinimizeIcon, RestoreIcon } from "./icons";
 // 软件 logo：与 TitleBar / dashboard.html 的窗口图标同源
 import logo from "../assets/logo.png";
-import { OverviewPage } from "./OverviewPage";
-import { LogsPage } from "./logs/LogsPage";
-import { SpeedPage } from "./SpeedPage";
-import { ComparePage } from "./ComparePage";
-import { QuotaPage } from "./QuotaPage";
-import { ReportPage } from "./ReportPage";
-import { SkinPage } from "./SkinPage";
-import { PricingPage } from "./PricingPage";
-import { SessionsPage } from "./sessions/SessionsPage";
-import { SyncPage } from "./SyncPage";
-import { AccountsPage } from "./AccountsPage";
-import { AgentAssetsPage } from "./AgentAssetsPage";
-import { SettingsPage } from "./SettingsPage";
-import { AboutPage } from "./AboutPage";
 import { useRemoteUpdateState } from "./settings/UpdateSection";
 import { useAgentVisibilitySync } from "./agentVisibilitySync";
 import { useTableScrollFade } from "./useTableScrollFade";
+
+// 预热只加载导航壳。按入口拆分页面，直达日志或设置时也不启动总览查询。
+const OverviewPage = lazy(() => import("./OverviewPage").then(m => ({ default: m.OverviewPage })));
+const LogsPage = lazy(() => import("./logs/LogsPage").then(m => ({ default: m.LogsPage })));
+const SpeedPage = lazy(() => import("./SpeedPage").then(m => ({ default: m.SpeedPage })));
+const ComparePage = lazy(() => import("./ComparePage").then(m => ({ default: m.ComparePage })));
+const QuotaPage = lazy(() => import("./QuotaPage").then(m => ({ default: m.QuotaPage })));
+const ReportPage = lazy(() => import("./ReportPage").then(m => ({ default: m.ReportPage })));
+const SkinPage = lazy(() => import("./SkinPage").then(m => ({ default: m.SkinPage })));
+const PricingPage = lazy(() => import("./PricingPage").then(m => ({ default: m.PricingPage })));
+const SessionsPage = lazy(() => import("./sessions/SessionsPage").then(m => ({ default: m.SessionsPage })));
+const SyncPage = lazy(() => import("./SyncPage").then(m => ({ default: m.SyncPage })));
+const AccountsPage = lazy(() => import("./AccountsPage").then(m => ({ default: m.AccountsPage })));
+const AgentAssetsPage = lazy(() => import("./AgentAssetsPage").then(m => ({ default: m.AgentAssetsPage })));
+const SettingsPage = lazy(() => import("./SettingsPage").then(m => ({ default: m.SettingsPage })));
+const AboutPage = lazy(() => import("./AboutPage").then(m => ({ default: m.AboutPage })));
 
 /** 主区视图（新增页面时在此扩展） */
 type View =
@@ -282,6 +285,9 @@ function SidebarShellTop() {
 export function DashboardApp() {
   const { locale, setLocale, t } = useI18n();
   const [view, setView] = useState<View>("overview");
+  const shown = useFirstShow();
+  const [navigationReady, setNavigationReady] = useState(false);
+  const navigationRevision = useRef(0);
   // 表格横滚右缘渐隐的开关维护（全程持有，不随页面切换销毁）
   useTableScrollFade();
   // Agent 展示可见性联动（自悬浮窗 App.tsx 迁移）：主窗口在场的全程持有
@@ -345,6 +351,7 @@ export function DashboardApp() {
     let cancelled = false;
     listen<string>(DASHBOARD_NAVIGATE_EVENT, (event) => {
       if (NAVIGATABLE_VIEWS.includes(event.payload)) {
+        navigationRevision.current++;
         setView(event.payload as View);
       }
     })
@@ -361,24 +368,22 @@ export function DashboardApp() {
     };
   }, []);
 
-  // 冷建补发（省内存改造配套）：主窗口改为"关闭即销毁"后，每次打开都是
-  // 现场建窗，开窗方带 page 的跳页事件可能赶在本监听注册前被 Rust 侧
-  // emit 丢弃。Rust 侧建窗时把 page 暂存在 PENDING_PAGE（见 main_window.rs），
-  // 本组件挂载完成后主动取走一次——emit 先生效的场景这里返回 None，
-  // 不会重复切页；emit 被丢的场景由这里兜住，导航意图不丢。只在本窗口
-  // 生命周期开头跑一次；非 Tauri 环境（纯浏览器调试）invoke 会 reject，
-  // 静默跳过。
+  // Rust 在 show 前写入目标页。首次显示时再领取，避免直达日志等页面
+  // 先挂载总览并发出全年查询。领取期间收到的新导航优先。
   useEffect(() => {
+    if (!shown) return;
+    const revision = navigationRevision.current;
     invoke<string | null>("take_pending_dashboard_page")
       .then((page) => {
-        if (page && NAVIGATABLE_VIEWS.includes(page)) {
+        if (revision === navigationRevision.current && page && NAVIGATABLE_VIEWS.includes(page)) {
           setView(page as View);
         }
       })
       .catch(() => {
-        /* 静默：保持当前页 */
-      });
-  }, []);
+        /* 非 Tauri 调试或领取失败时保持当前页 */
+      })
+      .finally(() => setNavigationReady(true));
+  }, [shown]);
 
   // 命令面板快捷键：Ctrl/⌘ + K 开关（面板里再按一次即收起）。必须
   // preventDefault——Chromium 默认把 Ctrl+K 当成地址栏搜索，不拦会让焦点跑掉
@@ -439,38 +444,42 @@ export function DashboardApp() {
         </aside>
 
         <main className="db-main">
-          {view === "overview" ? (
-            <OverviewPage />
-          ) : view === "logs" ? (
-            <LogsPage />
-          ) : view === "sessions" ? (
-            <SessionsPage />
-          ) : view === "speed" ? (
-            <SpeedPage />
-          ) : view === "compare" ? (
-            <ComparePage />
-          ) : view === "quota" ? (
-            <QuotaPage />
-          ) : view === "report" ? (
-            <ReportPage agentVisibility={agentVisibility} />
-          ) : view === "sync" ? (
-            <SyncPage />
-          ) : view === "accounts" ? (
-            <AccountsPage />
-          ) : view === "pricing" ? (
-            <PricingPage />
-          ) : view === "agents" ? (
-            <AgentAssetsPage />
-          ) : view === "skin" ? (
-            <SkinPage />
-          ) : view === "about" ? (
-            <AboutPage />
-          ) : (
-            <SettingsPage
-              agentVisibility={agentVisibility}
-              onAgentVisibilityChange={setAgentVisible}
-              onOpenAccounts={() => setView("accounts")}
-            />
+          {navigationReady && (
+            <Suspense fallback={<div role="status" className="db-page">{t("common.loading")}</div>}>
+              {view === "overview" ? (
+                <OverviewPage />
+              ) : view === "logs" ? (
+                <LogsPage />
+              ) : view === "sessions" ? (
+                <SessionsPage />
+              ) : view === "speed" ? (
+                <SpeedPage />
+              ) : view === "compare" ? (
+                <ComparePage />
+              ) : view === "quota" ? (
+                <QuotaPage />
+              ) : view === "report" ? (
+                <ReportPage agentVisibility={agentVisibility} />
+              ) : view === "sync" ? (
+                <SyncPage />
+              ) : view === "accounts" ? (
+                <AccountsPage />
+              ) : view === "pricing" ? (
+                <PricingPage />
+              ) : view === "agents" ? (
+                <AgentAssetsPage />
+              ) : view === "skin" ? (
+                <SkinPage />
+              ) : view === "about" ? (
+                <AboutPage />
+              ) : (
+                <SettingsPage
+                  agentVisibility={agentVisibility}
+                  onAgentVisibilityChange={setAgentVisible}
+                  onOpenAccounts={() => setView("accounts")}
+                />
+              )}
+            </Suspense>
           )}
         </main>
       </div>

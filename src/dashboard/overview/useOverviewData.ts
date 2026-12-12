@@ -669,7 +669,7 @@ async function loadOverview(
   // 额度快照（Z.ai 与 Codex/Claude/Kimi/Cursor）与用量取数互相独立，同时发起
   const quotaFromMs = startOfLocalDay(addLocalDays(now, -QUOTA_LOOKBACK_DAYS));
   const zaiQuotaPromise = settle(() => getQuotaHistory(false, quotaFromMs));
-  const agentQuotaPromise = settle(() => getAgentQuotaHistory(quotaFromMs, now));
+  const agentQuotaPromise = settle(() => getAgentQuotaHistory(quotaFromMs, now, "latestPerSource"));
   const providerQuotaPromise = loadProviderQuotas();
 
   // 各 Agent 独立容错：先并发取回结果，再按 USAGE_AGENT_IDS 的固定顺序消费——
@@ -823,7 +823,11 @@ export function useOverviewData(): OverviewDataState {
   // 持久化快照只读一次：首帧即按上次完整口径渲染（无骨架、无「先少后多」）；
   // 模块缓存还在时直接复用、不重复解析 localStorage；跨天 / 结构不符时
   // loadPersistedOverview 返回 null，退回正常首载流程
-  const [persisted] = useState(() => overviewCache ?? loadPersistedOverview());
+  const initial = useRef<ReturnType<typeof loadPersistedOverview> | undefined>(undefined);
+  if (initial.current === undefined) {
+    initial.current = overviewCache ?? loadPersistedOverview();
+  }
+  const persisted = initial.current;
   const [data, setData] = useState<OverviewRaw | null>(
     persisted?.data ?? null
   );
@@ -881,7 +885,7 @@ export function useOverviewData(): OverviewDataState {
     manualRef.current = false;
 
     // 缓存命中：立即用旧数据渲染（无加载态）。模块缓存优先，其次持久化快照
-    const cached = manual ? null : (overviewCache ?? persisted);
+    const cached = manual ? null : (overviewCache ?? initial.current);
     if (cached) {
       setData(cached.data);
       setLastUpdatedAt(cached.at);
@@ -917,6 +921,9 @@ export function useOverviewData(): OverviewDataState {
 
     (async () => {
       try {
+        // StrictMode 首挂载会马上清理并重跑 effect，避免为已作废的首轮再查一年数据。
+        await Promise.resolve();
+        if (!isCurrent()) return;
         await loadOverview(syncRead, (payload) => {
           // 序号守卫：旧请求的结果一律丢弃
           if (!isCurrent()) return;
@@ -936,6 +943,8 @@ export function useOverviewData(): OverviewDataState {
             const at = Date.now();
             setLastUpdatedAt(at);
             overviewCache = { data: payload.data, at };
+            // 完整结果替换旧快照后，不再保留首屏那份全年数据。
+            initial.current = null;
             savePersistedOverview(payload.data, at);
           }
           setRemotePending(false);
@@ -953,8 +962,6 @@ export function useOverviewData(): OverviewDataState {
     return () => {
       cancelled = true;
     };
-    // persisted 在组件生命周期内不变，无需列入依赖
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [nonce]);
 
   const reload = useCallback(() => {

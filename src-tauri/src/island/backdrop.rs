@@ -2,8 +2,6 @@
 //! 桌面纹理。相邻区域只用于自动主题的亮度判断，采样避开窗口回采。
 //! 采集过程不修改窗口采集标志，避免录制画面闪烁。
 
-#[cfg(windows)]
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::sync::Arc;
 #[cfg(windows)]
 use std::sync::Mutex;
@@ -33,7 +31,8 @@ const DOWNSCALE: u32 = 3;
 #[derive(Clone, serde::Serialize)]
 pub struct BackdropFrame {
     pub revision: u32,
-    pub url: Option<Arc<str>>,
+    #[serde(skip)]
+    jpeg: Option<Arc<Vec<u8>>>,
     pub aligned: bool,
     /// 相邻区域帧的平均亮度（0..=1，Rust 侧随帧算好；Aligned / Unavailable
     /// 路径为 `None`——全窗折射帧不参与自动主题，前端不需要亮度）。
@@ -44,7 +43,7 @@ pub struct BackdropFrame {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FrameSource {
     Aligned,
-    Neighbor { width: u32, height: u32, hash: u64 },
+    Neighbor { width: u32, height: u32 },
     Unavailable,
 }
 
@@ -67,7 +66,7 @@ impl FrameCache {
             .cloned()
     }
 
-    fn update(&mut self, source: FrameSource, url: Option<String>, luminance: Option<f32>) {
+    fn update(&mut self, source: FrameSource, jpeg: Option<Arc<Vec<u8>>>, luminance: Option<f32>) {
         let revision = self
             .latest
             .as_ref()
@@ -76,19 +75,23 @@ impl FrameCache {
             source,
             BackdropFrame {
                 revision,
-                url: url.map(Arc::from),
+                jpeg,
                 aligned: source == FrameSource::Aligned,
                 luminance,
             },
         ));
     }
 
-    fn aligned(&mut self, url: String, known_revision: Option<u32>) -> Option<BackdropFrame> {
+    fn aligned(
+        &mut self,
+        jpeg: Arc<Vec<u8>>,
+        known_revision: Option<u32>,
+    ) -> Option<BackdropFrame> {
         let unchanged = self.latest.as_ref().is_some_and(|(source, frame)| {
-            *source == FrameSource::Aligned && frame.url.as_deref() == Some(url.as_str())
+            *source == FrameSource::Aligned && frame.jpeg.as_ref() == Some(&jpeg)
         });
         if !unchanged {
-            self.update(FrameSource::Aligned, Some(url), None);
+            self.update(FrameSource::Aligned, Some(jpeg), None);
         }
         self.reply(known_revision)
     }
@@ -98,16 +101,16 @@ impl FrameCache {
         source: FrameSource,
         luminance: Option<f32>,
         known_revision: Option<u32>,
-        encode: impl FnOnce() -> Result<String, String>,
-    ) -> Result<Option<BackdropFrame>, String> {
+    ) -> Option<BackdropFrame> {
+        // 邻域只影响自动明暗。亮度和尺寸相同时，前端可继续使用上次的值。
         if !self
             .latest
             .as_ref()
-            .is_some_and(|(latest, _)| *latest == source)
+            .is_some_and(|(latest, frame)| *latest == source && frame.luminance == luminance)
         {
-            self.update(source, Some(encode()?), luminance);
+            self.update(source, None, luminance);
         }
-        Ok(self.reply(known_revision))
+        self.reply(known_revision)
     }
 
     fn unavailable(&mut self, known_revision: Option<u32>) -> Option<BackdropFrame> {
@@ -138,40 +141,36 @@ fn backdrop_cache() -> Result<std::sync::MutexGuard<'static, FrameCache>, String
         .map_err(|_| "桌面底板缓存不可用".to_string())
 }
 
-/// 缩略图像素的 FNV-1a 64 位内容哈希（无依赖；只为相邻两拍的等值判断，
-/// 不承担抗碰撞安全职责——壁纸类画面哈希碰撞时最坏表现为少更新一拍底板，
-/// 下一拍内容变化自愈）。
-#[cfg(windows)]
-fn thumbnail_hash(image: &image::RgbaImage) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in image.as_raw() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100000001b3);
+/// 直接读取 GDI 的 BGRA。屏幕 DIB 的 alpha 是保留字节，不参与 Rec.709 计算。
+#[cfg(any(windows, test))]
+fn dib_luminance(bgra: &[u8]) -> f32 {
+    let mut rgb = [0u32; 3];
+    for px in bgra.chunks_exact(4) {
+        rgb[0] += u32::from(px[2]);
+        rgb[1] += u32::from(px[1]);
+        rgb[2] += u32::from(px[0]);
     }
-    hash
+    (0.2126 * rgb[0] as f32 + 0.7152 * rgb[1] as f32 + 0.0722 * rgb[2] as f32)
+        / (255.0 * (bgra.len() / 4).max(1) as f32)
 }
 
-/// 相邻区域缩略图的平均亮度（0..=1）。公式与被替换掉的前端
-/// `sampleBackdropLuminance` 完全一致：Rec.709 加权
-/// (0.2126R + 0.7152G + 0.0722B) / 255，alpha < 8 的像素不计入，
-/// 没有任何不透明像素时返回 `None`。
-///
-/// 在 Rust 侧随帧算好（capture 已持有 `RgbaImage`），前端邻域采样就不再
-/// 需要 `new Image()` + `decode()` 解码链——那条链的解码位图释放全靠 GC，
-/// 页面空闲时 GC 极少触发，正是渲染进程原生内存无上限堆积的来源。
+/// 折射帧为小端 u32 版本号 + JPEG。无变化、邻域亮度和不可用仍走轻量 JSON。
 #[cfg(any(windows, test))]
-fn average_luminance(image: &image::RgbaImage) -> Option<f32> {
-    let mut total = 0f32;
-    let mut count = 0u32;
-    for pixel in image.pixels() {
-        let [r, g, b, a] = pixel.0;
-        if a < 8 {
-            continue;
-        }
-        total += (0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b)) / 255.0;
-        count += 1;
+pub(super) fn response(frame: Option<BackdropFrame>) -> Result<tauri::ipc::Response, String> {
+    if let Some(BackdropFrame {
+        revision,
+        jpeg: Some(bytes),
+        ..
+    }) = &frame
+    {
+        let mut packet = Vec::with_capacity(4 + bytes.len());
+        packet.extend_from_slice(&revision.to_le_bytes());
+        packet.extend_from_slice(bytes);
+        return Ok(tauri::ipc::Response::new(packet));
     }
-    (count > 0).then(|| total / count as f32)
+    serde_json::to_string(&frame)
+        .map(tauri::ipc::Response::new)
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -179,110 +178,94 @@ mod cache_tests {
     use super::*;
 
     fn neighbor(width: u32, height: u32) -> FrameSource {
-        FrameSource::Neighbor {
-            width,
-            height,
-            hash: 7,
-        }
-    }
-
-    /// 亮度纯函数（与被替换的前端 sampleBackdropLuminance 公式对齐）
-    #[test]
-    fn luminance_of_flat_colors_matches_reference_weights() {
-        use image::RgbaImage;
-        let white = RgbaImage::from_pixel(4, 4, image::Rgba([255, 255, 255, 255]));
-        assert!((average_luminance(&white).unwrap() - 1.0).abs() < 1e-5);
-        let black = RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 0, 255]));
-        assert!(average_luminance(&black).unwrap().abs() < 1e-5);
-        // 纯红按 Rec.709 权重：0.2126
-        let red = RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]));
-        assert!((average_luminance(&red).unwrap() - 0.2126).abs() < 1e-4);
-    }
-
-    /// alpha < 8 的像素不计入；全透明图没有亮度（前端保持上一拍平滑值）
-    #[test]
-    fn luminance_skips_transparent_pixels_and_none_when_fully_clear() {
-        use image::RgbaImage;
-        let mut mixed = RgbaImage::from_pixel(2, 1, image::Rgba([255, 255, 255, 255]));
-        mixed.put_pixel(0, 0, image::Rgba([255, 255, 255, 0]));
-        assert!((average_luminance(&mixed).unwrap() - 1.0).abs() < 1e-5);
-        let clear = RgbaImage::from_pixel(2, 2, image::Rgba([120, 120, 120, 0]));
-        assert!(average_luminance(&clear).is_none());
+        FrameSource::Neighbor { width, height }
     }
 
     #[test]
-    fn resends_unacknowledged_neighbor_without_encoding_again() {
+    fn dib_luminance_uses_bgr_order_and_ignores_reserved_byte() {
+        assert_eq!(dib_luminance(&[0, 0, 0, 255]), 0.0);
+        assert!((dib_luminance(&[255, 255, 255, 0]) - 1.0).abs() < 1e-5);
+        assert!((dib_luminance(&[0, 0, 255, 0]) - 0.2126).abs() < 1e-5);
+        assert!((dib_luminance(&[0, 0, 255, 0, 255, 0, 0, 255]) - 0.1424).abs() < 1e-5);
+    }
+
+    #[test]
+    fn ipc_only_sends_image_bytes_for_aligned_frames() {
+        use tauri::ipc::{InvokeResponseBody, IpcResponse};
+        let mut cache = FrameCache::default();
+        let frame = cache.aligned(Arc::new(vec![255, 216, 255]), None);
+        let InvokeResponseBody::Raw(packet) = response(frame).unwrap().body().unwrap() else {
+            panic!()
+        };
+        assert_eq!(packet, vec![1, 0, 0, 0, 255, 216, 255]);
+        let frame = cache.neighbor(neighbor(10, 16), Some(0.5), None);
+        let InvokeResponseBody::Json(json) = response(frame).unwrap().body().unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+            serde_json::json!({"revision":2, "aligned":false, "luminance":0.5})
+        );
+        let InvokeResponseBody::Json(json) = response(None).unwrap().body().unwrap() else {
+            panic!()
+        };
+        assert_eq!(json, "null");
+    }
+
+    #[test]
+    fn resends_unacknowledged_neighbor_without_pixels() {
         let mut cache = FrameCache::default();
         let source = neighbor(10, 16);
-        let first = cache
-            .neighbor(source, Some(0.5), None, || Ok("neighbor".into()))
-            .unwrap()
-            .unwrap();
-        assert_eq!(first.luminance, Some(0.5));
-        let no_reencode = || panic!("cached pixels must not be re-encoded");
-        let missed = cache
-            .neighbor(source, Some(0.5), None, no_reencode)
-            .unwrap()
-            .unwrap();
+        let first = cache.neighbor(source, Some(0.5), None).unwrap();
+        let missed = cache.neighbor(source, Some(0.5), None).unwrap();
         assert_eq!(first.revision, missed.revision);
-        assert!(!missed.aligned);
+        assert!(!missed.aligned && missed.jpeg.is_none());
         assert_eq!(missed.luminance, Some(0.5));
-        assert!(Arc::ptr_eq(&first.url.unwrap(), &missed.url.unwrap()));
         assert!(cache
-            .neighbor(source, None, Some(first.revision), no_reencode)
-            .unwrap()
+            .neighbor(source, Some(0.5), Some(first.revision))
             .is_none());
-        let resized = cache
-            .neighbor(neighbor(16, 10), None, Some(first.revision), || {
-                Ok("resized".into())
-            })
-            .unwrap()
+        let changed = cache
+            .neighbor(source, Some(0.6), Some(first.revision))
             .unwrap();
-        assert_ne!(resized.revision, first.revision);
-        // 缩放后是另一帧：未提供亮度时不再沿用旧帧的值
-        assert_eq!(resized.luminance, None);
+        assert_ne!(first.revision, changed.revision);
+        assert!(cache
+            .neighbor(neighbor(16, 10), Some(0.6), Some(changed.revision))
+            .is_some());
     }
 
     #[test]
     fn returning_to_same_neighbor_pixels_after_aligned_frame_publishes_them() {
         let mut cache = FrameCache::default();
         let source = neighbor(10, 16);
-        let initial = cache
-            .neighbor(source, None, None, || Ok("neighbor".into()))
-            .unwrap()
-            .unwrap();
+        let initial = cache.neighbor(source, None, None).unwrap();
         let aligned = cache
-            .aligned("aligned".into(), Some(initial.revision))
+            .aligned(Arc::new(vec![1]), Some(initial.revision))
             .unwrap();
         assert!(aligned.aligned);
         assert!(cache
-            .aligned("aligned".into(), Some(aligned.revision))
+            .aligned(Arc::new(vec![1]), Some(aligned.revision))
             .is_none());
         let neighbor_again = cache
-            .neighbor(source, None, Some(aligned.revision), || Ok("neighbor".into()))
-            .unwrap()
+            .neighbor(source, None, Some(aligned.revision))
             .unwrap();
         assert_ne!(aligned.revision, neighbor_again.revision);
         assert!(!neighbor_again.aligned);
-        assert_eq!(neighbor_again.url.as_deref(), Some("neighbor"));
+        assert!(neighbor_again.jpeg.is_none());
     }
 
     #[test]
     fn unavailable_clears_aligned_frame_and_is_resendable_until_acknowledged() {
         let mut cache = FrameCache::default();
-        let aligned = cache.aligned("aligned".into(), None).unwrap();
+        let aligned = cache.aligned(Arc::new(vec![1]), None).unwrap();
         let missing = cache.unavailable(Some(aligned.revision)).unwrap();
         assert_ne!(missing.revision, aligned.revision);
         assert!(!missing.aligned);
-        assert_eq!(
-            serde_json::to_value(&missing).unwrap().get("url"),
-            Some(&serde_json::Value::Null)
-        );
+        assert!(missing.jpeg.is_none());
         assert_eq!(cache.unavailable(None).unwrap().revision, missing.revision);
         assert!(cache.unavailable(Some(missing.revision)).is_none());
 
         let recovered = cache
-            .aligned("aligned".into(), Some(missing.revision))
+            .aligned(Arc::new(vec![1]), Some(missing.revision))
             .unwrap();
         assert_ne!(recovered.revision, missing.revision);
         assert!(recovered.aligned);
@@ -291,7 +274,7 @@ mod cache_tests {
     #[test]
     fn paused_capture_only_reuses_frames_allowed_in_the_current_mode() {
         let mut cache = FrameCache::default();
-        let aligned = cache.aligned("aligned".into(), None).unwrap();
+        let aligned = cache.aligned(Arc::new(vec![1]), None).unwrap();
         assert_eq!(
             cache.during_capture(true, false, None).unwrap().revision,
             aligned.revision
@@ -299,12 +282,9 @@ mod cache_tests {
         let missing = cache
             .during_capture(false, true, Some(aligned.revision))
             .unwrap();
-        assert!(missing.url.is_none());
+        assert!(missing.jpeg.is_none());
         let neighbor = cache
-            .neighbor(neighbor(10, 16), None, Some(missing.revision), || {
-                Ok("neighbor".into())
-            })
-            .unwrap()
+            .neighbor(neighbor(10, 16), None, Some(missing.revision))
             .unwrap();
         assert_eq!(
             cache.during_capture(false, true, None).unwrap().revision,
@@ -313,7 +293,7 @@ mod cache_tests {
         assert!(cache
             .during_capture(false, false, Some(neighbor.revision))
             .unwrap()
-            .url
+            .jpeg
             .is_none());
     }
 }
@@ -332,7 +312,10 @@ fn monitor_for(hwnd: HWND) -> Option<desktop::Monitor> {
     if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
         return None;
     }
-    Some(desktop::Monitor { id: monitor.0 as usize, bounds: info.rcMonitor })
+    Some(desktop::Monitor {
+        id: monitor.0 as usize,
+        bounds: info.rcMonitor,
+    })
 }
 
 #[cfg(windows)]
@@ -439,7 +422,12 @@ fn sample_rect(
             return Some((visible_x, below_y, visible_w as u32, below_h as u32));
         }
         if above_h >= MIN_SIDE.min(h) {
-            return Some((visible_x, above_y - above_h, visible_w as u32, above_h as u32));
+            return Some((
+                visible_x,
+                above_y - above_h,
+                visible_w as u32,
+                above_h as u32,
+            ));
         }
     }
     None
@@ -517,14 +505,35 @@ mod tests {
     fn moving_window_rejects_overlap_without_rejecting_parallel_motion() {
         let sample = rect(900, 50, 1200, 600);
         let before = rect(100, 50, 880, 682);
-        assert!(sample_outside_motion(sample, before, rect(100, 95, 880, 727)));
-        assert!(sample_outside_motion(sample, before, rect(80, 95, 860, 727)));
-        assert!(!sample_outside_motion(sample, before, rect(130, 50, 910, 682)));
-        assert!(!sample_outside_motion(sample, before, rect(1210, 50, 1990, 682)));
+        assert!(sample_outside_motion(
+            sample,
+            before,
+            rect(100, 95, 880, 727)
+        ));
+        assert!(sample_outside_motion(
+            sample,
+            before,
+            rect(80, 95, 860, 727)
+        ));
+        assert!(!sample_outside_motion(
+            sample,
+            before,
+            rect(130, 50, 910, 682)
+        ));
+        assert!(!sample_outside_motion(
+            sample,
+            before,
+            rect(1210, 50, 1990, 682)
+        ));
     }
 
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
-        RECT { left, top, right, bottom }
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
     }
 }
 
@@ -541,7 +550,6 @@ pub fn capture(
     known_revision: Option<u32>,
     sample_neighbor: bool,
 ) -> Result<Option<BackdropFrame>, String> {
-    use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder, RgbaImage};
     use std::ffi::c_void;
     use std::mem::size_of;
     use windows::Win32::Graphics::Gdi::{
@@ -593,8 +601,8 @@ pub fn capture(
         if crate::island::capture_guard::active() {
             return paused();
         }
-        if let Some(url) = aligned.filter(|_| excluded()) {
-            return backdrop_cache().map(|mut cache| cache.aligned(url, known_revision));
+        if let Some(jpeg) = aligned.filter(|_| excluded()) {
+            return backdrop_cache().map(|mut cache| cache.aligned(jpeg, known_revision));
         }
     }
     if !excluded() {
@@ -625,7 +633,7 @@ pub fn capture(
         }
         window_rect(hwnd)
     };
-    let result = (|| -> Result<Option<RgbaImage>, String> {
+    let result = (|| -> Result<Option<f32>, String> {
         unsafe {
             let screen = GetDC(None);
             if screen.is_invalid() {
@@ -686,15 +694,10 @@ pub fn capture(
                         .then_some(copied.as_bool() && flushed.as_bool())
                 });
 
-            let image = if verified == Some(true) && !bits.is_null() {
+            let luminance = if verified == Some(true) && !bits.is_null() {
                 let len = (tw * th * 4) as usize;
                 let raw = std::slice::from_raw_parts(bits as *const u8, len);
-                let mut rgba = Vec::with_capacity(len);
-                for px in raw.chunks_exact(4) {
-                    // DIB 是 BGRA，alpha 通道在屏幕抓取里恒为 0，手动补满。
-                    rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
-                }
-                Some(RgbaImage::from_raw(tw as u32, th as u32, rgba).unwrap())
+                Some(dib_luminance(raw))
             } else {
                 None
             };
@@ -707,38 +710,23 @@ pub fn capture(
             if verified.is_none() {
                 return Ok(None);
             }
-            image.map(Some).ok_or_else(|| "StretchBlt 抓取桌面失败".to_string())
+            luminance
+                .map(Some)
+                .ok_or_else(|| "StretchBlt 抓取桌面失败".to_string())
         }
     })();
 
     if crate::island::capture_guard::active() {
         return paused();
     }
-    let Ok(Some(image)) = result else {
+    let Ok(Some(luminance)) = result else {
         return unavailable();
     };
-    // 比较相邻取样本身，未变化时复用已编码的图；客户端尚未收到就重发。
-    // 亮度随帧在 Rust 侧算好（见 average_luminance），前端邻域采样只读值。
     let source = FrameSource::Neighbor {
-        width: image.width(),
-        height: image.height(),
-        hash: thumbnail_hash(&image),
+        width: tw as u32,
+        height: th as u32,
     };
-    let luminance = average_luminance(&image);
-    let mut cache = backdrop_cache()?;
-    let result = cache.neighbor(source, luminance, known_revision, || {
-        let mut png = Vec::new();
-        PngEncoder::new(&mut png)
-            .write_image(
-                image.as_raw(),
-                image.width(),
-                image.height(),
-                ExtendedColorType::Rgba8,
-            )
-            .map_err(|error| format!("编码桌面背景失败: {error}"))?;
-        Ok(format!("data:image/png;base64,{}", STANDARD.encode(png)))
-    });
-    Ok(result.unwrap_or_else(|_| cache.unavailable(known_revision)))
+    Ok(backdrop_cache()?.neighbor(source, Some(luminance), known_revision))
 }
 
 #[cfg(not(target_os = "windows"))]

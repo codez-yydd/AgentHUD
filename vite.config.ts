@@ -8,7 +8,23 @@ const host = process.env.TAURI_DEV_HOST;
 
 // https://vite.dev/config/
 export default defineConfig(async () => ({
-  plugins: [react(), tailwindcss()],
+  plugins: [
+    react(),
+    tailwindcss(),
+    {
+      // 仅在显式开启的开发服务器中替换应用侧 IPC 导入，不更改 Tauri 或插件内部实现。
+      name: "agenthud-dev-perf",
+      apply: "serve",
+      enforce: "pre",
+      transform(code, id) {
+        // @ts-expect-error process is provided by Node
+        if (process.env.AGENTHUD_PERF !== "1" || !id.includes("/src/") ||
+            id.includes("/node_modules/") || id.endsWith("/devPerf.ts") || !/\.tsx?$/.test(id)) return;
+        if (!code.includes("@tauri-apps/api/")) return;
+        return code.replace(/(from\s+["'])@tauri-apps\/api\/(?:core|event)(["'])/g, "$1/src/devPerf.ts$2");
+      },
+    },
+  ],
 
   // 多入口：主面板 index.html + 独立桌面宠物窗口 pet.html（宠物功能
   // 第二阶段，Rust 侧以 WebviewUrl::App("pet.html") 加载；dev 模式下

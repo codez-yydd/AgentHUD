@@ -393,6 +393,8 @@ export interface MediaState {
   canPrev: boolean;
   canNext: boolean;
   cover: string;
+  /** 系统媒体只传当前封面 ID，网易云等 URL 来源仍走 cover。 */
+  coverId?: number;
   source: string;
 }
 
@@ -434,9 +436,10 @@ export type ClashToggleKind = "systemProxy" | "tun";
 export interface ClipItem {
   id: number;
   kind: "text" | "image";
-  text: string;
+  /** 预览环境的内联数据。桌面端完整正文和 PNG 只保留在 Rust。 */
+  text?: string;
   preview: string;
-  image: string;
+  image?: string;
   time: number;
   width: number;
   height: number;
