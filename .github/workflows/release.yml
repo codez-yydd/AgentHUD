@@ -45,7 +45,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 9f43055a0be8f37f96043bc78f1e00124a1ff614
+          ref: 39ca675c6cf7bd45146adb694e584cceb661ae32
 
       - name: 校验 tag 与版本号一致
         shell: bash
@@ -134,7 +134,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 9f43055a0be8f37f96043bc78f1e00124a1ff614
+          ref: 39ca675c6cf7bd45146adb694e584cceb661ae32
 
       - uses: actions/download-artifact@v4
         with:
@@ -172,7 +172,7 @@ jobs:
           if [[ -s "$NOTES_FILE" ]]; then
             NOTES_ARGS=(--notes-file "$NOTES_FILE")
           fi
-          gh release create "v$VERSION" --target 9f43055a0be8f37f96043bc78f1e00124a1ff614 out/* \
+          gh release create "v$VERSION" --target 39ca675c6cf7bd45146adb694e584cceb661ae32 out/* \
             --title "AgentHUD v$VERSION" \
             "${NOTES_ARGS[@]}" \
             --latest
