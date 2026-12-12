@@ -19,6 +19,7 @@ cc = "1"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+yaml_serde = "0.10"
 tauri = { version = "2", features = ["macos-private-api", "tray-icon", "image-png", "protocol-asset"] }
 tauri-plugin-opener = "2"
 # 单实例：第二次启动只唤醒已有窗口，避免两份进程抢全局快捷键
@@ -98,7 +99,6 @@ objc2-vision = { version = "0.3", default-features = false, features = ["VNObser
 webview2-com = "0.38.2"
 # 读取 Windows 系统代理设置（HKCU Internet Settings），wham/usage 实时额度查询用
 winreg = "0.52"
-yaml_serde = "0.10"
 # 截图复制兜底：arboard 的 CF_DIBV5 写失败时改走「只写 PNG 格式」
 clipboard-win = { version = "5.3", features = ["std"] }
 # 灵动岛：SMTC 媒体会话、Core Audio 音量、Wi-Fi/蓝牙电台、全屏检测
