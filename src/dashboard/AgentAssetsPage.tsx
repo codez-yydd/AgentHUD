@@ -177,7 +177,7 @@ export function AgentAssetsPage() {
 
   // ---- 手选原生文件/目录导入（契约 §7.3）----
   // 手选候选与 discover 项分开存放：候选自带完整 inspect 预览，且后续
-  // plan/pack 必须携带 sourceOverride（显式资源根），不能走 discover 根定位。
+  // plan/pack 必须携带 sourceOverride（手选原始路径），不能走 discover 根定位。
   const [importOpen, setImportOpen] = useState(false);
   const [importBusy, setImportBusy] = useState(false);
   const [importCandidates, setImportCandidates] = useState<
@@ -185,6 +185,7 @@ export function AgentAssetsPage() {
   >(null);
   const [importError, setImportError] = useState<AssetErrorInfo | null>(null);
   const importReq = useRef(0);
+  const lastPickedSkillFile = useRef(false);
 
   // ---- 展开的 inspect ----
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
@@ -281,6 +282,19 @@ export function AgentAssetsPage() {
     importEntry != null &&
     importEntry.status === "verified" &&
     importEntry.archivable;
+  const importDisabled =
+    !importCanArchive || importBusy || actionBusy != null || batchMode != null;
+  const supportsSkillFile =
+    kind === "skill" &&
+    capabilities?.some(
+      (c) =>
+        c.tool === tool &&
+        c.kind === kind &&
+        c.scope === "user" &&
+        c.native_format === "markdown-frontmatter" &&
+        c.status === "verified" &&
+        c.archivable
+    );
   const importBlockedReason = useMemo(() => {
     if (!capabilities) return t("common.loading");
     if (!importEntry) {
@@ -459,10 +473,10 @@ export function AgentAssetsPage() {
 
   /**
    * 手选原生文件/目录导入（契约 §7.3）：
-   * agent 走向导文件多选（按工具给扩展名过滤），skill 走目录选择；
+   * agent 走向导文件多选（按工具给扩展名过滤），skill 按能力选择目录或单文件；
    * 选完调 agent_assets_import_files 逐项展示结果，不识别项不阻断整批。
    */
-  const handleImportPick = useCallback(async () => {
+  const handleImportPick = useCallback(async (skillFile = false) => {
     if (!importCanArchive || importBusy) return;
     let picked: string | string[] | null = null;
     try {
@@ -477,6 +491,13 @@ export function AgentAssetsPage() {
               extensions: agentImportExtensions(tool),
             },
           ],
+        });
+      } else if (kind === "skill" && skillFile) {
+        picked = await openNativeDialog({
+          multiple: true,
+          directory: false,
+          title: t("dashboard.agentAssets.import.pickSkillFile"),
+          filters: [{ name: "Markdown", extensions: ["md"] }],
         });
       } else if (kind === "prompt") {
         picked = await openNativeDialog({
@@ -530,6 +551,7 @@ export function AgentAssetsPage() {
     );
     if (paths.length === 0) return;
 
+    lastPickedSkillFile.current = skillFile;
     const reqId = ++importReq.current;
     setImportOpen(true);
     setImportBusy(true);
@@ -1407,12 +1429,7 @@ export function AgentAssetsPage() {
               type="button"
               className="db-btn db-btn--sm"
               onClick={() => void handleImportPick()}
-              disabled={
-                !importCanArchive ||
-                importBusy ||
-                actionBusy != null ||
-                batchMode != null
-              }
+              disabled={importDisabled}
               title={
                 importBlockedReason ??
                 t("dashboard.agentAssets.import.actionTitle")
@@ -1420,8 +1437,21 @@ export function AgentAssetsPage() {
             >
               {importBusy
                 ? t("dashboard.agentAssets.import.busy")
-                : t("dashboard.agentAssets.import.action")}
+                : supportsSkillFile
+                  ? t("dashboard.agentAssets.import.folder")
+                  : t("dashboard.agentAssets.import.action")}
             </button>
+            {supportsSkillFile && (
+              <button
+                type="button"
+                className="db-btn db-btn--sm"
+                onClick={() => void handleImportPick(true)}
+                disabled={importDisabled}
+                title={t("dashboard.agentAssets.import.pickSkillFile")}
+              >
+                {t("dashboard.agentAssets.import.file")}
+              </button>
+            )}
           </div>
         }
       >
@@ -1434,7 +1464,7 @@ export function AgentAssetsPage() {
             serverSupported={serverSupported}
             uploadBlockedReason={uploadBlockedReason}
             actionBusy={actionBusy}
-            onRepick={() => void handleImportPick()}
+            onRepick={() => void handleImportPick(supportsSkillFile && lastPickedSkillFile.current)}
             onClear={clearImport}
             onAction={(ref, action) => void openPlanFlow(ref, action)}
           />
@@ -2282,7 +2312,7 @@ export function AgentAssetsPage() {
 /** 上传确认弹层状态（含 409 冲突分支与幂等请求 ID）。 */
 /**
  * 页面内本地资源引用：discover 项 sourceOverride=null；手选导入项必须携带
- * 显式资源根（candidate.source_root），plan/pack 都按它定位。
+ * 手选文件或目录的原始路径（candidate.path），plan/pack 都按它定位。
  */
 interface LocalAssetRef {
   asset: DiscoveredAsset;
@@ -2349,6 +2379,7 @@ interface RemoteDialogState {
 /** 手选 agent 文件的扩展名（与各适配器 ensure_agent_file 的允许列表一致）。 */
 function agentImportExtensions(toolId: string): string[] {
   if (toolId === "codex") return ["toml"];
+  if (toolId === "dsh") return ["yaml", "yml"];
   if (toolId === "kimi") return ["md", "yaml", "yml"];
   return ["md"];
 }
@@ -2895,8 +2926,8 @@ function ImportResultsPanel({
 
             const key = `import:${candidate.path}`;
             const rowBusy = actionBusy?.key === key;
-            const override =
-              candidate.source_root ?? candidateAsset.source_root;
+            // 单文件的 source_root 是父目录，重新解析时必须传原始选择路径。
+            const override = candidate.path;
             const report: InspectionReport = {
               asset: candidateAsset,
               metadata: candidateMeta,

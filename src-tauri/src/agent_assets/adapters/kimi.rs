@@ -8,7 +8,7 @@
 //!   `<project>/.agents/agents/`。目录递归扫描 `.md`。frontmatter 的
 //!   `name` 缺省时回退文件名；`description` 必填；保留 `override`/`whenToUse`。
 //!   官方文档：<https://www.kimi.com/code/docs/en/kimi-code-cli/customization/agents.html>
-//! - 当前版 Skill：目录型 `SKILL.md`。用户级 `$KIMI_CODE_HOME/skills/` 与
+//! - 当前版 Skill：目录型 `SKILL.md` 与顶层单文件 `*.md`。用户级 `$KIMI_CODE_HOME/skills/` 与
 //!   `~/.agents/skills/`；项目级 `.kimi-code/skills/` 与 `.agents/skills/`。
 //!   官方文档：<https://www.kimi.com/code/docs/en/kimi-code-cli/customization/skills.html>
 //! - 旧 kimi-cli（Python，已归档）：YAML 格式，`version: 1` + `agent:` 映射，
@@ -29,13 +29,12 @@ use crate::agent_assets::adapter::{
     require_project_root, Adapter, AssetMetadata, DiscoveredAsset, ExportPlan, ExportPlanBuilder,
     FileBrief, InspectionReport, PlannedFile,
 };
-use crate::agent_assets::adapters::common;
 use crate::agent_assets::adapters::zcode::parse_frontmatter;
+use crate::agent_assets::adapters::{common, markdown_skills};
 use crate::agent_assets::capabilities::{entries_for, CapabilityEntry, KIMI};
 use crate::agent_assets::{AssetError, AssetKind, Scope};
 
 const FM: &str = "markdown-frontmatter";
-const SKILL_DIR: &str = "skill-dir";
 const YAML_LEGACY: &str = "yaml-legacy";
 
 /// Kimi Code 内置子代理（目录文件需 `override: true` 才能覆盖）。
@@ -84,20 +83,22 @@ impl KimiAdapter {
         }
     }
 
-    fn skill_roots(&self, scope: Scope, project_root: Option<&Path>) -> Vec<PathBuf> {
-        match scope {
-            Scope::User => vec![
-                self.kimi_home.join("skills"),
-                self.home.join(".agents").join("skills"),
-            ],
+    fn skill_roots(
+        &self,
+        scope: Scope,
+        project_root: Option<&Path>,
+    ) -> Vec<(PathBuf, &'static str)> {
+        let (native, base) = match scope {
+            Scope::User => (self.kimi_home.clone(), self.home.as_path()),
             Scope::Project => {
                 let p = project_root.unwrap_or_else(|| Path::new(""));
-                vec![
-                    p.join(".kimi-code").join("skills"),
-                    p.join(".agents").join("skills"),
-                ]
+                (p.join(".kimi-code"), p)
             }
-        }
+        };
+        vec![
+            (native.join("skills"), "Kimi Code 专属目录"),
+            (base.join(".agents").join("skills"), "共享 .agents 目录"),
+        ]
     }
 }
 
@@ -311,7 +312,11 @@ impl Adapter for KimiAdapter {
         require_project_root(scope, project_root)?;
         match kind {
             AssetKind::Agent => self.discover_agents(scope, project_root),
-            AssetKind::Skill => self.discover_skills(scope, project_root),
+            AssetKind::Skill => Ok(markdown_skills::discover(
+                KIMI,
+                scope,
+                self.skill_roots(scope, project_root),
+            )),
             AssetKind::Prompt => Ok(self.discover_prompts(scope, project_root)),
         }
     }
@@ -450,39 +455,8 @@ impl Adapter for KimiAdapter {
                 )
             }
             AssetKind::Skill => {
-                let root = common::import_skill_root(path, &md)?;
-                let name = root
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                if !common::safe_segment(&name) {
-                    return Err(AssetError::validation(format!(
-                        "skill 目录名不能作为安全 native_id: {name}"
-                    )));
-                }
-                let mut display = name.clone();
-                let mut description = None;
-                match common::read_text(&root.join("SKILL.md"))
-                    .as_deref()
-                    .and_then(parse_frontmatter)
-                {
-                    Some(fm) => {
-                        if let Some(n) = common::scalar_field(&fm, "name") {
-                            display = n;
-                        }
-                        description = common::scalar_field(&fm, "description");
-                    }
-                    None => warnings
-                        .push("SKILL.md frontmatter 缺失或未闭合，元数据降级（不影响归档）".into()),
-                }
-                (
-                    root,
-                    "SKILL.md".to_string(),
-                    name.clone(),
-                    display,
-                    description,
-                    SKILL_DIR,
-                )
+                let asset = markdown_skills::import(KIMI, path, &md)?;
+                return self.inspect_found(kind, &asset);
             }
             AssetKind::Prompt => unreachable!("prompt 已在入口提前返回"),
         };
@@ -678,91 +652,6 @@ impl KimiAdapter {
         Ok(out)
     }
 
-    fn discover_skills(
-        &self,
-        scope: Scope,
-        project_root: Option<&Path>,
-    ) -> Result<Vec<DiscoveredAsset>, AssetError> {
-        let roots = self.skill_roots(scope, project_root);
-        let mut grouped: BTreeMap<String, Vec<(usize, DiscoveredAsset)>> = BTreeMap::new();
-        for (root_idx, root) in roots.iter().enumerate() {
-            let rd = match std::fs::read_dir(root) {
-                Ok(rd) => rd,
-                Err(_) => continue,
-            };
-            let mut names: Vec<_> = rd.filter_map(|e| e.ok()).collect();
-            names.sort_by_key(|e| e.file_name());
-            for entry in names {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.') || !entry.path().is_dir() {
-                    continue;
-                }
-                if !common::safe_segment(&name) || !entry.path().join("SKILL.md").is_file() {
-                    continue;
-                }
-                let mut warnings = Vec::new();
-                if root_idx > 0 {
-                    warnings.push(format!(
-                        "来源：共享 .agents 目录 {}（Kimi Code 兼容读取；建议安装到工具专属目录）",
-                        root.display()
-                    ));
-                }
-                let mut display = name.clone();
-                let mut description = None;
-                match common::read_text(&entry.path().join("SKILL.md"))
-                    .as_deref()
-                    .and_then(parse_frontmatter)
-                {
-                    Some(fm) => {
-                        if let Some(n) = common::scalar_field(&fm, "name") {
-                            display = n;
-                        }
-                        description = common::scalar_field(&fm, "description");
-                    }
-                    None => warnings.push(
-                        "SKILL.md frontmatter 缺失或未闭合，元数据降级（不影响归档）".to_string(),
-                    ),
-                }
-                grouped.entry(name.clone()).or_default().push((
-                    root_idx,
-                    DiscoveredAsset {
-                        tool: KIMI.into(),
-                        kind: AssetKind::Skill,
-                        scope,
-                        native_id: name,
-                        native_format: SKILL_DIR.into(),
-                        display_name: display,
-                        description,
-                        entry_path: "SKILL.md".into(),
-                        warnings,
-                        source_root: entry.path().to_string_lossy().into_owned(),
-                    },
-                ));
-            }
-        }
-        let mut out = Vec::new();
-        for (_, mut group) in grouped {
-            group.sort_by_key(|(idx, _)| *idx);
-            if group.len() > 1 {
-                let others: Vec<String> = group
-                    .iter()
-                    .skip(1)
-                    .map(|(_, a)| a.source_root.clone())
-                    .collect();
-                if let Some((_, first)) = group.first_mut() {
-                    first.warnings.push(format!(
-                        "同名 skill 也存在于 {}；按工具专属目录优先，仅纳管本条",
-                        others.join("、")
-                    ));
-                }
-            }
-            if let Some((_, first)) = group.into_iter().next() {
-                out.push(first);
-            }
-        }
-        Ok(out)
-    }
-
     fn discover_prompts(&self, scope: Scope, project_root: Option<&Path>) -> Vec<DiscoveredAsset> {
         let specs = match scope {
             Scope::User => vec![
@@ -942,16 +831,15 @@ impl KimiAdapter {
                         metadata.frontmatter_raw = Some(fm.raw.clone());
                         sensitive = common::frontmatter_sensitive_hints(&skill_md, &fm);
                     }
+                    None if found.native_format == FM => {
+                        metadata.parsed_ok = true; // 单文件允许省略 frontmatter
+                    }
                     None => {
-                        metadata.parse_error =
-                            Some("SKILL.md frontmatter 缺失或未闭合".to_string());
-                        warnings.push(
-                            "SKILL.md frontmatter 解析失败，已降级为纯文本（归档不受影响）"
-                                .to_string(),
-                        );
+                        metadata.parse_error = Some("SKILL.md frontmatter 缺失或未闭合".into());
+                        warnings.push("SKILL.md 元数据降级为纯文本（归档不受影响）".into());
                     }
                 }
-                files = common::walk_skill_dir(root, &mut warnings)?;
+                files = markdown_skills::files(found, &mut warnings)?;
                 if !files.iter().any(|f| f.path == skill_md) {
                     return Err(AssetError::not_found(format!(
                         "skill 目录缺少入口文件 {skill_md}"

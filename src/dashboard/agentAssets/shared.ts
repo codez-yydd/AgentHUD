@@ -127,7 +127,7 @@ export function remoteScopeLabel(t: TFn, scope: string): string {
 
 // ===== 能力矩阵纯判断 =====
 
-/** 是否整款工具的占位条目（DSH / MiniMax pending）。 */
+/** 是否整款工具均为占位条目。 */
 export function isToolPending(
   capabilities: CapabilityEntry[] | null,
   toolId: string

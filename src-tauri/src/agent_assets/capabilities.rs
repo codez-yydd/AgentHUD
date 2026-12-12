@@ -1,9 +1,7 @@
 //! §5 能力位四档静态矩阵（契约 `doc/agent-assets-contract.md`）。
 //!
 //! 这是**单一事实来源**：前端按它显示动作、适配器按它拒绝越界请求。
-//! C/D/E 工作包在各自 PR 中校正对应工具的行并补 `verified_versions`；
-//! DSH / MiniMax 首期只是 `pending` 占位（全 false，前端不可操作），
-//! 待发行版验证后由 E 打开。
+//! DSH 与 MiniMax 的 Agent 仅提取原生声明，不自动注册插件或改写 Agent 配置。
 //!
 //! 目录/格式核对来源（2026-11-09，C/D 工作包）：
 //!
@@ -69,7 +67,7 @@ pub struct CapabilityEntry {
     /// 可安装：适配器能在本机安全写入并注册。
     pub installable: bool,
     pub native_format: String,
-    /// `verified`（已按实际版本验证）/ `pending`（占位待验证，一律不可操作）。
+    /// `verified`（已开放，实测版本另见 verified_versions）/ `pending`（占位待验证，一律不可操作）。
     pub status: String,
     /// 实测过的适用版本（C/D/E 在 PR 中补齐；A 期留空）。
     #[serde(default)]
@@ -116,30 +114,6 @@ fn scan_archive(
     }
 }
 
-/// `pending` 占位条目（DSH / MiniMax：待发行版验证，四档全 false）。
-fn pending(
-    tool: &str,
-    kind: AssetKind,
-    scope: Scope,
-    native_format: &str,
-    notes: &str,
-) -> CapabilityEntry {
-    CapabilityEntry {
-        tool: tool.to_string(),
-        display_name: tool_display_name(tool).unwrap_or(tool).to_string(),
-        kind,
-        scope,
-        scannable: false,
-        archivable: false,
-        native_exportable: false,
-        installable: false,
-        native_format: native_format.to_string(),
-        status: "pending".to_string(),
-        verified_versions: Vec::new(),
-        notes: notes.to_string(),
-    }
-}
-
 const FM: &str = "markdown-frontmatter";
 const SKILL: &str = "skill-dir";
 const MD_PROMPT: &str = "markdown";
@@ -157,7 +131,14 @@ pub fn all_entries() -> Vec<CapabilityEntry> {
             AssetKind::Agent,
             Scope::User,
             FM,
-            "安装 = 写入 ~/.zcode/agents/<name>.md，同卷暂存 + 原子发布；子代理首期仅用户级",
+            "安装 = 写入 ~/.zcode/agents/<name>.md，同卷暂存 + 原子发布",
+        ),
+        scan_archive(
+            ZCODE,
+            AssetKind::Agent,
+            Scope::Project,
+            FM,
+            "扫描项目 .zcode/agents/*.md，可归档和原生导出",
         ),
         full(
             ZCODE,
@@ -207,7 +188,7 @@ pub fn all_entries() -> Vec<CapabilityEntry> {
             AssetKind::Skill,
             Scope::User,
             SKILL,
-            "保留附属资源及 agents/openai.yaml",
+            "扫描 ~/.agents/skills 与 $CODEX_HOME/skills，同名优先共享目录；保留附属资源及 agents/openai.yaml",
         ),
         full(CODEX, AssetKind::Skill, Scope::Project, SKILL, ""),
         full(
@@ -246,7 +227,7 @@ pub fn all_entries() -> Vec<CapabilityEntry> {
             AssetKind::Prompt,
             Scope::User,
             MD_PROMPT,
-            "全局提示词 ~/.claude/CLAUDE.md（同时会被 OpenCode 作为无 AGENTS.md 时的兼容回退）",
+            "全局提示词 $CLAUDE_CONFIG_DIR/CLAUDE.md，默认 ~/.claude/CLAUDE.md",
         ),
         full(
             CLAUDE,
@@ -326,7 +307,7 @@ pub fn all_entries() -> Vec<CapabilityEntry> {
             AssetKind::Skill,
             Scope::User,
             SKILL,
-            "也读 Claude 与共享目录",
+            "支持分组目录和顶层 Markdown，专属目录优先，其次为 .agents、.claude",
         ),
         full(OPENCODE, AssetKind::Skill, Scope::Project, SKILL, ""),
         full(
@@ -343,87 +324,68 @@ pub fn all_entries() -> Vec<CapabilityEntry> {
             MD_PROMPT,
             "项目级提示词 <project>/AGENTS.md（同目录无 AGENTS.md 时兼容读 CLAUDE.md）",
         ),
-        // ---- DSH（E 工作包；占位）----
-        pending(
-            DSH,
-            AssetKind::Agent,
-            Scope::User,
-            "dsh-preset",
-            "待发行版验证：Agent Preset 的导入入口与 bundle/profile 安装流程",
-        ),
-        pending(
-            DSH,
-            AssetKind::Agent,
-            Scope::Project,
-            "dsh-preset",
-            "待发行版验证",
-        ),
-        pending(
-            DSH,
-            AssetKind::Skill,
-            Scope::User,
-            SKILL,
-            "待发行版验证：<dshHome>/skills 与 .dsh/skills；预览禁止求值 !!js",
-        ),
-        pending(DSH, AssetKind::Skill, Scope::Project, SKILL, "待发行版验证"),
-        pending(
-            DSH,
-            AssetKind::Prompt,
-            Scope::User,
-            MD_PROMPT,
-            "待发行版验证全局提示词路径",
-        ),
-        pending(
-            DSH,
-            AssetKind::Prompt,
-            Scope::Project,
-            MD_PROMPT,
-            "待发行版验证",
-        ),
-        // ---- MiniMax Code（E 工作包；占位）----
-        pending(
-            MINIMAX,
-            AssetKind::Agent,
-            Scope::User,
-            FM,
-            "待发行版验证：原生 agent.md 与导入格式仅做已确认样例的原样归档",
-        ),
-        pending(
-            MINIMAX,
-            AssetKind::Agent,
-            Scope::Project,
-            FM,
-            "待发行版验证",
-        ),
-        pending(
-            MINIMAX,
-            AssetKind::Skill,
-            Scope::User,
-            SKILL,
-            "待发行版验证：~/.agents/skills/ 与项目 .minimax/skills/；Skill 可先行",
-        ),
-        pending(
-            MINIMAX,
-            AssetKind::Skill,
-            Scope::Project,
-            SKILL,
-            "待发行版验证",
-        ),
-        pending(
-            MINIMAX,
-            AssetKind::Prompt,
-            Scope::User,
-            MD_PROMPT,
-            "待发行版验证全局提示词路径",
-        ),
-        pending(
-            MINIMAX,
-            AssetKind::Prompt,
-            Scope::Project,
-            MD_PROMPT,
-            "待发行版验证",
-        ),
+        scan_archive(DSH, AssetKind::Agent, Scope::User, "dsh-preset", "读取用户和各 profile 的 Cordis 预设，按单条导出，不执行插件"),
+        scan_archive(DSH, AssetKind::Agent, Scope::Project, "dsh-preset", "读取项目 package.json 中 dsh.bundle.patch 声明的本地预设"),
+        scan_archive(MINIMAX, AssetKind::Agent, Scope::User, FM, "仅归档自定义 agents/<name>/agent.md，需手动注册"),
     ];
+    for scope in [Scope::User, Scope::Project] {
+        entries.push(full(
+            DSH,
+            AssetKind::Skill,
+            scope,
+            SKILL,
+            "专属 skills 目录优先，其次为共享 .agents/skills",
+        ));
+        entries.push(full(
+            DSH,
+            AssetKind::Skill,
+            scope,
+            FM,
+            "顶层 Markdown Skill",
+        ));
+        entries.push(full(
+            MINIMAX,
+            AssetKind::Skill,
+            scope,
+            SKILL,
+            "扫描专属目录和兼容来源，安装仅写专属目录",
+        ));
+        entries.push(full(
+            DSH,
+            AssetKind::Prompt,
+            scope,
+            MD_PROMPT,
+            "用户 AGENTS.md 与共享提示词，项目 AGENTS / CLAUDE 及 local 文件",
+        ));
+        entries.push(full(
+            MINIMAX,
+            AssetKind::Prompt,
+            scope,
+            MD_PROMPT,
+            "用户配置目录或项目根下的 AGENTS.md",
+        ));
+    }
+
+    entries.push(scan_archive(
+        MINIMAX,
+        AssetKind::Skill,
+        Scope::User,
+        "minimax-agent-skill",
+        "Agent 专属 Skill 需手动还原，避免误装为全局资源",
+    ));
+
+    // 单文件不能走目录型安装逻辑，保留原始文件名供手动安装。
+    for tool in [KIMI, OPENCODE] {
+        for scope in [Scope::User, Scope::Project] {
+            entries.push(scan_archive(
+                tool,
+                AssetKind::Skill,
+                scope,
+                FM,
+                "顶层单文件 Skill，可归档与原生导出",
+            ));
+        }
+    }
 
     // C/D：四款工具已按官方文档核对目录与格式；本机未安装 CLI，版本列表留空。
     for e in entries.iter_mut() {

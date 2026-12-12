@@ -1,4 +1,4 @@
-//! 「Agent 与 Skill 管理」（agent_assets）：桌面端骨架与首期适配器（A + C/D）。
+//! 「Agent 与 Skill 管理」（agent_assets）：桌面端与七款工具适配器。
 //!
 //! 上游方案：`doc/agent-skill-management-plan.md`；三端（服务端 B、适配器 C/D/E、
 //! 前端 F）共同遵守的契约见 `doc/agent-assets-contract.md`，本目录的 Rust 结构体
@@ -11,8 +11,8 @@
 //! - [`bundle`]：§3 资源包打包（磁盘收集→安全检查→SHA-256→清单+内容）、
 //!   解析与指纹复验；
 //! - [`adapter`]：§6 适配器 trait 与 DTO；[`adapters`] 内为各工具实现
-//!   （zcode 参考实现 + codex/claude/kimi/opencode 首期适配器）；
-//! - [`capabilities`]：§5 能力位四档静态矩阵（DSH/MiniMax 占位待发行版验证）；
+//!   （zcode、codex、claude、kimi、opencode、dsh 和 minimax）；
+//! - [`capabilities`]：§5 能力位四档静态矩阵；
 //! - [`registry`]：工具 ID → 适配器实例的分发；
 //! - [`install`]：共用安装 / 原生导出层（指纹复验、路径安全、冲突备份、
 //!   同卷暂存 + 原子发布）；
@@ -198,7 +198,7 @@ fn join_error(e: tauri::Error) -> AssetError {
     AssetError::internal(format!("后台任务失败: {e}"))
 }
 
-/// 本地能力矩阵（契约 §5；含 DSH/MiniMax 的 pending 占位）。
+/// 本地能力矩阵（契约 §5）。
 #[tauri::command]
 pub async fn agent_assets_capabilities() -> Result<Vec<CapabilityEntry>, AssetError> {
     Ok(
@@ -306,7 +306,7 @@ pub async fn agent_assets_pack(
             project_root.as_deref().map(std::path::Path::new),
             source_override.as_deref().map(std::path::Path::new),
         )?;
-        // 普通资源从磁盘收集；jsonc-inline 使用适配器提取的内存片段（契约 §3.4）。
+        // 普通资源从磁盘收集；jsonc-inline 与 dsh-preset 使用适配器提取的内存片段（契约 §3.4）。
         bundle::pack_plan(&plan)
     })
     .await
@@ -562,6 +562,27 @@ mod tests {
     }
 
     #[test]
+    fn real_directory_prompts_gated() {
+        if std::env::var_os("AGENTHUD_AGENT_ASSETS_REALDIR").is_none() {
+            return;
+        }
+        for tool in [
+            "zcode", "codex", "claude", "kimi", "opencode", "dsh", "minimax",
+        ] {
+            let adapter = registry::adapter_for(tool).unwrap();
+            let items = adapter
+                .discover(AssetKind::Prompt, Scope::User, None)
+                .unwrap();
+            println!("真实目录 {tool} prompts: {} 个", items.len());
+            for item in items {
+                adapter
+                    .inspect(AssetKind::Prompt, Scope::User, &item.native_id, None)
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn capability_matrix_basic_invariants() {
         let entries = registry::all_capabilities();
         // 七款工具全部在矩阵中
@@ -592,18 +613,27 @@ mod tests {
                 assert!(!e.scannable && !e.archivable && !e.native_exportable && !e.installable);
             }
         }
-        // 关键条目抽查：zcode 用户级 agent 四档全开；dsh 占位
+        // 关键条目抽查：zcode 用户级 agent 四档全开
         let zc = entries
             .iter()
             .find(|e| e.tool == "zcode" && e.kind == AssetKind::Agent && e.scope == Scope::User)
             .expect("zcode 用户级 agent 条目");
         assert!(zc.scannable && zc.archivable && zc.native_exportable && zc.installable);
-        assert!(entries
-            .iter()
-            .any(|e| e.tool == "dsh" && e.status == "pending"));
-        assert!(entries
-            .iter()
-            .any(|e| e.tool == "minimax" && e.status == "pending"));
+        for tool in ["dsh", "minimax"] {
+            assert!(registry::adapter_for(tool).is_ok());
+            for scope in [Scope::User, Scope::Project] {
+                for kind in [AssetKind::Skill, AssetKind::Prompt] {
+                    assert!(entries.iter().any(|e| e.tool == tool
+                        && e.scope == scope
+                        && e.kind == kind
+                        && e.installable));
+                }
+            }
+            assert!(entries.iter().any(|e| e.tool == tool
+                && e.kind == AssetKind::Agent
+                && e.native_exportable
+                && !e.installable));
+        }
         // 未知工具查不到适配器
         assert!(registry::adapter_for("nope").is_err());
     }
@@ -831,7 +861,10 @@ mod tests {
             .unwrap();
         assert_eq!(oc_proj.len(), 2);
         let oc_claude = oc_proj.iter().find(|a| a.native_id == "CLAUDE").unwrap();
-        assert!(oc_claude.warnings.iter().any(|w| w.contains("优先加载 AGENTS.md")));
+        assert!(oc_claude
+            .warnings
+            .iter()
+            .any(|w| w.contains("优先加载 AGENTS.md")));
 
         // 6. import_files_impl 接收 "prompt"
         let imported = import_files_impl(

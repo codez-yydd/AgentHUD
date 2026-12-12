@@ -13,6 +13,9 @@
 //!   `assets/`、`agents/openai.yaml`。官方文档：
 //!   <https://learn.chatgpt.com/docs/build-skills#where-codex-loads-local-skills>
 //!
+//! 用户级 Skill 还兼容读取 `$CODEX_HOME/skills/`（默认 `~/.codex/skills/`）。
+//! 共享目录优先，保持既有资源身份与安装目标一致。只扫描直接子目录，跳过内置 .system。
+//!
 //! 与 ZCode 参考实现的差异：
 //! - agent 身份取 TOML `name`（官方明确 name 字段是 source of truth，文件名仅
 //!   约定），缺失/非法时回退文件名并记 warning；
@@ -720,15 +723,23 @@ impl CodexAdapter {
         scope: Scope,
         project_root: Option<&Path>,
     ) -> Result<Vec<DiscoveredAsset>, AssetError> {
-        let root = self.skills_root(scope, project_root);
-        let rd = match std::fs::read_dir(&root) {
-            Ok(rd) => rd,
-            Err(_) => return Ok(Vec::new()),
+        let shared = self.skills_root(scope, project_root);
+        let mut skills = BTreeMap::new();
+        Self::scan_skill_root(&shared, scope, &mut skills);
+        if scope == Scope::User {
+            let local = self.codex_home.join("skills");
+            if local != shared {
+                Self::scan_skill_root(&local, scope, &mut skills);
+            }
+        }
+        Ok(skills.into_values().collect())
+    }
+
+    fn scan_skill_root(root: &Path, scope: Scope, skills: &mut BTreeMap<String, DiscoveredAsset>) {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return;
         };
-        let mut names: Vec<_> = rd.filter_map(|e| e.ok()).collect();
-        names.sort_by_key(|e| e.file_name());
-        let mut out = Vec::new();
-        for entry in names {
+        for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with('.') || !entry.path().is_dir() {
                 continue;
@@ -737,6 +748,14 @@ impl CodexAdapter {
                 continue;
             }
             if !entry.path().join("SKILL.md").is_file() {
+                continue;
+            }
+            // 查看和归档都以 native_id 回查，不能把同名的两个目录混在一起。
+            if let Some(existing) = skills.get_mut(&name) {
+                existing.warnings.push(format!(
+                    "同名 Skill 也存在于 {}，优先使用共享目录中的版本",
+                    entry.path().display()
+                ));
                 continue;
             }
             let mut warnings = Vec::new();
@@ -756,7 +775,7 @@ impl CodexAdapter {
                     "SKILL.md frontmatter 缺失或未闭合，元数据降级（不影响归档）".to_string(),
                 ),
             }
-            out.push(DiscoveredAsset {
+            let asset = DiscoveredAsset {
                 tool: CODEX.into(),
                 kind: AssetKind::Skill,
                 scope,
@@ -767,9 +786,9 @@ impl CodexAdapter {
                 entry_path: "SKILL.md".into(),
                 warnings,
                 source_root: entry.path().to_string_lossy().into_owned(),
-            });
+            };
+            skills.insert(asset.native_id.clone(), asset);
         }
-        Ok(out)
     }
 
     fn discover_prompts(&self, scope: Scope, project_root: Option<&Path>) -> Vec<DiscoveredAsset> {
@@ -1043,6 +1062,67 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    fn write_local_skill(root: &Path, id: &str) {
+        let dir = root.join("skills").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            b"---\nname: local\ndescription: sample\n---\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn personal_skill_without_shared_directory_can_be_inspected_and_exported() {
+        let home = crate::agent_assets::tests_support::temp_root("cx-local-skill");
+        let local = home.join(".codex");
+        write_local_skill(&local, "my-skill");
+        write_local_skill(&local, ".system/builtin");
+        write_local_skill(&local, ".hidden");
+        let ad = adapter_at(&home);
+        let found = ad.discover(AssetKind::Skill, Scope::User, None).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].native_id, "my-skill");
+        let plan = ad
+            .plan_export(AssetKind::Skill, Scope::User, "my-skill", None)
+            .unwrap();
+        assert_eq!(Path::new(&plan.source_root), local.join("skills/my-skill"));
+        bundle::pack_from_disk(Path::new(&plan.source_root), &plan).unwrap();
+        assert!(!home.join(".agents").exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn shared_and_custom_codex_skills_merge_without_leaking_into_project() {
+        let home = crate::agent_assets::tests_support::temp_root("cx-dual-skill");
+        let custom = home.join("custom-codex");
+        write_skill_sample(&home);
+        write_local_skill(&home.join(".codex"), "ignored-default");
+        write_local_skill(&custom, "demo-skill");
+        write_local_skill(&custom, "custom-only");
+        let ad = CodexAdapter::with_roots(home.clone(), custom);
+        let skills = ad.discover(AssetKind::Skill, Scope::User, None).unwrap();
+        assert_eq!(skills.len(), 2);
+        assert_eq!(skills[0].native_id, "custom-only");
+        let report = ad
+            .inspect(AssetKind::Skill, Scope::User, "demo-skill", None)
+            .unwrap();
+        assert_eq!(
+            Path::new(&report.asset.source_root),
+            home.join(".agents/skills/demo-skill")
+        );
+        assert!(report.warnings.iter().any(|w| w.contains("同名 Skill")));
+        assert!(ad
+            .discover(
+                AssetKind::Skill,
+                Scope::Project,
+                Some(&home.join("project"))
+            )
+            .unwrap()
+            .is_empty());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn missing_required_toml_fields_only_warn() {
         let home = crate::agent_assets::tests_support::temp_root("cx-required");
@@ -1219,7 +1299,7 @@ mod tests {
 
     /// 真实目录发现验证（环境变量门控，只读）：
     /// `AGENTHUD_AGENT_ASSETS_REALDIR=1 cargo test agent_assets` 时扫描真实
-    /// `$CODEX_HOME/agents` 与 `~/.agents/skills`。
+    /// `$CODEX_HOME/agents`、`~/.agents/skills` 与 `$CODEX_HOME/skills`。
     #[test]
     fn real_directory_discovery_gated() {
         if std::env::var_os("AGENTHUD_AGENT_ASSETS_REALDIR").is_none() {

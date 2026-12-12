@@ -300,6 +300,13 @@ pub(crate) fn env_path(var: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// 扫描和安装必须解析到同一用户配置目录，避免相对路径落入当前项目。
+pub(crate) fn claude_config_dir(home: &Path) -> PathBuf {
+    env_path("CLAUDE_CONFIG_DIR")
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".claude"))
+}
+
 /// epoch 毫秒（备份目录命名与测试辅助）。
 pub(crate) fn epoch_ms() -> u128 {
     std::time::SystemTime::now()

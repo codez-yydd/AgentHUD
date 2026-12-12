@@ -30,8 +30,8 @@
 | `claude` | Claude Code | C |
 | `kimi` | Kimi Code | D |
 | `opencode` | OpenCode | D |
-| `dsh` | DeepSeek Harness | E（占位，待发行版验证） |
-| `minimax` | MiniMax Code | E（占位，待发行版验证） |
+| `dsh` | DeepSeek Harness | E（Skill、提示词、Agent Preset） |
+| `minimax` | MiniMax Code | E（Skill、提示词、自定义 Agent） |
 
 ### 2.2 资源类型 `kind`
 
@@ -41,13 +41,14 @@
 
 | 值 | 含义 |
 | --- | --- |
-| `markdown-frontmatter` | YAML frontmatter + Markdown 正文（zcode/claude/kimi 当前版 agent、opencode Markdown agent） |
+| `markdown-frontmatter` | YAML frontmatter + Markdown 正文（zcode/claude/kimi 当前版 agent、opencode Markdown agent，以及 MiniMax 自定义 Agent、DSH/Kimi/OpenCode 顶层单文件 Skill） |
 | `markdown` | 纯 Markdown 提示词文件（各工具用户级全局提示词与项目级指令文件，如 `AGENTS.md`、`AGENTS.override.md`、`CLAUDE.md`、`CLAUDE.local.md`） |
 | `toml` | 独立 TOML 文件（codex agent） |
 | `jsonc-inline` | 从内联 JSON/JSONC 配置中提取的单个条目（opencode 内联 agent；原文件不整体打包，见 §3.4） |
 | `yaml-legacy` | 旧 kimi-cli 的 YAML agent 声明 |
 | `skill-dir` | `SKILL.md` + 目录内脚本/引用/附件（各工具 Skill 目录） |
-| `dsh-preset` | DSH Agent Preset 声明（待 E 验证） |
+| `dsh-preset` | 单条 Cordis Agent Preset YAML 声明，不包含同文件中的其他配置 |
+| `minimax-agent-skill` | MiniMax 特定 Agent 的 Skill 目录。为区分同名资源，ID 为 `<agent>/<skill>`，导出后手动放回对应 Agent 的 skills 目录 |
 
 消费方（服务端、前端）不得因未知 `native_format` 报错；只有适配器理解其语义。
 
@@ -68,7 +69,7 @@
 
 - `contents` 与 `manifest.files` **一一对应、同序**（均按 `path` 升序，见 §3.3）。
 - 文件内容以**字节数组随清单传输**（wire 上为字节数组的标准 base64 编码，含 padding），**原文件不经任何重新序列化**：换行（CRLF/LF）、未知字段、二进制附件逐字节保留。base64 解码后即原始字节。
-- 包内相对路径以**资源自身根**为基准：单文件型 agent 以其所在目录为根（如 `code-reviewer.md`）；目录型 skill 以 skill 目录为根（如 `SKILL.md`、`scripts/run.sh`）。跨设备恢复时由目标适配器解析新根目录，包内路径不改写。
+- 包内相对路径以**资源自身根**为基准：单文件型 agent 或 Skill 以其所在目录为根且只收录选中的文件（如 `code-reviewer.md`）；目录型 skill 以 skill 目录为根（如 `SKILL.md`、`scripts/run.sh`）。跨设备恢复时由目标适配器解析新根目录，包内路径不改写。
 
 ### 3.2 清单 `AssetManifest`（`schema_version = 1`）
 
@@ -112,6 +113,8 @@
 ### 3.4 内联配置例外
 
 `native_format = jsonc-inline` 等内联定义：资源包只含**提取出的单个条目**（序列化为独立 JSONC 片段文件），`entry_path` 指向该片段；恢复时**首期由用户手动合并**回配置（适配器 `installable=false`），AgentHUD 不改写整份配置。
+
+`dsh-preset` 只提取含 `config.id`、`config.plugins` 的 `@deepseek-ai/dsh-agent-preset` 声明。支持顶层 YAML 块列表和独立映射，保留声明内的 `!!js` 标签但不执行。插件包不随声明传输。单个文件含多个预设时请通过扫描逐条选择。
 
 ### 3.5 外部引用
 
@@ -185,20 +188,21 @@
 }
 ```
 
-- `status`：`verified`（已按实际版本验证）| `pending`（占位，待 E 工作包发行版验证）。**`pending` 条目前端一律不可操作**，只显示「待验证」。
+- `status`：`verified`（能力已开放，目标软件实测版本见 `verified_versions`）| `pending`（占位，待验证）。**`pending` 条目前端一律不可操作**，只显示「待验证」。
 - `verified_versions`：适配器 PR 必须填实测版本；A 交付的矩阵留空，由 C/D/E 合并时补。
 - 首期矩阵（A 交付，代码在 `capabilities.rs`；C/D/E 在各自 PR 内校正）：
 
 | tool | kind | scope | scan | archive | native | install | 说明 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| zcode | agent | user | 1 | 1 | 1 | 1 | 仅用户级；项目级子代理首期不开放 |
+| zcode | agent | user | 1 | 1 | 1 | 1 | 用户级自动安装 |
+| zcode | agent | project | 1 | 1 | 1 | 0 | 扫描 `<root>/.zcode/agents/*.md` |
 | zcode | skill | user | 1 | 1 | 1 | 1 | `~/.zcode/skills/` 与 `~/.agents/skills/` 双根，见 §10 |
 | zcode | skill | project | 1 | 1 | 1 | 0 | 项目级 Skill 仅发现与归档；目录格式待样例验证后开安装 |
 | codex | agent | user | 1 | 1 | 1 | 1 | 独立 TOML；内置 Agent 可被同名覆盖，预览须显示 |
 | codex | agent | project | 1 | 1 | 1 | 0 | 首期用户级限定，项目级只扫描归档 |
-| codex | skill | user | 1 | 1 | 1 | 1 | |
+| codex | skill | user | 1 | 1 | 1 | 1 | 扫描 `~/.agents/skills/` 和 `$CODEX_HOME/skills/`（默认 `~/.codex/skills/`），同名目录优先共享版本并提示。跳过隐藏目录和插件缓存，安装仍写入共享目录 |
 | codex | skill | project | 1 | 1 | 1 | 1 | 保留附属资源与 `agents/openai.yaml` |
-| claude | agent | user | 1 | 1 | 1 | 1 | 递归 Markdown，frontmatter `name` 定身份 |
+| claude | agent | user | 1 | 1 | 1 | 1 | 递归 Markdown，frontmatter `name` 定身份。所有 Claude 用户级资源按绝对路径 `CLAUDE_CONFIG_DIR` 定位，默认 `~/.claude` |
 | claude | agent | project | 1 | 1 | 1 | 0 | 首期用户级限定 |
 | claude | skill | user | 1 | 1 | 1 | 1 | |
 | claude | skill | project | 1 | 1 | 1 | 1 | 保留 `tools`/`permissionMode`/`hooks` 字段并提示敏感配置 |
@@ -210,10 +214,24 @@
 | opencode | agent | user | 1 | 1 | 1 | 1 | Markdown 优先 |
 | opencode | agent | user（`jsonc-inline`） | 1 | 1 | 1 | 0 | 内联条目仅提取归档，首期用户手动合并 |
 | opencode | agent | project | 1 | 1 | 1 | 0 | 首期用户级限定；V1/V2 差异由 D 验证 |
-| opencode | skill | user | 1 | 1 | 1 | 1 | |
-| opencode | skill | project | 1 | 1 | 1 | 1 | |
-| dsh | 全部 | 全部 | 0 | 0 | 0 | 0 | `pending`：Agent Preset 与 Skill 目录待发行版验证（E） |
-| minimax | 全部 | 全部 | 0 | 0 | 0 | 0 | `pending`：Skill 可先行，子代理仅已确认样例归档（E） |
+| opencode | skill | user | 1 | 1 | 1 | 1 | 目录型按专属目录、`.agents`、`.claude` 顺序去重，最多六级分组，遇到 `SKILL.md` 停止下探 |
+| opencode | skill | project | 1 | 1 | 1 | 1 | 同用户级。只扫描所选项目根，不跨项目向上搜索 |
+| kimi / opencode | skill（`markdown-frontmatter`） | user / project | 1 | 1 | 1 | 0 | 顶层 `*.md` 单文件，保留原文件名，只归档该文件 |
+| dsh | agent | user / project | 1 | 1 | 1 | 0 | 仅提取 Cordis 预设，依赖与注册需手动处理 |
+| dsh | skill | user / project | 1 | 1 | 1 | 1 | 目录包及顶层 Markdown 单文件，按 YAML name 确定身份 |
+| dsh | prompt | user / project | 1 | 1 | 1 | 1 | 用户 AGENTS.md、共享 AGENTS.md，项目 AGENTS.md、CLAUDE.md 及相应 .local.md |
+| minimax | agent | user | 1 | 1 | 1 | 0 | 仅自定义 agents/<name>/agent.md，不包含会话、授权或应用内注册信息 |
+| minimax | skill | user / project | 1 | 1 | 1 | 1 | 独立 Skill 目录，安装到工具专属目录 |
+| minimax | skill（`minimax-agent-skill`） | user | 1 | 1 | 1 | 0 | Agent 专属目录，保留所属 Agent 的标识 |
+| minimax | prompt | user / project | 1 | 1 | 1 | 1 | 数据目录或项目根的 AGENTS.md |
+
+### 5.3 DeepSeek Harness 与 MiniMax Code 的扫描范围
+
+- DeepSeek Harness 的用户根依次采用 `ZBAR_DSH_HOME`、`DSH_HOME`、`~/.dsh`。共享根采用 `DSH_AGENTS_HOME` 或 `~/.agents`。两处都读取 skills 和 AGENTS.md，项目扫描所选根下的 .dsh/skills 和 .agents/skills。Skill 同名时专属目录优先。用户预设读取主目录的 cordis.patch.yml 和 profiles 下各配置的 cordis.patch.yml、cordis.yml。项目预设只读取 package.json 的 dsh.bundle.patch 指定且位于项目内的 YAML 文件，不解析外部依赖。
+- MiniMax Code 用户数据根采用 `ZBAR_MINIMAX_HOME`、`MINIMAX_DATA_DIR`、`MAVIS_DATA_DIR` 或按 `MINIMAX_PROFILE` 选择 `~/.minimax-<profile>`，默认 `~/.minimax`。扫描用户数据根的 skills，再按默认优先级兼容 ~/.claude/skills、~/.codex/skills 和 ~/.agents/skills。项目级依次读取 .minimax/skills、.claude/skills、.agents/skills。用户数据根 agents/<name>/skills 独立展示，不合并到全局列表的同名项。
+- 自定义路径按绝对路径处理。按选定作用域管理可迁移文件，未模拟会话中动态挂载的插件、内置资源、运行时开关或自定义优先级。未实测工具的 `verified_versions` 留空。
+- [DeepSeek Skill](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/skill/skill-filesystem/README.md) · [提示词](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/context/agent-instructions/README.md) · [预设](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/preset/agent-preset-registry/README.md) · [Profile](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/boot/app-boot/src/profile.ts)
+- [MiniMax 配置](https://code.minimax.io/docs/cli/configuration) · [Skill 来源](https://github.com/MiniMax-AI/minimax-code/blob/main/packages/local-runtime/src/skills/roots.ts) · [Agent 文件](https://github.com/MiniMax-AI/minimax-code/blob/main/packages/local-runtime-v2/src/service/agent/storage/agent-files.ts) · [全局指令](https://github.com/MiniMax-AI/minimax-code/blob/main/packages/local-runtime-v2/src/service/turn-system/persistence/global-instructions.ts)
 
 ## 6. Adapter trait（Rust，`src-tauri/src/agent_assets/adapter.rs`）
 
@@ -257,7 +275,7 @@ pub trait Adapter: Send + Sync {
 | `agent_assets_server_status` | 无 | `ServerAssetStatus`（下） | GET `/agent-assets/capabilities` |
 | `agent_assets_discover` | `tool, kind, scope, project_root?` | `Vec<DiscoveredAsset>` | 适配器 |
 | `agent_assets_inspect` | `tool, kind, scope, native_id, project_root?` | `InspectionReport` | 适配器 |
-| `agent_assets_plan_export` | `tool, kind, scope, native_id, project_root?, source_override?` | `ExportPlan` | 适配器；`source_override` 仅用于手选导入（显式资源根） |
+| `agent_assets_plan_export` | `tool, kind, scope, native_id, project_root?, source_override?` | `ExportPlan` | 适配器；`source_override` 仅用于手选导入（所选文件或目录的原始路径） |
 | `agent_assets_pack` | `tool, kind, scope, native_id, project_root?, source_override?` | `AssetBundle` | plan_export + 共用层打包；`source_override` 语义同上 |
 | `agent_assets_import_files` | `tool, kind, paths` | `Vec<ImportCandidate>`（§7.3） | 本地：逐项 §9 安全检查 + 适配器解析；不识别项 `importable=false`，不阻断整批 |
 | `agent_assets_list_remote` | `tool?, kind?, scope?, q?, page?, page_size?` | `RemoteAssetPage` | GET `/agent-assets` |
@@ -369,7 +387,7 @@ pub trait Adapter: Send + Sync {
 
 - 两个命令都先走 `parse_bundle` 复验指纹（§3.3）与路径安全（§9）；失败分别返回 `BUNDLE_INVALID` / `PATH_UNSAFE`，不落任何文件。
 - 目标已存在且 `overwrite=false` 时只返回 `skipped`，不写盘；`overwrite=true` 先备份到 `<目标根>/.agenthud-bak-<epoch_ms>/` 再原子发布，失败保留或恢复原内容。
-- `tool_instructions` 当前四款工具均为 `null`（`jsonc-inline` / `yaml-legacy` 的 `installable=false`，安装会直接返回 `CAPABILITY_UNSUPPORTED`，引导用户走原生导出 + 手动合并/旧版 `--agent-file`）。
+- `tool_instructions` 当前均为 `null`（`jsonc-inline` / `yaml-legacy` 的 `installable=false`，安装会直接返回 `CAPABILITY_UNSUPPORTED`，引导用户走原生导出 + 手动合并/旧版 `--agent-file`）。
 - `warnings` 会包含共享目录影响提示、内置 Agent 同名覆盖提示与内联/旧格式的手动步骤说明。
 
 ### 7.3 手选原生文件导入返回结构（C/D 收尾追加）
@@ -408,8 +426,8 @@ pub trait Adapter: Send + Sync {
 ]
 ```
 
-- `native_id` 推断与各适配器 `discover` 一致：Claude/Kimi 取 frontmatter `name`（Kimi 缺省回退文件名）、Codex 取 TOML `name`（缺省回退文件名）、ZCode 取文件名去扩展、OpenCode Markdown 取文件名去扩展（位于 `agents/`/`agent/`/`mode/`/`modes/` 目录下时保留相对路径，与 discover 的嵌套 ID 一致）、skill 统一取目录名。
-- 手选导入的 `asset.scope` / `ImportCandidate` 清单默认按 `user` 记录；后续 `agent_assets_plan_export` / `agent_assets_pack` 传 `source_override`（前端 `sourceOverride`）时按显式资源根解析，并校验解析出的 `native_id` 与请求参数一致；不传时行为与普通 discover 流程完全相同。
+- `native_id` 推断与各适配器 `discover` 一致：Claude/Kimi 取 frontmatter `name`（Kimi 缺省回退文件名）、Codex 取 TOML `name`（缺省回退文件名）、ZCode 取文件名去扩展、OpenCode Markdown 取文件名去扩展（位于 `agents/`/`agent/`/`mode/`/`modes/` 目录下时保留相对路径，与 discover 的嵌套 ID 一致）。目录型 Skill 默认取目录名，Kimi 和 MiniMax 优先使用安全的 frontmatter `name`。单文件 Skill 取文件名去扩展，Kimi 同样优先使用 `name`。DSH 两种 Skill 均要求合法的 `name` 和非空 `description`。
+- 手选导入的 `asset.scope` / `ImportCandidate` 清单默认按 `user` 记录；后续 `agent_assets_plan_export` / `agent_assets_pack` 传 `source_override`（前端 `sourceOverride`）时按手选路径 `candidate.path` 解析（单文件不可改传父目录），并校验解析出的 `native_id` 与请求参数一致；不传时行为与普通 discover 流程完全相同。
 - 目录型 skill 可传目录本身或其中的 `SKILL.md`；目录缺少 `SKILL.md`、扩展名与 kind 不匹配、路径非绝对、路径本体是符号链接/junction 等都折成 `importable=false` 的单项，不返回整批错误。
 
 ## 8. 服务端 API（B 实现）
@@ -495,7 +513,8 @@ Body：`{ "expected_version": u64, "bundle": AssetBundle }`。`expected_version`
 
 | 资源 | 作用域 | 根目录 | 规则 |
 | --- | --- | --- | --- |
-| agent | user | `~/.zcode/agents/` | 非递归扫 `*.md`；`native_id` = 文件名去扩展；首期无项目级 |
+| agent | user | `~/.zcode/agents/` | 非递归扫 `*.md`；`native_id` = 文件名去扩展 |
+| agent | project | `<root>/.zcode/agents/` | 同上，仅扫描、归档与原生导出 |
 | skill | user | `~/.zcode/skills/` → `~/.agents/skills/` | 每个子目录含 `SKILL.md` 即资源；`native_id` = 目录名；双根同名按 `.zcode` 优先，被遮蔽的记入 `warnings` |
 | skill | project | `<root>/.zcode/skills/` → `<root>/.agents/skills/` | 同上；仅发现与归档（installable=false） |
 

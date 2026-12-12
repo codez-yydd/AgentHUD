@@ -5,6 +5,7 @@
 //! | 资源 | 作用域 | 根目录 | 规则 |
 //! | --- | --- | --- | --- |
 //! | agent | user | `~/.zcode/agents/` | 非递归扫 `*.md`；native_id = 文件名去扩展 |
+//! | agent | project | `<root>/.zcode/agents/` | 同上，仅扫描、归档与原生导出 |
 //! | skill | user | `~/.zcode/skills/` → `~/.agents/skills/` | 子目录含 `SKILL.md` 即资源；双根同名按 `.zcode` 优先（遮蔽记入警告） |
 //! | skill | project | `<root>/.zcode/skills/` → `<root>/.agents/skills/` | 同上；首期仅发现与归档 |
 //!
@@ -48,10 +49,6 @@ impl ZcodeAdapter {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn with_home(home: PathBuf) -> Self {
         Self { home }
-    }
-
-    fn agents_root(&self) -> PathBuf {
-        self.home.join(".zcode").join("agents")
     }
 
     fn skill_roots(&self, scope: Scope, project_root: Option<&Path>) -> Vec<PathBuf> {
@@ -312,14 +309,7 @@ impl Adapter for ZcodeAdapter {
     ) -> Result<Vec<DiscoveredAsset>, AssetError> {
         require_project_root(scope, project_root)?;
         match kind {
-            AssetKind::Agent => {
-                if scope == Scope::Project {
-                    return Err(AssetError::capability_unsupported(
-                        "ZCode 子代理首期仅支持用户级（~/.zcode/agents/）",
-                    ));
-                }
-                self.discover_agents()
-            }
+            AssetKind::Agent => self.discover_agents(scope, project_root),
             AssetKind::Skill => self.discover_skills(scope, project_root),
             AssetKind::Prompt => Ok(self.discover_prompts(scope, project_root)),
         }
@@ -506,8 +496,18 @@ impl Adapter for ZcodeAdapter {
 impl ZcodeAdapter {
     // ---- agent（用户级）----
 
-    fn discover_agents(&self) -> Result<Vec<DiscoveredAsset>, AssetError> {
-        let root = self.agents_root();
+    fn discover_agents(
+        &self,
+        scope: Scope,
+        project_root: Option<&Path>,
+    ) -> Result<Vec<DiscoveredAsset>, AssetError> {
+        let base = match scope {
+            Scope::User => self.home.as_path(),
+            Scope::Project => {
+                project_root.ok_or_else(|| AssetError::validation("缺少项目根目录"))?
+            }
+        };
+        let root = base.join(".zcode").join("agents");
         let mut out = Vec::new();
         let rd = match std::fs::read_dir(&root) {
             Ok(rd) => rd,
@@ -527,10 +527,7 @@ impl ZcodeAdapter {
             if !name.to_ascii_lowercase().ends_with(".md") {
                 continue;
             }
-            let stem = name
-                .trim_end_matches(".md")
-                .trim_end_matches(".MD")
-                .to_string();
+            let stem = name[..name.len() - 3].to_string();
             if !safe_segment(&stem) {
                 continue; // 文件名无法构成安全包内路径（设备名/短名等）→ 不纳管
             }
@@ -556,11 +553,11 @@ impl ZcodeAdapter {
                     (display, desc)
                 }
             };
-            let entry_path = format!("{stem}.md");
+            let entry_path = name;
             out.push(DiscoveredAsset {
                 tool: crate::agent_assets::capabilities::ZCODE.into(),
                 kind: AssetKind::Agent,
-                scope: Scope::User,
+                scope,
                 native_id: stem,
                 native_format: FM_AGENT.into(),
                 display_name: display,
@@ -968,7 +965,7 @@ mod tests {
     }
 
     #[test]
-    fn project_agent_unsupported_and_project_skill_works() {
+    fn project_agents_and_skills_are_scoped_and_archivable() {
         let home = crate::agent_assets::tests_support::temp_root("zc-proj");
         std::fs::create_dir_all(&home).unwrap();
         let project = home.join("proj");
@@ -977,11 +974,24 @@ mod tests {
         std::fs::write(dir.join("SKILL.md"), b"---\nname: ps-skill\n---\nbody").unwrap();
 
         let ad = adapter_at(&home);
-        // 子代理项目级：能力未声明 → CAPABILITY_UNSUPPORTED
-        let err = ad
-            .discover(AssetKind::Agent, Scope::Project, Some(&project))
-            .unwrap_err();
-        assert_eq!(err.code(), "CAPABILITY_UNSUPPORTED");
+        let agents = project.join(".zcode/agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(agents.join("review.Md"), b"project agent").unwrap();
+        assert!(ad
+            .discover(AssetKind::Agent, Scope::User, None)
+            .unwrap()
+            .is_empty());
+        assert!(ad.discover(AssetKind::Agent, Scope::Project, None).is_err());
+        let plan = ad
+            .plan_export(AssetKind::Agent, Scope::Project, "review", Some(&project))
+            .unwrap();
+        assert_eq!(plan.entry_path, "review.Md");
+        let envelope = bundle::pack_from_disk(Path::new(&plan.source_root), &plan).unwrap();
+        assert_eq!(envelope.manifest.origin_scope, Scope::Project);
+        assert_eq!(
+            bundle::parse_bundle(&envelope).unwrap().files[0].1,
+            b"project agent"
+        );
         // 缺 project_root → VALIDATION_FAILED
         let err = ad
             .discover(AssetKind::Skill, Scope::Project, None)

@@ -44,26 +44,28 @@ const BUILTIN_AGENTS: [&str; 6] = [
     "claude-code-guide",
 ];
 
-/// Claude Code 适配器；`home` 供测试注入，全部只读。
+/// Claude Code 适配器；用户级配置根可由 `CLAUDE_CONFIG_DIR` 指定，全部只读。
 pub struct ClaudeAdapter {
-    home: PathBuf,
+    config_dir: PathBuf,
 }
 
 impl ClaudeAdapter {
     pub fn new() -> Self {
         Self {
-            home: common::home_dir(),
+            config_dir: common::claude_config_dir(&common::home_dir()),
         }
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn with_home(home: PathBuf) -> Self {
-        Self { home }
+        Self {
+            config_dir: home.join(".claude"),
+        }
     }
 
     fn agents_root(&self, scope: Scope, project_root: Option<&Path>) -> PathBuf {
         match scope {
-            Scope::User => self.home.join(".claude").join("agents"),
+            Scope::User => self.config_dir.join("agents"),
             Scope::Project => project_root
                 .unwrap_or_else(|| Path::new(""))
                 .join(".claude")
@@ -73,7 +75,7 @@ impl ClaudeAdapter {
 
     fn skills_root(&self, scope: Scope, project_root: Option<&Path>) -> PathBuf {
         match scope {
-            Scope::User => self.home.join(".claude").join("skills"),
+            Scope::User => self.config_dir.join("skills"),
             Scope::Project => project_root
                 .unwrap_or_else(|| Path::new(""))
                 .join(".claude")
@@ -456,7 +458,7 @@ impl ClaudeAdapter {
                 native_id: "CLAUDE",
                 display_name: "CLAUDE.md",
                 file_name: "CLAUDE.md",
-                dir: self.home.join(".claude"),
+                dir: self.config_dir.clone(),
                 warnings: Vec::new(),
             }],
             Scope::Project => {
@@ -603,6 +605,31 @@ mod tests {
 
     fn adapter_at(home: &Path) -> ClaudeAdapter {
         ClaudeAdapter::with_home(home.to_path_buf())
+    }
+
+    #[test]
+    fn custom_config_dir_only_affects_user_scope() {
+        let home = crate::agent_assets::tests_support::temp_root("cc-config");
+        let config_dir = home.join("profile");
+        std::fs::create_dir_all(config_dir.join("agents")).unwrap();
+        std::fs::create_dir_all(config_dir.join("skills/demo")).unwrap();
+        std::fs::write(config_dir.join("agents/test.md"), AGENT_SAMPLE).unwrap();
+        std::fs::write(config_dir.join("skills/demo/SKILL.md"), "demo").unwrap();
+        std::fs::write(config_dir.join("CLAUDE.md"), "personal").unwrap();
+        std::fs::write(home.join("CLAUDE.md"), "project").unwrap();
+        let ad = ClaudeAdapter { config_dir };
+        for kind in [AssetKind::Agent, AssetKind::Skill, AssetKind::Prompt] {
+            let found = ad.discover(kind, Scope::User, None).unwrap();
+            assert_eq!(found.len(), 1);
+            assert!(Path::new(&found[0].source_root).starts_with(&ad.config_dir));
+            ad.plan_export(kind, Scope::User, &found[0].native_id, None)
+                .unwrap();
+        }
+        let project = ad
+            .discover(AssetKind::Prompt, Scope::Project, Some(&home))
+            .unwrap();
+        assert_eq!(Path::new(&project[0].source_root), home);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

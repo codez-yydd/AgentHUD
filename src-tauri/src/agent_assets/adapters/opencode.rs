@@ -24,18 +24,19 @@ use crate::agent_assets::adapter::{
     require_project_root, Adapter, AssetMetadata, DiscoveredAsset, ExportPlan, ExportPlanBuilder,
     FileBrief, InspectionReport, PlannedFile, SensitiveHint,
 };
-use crate::agent_assets::adapters::common;
 use crate::agent_assets::adapters::zcode::parse_frontmatter;
+use crate::agent_assets::adapters::{common, markdown_skills};
 use crate::agent_assets::capabilities::{entries_for, CapabilityEntry, OPENCODE};
 use crate::agent_assets::{AssetError, AssetKind, Scope};
 
 const FM: &str = "markdown-frontmatter";
-const SKILL_DIR: &str = "skill-dir";
 const JSONC_INLINE: &str = "jsonc-inline";
 
 pub struct OpencodeAdapter {
     home: PathBuf,
     config_home: PathBuf,
+    claude_skills: bool,
+    claude_prompts: bool,
 }
 
 impl OpencodeAdapter {
@@ -44,20 +45,31 @@ impl OpencodeAdapter {
         let config_home = common::env_path("XDG_CONFIG_HOME")
             .map(|p| p.join("opencode"))
             .unwrap_or_else(|| home.join(".config").join("opencode"));
-        Self { home, config_home }
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn with_home(home: PathBuf) -> Self {
+        let enabled =
+            |name| std::env::var(name).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let claude = !enabled("OPENCODE_DISABLE_CLAUDE_CODE");
         Self {
-            config_home: home.join(".config").join("opencode"),
             home,
+            config_home,
+            claude_skills: claude && !enabled("OPENCODE_DISABLE_CLAUDE_CODE_SKILLS"),
+            claude_prompts: claude && !enabled("OPENCODE_DISABLE_CLAUDE_CODE_PROMPT"),
         }
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
+    pub fn with_home(home: PathBuf) -> Self {
+        let config_home = home.join(".config").join("opencode");
+        Self::with_roots(home, config_home)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn with_roots(home: PathBuf, config_home: PathBuf) -> Self {
-        Self { home, config_home }
+        Self {
+            home,
+            config_home,
+            claude_skills: true,
+            claude_prompts: true,
+        }
     }
 
     /// Markdown agent 根（主目录在前；V1 旧目录在后）。
@@ -86,29 +98,22 @@ impl OpencodeAdapter {
         scope: Scope,
         project_root: Option<&Path>,
     ) -> Vec<(PathBuf, &'static str)> {
-        match scope {
-            Scope::User => vec![
-                (self.config_home.join("skills"), "OpenCode 用户配置目录"),
-                (self.config_home.join("skill"), "OpenCode V1 旧 skills 目录"),
-                (self.home.join(".claude").join("skills"), "Claude 兼容根"),
-                (
-                    self.home.join(".agents").join("skills"),
-                    "共享 .agents 目录",
-                ),
-            ],
+        let (native, base) = match scope {
+            Scope::User => (self.config_home.clone(), self.home.as_path()),
             Scope::Project => {
                 let p = project_root.unwrap_or_else(|| Path::new(""));
-                vec![
-                    (p.join(".opencode").join("skills"), "OpenCode 项目目录"),
-                    (
-                        p.join(".opencode").join("skill"),
-                        "OpenCode V1 旧 skills 目录",
-                    ),
-                    (p.join(".claude").join("skills"), "Claude 兼容根"),
-                    (p.join(".agents").join("skills"), "共享 .agents 目录"),
-                ]
+                (p.join(".opencode"), p)
             }
+        };
+        let mut roots = vec![
+            (native.join("skills"), "OpenCode 专属目录"),
+            (native.join("skill"), "OpenCode V1 旧 skills 目录"),
+            (base.join(".agents").join("skills"), "共享 .agents 目录"),
+        ];
+        if self.claude_skills {
+            roots.push((base.join(".claude").join("skills"), "Claude 兼容根"));
         }
+        roots
     }
 
     /// 内联配置候选文件（按优先级排序）。
@@ -533,7 +538,11 @@ impl Adapter for OpencodeAdapter {
         require_project_root(scope, project_root)?;
         match kind {
             AssetKind::Agent => self.discover_agents(scope, project_root),
-            AssetKind::Skill => self.discover_skills(scope, project_root),
+            AssetKind::Skill => Ok(markdown_skills::discover(
+                OPENCODE,
+                scope,
+                self.skill_roots(scope, project_root),
+            )),
             AssetKind::Prompt => Ok(self.discover_prompts(scope, project_root)),
         }
     }
@@ -680,38 +689,8 @@ impl Adapter for OpencodeAdapter {
                 )
             }
             AssetKind::Skill => {
-                let root = common::import_skill_root(path, &md)?;
-                let name = root
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                if !common::safe_segment(&name) {
-                    return Err(AssetError::validation(format!(
-                        "skill 目录名不能作为安全 native_id: {name}"
-                    )));
-                }
-                let mut display = name.clone();
-                let mut description = None;
-                match common::read_text(&root.join("SKILL.md"))
-                    .as_deref()
-                    .and_then(parse_frontmatter)
-                {
-                    Some(fm) => {
-                        if let Some(n) = common::scalar_field(&fm, "name") {
-                            display = n;
-                        }
-                        description = common::scalar_field(&fm, "description");
-                    }
-                    None => warnings
-                        .push("SKILL.md frontmatter 缺失或未闭合，元数据降级（不影响归档）".into()),
-                }
-                (
-                    root,
-                    "SKILL.md".to_string(),
-                    name.clone(),
-                    display,
-                    description,
-                )
+                let asset = markdown_skills::import(OPENCODE, path, &md)?;
+                return self.inspect_markdown(kind, &asset);
             }
             AssetKind::Prompt => unreachable!("prompt 已在入口提前返回"),
         };
@@ -720,11 +699,7 @@ impl Adapter for OpencodeAdapter {
             kind,
             scope: Scope::User,
             native_id,
-            native_format: if kind == AssetKind::Agent {
-                FM.into()
-            } else {
-                SKILL_DIR.into()
-            },
+            native_format: FM.into(),
             display_name: display,
             description,
             entry_path,
@@ -900,91 +875,8 @@ impl OpencodeAdapter {
         Ok(out)
     }
 
-    fn discover_skills(
-        &self,
-        scope: Scope,
-        project_root: Option<&Path>,
-    ) -> Result<Vec<DiscoveredAsset>, AssetError> {
-        let mut grouped: BTreeMap<String, Vec<(usize, DiscoveredAsset)>> = BTreeMap::new();
-        for (root_idx, (root, label)) in self.skill_roots(scope, project_root).iter().enumerate() {
-            let rd = match std::fs::read_dir(root) {
-                Ok(rd) => rd,
-                Err(_) => continue,
-            };
-            let mut names: Vec<_> = rd.filter_map(|e| e.ok()).collect();
-            names.sort_by_key(|e| e.file_name());
-            for entry in names {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.') || !entry.path().is_dir() {
-                    continue;
-                }
-                if !common::safe_segment(&name) || !entry.path().join("SKILL.md").is_file() {
-                    continue;
-                }
-                let mut warnings = Vec::new();
-                if root_idx > 0 {
-                    warnings.push(format!(
-                        "来源：{label}（OpenCode 兼容读取；安装请走 OpenCode 专属目录以避免影响其他工具）"
-                    ));
-                }
-                let mut display = name.clone();
-                let mut description = None;
-                match common::read_text(&entry.path().join("SKILL.md"))
-                    .as_deref()
-                    .and_then(parse_frontmatter)
-                {
-                    Some(fm) => {
-                        if let Some(n) = common::scalar_field(&fm, "name") {
-                            display = n;
-                        }
-                        description = common::scalar_field(&fm, "description");
-                    }
-                    None => warnings.push(
-                        "SKILL.md frontmatter 缺失或未闭合，元数据降级（不影响归档）".to_string(),
-                    ),
-                }
-                grouped.entry(name.clone()).or_default().push((
-                    root_idx,
-                    DiscoveredAsset {
-                        tool: OPENCODE.into(),
-                        kind: AssetKind::Skill,
-                        scope,
-                        native_id: name,
-                        native_format: SKILL_DIR.into(),
-                        display_name: display,
-                        description,
-                        entry_path: "SKILL.md".into(),
-                        warnings,
-                        source_root: entry.path().to_string_lossy().into_owned(),
-                    },
-                ));
-            }
-        }
-        let mut out = Vec::new();
-        for (_, mut group) in grouped {
-            group.sort_by_key(|(idx, _)| *idx);
-            if group.len() > 1 {
-                let others: Vec<String> = group
-                    .iter()
-                    .skip(1)
-                    .map(|(_, a)| a.source_root.clone())
-                    .collect();
-                if let Some((_, first)) = group.first_mut() {
-                    first.warnings.push(format!(
-                        "同名 skill 也存在于 {}；按 OpenCode 专属目录优先，仅纳管本条",
-                        others.join("、")
-                    ));
-                }
-            }
-            if let Some((_, first)) = group.into_iter().next() {
-                out.push(first);
-            }
-        }
-        Ok(out)
-    }
-
     fn discover_prompts(&self, scope: Scope, project_root: Option<&Path>) -> Vec<DiscoveredAsset> {
-        let specs = match scope {
+        let mut specs = match scope {
             Scope::User => vec![common::PromptSpec {
                 native_id: "AGENTS",
                 display_name: "AGENTS.md",
@@ -1018,6 +910,9 @@ impl OpencodeAdapter {
                 ]
             }
         };
+        if !self.claude_prompts {
+            specs.retain(|s| s.native_id != "CLAUDE");
+        }
         common::discover_prompts(OPENCODE, scope, specs)
     }
 
@@ -1088,16 +983,15 @@ impl OpencodeAdapter {
                         metadata.frontmatter_raw = Some(fm.raw.clone());
                         sensitive = opencode_sensitive_hints(&skill_md, &fm);
                     }
+                    None if found.native_format == FM => {
+                        metadata.parsed_ok = true; // 单文件允许省略 frontmatter
+                    }
                     None => {
-                        metadata.parse_error =
-                            Some("SKILL.md frontmatter 缺失或未闭合".to_string());
-                        warnings.push(
-                            "SKILL.md frontmatter 解析失败，已降级为纯文本（归档不受影响）"
-                                .to_string(),
-                        );
+                        metadata.parse_error = Some("SKILL.md frontmatter 缺失或未闭合".into());
+                        warnings.push("SKILL.md 元数据降级为纯文本（归档不受影响）".into());
                     }
                 }
-                files = common::walk_skill_dir(root, &mut warnings)?;
+                files = markdown_skills::files(found, &mut warnings)?;
                 if !files.iter().any(|f| f.path == skill_md) {
                     return Err(AssetError::not_found(format!(
                         "skill 目录缺少入口文件 {skill_md}"
@@ -1364,6 +1258,43 @@ mod tests {
             .iter()
             .any(|w| w.contains("Markdown 优先")));
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn shared_skills_win_over_claude_and_compatibility_can_be_disabled() {
+        let home = crate::agent_assets::tests_support::temp_root("oc-compat");
+        for dir in [
+            ".agents/skills/demo",
+            ".claude/skills/demo",
+            ".claude/skills/other",
+        ] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+            std::fs::write(home.join(dir).join("SKILL.md"), "demo").unwrap();
+        }
+        std::fs::write(home.join("CLAUDE.md"), "prompt").unwrap();
+        let mut ad = adapter_at(&home);
+        let found = ad.discover(AssetKind::Skill, Scope::User, None).unwrap();
+        assert_eq!(found.len(), 2);
+        assert!(found[0].source_root.contains(".agents"));
+        assert_eq!(
+            ad.discover(AssetKind::Prompt, Scope::Project, Some(&home))
+                .unwrap()
+                .len(),
+            1
+        );
+        ad.claude_prompts = false;
+        assert!(ad
+            .discover(AssetKind::Prompt, Scope::Project, Some(&home))
+            .unwrap()
+            .is_empty());
+        ad.claude_skills = false;
+        for (scope, project) in [(Scope::User, None), (Scope::Project, Some(home.as_path()))] {
+            let found = ad.discover(AssetKind::Skill, scope, project).unwrap();
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].native_id, "demo");
+            assert!(found[0].warnings.iter().all(|w| !w.contains(".claude")));
+        }
+        let _ = std::fs::remove_dir_all(home);
     }
 
     #[test]

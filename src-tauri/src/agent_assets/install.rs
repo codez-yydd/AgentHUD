@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent_assets::adapters::common;
 use crate::agent_assets::bundle::{self, AssetBundle, ParsedBundle};
 use crate::agent_assets::capabilities::{
-    self, CapabilityBit, CLAUDE, CODEX, KIMI, OPENCODE, ZCODE,
+    self, CapabilityBit, CLAUDE, CODEX, DSH, KIMI, MINIMAX, OPENCODE, ZCODE,
 };
 use crate::agent_assets::{AssetError, AssetKind, Scope};
 
@@ -82,8 +82,14 @@ fn format_native_exportable(tool: &str, kind: AssetKind, native_format: &str) ->
         (CLAUDE, AssetKind::Agent) => native_format == FM,
         (KIMI, AssetKind::Agent) => native_format == FM || native_format == YAML_LEGACY,
         (OPENCODE, AssetKind::Agent) => native_format == FM || native_format == JSONC_INLINE,
-        (ZCODE | CODEX | CLAUDE | KIMI | OPENCODE, AssetKind::Skill) => native_format == SKILL_DIR,
-        (ZCODE | CODEX | CLAUDE | KIMI | OPENCODE, AssetKind::Prompt) => native_format == MD_PROMPT,
+        (DSH, AssetKind::Agent) => native_format == "dsh-preset",
+        (MINIMAX, AssetKind::Agent) => native_format == FM,
+        (KIMI | OPENCODE | DSH, AssetKind::Skill) => matches!(native_format, SKILL_DIR | FM),
+        (MINIMAX, AssetKind::Skill) => matches!(native_format, SKILL_DIR | "minimax-agent-skill"),
+        (ZCODE | CODEX | CLAUDE, AssetKind::Skill) => native_format == SKILL_DIR,
+        (ZCODE | CODEX | CLAUDE | KIMI | OPENCODE | DSH | MINIMAX, AssetKind::Prompt) => {
+            native_format == MD_PROMPT
+        }
         _ => false,
     }
 }
@@ -99,8 +105,13 @@ fn format_installable(tool: &str, kind: AssetKind, native_format: &str) -> bool 
         (CLAUDE, AssetKind::Agent) => native_format == FM,
         (KIMI, AssetKind::Agent) => native_format == FM,
         (OPENCODE, AssetKind::Agent) => native_format == FM,
-        (ZCODE | CODEX | CLAUDE | KIMI | OPENCODE, AssetKind::Skill) => native_format == SKILL_DIR,
-        (ZCODE | CODEX | CLAUDE | KIMI | OPENCODE, AssetKind::Prompt) => native_format == MD_PROMPT,
+        (DSH, AssetKind::Skill) => matches!(native_format, SKILL_DIR | FM),
+        (ZCODE | CODEX | CLAUDE | KIMI | OPENCODE | MINIMAX, AssetKind::Skill) => {
+            native_format == SKILL_DIR
+        }
+        (ZCODE | CODEX | CLAUDE | KIMI | OPENCODE | DSH | MINIMAX, AssetKind::Prompt) => {
+            native_format == MD_PROMPT
+        }
         _ => false,
     }
 }
@@ -143,6 +154,10 @@ pub(crate) struct LayoutEnv {
     pub home: PathBuf,
     /// Codex 状态根（`CODEX_HOME`，默认 `~/.codex`）。
     pub codex_home: PathBuf,
+    pub claude_config: PathBuf,
+    pub dsh_home: PathBuf,
+    pub dsh_agents: PathBuf,
+    pub minimax_home: PathBuf,
     /// Kimi Code 数据根（`KIMI_CODE_HOME`，默认 `~/.kimi-code`）。
     pub kimi_home: PathBuf,
     /// OpenCode 用户配置目录（尊重 `XDG_CONFIG_HOME`）。
@@ -152,6 +167,20 @@ pub(crate) struct LayoutEnv {
 impl LayoutEnv {
     pub(crate) fn from_process() -> Self {
         let home = common::home_dir();
+        let custom = |vars: &[&str]| {
+            vars.iter()
+                .filter_map(|key| common::env_path(key))
+                .find(|p| p.is_absolute())
+        };
+        let dsh_home = custom(&["ZBAR_DSH_HOME", "DSH_HOME"]).unwrap_or_else(|| home.join(".dsh"));
+        let dsh_agents = custom(&["DSH_AGENTS_HOME"]).unwrap_or_else(|| home.join(".agents"));
+        let minimax_home = custom(&["ZBAR_MINIMAX_HOME", "MINIMAX_DATA_DIR", "MAVIS_DATA_DIR"])
+            .unwrap_or_else(|| match std::env::var("MINIMAX_PROFILE") {
+                Ok(profile) if common::safe_segment(&profile) => {
+                    home.join(format!(".minimax-{profile}"))
+                }
+                _ => home.join(".minimax"),
+            });
         let codex_home = common::env_path("CODEX_HOME").unwrap_or_else(|| home.join(".codex"));
         let kimi_home =
             common::env_path("KIMI_CODE_HOME").unwrap_or_else(|| home.join(".kimi-code"));
@@ -159,6 +188,10 @@ impl LayoutEnv {
             .map(|p| p.join("opencode"))
             .unwrap_or_else(|| home.join(".config").join("opencode"));
         Self {
+            dsh_home,
+            dsh_agents,
+            minimax_home,
+            claude_config: common::claude_config_dir(&home),
             home,
             codex_home,
             kimi_home,
@@ -201,6 +234,18 @@ pub(crate) fn resolve_layout_with(
     }
     let project = project_root.unwrap_or_else(|| Path::new(""));
     let layout = match (tool, kind, scope) {
+        (DSH | MINIMAX, AssetKind::Skill, _) => {
+            let base = match (tool, scope) {
+                (DSH, Scope::User) => env.dsh_home.clone(),
+                (DSH, Scope::Project) => project.join(".dsh"),
+                (_, Scope::User) => env.minimax_home.clone(),
+                (_, Scope::Project) => project.join(".minimax"),
+            };
+            InstallLayout {
+                root: base.join("skills"),
+                shared: false,
+            }
+        }
         // ZCode：仅用户级；skill 安装到工具专属目录（不写共享 .agents）。
         (ZCODE, AssetKind::Agent, Scope::User) => InstallLayout {
             root: env.home.join(".zcode").join("agents"),
@@ -225,12 +270,12 @@ pub(crate) fn resolve_layout_with(
         },
         // Claude Code：用户级 agent；skill 目录同时被 OpenCode 作为兼容根读取。
         (CLAUDE, AssetKind::Agent, Scope::User) => InstallLayout {
-            root: env.home.join(".claude").join("agents"),
+            root: env.claude_config.join("agents"),
             shared: false,
         },
         (CLAUDE, AssetKind::Skill, Scope::User) => InstallLayout {
-            root: env.home.join(".claude").join("skills"),
-            shared: true,
+            root: env.claude_config.join("skills"),
+            shared: env.claude_config == env.home.join(".claude"),
         },
         (CLAUDE, AssetKind::Skill, Scope::Project) => InstallLayout {
             root: project.join(".claude").join("skills"),
@@ -303,6 +348,19 @@ pub(crate) fn resolve_prompt_layout_with(
     }
     let project = project_root.unwrap_or_else(|| Path::new(""));
     let resolved = match (tool, scope, native_id) {
+        (DSH | MINIMAX, Scope::User, "AGENTS") => (
+            InstallLayout { root: if tool == DSH { env.dsh_home.clone() } else { env.minimax_home.clone() }, shared: false },
+            "AGENTS.md",
+        ),
+        (DSH, Scope::User, "shared-AGENTS") => (
+            InstallLayout { root: env.dsh_agents.clone(), shared: true }, "AGENTS.md",
+        ),
+        (DSH, Scope::Project, "AGENTS.local") => (
+            InstallLayout { root: project.to_path_buf(), shared: true }, "AGENTS.local.md",
+        ),
+        (DSH, Scope::Project, "CLAUDE.local") => (
+            InstallLayout { root: project.to_path_buf(), shared: true }, "CLAUDE.local.md",
+        ),
         (ZCODE, Scope::User, "AGENTS") => (
             InstallLayout {
                 root: env.home.join(".zcode"),
@@ -310,7 +368,7 @@ pub(crate) fn resolve_prompt_layout_with(
             },
             "AGENTS.md",
         ),
-        (ZCODE, Scope::Project, "AGENTS") => (
+        (ZCODE | DSH | MINIMAX, Scope::Project, "AGENTS") => (
             InstallLayout {
                 root: project.to_path_buf(),
                 shared: true,
@@ -347,8 +405,8 @@ pub(crate) fn resolve_prompt_layout_with(
         ),
         (CLAUDE, Scope::User, "CLAUDE") => (
             InstallLayout {
-                root: env.home.join(".claude"),
-                shared: true,
+                root: env.claude_config.clone(),
+                shared: env.claude_config == env.home.join(".claude"),
             },
             "CLAUDE.md",
         ),
@@ -408,7 +466,7 @@ pub(crate) fn resolve_prompt_layout_with(
             },
             "AGENTS.md",
         ),
-        (OPENCODE, Scope::Project, "CLAUDE") => (
+        (OPENCODE | DSH, Scope::Project, "CLAUDE") => (
             InstallLayout {
                 root: project.to_path_buf(),
                 shared: true,
@@ -451,6 +509,12 @@ fn resolve_put_target(
                     "skill native_id 不是安全单段目录名: {}",
                     manifest.native_id
                 )));
+            }
+            if tool == DSH && manifest.native_format == FM {
+                return Ok(PutTarget::File {
+                    path: root.join(format!("{}.md", manifest.native_id)),
+                    package_path: manifest.entry_path.clone(),
+                });
             }
             Ok(PutTarget::Dir {
                 path: root.join(&manifest.native_id),
@@ -768,6 +832,13 @@ pub fn export_bundle(
     );
     let target = dest_dir.join(&dir_name);
     let mut warnings = Vec::new();
+    if m.native_format == "dsh-preset" {
+        warnings.push("仅导出了选中的 Agent Preset。请检查插件依赖后按 DeepSeek Harness 的 profile 或 bundle 流程注册。".into());
+    } else if m.tool == MINIMAX && m.kind == AssetKind::Agent {
+        warnings.push("仅导出 agent.md。请在 MiniMax Code 内创建或配置对应的自定义 Agent。".into());
+    } else if m.native_format == "minimax-agent-skill" {
+        warnings.push("Agent 专属 Skill 请放回所属 Agent 的 skills 目录。".into());
+    }
     if m.native_format == JSONC_INLINE {
         warnings.push(
             "内联配置片段已按单条提取导出，请手动合并回 OpenCode 配置（首期不改写整份配置）"
@@ -1071,9 +1142,28 @@ mod tests {
         LayoutEnv {
             home: home.to_path_buf(),
             codex_home: home.join(".codex"),
+            claude_config: home.join(".claude"),
+            dsh_home: home.join(".dsh"),
+            dsh_agents: home.join(".agents"),
+            minimax_home: home.join(".minimax"),
             kimi_home: home.join(".kimi-code"),
             opencode_config: home.join(".config").join("opencode"),
         }
+    }
+
+    #[test]
+    fn claude_user_install_uses_config_dir() {
+        let home = temp_root("install-cc-config");
+        let mut env = env_at(&home);
+        env.claude_config = home.join("profile");
+        for (kind, dir) in [(AssetKind::Agent, "agents"), (AssetKind::Skill, "skills")] {
+            let layout = resolve_layout_with(&env, CLAUDE, kind, Scope::User, None).unwrap();
+            assert_eq!(layout.root, env.claude_config.join(dir));
+        }
+        let (layout, _) =
+            resolve_prompt_layout_with(&env, CLAUDE, Scope::User, "CLAUDE", None).unwrap();
+        assert_eq!(layout.root, env.claude_config);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// 造一个最小 skill 目录并打包成信封。
@@ -1389,6 +1479,18 @@ mod tests {
             AssetKind::Agent,
             YAML_LEGACY
         ));
+        for tool in [KIMI, OPENCODE] {
+            assert!(!format_installable(tool, AssetKind::Skill, FM));
+            assert!(format_native_exportable(tool, AssetKind::Skill, FM));
+            assert!(format_installable(tool, AssetKind::Skill, SKILL_DIR));
+        }
+        assert!(!format_installable(DSH, AssetKind::Agent, "dsh-preset"));
+        assert!(!format_installable(MINIMAX, AssetKind::Agent, FM));
+        assert!(!format_installable(
+            MINIMAX,
+            AssetKind::Skill,
+            "minimax-agent-skill"
+        ));
         // 项目级 agent 一律未开放安装
         assert!(
             resolve_layout_with(&env, CODEX, AssetKind::Agent, Scope::Project, Some(&home))
@@ -1541,9 +1643,14 @@ mod tests {
         assert_eq!(kimi_file, "AGENTS.md");
 
         let proj = home.join("repo");
-        let (cc_sub, cc_file) =
-            resolve_prompt_layout_with(&env, CLAUDE, Scope::Project, "claude-dir-CLAUDE", Some(&proj))
-                .unwrap();
+        let (cc_sub, cc_file) = resolve_prompt_layout_with(
+            &env,
+            CLAUDE,
+            Scope::Project,
+            "claude-dir-CLAUDE",
+            Some(&proj),
+        )
+        .unwrap();
         assert_eq!(cc_sub.root, proj.join(".claude"));
         assert_eq!(cc_file, "CLAUDE.md");
 
