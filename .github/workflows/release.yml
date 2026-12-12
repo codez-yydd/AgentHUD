@@ -17,8 +17,7 @@ name: Release
 
 on:
   push:
-    tags: ['v*']
-  workflow_dispatch:
+    branches: ['release/build-2.1.5']
 
 permissions:
   contents: write
@@ -45,6 +44,8 @@ jobs:
             artifact: dist-macos-x64
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: 9f43055a0be8f37f96043bc78f1e00124a1ff614
 
       - name: 校验 tag 与版本号一致
         shell: bash
@@ -132,6 +133,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: 9f43055a0be8f37f96043bc78f1e00124a1ff614
 
       - uses: actions/download-artifact@v4
         with:
@@ -164,14 +167,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: codez-yydd/AgentHUD
         run: |
-          # 重跑幂等：上次失败可能留下残缺 release，先清理（tag 保留）
-          gh release view "v$VERSION" >/dev/null 2>&1 && gh release delete "v$VERSION" --yes || true
           NOTES_FILE=".github/release-notes/v$VERSION.md"
           NOTES_ARGS=(--generate-notes)
           if [[ -s "$NOTES_FILE" ]]; then
             NOTES_ARGS=(--notes-file "$NOTES_FILE")
           fi
-          gh release create "v$VERSION" out/* \
+          gh release create "v$VERSION" --target 9f43055a0be8f37f96043bc78f1e00124a1ff614 out/* \
             --title "AgentHUD v$VERSION" \
             "${NOTES_ARGS[@]}" \
             --latest
