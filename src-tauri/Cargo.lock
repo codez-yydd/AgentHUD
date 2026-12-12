@@ -6959,7 +6959,7 @@ dependencies = [
 
 [[package]]
 name = "zai-floating-monitor"
-version = "2.1.4"
+version = "2.1.5"
 dependencies = [
  "aes-gcm",
  "arboard",
