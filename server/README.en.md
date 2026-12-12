@@ -225,14 +225,17 @@ AgentHUD packs sub-agents and Skills into bundles (manifest + raw bytes per file
 
 | Endpoint | Auth | Purpose |
 |----------|------|---------|
-| `GET /agent-assets/capabilities` | Device Token | Version probe + limits |
+| `GET /agent-assets/capabilities` | Device Token | Version probe, limits and `supports_delete` |
 | `GET /agent-assets` | Device Token | Asset list (metadata only; exact tool/kind/scope filter + q substring + pagination) |
 | `POST /agent-assets` | Device Token | Create asset (`client_request_id` idempotency + identical-content dedup) |
 | `PUT /agent-assets/<id>` | Device Token | Append revision (`expected_version` optimistic concurrency, 409 on conflict) |
+| `DELETE /agent-assets/<id>?expected_version=N` | Device Token | Delete the remote asset and its revision history. Returns 204 if deleted or already absent, or 409 if the version changed. |
 | `GET /agent-assets/<id>/revisions` | Device Token | Revision list (version descending) |
 | `GET /agent-assets/<id>/revisions/<rev>/bundle` | Device Token | Download the full bundle of one revision |
 
 Default limits: 8 MiB per file, 16 MiB total content per bundle, 200 entries per bundle, 25 MiB request body, 20 revisions per asset, 256 MiB library quota. Override them via the `config` table key `agent_asset_limits` (JSON object with the same integer keys); changes apply immediately and are reported truthfully by `/agent-assets/capabilities`. Revisions beyond the retention limit are evicted oldest-first.
+
+Deleting a remote asset frees the library quota used by all its revisions and leaves files already downloaded or installed on devices in place. To enable deletion on an existing server, deploy `app.py` and `db.py` together and restart the sync service.
 
 All asset data lives in `usage.db` (tables `agent_assets` / `agent_asset_revisions` / `agent_asset_idempotency`, created automatically on first start). Back it up together with the SQLite database (copy `zbar-data/`); nothing extra to handle.
 

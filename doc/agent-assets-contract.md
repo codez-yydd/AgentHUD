@@ -129,7 +129,7 @@
 | `UNAUTHORIZED` | 设备凭证缺失/无效 | 401 |
 | `FORBIDDEN` | 设备已被撤销 | 403 |
 | `NOT_FOUND` | 资源或版本不存在 | 404 |
-| `VERSION_CONFLICT` | PUT 携带的 `expected_version` 与服务端当前版本不一致 | 409 |
+| `VERSION_CONFLICT` | PUT 或 DELETE 携带的 `expected_version` 与服务端当前版本不一致 | 409 |
 | `VALIDATION_FAILED` | 请求体不合法（含清单 schema 校验失败、参数错误） | 400 |
 | `PATH_UNSAFE` | 任一包内路径违反 §9 | 400 |
 | `TOO_MANY_ENTRIES` | 文件条目数超过限制 | 400 |
@@ -281,6 +281,7 @@ pub trait Adapter: Send + Sync {
 | `agent_assets_list_remote` | `tool?, kind?, scope?, q?, page?, page_size?` | `RemoteAssetPage` | GET `/agent-assets` |
 | `agent_assets_upload` | `bundle, client_request_id` | `RemoteAssetResult` | POST `/agent-assets` |
 | `agent_assets_update_remote` | `asset_id, expected_version, bundle` | `RemoteAssetResult` | PUT `/agent-assets/<id>` |
+| `agent_assets_delete_remote` | `asset_id, expected_version` | `()` | DELETE `/agent-assets/<id>?expected_version=N` |
 | `agent_assets_list_revisions` | `asset_id` | `Vec<RemoteRevision>` | GET `/agent-assets/<id>/revisions` |
 | `agent_assets_fetch_bundle` | `asset_id, version` | `AssetBundle` | GET `…/revisions/<rev>/bundle`；下载本身不复验，预览/安装前由调用方走指纹复验（§3.3） |
 | `agent_assets_export_to_disk` | `bundle, dest_dir, overwrite` | `DiskExportResult`（§7.2） | 本地：`parse_bundle` 复验后写 `dest_dir/<tool>-<kind>-<native_id>/`；已存在默认跳过，`overwrite=true` 先备份 |
@@ -289,7 +290,7 @@ pub trait Adapter: Send + Sync {
 `ServerAssetStatus`：
 
 ```json
-{ "supported": true, "api_version": 1, "limits": { "…§8.1 同形…" }, "reason": null, "detail": null, "insecure_transport": false }
+{ "supported": true, "supports_delete": true, "api_version": 1, "limits": { "…§8.1 同形…" }, "reason": null, "detail": null, "insecure_transport": false }
 ```
 
 未注册设备：`supported=false, reason="CONFIG_MISSING"`；旧服务端（404/405/响应不可解析）：`supported=false, reason="OLD_SERVER_UNSUPPORTED"`，前端提示升级服务端，本地发现/打包仍可用；网络失败：`reason="NETWORK_ERROR"`；凭证无效/被撤销：`reason="UNAUTHORIZED"`。`detail` 为人读补充（可省略）。该命令**不抛错**——所有探测失败都折成 `supported=false` 的状态对象。
@@ -439,11 +440,13 @@ pub trait Adapter: Send + Sync {
 返回服务端能力与限制（也是**版本探测端点**，旧服务端无此路由）：
 
 ```json
-{ "api_version": 1, "limits": {
+{ "api_version": 1, "supports_delete": true, "limits": {
   "max_request_bytes": 26214400, "max_file_bytes": 8388608,
   "max_bundle_bytes": 16777216, "max_entries_per_bundle": 200,
   "max_revisions_per_asset": 20, "library_quota_bytes": 268435456 } }
 ```
+
+`supports_delete` 为 `true` 时可调用 §8.8。旧服务端省略此字段时，客户端按 `false` 处理，列表、上传、更新与下载仍可使用。
 
 ### 8.2 `GET /agent-assets`（列表，仅元数据）
 
@@ -474,6 +477,7 @@ Body：`{ "expected_version": u64, "bundle": AssetBundle }`。`expected_version`
 ### 8.6 幂等与去重规则
 
 - **客户端请求 ID 去重**：`(device_id, client_request_id)` 为幂等键，服务端保留结果至少 48 小时；重放返回**首次结果**（HTTP 200）且 `replayed=true`，不产生新写入。断网重试必须复用同一 `client_request_id`。
+- 如果首次结果关联的资源已删除，保留期内重放返回 `404 NOT_FOUND`。主动重新上传需使用新的 `client_request_id`。
 - **相同内容去重**：POST 时若已存在同 `(tool, kind, native_id, origin_scope)` 的资源，且其 `latest_version` 的 `bundle_sha256` 与 `manifest_sha256` 与本次**完全一致**，则不写新版本，返回该资源与该版本，`deduplicated=true`。内容不同则正常新建资源（同名资源允许共存，各持独立 `asset_id`；更新请走 PUT）。
 - **PUT 相同内容去重**：`expected_version` 校验通过后，若本次 `bundle_sha256` + `manifest_sha256` 与该资源当前 `latest_version` 完全一致，同样不追加版本，返回现有资源与该版本（结构与 POST 一致）且 `deduplicated=true`；避免无意义版本膨胀挤掉历史版本。
 - PUT 无客户端请求 ID（`expected_version` 即并发控制）；409 后客户端应重新 inspect/plan/pack 再重试。
@@ -492,6 +496,12 @@ Body：`{ "expected_version": u64, "bundle": AssetBundle }`。`expected_version`
 服务端**不执行、不渲染**任何包内容；预览按纯文本（`binary=false` 条目）。解压类请求首期不存在（信封是 JSON，无 zip 炸弹面）；将来若接收压缩包，必须先全量校验条目再解压并限制解压后大小。
 
 容量统计口径：`total_size` / `library_quota_bytes` 按**解码后的文件内容字节数**计（逐文件 `size` 之和），不含清单、base64 padding 与 JSON 信封开销；SQLite 实际落盘的 `bundle_blob` 是 base64 JSON 信封，体积约为内容字节的 1.37 倍（4/3 膨胀 + 清单），磁盘占用可能明显高于配额数字。
+
+### 8.8 `DELETE /agent-assets/<id>`（删除远端资源）
+
+Query 参数 `expected_version` 必须为正整数。服务端按 `asset_id` 查找资源，在同一个写事务中校验 `latest_version`，删除资源及其全部历史版本，并释放这些版本占用的资源库配额。各设备上已安装或下载的文件继续保留。
+
+删除成功或资源已不存在时返回 `204 No Content`。当前版本与 `expected_version` 不一致时返回 `409 VERSION_CONFLICT`，并在 `details.current_version` 中返回当前版本。客户端应刷新列表，按最新版本重新确认后再调用删除。
 
 ## 9. 路径安全规则（`safety.rs`，客户端与服务端双侧执行同一规则）
 

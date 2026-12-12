@@ -4267,7 +4267,7 @@ pub fn run() {
             kimi_oauth::start_kimi_device_auth,
             kimi_oauth::poll_kimi_device_auth,
             // 「Agent 与 Skill」页（agent_assets，工作包 A）：本地发现/检查/打包 +
-            // 自托管服务端资源库（列表/上传/更新/版本/下载）。
+            // 自托管服务端资源库（列表/上传/更新/删除/版本/下载）。
             agent_assets::agent_assets_capabilities,
             agent_assets::agent_assets_server_status,
             agent_assets::agent_assets_discover,
@@ -4277,6 +4277,7 @@ pub fn run() {
             agent_assets::agent_assets_list_remote,
             agent_assets::agent_assets_upload,
             agent_assets::agent_assets_update_remote,
+            agent_assets::agent_assets_delete_remote,
             agent_assets::agent_assets_list_revisions,
             agent_assets::agent_assets_fetch_bundle,
             agent_assets::agent_assets_export_to_disk,

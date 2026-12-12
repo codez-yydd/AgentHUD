@@ -432,6 +432,19 @@ pub async fn agent_assets_update_remote(
     .map_err(join_error)?
 }
 
+/// 删除远端资源及其版本（expected_version 冲突返回 409）。
+#[tauri::command]
+pub async fn agent_assets_delete_remote(
+    asset_id: String,
+    expected_version: u64,
+) -> Result<(), AssetError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        transport::delete_asset(&asset_id, expected_version)
+    })
+    .await
+    .map_err(join_error)?
+}
+
 /// 某资源的版本列表（GET /agent-assets/<id>/revisions，按版本降序）。
 #[tauri::command]
 pub async fn agent_assets_list_revisions(

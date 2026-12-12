@@ -1405,6 +1405,8 @@ export interface ServerAssetStatus {
   limits?: ServerAssetLimits | null;
   /** 服务端支持的资源类型（旧服务端省略此字段时视为仅支持 agent/skill）。 */
   supported_kinds?: string[] | null;
+  /** 服务端是否支持远端删除，缺省时视为不支持。 */
+  supports_delete?: boolean;
   reason?: string | null;
   detail?: string | null;
   /** 同步地址为非回环的裸 http://（建议改用 HTTPS）。 */
@@ -1654,6 +1656,14 @@ export async function updateRemoteAgentAsset(
     expectedVersion,
     bundle,
   });
+}
+
+/** 删除远端资源及其版本，版本不一致时返回 VERSION_CONFLICT。 */
+export async function deleteRemoteAgentAsset(
+  assetId: string,
+  expectedVersion: number
+): Promise<void> {
+  return invoke<void>("agent_assets_delete_remote", { assetId, expectedVersion });
 }
 
 /** 某资源的版本列表（按版本降序）。 */

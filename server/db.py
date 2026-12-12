@@ -2141,7 +2141,7 @@ class AgentAssetNotFound(Exception):
 
 
 class AgentAssetVersionConflict(Exception):
-    """PUT 的 expected_version 与服务端 latest_version 不一致（409）。"""
+    """PUT / DELETE 的 expected_version 与服务端 latest_version 不一致（409）。"""
 
     def __init__(self, current_version):
         super().__init__(f"服务端当前版本为 {current_version}")
@@ -2249,43 +2249,54 @@ def purge_expired_agent_asset_idempotency(
             conn.close()
 
 
-def get_agent_asset_idempotent_result(device_id, client_request_id, now=None):
-    """查 POST 幂等结果缓存（契约 §8.6）：命中返回首次结果（replayed=True）。
+def _read_agent_asset_idempotent_result(conn, device_id, client_request_id, now):
+    """在调用方事务内检查 POST 幂等键，入口快速查询和写入前复查共用。
 
-    过期条目视为未命中并顺带清理；缓存 JSON 损坏时删掉该键按未命中处理。
+    删除资源后仍保留所有关联键至过期，包括其他设备内容去重命中的键。
+    旧请求不得重建资源，也不能重放已失效的成功结果。
     """
-    current = now_ms() if now is None else now
-    cutoff = current - AGENT_ASSET_IDEMPOTENCY_TTL_MS
+    conn.execute(
+        "DELETE FROM agent_asset_idempotency WHERE created_at < ?",
+        (now - AGENT_ASSET_IDEMPOTENCY_TTL_MS,),
+    )
+    row = conn.execute(
+        "SELECT result_json FROM agent_asset_idempotency "
+        "WHERE device_id = ? AND client_request_id = ?",
+        (device_id, client_request_id),
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        result = json.loads(row["result_json"])
+        asset_id = result["asset"]["asset_id"]
+        if not isinstance(asset_id, str) or not asset_id.strip():
+            raise ValueError("幂等结果缺少有效 asset_id")
+        asset_id.encode("utf-8")
+    except (KeyError, TypeError, ValueError):
+        # 沿用损坏缓存按未命中处理的行为。
+        conn.execute(
+            "DELETE FROM agent_asset_idempotency "
+            "WHERE device_id = ? AND client_request_id = ?",
+            (device_id, client_request_id),
+        )
+        return None
+    if conn.execute(
+        "SELECT 1 FROM agent_assets WHERE asset_id = ?", (asset_id,)
+    ).fetchone() is None:
+        raise AgentAssetNotFound(asset_id)
+    result["replayed"] = True
+    return result
+
+
+def get_agent_asset_idempotent_result(device_id, client_request_id, now=None):
+    """查 POST 幂等结果缓存（契约 §8.6），已删除的资源抛 AgentAssetNotFound。"""
     with _db_lock:
         conn = get_conn()
         try:
-            conn.execute(
-                "DELETE FROM agent_asset_idempotency WHERE created_at < ?",
-                (cutoff,),
-            )
-            row = conn.execute(
-                "SELECT result_json FROM agent_asset_idempotency "
-                "WHERE device_id = ? AND client_request_id = ?",
-                (device_id, client_request_id),
-            ).fetchone()
-            if row is None:
-                conn.commit()
-                return None
-            try:
-                result = json.loads(row["result_json"])
-            except (TypeError, ValueError):
-                conn.execute(
-                    "DELETE FROM agent_asset_idempotency "
-                    "WHERE device_id = ? AND client_request_id = ?",
-                    (device_id, client_request_id),
+            with conn:
+                return _read_agent_asset_idempotent_result(
+                    conn, device_id, client_request_id, now_ms() if now is None else now
                 )
-                conn.commit()
-                return None
-            conn.commit()
-            if not isinstance(result, dict):
-                return None
-            result["replayed"] = True
-            return result
         finally:
             conn.close()
 
@@ -2316,25 +2327,12 @@ def insert_agent_asset(
         conn.isolation_level = None  # 手动事务：查幂等/去重/容量与写入必须原子
         try:
             conn.execute("BEGIN IMMEDIATE")
-            # 过期幂等结果清理（保留期见 AGENT_ASSET_IDEMPOTENCY_TTL_MS）
-            conn.execute(
-                "DELETE FROM agent_asset_idempotency WHERE created_at < ?",
-                (now - AGENT_ASSET_IDEMPOTENCY_TTL_MS,),
+            cached = _read_agent_asset_idempotent_result(
+                conn, device_id, client_request_id, now
             )
-            cached = conn.execute(
-                "SELECT result_json FROM agent_asset_idempotency "
-                "WHERE device_id = ? AND client_request_id = ?",
-                (device_id, client_request_id),
-            ).fetchone()
             if cached is not None:
-                try:
-                    result = json.loads(cached["result_json"])
-                except (TypeError, ValueError):
-                    result = None
-                if isinstance(result, dict):
-                    result["replayed"] = True
-                    conn.execute("COMMIT")
-                    return result
+                conn.execute("COMMIT")
+                return cached
 
             # 相同内容去重：仅比较同身份资源 latest 版本的双指纹（§8.6）
             dedup = conn.execute(
@@ -2589,6 +2587,30 @@ def update_agent_asset(
             conn.close()
 
 
+def delete_agent_asset(asset_id, expected_version):
+    """原子校验版本并删除资源和所有版本，重复删除同一 ID 视为成功。"""
+    with _db_lock:
+        conn = get_conn()
+        try:
+            with conn:
+                # 在读版本前取得 SQLite 写锁，防止其他进程的 PUT 插入新版本。
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT latest_version FROM agent_assets WHERE asset_id = ?",
+                    (asset_id,),
+                ).fetchone()
+                if row is None:
+                    return
+                if row["latest_version"] != expected_version:
+                    raise AgentAssetVersionConflict(row["latest_version"])
+                conn.execute(
+                    "DELETE FROM agent_asset_revisions WHERE asset_id = ?", (asset_id,)
+                )
+                conn.execute("DELETE FROM agent_assets WHERE asset_id = ?", (asset_id,))
+        finally:
+            conn.close()
+
+
 def get_agent_asset(asset_id):
     """按 asset_id 读取资源元数据；不存在返回 None。"""
     conn = get_conn()
@@ -2637,6 +2659,7 @@ def query_agent_assets(tool=None, kind=None, scope=None, q=None, page=1, page_si
 
     conn = get_conn()
     try:
+        conn.execute("BEGIN")  # 总数和分页数据读取同一快照。
         total = conn.execute(
             f"SELECT COUNT(*) FROM agent_assets {where}", params
         ).fetchone()[0]
@@ -2663,6 +2686,7 @@ def query_agent_asset_revisions(asset_id):
     """某资源的全部保留版本（version 降序）；资源不存在返回 None。"""
     conn = get_conn()
     try:
+        conn.execute("BEGIN")  # 两次查询间并发删除不应导致 200 空历史。
         exists = conn.execute(
             "SELECT 1 FROM agent_assets WHERE asset_id = ?", (asset_id,)
         ).fetchone()

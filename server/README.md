@@ -227,14 +227,19 @@ AgentHUD 桌面端把子代理与 Skill 打包成资源包（清单 + 逐文件�
 
 | 接口 | 鉴权 | 用途 |
 |------|------|------|
-| `GET /agent-assets/capabilities` | Device Token | 版本探测 + 限额 |
+| `GET /agent-assets/capabilities` | Device Token | 版本探测、限额及删除能力 `supports_delete` |
 | `GET /agent-assets` | Device Token | 资源列表（仅元数据，tool/kind/scope 精确筛选 + q 子串 + 分页） |
 | `POST /agent-assets` | Device Token | 上传新资源（`client_request_id` 幂等 + 相同内容去重） |
 | `PUT /agent-assets/<id>` | Device Token | 追加新版本（`expected_version` 乐观并发，冲突返回 409） |
+| `DELETE /agent-assets/<id>?expected_version=N` | Device Token | 删除指定资源及全部版本。N 为正整数，版本冲突返回 409，删除成功或资源已不存在返回 204 |
 | `GET /agent-assets/<id>/revisions` | Device Token | 版本列表（version 降序） |
 | `GET /agent-assets/<id>/revisions/<rev>/bundle` | Device Token | 下载指定版本完整资源包 |
 
-默认限额：单文件 8 MiB、单包总内容 16 MiB、单包 200 条、请求体 25 MiB、单资源保留 20 个版本、资源库总容量 256 MiB。可在 `config` 表 `agent_asset_limits`（JSON，同名整数键）中覆盖，即时生效并如实反映在 `/agent-assets/capabilities`；超保留数的版本按最旧优先淘汰。
+同一服务的任何有效设备都能删除共享资源。删除会释放全部版本占用的逻辑配额，不影响其他同名资源或已安装的本地文件。删除后，原上传请求在幂等保留期内（48 小时）重放会返回 `404 NOT_FOUND`。重新上传请使用新的 `client_request_id`。
+
+升级时请同时更新 `app.py` 和 `db.py` 并重启同步服务。资源库 `api_version` 仍为 1，只有 `supports_delete=true` 时才支持删除。该字段缺失或为 false 时，原有资源库读写仍可用。
+
+默认限额为单文件 8 MiB、单包总内容 16 MiB、单包 200 条、请求体 25 MiB、单资源保留 20 个版本、资源库总容量 256 MiB。可在 `config` 表 `agent_asset_limits`（JSON，同名整数键）中覆盖，即时生效并如实反映在 `/agent-assets/capabilities`。超保留数的版本按最旧优先淘汰。
 
 资源库数据全部存在 `usage.db`（`agent_assets` / `agent_asset_revisions` / `agent_asset_idempotency` 三张表，首次启动自动补建）。备份随 SQLite 库整体备份即可（复制 `zbar-data/`），无需单独处理。
 

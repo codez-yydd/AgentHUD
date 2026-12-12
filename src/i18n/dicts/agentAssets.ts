@@ -241,6 +241,17 @@ export const agentAssets = {
   "dashboard.agentAssets.remote.downloadThis": "下载此版本",
   "dashboard.agentAssets.remote.download": "下载",
   "dashboard.agentAssets.remote.install": "安装到本机",
+  "dashboard.agentAssets.remote.delete": "删除",
+  "dashboard.agentAssets.remote.deleteTitle": "删除远端资源",
+  "dashboard.agentAssets.remote.deleteDescription":
+    "确定删除「{name}」（当前 v{version}）吗？资源及其全部历史版本将从远端资源库永久删除。所有本地文件都会保留，包括已下载或安装的副本。",
+  "dashboard.agentAssets.remote.deleteConfirm": "确认删除",
+  "dashboard.agentAssets.remote.deleting": "正在删除…",
+  "dashboard.agentAssets.remote.deleteSuccess": "「{name}」已从远端资源库移除。",
+  "dashboard.agentAssets.remote.deleteConflict":
+    "「{name}」的远端版本已变化，请在列表中查看最新版本后重新确认删除。",
+  "dashboard.agentAssets.remote.deleteUnsupported": "升级同步服务端后即可删除远端资源。",
+  "dashboard.agentAssets.remote.deleteError": "删除远端资源失败。{error}",
   "dashboard.agentAssets.remote.installDisabled":
     "该工具/格式首期不支持自动安装，请下载原生文件后手动安装。",
   "dashboard.agentAssets.remote.installFormatDisabled":
@@ -628,6 +639,18 @@ export const agentAssetsEn: { [K in keyof typeof agentAssets]: string } = {
   "dashboard.agentAssets.remote.downloadThis": "Download this version",
   "dashboard.agentAssets.remote.download": "Download",
   "dashboard.agentAssets.remote.install": "Install locally",
+  "dashboard.agentAssets.remote.delete": "Delete",
+  "dashboard.agentAssets.remote.deleteTitle": "Delete remote asset",
+  "dashboard.agentAssets.remote.deleteDescription":
+    "Delete “{name}” (current version v{version})? This permanently removes the asset and all its versions from the remote library. All local files are kept, including downloaded and installed copies.",
+  "dashboard.agentAssets.remote.deleteConfirm": "Confirm deletion",
+  "dashboard.agentAssets.remote.deleting": "Deleting…",
+  "dashboard.agentAssets.remote.deleteSuccess": "“{name}” was removed from the remote library.",
+  "dashboard.agentAssets.remote.deleteConflict":
+    "The remote version of “{name}” changed. Review the latest version in the list before confirming deletion again.",
+  "dashboard.agentAssets.remote.deleteUnsupported":
+    "Upgrade the sync server to enable remote deletion.",
+  "dashboard.agentAssets.remote.deleteError": "Could not delete the remote asset. {error}",
   "dashboard.agentAssets.remote.installDisabled":
     "Automatic install is not supported for this tool/format yet; download the native files and install manually.",
   "dashboard.agentAssets.remote.installFormatDisabled":

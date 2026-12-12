@@ -11,7 +11,8 @@
  *    断网重试复用同一 client_request_id）/ 导出到本机目录；
  * ④ 远端资源库（仅服务端 supported 时启用）：筛选分页 / 版本历史 / 下载
  *    （fetch_bundle → 指纹展示 → export_to_disk）/ 安装（fetch_bundle →
- *    install，目标作用域与项目根可选，installable=false 置灰）；
+ *    install，目标作用域与项目根可选，installable=false 置灰）/
+ *    删除（按资源 ID 与确认时的版本删除远端资源及全部版本）；
  * ⑤ 上传已有同名资源时走 update_remote：409 VERSION_CONFLICT 展示服务端
  *    current_version，并给「重新预览后再试」（重新 plan/pack）与「另存为新
  *    资源」（改走 POST + 新请求 ID）两条路。
@@ -31,6 +32,7 @@ import { AlertBanner } from "../layout";
 import { Card, PageTitleWithDesc, Skeleton } from "./primitives";
 import { RefreshIcon } from "./icons";
 import {
+  deleteRemoteAgentAsset,
   discoverAgentAssets,
   exportAgentAssetBundleToDisk,
   fetchAgentAssetBundle,
@@ -155,7 +157,7 @@ export function AgentAssetsPage() {
   const serverRef = useRef(server);
   serverRef.current = server;
   const lastDestDirRef = useRef("");
-  // confirmUpload 回调内需要刷新远端列表；loadRemote 在其后定义，用 ref 接线
+  // 上传、删除完成后，按当前筛选和页码刷新远端列表
   const loadRemoteRef = useRef<(() => void) | null>(null);
 
   // ---- 本机资源 ----
@@ -230,6 +232,14 @@ export function AgentAssetsPage() {
   const [remoteLoading, setRemoteLoading] = useState(false);
   const [remoteError, setRemoteError] = useState<AssetErrorInfo | null>(null);
   const remoteReq = useRef(0);
+  const [deleteDialog, setDeleteDialog] = useState<DeleteRemoteDialogState | null>(
+    null
+  );
+  const deleteBusy = useRef(false);
+  const [deleteNotice, setDeleteNotice] = useState<{
+    type: "success" | "conflict";
+    name: string;
+  } | null>(null);
 
   // 版本历史（同一时间只展开一个资源的版本列表）
   const [historyAssetId, setHistoryAssetId] = useState<string | null>(null);
@@ -309,6 +319,7 @@ export function AgentAssetsPage() {
     return null;
   }, [capabilities, importEntry, t]);
   const serverSupported = server?.supported === true;
+  const serverSupportsDelete = serverSupported && server.supports_delete === true;
   const uploadBlockedReason = useMemo(() => {
     if (!serverSupported) {
       if (!server) return t("dashboard.agentAssets.server.checking");
@@ -997,7 +1008,16 @@ export function AgentAssetsPage() {
 
   // ===== 远端资源库 =====
 
+  const closeHistory = useCallback(() => {
+    historyReq.current += 1;
+    setHistoryAssetId(null);
+    setRevisions(null);
+    setHistoryError(null);
+    setHistoryLoading(false);
+  }, []);
+
   const loadRemote = useCallback(async () => {
+    closeHistory();
     if (!serverRef.current?.supported) {
       // 作废在途请求：服务端刚变为不可用时，旧响应不能再回填列表
       remoteReq.current += 1;
@@ -1019,16 +1039,14 @@ export function AgentAssetsPage() {
         pageSize: REMOTE_PAGE_SIZE,
       });
       if (reqId !== remoteReq.current) return;
-      // 远端资源被删/筛选变化导致当前页越界：回到第一页重新取数
-      if (data.items.length === 0 && data.total > 0 && remotePage > 1) {
-        setRemotePage(1);
+      // 并发删除时 total 可能仍包含已移除的条目，空页也要回退
+      const lastPage = Math.max(1, Math.ceil(data.total / data.page_size));
+      if (remotePage > 1 && (data.items.length === 0 || remotePage > lastPage)) {
+        setRemotePageData(null);
+        setRemotePage(Math.min(lastPage, remotePage - 1));
         return;
       }
       setRemotePageData(data);
-      // 列表刷新后收起版本历史，避免展示已不在当前页的资源
-      setHistoryAssetId(null);
-      setRevisions(null);
-      setHistoryError(null);
     } catch (e) {
       if (reqId !== remoteReq.current) return;
       setRemotePageData(null);
@@ -1037,13 +1055,13 @@ export function AgentAssetsPage() {
       if (reqId === remoteReq.current) setRemoteLoading(false);
     }
   }, [
+    closeHistory,
     remoteFilterTool,
     remoteFilterKind,
     remoteFilterScope,
     remoteQuery,
     remotePage,
   ]);
-  // confirmUpload 在 useCallback 内需要最新 loadRemote，用 ref 避免依赖成环
   loadRemoteRef.current = () => {
     void loadRemote();
   };
@@ -1053,12 +1071,35 @@ export function AgentAssetsPage() {
     void loadRemote();
   }, [loadRemote, server?.supported]);
 
+  const confirmRemoteDelete = async () => {
+    if (!deleteDialog || deleteBusy.current || !serverSupportsDelete) return;
+    const { asset } = deleteDialog;
+    deleteBusy.current = true;
+    setDeleteDialog({ asset, busy: true, error: null });
+    try {
+      await deleteRemoteAgentAsset(asset.asset_id, asset.latest_version);
+      setDeleteDialog(null);
+      setDeleteNotice({ type: "success", name: asset.display_name });
+      loadRemoteRef.current?.();
+    } catch (e) {
+      const error = toAssetError(e);
+      if (error.code === "VERSION_CONFLICT") {
+        // 旧确认失效，从刷新后的行重新打开时才使用最新版本。
+        setDeleteDialog(null);
+        setDeleteNotice({ type: "conflict", name: asset.display_name });
+        loadRemoteRef.current?.();
+      } else {
+        setDeleteDialog({ asset, busy: false, error });
+      }
+    } finally {
+      deleteBusy.current = false;
+    }
+  };
+
   const toggleHistory = useCallback(
     async (asset: RemoteAsset) => {
       if (historyAssetId === asset.asset_id) {
-        setHistoryAssetId(null);
-        setRevisions(null);
-        setHistoryError(null);
+        closeHistory();
         return;
       }
       setHistoryAssetId(asset.asset_id);
@@ -1077,7 +1118,7 @@ export function AgentAssetsPage() {
         if (reqId === historyReq.current) setHistoryLoading(false);
       }
     },
-    [historyAssetId]
+    [closeHistory, historyAssetId]
   );
 
   /** 远端行可用性：复用 shared.ts 能力判断（同时按 native_format 过滤）。 */
@@ -1727,6 +1768,11 @@ export function AgentAssetsPage() {
             <p className="mb-2 text-[11px] leading-relaxed" style={dimText}>
               {t("dashboard.agentAssets.remote.updateHint")}
             </p>
+            {!serverSupportsDelete && (
+              <p className="mb-2 text-[11px] leading-relaxed" style={dimText}>
+                {t("dashboard.agentAssets.remote.deleteUnsupported")}
+              </p>
+            )}
             {/* 筛选行：tool / kind / scope / q */}
             <div className="mb-3 flex flex-wrap items-end gap-2">
               <select
@@ -1809,6 +1855,21 @@ export function AgentAssetsPage() {
                 {t("dashboard.agentAssets.remote.search")}
               </button>
             </div>
+
+            {deleteNotice && (
+              <div role="status">
+                <AlertBanner
+                  type={deleteNotice.type === "success" ? "success" : "warning"}
+                >
+                  {t(
+                    deleteNotice.type === "success"
+                      ? "dashboard.agentAssets.remote.deleteSuccess"
+                      : "dashboard.agentAssets.remote.deleteConflict",
+                    { name: deleteNotice.name }
+                  )}
+                </AlertBanner>
+              </div>
+            )}
 
             {remoteError && (
               <AlertBanner type="error">
@@ -1969,6 +2030,23 @@ export function AgentAssetsPage() {
                           >
                             {t("dashboard.agentAssets.remote.install")}
                           </button>
+                          {serverSupportsDelete && (
+                            <button
+                              type="button"
+                              className="db-linkbtn db-sync-del"
+                              disabled={remoteLoading || deleteDialog != null}
+                              onClick={() => {
+                                setDeleteNotice(null);
+                                setDeleteDialog({
+                                  asset,
+                                  busy: false,
+                                  error: null,
+                                });
+                              }}
+                            >
+                              {t("dashboard.agentAssets.remote.delete")}
+                            </button>
+                          )}
                           {capabilities != null && installDisabled && (
                             <span
                               className="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700"
@@ -2217,6 +2295,67 @@ export function AgentAssetsPage() {
         />
       )}
 
+      {deleteDialog && (
+        <Modal
+          title={t("dashboard.agentAssets.remote.deleteTitle")}
+          closeDisabled={deleteDialog.busy}
+          onClose={() => {
+            if (!deleteBusy.current) setDeleteDialog(null);
+          }}
+          footer={
+            <>
+              <button
+                type="button"
+                className="db-btn"
+                autoFocus
+                disabled={deleteDialog.busy}
+                onClick={() => {
+                  if (!deleteBusy.current) setDeleteDialog(null);
+                }}
+              >
+                {t("common.cancel")}
+              </button>
+              <button
+                type="button"
+                className="db-btn db-btn--danger"
+                disabled={deleteDialog.busy || !serverSupportsDelete}
+                onClick={() => void confirmRemoteDelete()}
+              >
+                {t(
+                  deleteDialog.busy
+                    ? "dashboard.agentAssets.remote.deleting"
+                    : "dashboard.agentAssets.remote.deleteConfirm"
+                )}
+              </button>
+            </>
+          }
+        >
+          <p className="break-words text-[13px] leading-relaxed">
+            {t("dashboard.agentAssets.remote.deleteDescription", {
+              name: deleteDialog.asset.display_name,
+              version: deleteDialog.asset.latest_version,
+            })}
+          </p>
+          <p className="mt-1 mb-3 break-all text-[11px]" style={dimText}>
+            {t("dashboard.agentAssets.plan.assetId", {
+              id: deleteDialog.asset.asset_id,
+            })}
+          </p>
+          {deleteDialog.error && (
+            <div role="alert">
+              <AlertBanner type="error">
+                {t("dashboard.agentAssets.remote.deleteError", {
+                  error:
+                    deleteDialog.error.code === "OLD_SERVER_UNSUPPORTED"
+                      ? t("dashboard.agentAssets.remote.deleteUnsupported")
+                      : errorText(t, deleteDialog.error),
+                })}
+              </AlertBanner>
+            </div>
+          )}
+        </Modal>
+      )}
+
       {remoteDialog && (
         <RemoteTransferDialog
           state={remoteDialog}
@@ -2372,6 +2511,12 @@ interface RemoteDialogState {
   busy: boolean;
   error: AssetErrorInfo | null;
   result: DiskExportResult | InstallResult | null;
+}
+
+interface DeleteRemoteDialogState {
+  asset: RemoteAsset;
+  busy: boolean;
+  error: AssetErrorInfo | null;
 }
 
 // ===== 通用展示组件 =====

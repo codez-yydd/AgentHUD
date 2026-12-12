@@ -12,6 +12,7 @@ import json
 import logging
 import math
 import re
+import sqlite3
 import threading
 import time
 
@@ -1102,7 +1103,7 @@ def health():
 #
 # 契约见 doc/agent-assets-contract.md：服务端只做存储、结构校验（schema、
 # 条目与内容一一对应、逐文件 size/sha256、双指纹复验）、路径安全与容量
-# 限制，绝不执行/渲染任何包内容。6 个端点全部走设备鉴权；非 2xx 一律用
+# 限制，绝不执行/渲染任何包内容。资源库端点全部走设备鉴权；非 2xx 一律用
 # §4.2 统一错误体。
 
 AGENT_ASSET_API_VERSION = 1
@@ -1606,6 +1607,7 @@ def agent_asset_capabilities():
             "api_version": AGENT_ASSET_API_VERSION,
             "limits": _agent_asset_limits(),
             "supported_kinds": list(AGENT_ASSET_SUPPORTED_KINDS),
+            "supports_delete": callable(getattr(db, "delete_agent_asset", None)),
         }
     )
 
@@ -1665,15 +1667,14 @@ def create_agent_asset():
         )
     client_request_id = client_request_id.strip()
 
-    # 先查幂等缓存：断网重试直接返回首次结果，不再做内容校验/写入
-    cached = db.get_agent_asset_idempotent_result(device_id, client_request_id)
-    if cached is not None:
-        return jsonify(cached)
-
-    context, err = _parse_asset_bundle(payload, limits)
-    if err:
-        return err
     try:
+        # 快速查询与写事务内复查都可能发现资源已删除。
+        cached = db.get_agent_asset_idempotent_result(device_id, client_request_id)
+        if cached is not None:
+            return jsonify(cached)
+        context, err = _parse_asset_bundle(payload, limits)
+        if err:
+            return err
         result = db.insert_agent_asset(
             device_id,
             context["asset_meta"],
@@ -1682,6 +1683,13 @@ def create_agent_asset():
             client_request_id,
             db.now_ms(),
             limits["library_quota_bytes"],
+        )
+    except db.AgentAssetNotFound as exc:
+        return _asset_error(
+            "NOT_FOUND",
+            404,
+            "原资源已删除，重新上传请使用新的 client_request_id",
+            {"asset_id": str(exc)},
         )
     except db.AgentAssetQuotaExceeded as exc:
         return _asset_error(
@@ -1814,6 +1822,43 @@ def update_agent_asset(asset_id):
             },
         )
     return jsonify(result)
+
+
+@app.delete("/agent-assets/<asset_id>")
+def delete_agent_asset(asset_id):
+    """按预期版本删除整条远端资源，重复删除仍返回 204。"""
+    err, _device_id = _require_agent_asset_device()
+    if err:
+        return err
+    err = _require_agent_asset_storage()
+    if err:
+        return err
+    delete = getattr(db, "delete_agent_asset", None)
+    if not callable(delete):
+        return _asset_error(
+            "INTERNAL", 500, "服务端资源库暂不支持删除，请同步升级 db.py"
+        )
+
+    values = request.args.getlist("expected_version")
+    if len(values) != 1 or not re.fullmatch(r"[0-9]{1,20}", values[0]):
+        return _asset_validation_error("expected_version 必须是正整数")
+    expected_version = int(values[0])
+    if expected_version < 1:
+        return _asset_validation_error("expected_version 必须是正整数")
+
+    try:
+        delete(asset_id, expected_version)
+    except db.AgentAssetVersionConflict as exc:
+        return _asset_error(
+            "VERSION_CONFLICT",
+            409,
+            f"预期版本 {expected_version}，服务端当前为 {exc.current_version}",
+            {"current_version": exc.current_version},
+        )
+    except sqlite3.Error:
+        logging.exception("删除远端资源失败")
+        return _asset_error("INTERNAL", 500, "删除远端资源失败")
+    return "", 204
 
 
 @app.get("/agent-assets/<asset_id>/revisions")

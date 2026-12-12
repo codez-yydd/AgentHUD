@@ -40,6 +40,9 @@ pub struct ServerCapabilities {
     /// 服务端支持的资源类型列表（旧服务端省略此字段时视为仅支持 agent/skill）。
     #[serde(default)]
     pub supported_kinds: Option<Vec<String>>,
+    /// 服务端是否开放远端资源删除接口。
+    #[serde(default)]
+    pub supports_delete: bool,
 }
 
 /// 服务端支持状态（命令 `agent_assets_server_status` 的返回；契约 §7）。
@@ -54,6 +57,7 @@ pub struct ServerAssetStatus {
     pub limits: Option<ServerLimits>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supported_kinds: Option<Vec<String>>,
+    pub supports_delete: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// 人读细节（网络错误原因等），与 reason 配套。
@@ -256,6 +260,7 @@ pub fn server_status() -> Result<ServerAssetStatus, AssetError> {
                 api_version: None,
                 limits: None,
                 supported_kinds: None,
+                supports_delete: false,
                 reason: Some("CONFIG_MISSING".into()),
                 detail: Some(e),
                 insecure_transport: false,
@@ -269,6 +274,7 @@ pub fn server_status() -> Result<ServerAssetStatus, AssetError> {
             api_version: None,
             limits: None,
             supported_kinds: None,
+            supports_delete: false,
             reason: Some("CONFIG_MISSING".into()),
             detail: Some("尚未注册同步服务端".into()),
             insecure_transport,
@@ -285,6 +291,7 @@ pub fn server_status() -> Result<ServerAssetStatus, AssetError> {
                 api_version: Some(caps.api_version),
                 limits: Some(caps.limits),
                 supported_kinds: caps.supported_kinds,
+                supports_delete: caps.supports_delete,
                 reason: None,
                 detail: None,
                 insecure_transport,
@@ -294,6 +301,7 @@ pub fn server_status() -> Result<ServerAssetStatus, AssetError> {
                 api_version: None,
                 limits: None,
                 supported_kinds: None,
+                supports_delete: false,
                 reason: Some("OLD_SERVER_UNSUPPORTED".into()),
                 detail: Some(format!("能力接口响应无法解析（可能为旧服务端或代理）: {e}")),
                 insecure_transport,
@@ -306,6 +314,7 @@ pub fn server_status() -> Result<ServerAssetStatus, AssetError> {
                 api_version: None,
                 limits: None,
                 supported_kinds: None,
+                supports_delete: false,
                 reason: Some("OLD_SERVER_UNSUPPORTED".into()),
                 detail: Some("服务端版本过旧，未提供 agent-assets 能力接口，请升级服务端".into()),
                 insecure_transport,
@@ -316,6 +325,7 @@ pub fn server_status() -> Result<ServerAssetStatus, AssetError> {
             api_version: None,
             limits: None,
             supported_kinds: None,
+            supports_delete: false,
             reason: Some("UNAUTHORIZED".into()),
             detail: Some("设备凭证无效或已被撤销".into()),
             insecure_transport,
@@ -327,6 +337,7 @@ pub fn server_status() -> Result<ServerAssetStatus, AssetError> {
             api_version: None,
             limits: None,
             supported_kinds: None,
+            supports_delete: false,
             reason: Some("NETWORK_ERROR".into()),
             detail: Some(
                 "请求被反向代理或 WAF 拦截（HTTP 403）：请检查服务端地址、网关与访问规则".into(),
@@ -338,6 +349,7 @@ pub fn server_status() -> Result<ServerAssetStatus, AssetError> {
             api_version: None,
             limits: None,
             supported_kinds: None,
+            supports_delete: false,
             reason: Some("NETWORK_ERROR".into()),
             detail: Some(map_http_error("探测 agent-assets 能力", e).message),
             insecure_transport,
@@ -438,6 +450,35 @@ pub fn update_asset(
         .map_err(|e| AssetError::io(format!("解析更新响应失败: {e}")))
 }
 
+/// `DELETE /agent-assets/<id>?expected_version=N`：删除远端资源及其版本。
+pub fn delete_asset(asset_id: &str, expected_version: u64) -> Result<(), AssetError> {
+    // 点段会被 URL 解析器归一化，导致请求脱离资源端点。
+    if matches!(asset_id, "" | "." | "..") {
+        return Err(AssetError::validation("资源 ID 无效"));
+    }
+    let (base, token) = require_config()?;
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(3))
+        .timeout(Duration::from_secs(15))
+        .redirects(0)
+        .build();
+    let resp = agent
+        .delete(&format!(
+            "{base}/agent-assets/{}?expected_version={expected_version}",
+            urlencode(asset_id)
+        ))
+        .set("Authorization", &bearer(&token))
+        .call()
+        .map_err(|e| map_http_error("删除资源", e))?;
+    if resp.status() != 204 {
+        return Err(AssetError::internal(format!(
+            "删除资源响应异常: HTTP {}（预期 204，请检查同步地址、反向代理或登录跳转）",
+            resp.status()
+        )));
+    }
+    Ok(())
+}
+
 /// `GET /agent-assets/<id>/revisions`：版本列表（降序，契约 §8.5）。
 #[derive(Debug, Deserialize)]
 struct RevisionsPage {
@@ -481,7 +522,7 @@ pub fn fetch_bundle(asset_id: &str, version: u64) -> Result<AssetBundle, AssetEr
         .map_err(|e| AssetError::bundle_invalid(format!("解析资源包信封失败: {e}")))
 }
 
-/// 极简百分号编码（仅查询串用；UTF-8 字节逐个转义）。
+/// 极简百分号编码（用于路径片段和查询值；UTF-8 字节逐个转义）。
 fn urlencode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.as_bytes() {
@@ -513,11 +554,35 @@ mod tests {
 
     #[test]
     fn wire_error_body_passes_code_through() {
-        // 直接构造 ureq::Error 比较繁琐，这里验证 WireError 的解析形状
         let body = r#"{"error":{"code":"VERSION_CONFLICT","message":"预期版本 3，服务端当前为 5","details":{"current_version":5}}}"#;
-        let wire: WireError = serde_json::from_str(body).unwrap();
-        assert_eq!(wire.error.code, "VERSION_CONFLICT");
-        assert_eq!(wire.error.details.unwrap()["current_version"], 5);
+        let resp = ureq::Response::new(409, "Conflict", body).unwrap();
+        let err = map_http_error("删除资源", ureq::Error::Status(409, resp));
+        assert_eq!(err.code, "VERSION_CONFLICT");
+        assert_eq!(err.details.unwrap()["current_version"], 5);
+    }
+
+    #[test]
+    fn legacy_capabilities_default_to_no_delete() {
+        let mut body = serde_json::json!({
+            "api_version": 1,
+            "limits": {
+                "max_request_bytes": 1,
+                "max_file_bytes": 1,
+                "max_bundle_bytes": 1,
+                "max_entries_per_bundle": 1,
+                "max_revisions_per_asset": 1,
+                "library_quota_bytes": 1,
+            },
+            "supported_kinds": ["agent", "skill"],
+        });
+        let legacy: ServerCapabilities = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(legacy.api_version, 1);
+        assert_eq!(legacy.supported_kinds.unwrap(), ["agent", "skill"]);
+        assert!(!legacy.supports_delete);
+
+        body["supports_delete"] = serde_json::json!(true);
+        let current: ServerCapabilities = serde_json::from_value(body).unwrap();
+        assert!(current.supports_delete);
     }
 
     #[test]
@@ -527,6 +592,7 @@ mod tests {
             api_version: Some(1),
             limits: None,
             supported_kinds: None,
+            supports_delete: false,
             reason: None,
             detail: None,
             insecure_transport: false,
@@ -535,6 +601,7 @@ mod tests {
         assert!(v.get("limits").is_none());
         assert!(v.get("reason").is_none());
         assert_eq!(v["api_version"], 1);
+        assert_eq!(v["supports_delete"], false);
         // 前端据此展示 HTTPS 建议，字段必须始终存在
         assert_eq!(v["insecure_transport"], false);
     }
