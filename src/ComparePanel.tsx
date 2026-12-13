@@ -63,6 +63,7 @@ type CompareAgent =
   | "cursor"
   | "kimi"
   | "copilot"
+  | "gemini"
   | "dsh"
   | "opencodego"
   | "minimax";
@@ -73,6 +74,7 @@ const COMPARE_AGENTS: CompareAgent[] = [
   "cursor",
   "kimi",
   "copilot",
+  "gemini",
   "dsh",
   "opencodego",
   "minimax",
@@ -93,7 +95,7 @@ const AGENT_META: Record<
   dsh: { label: "DeepSeek Harness", brand: "dsh", remoteSource: "dsh" },
   copilot: { label: "GitHub Copilot CLI", brand: "copilot" },
   // 凭证驱动的新 provider（对比页暂未纳入，元数据先补齐保证类型完整）
-  gemini: { label: "Gemini", brand: "gemini" },
+  gemini: { label: "Gemini CLI", brand: "gemini" },
   grok: { label: "Grok", brand: "grok" },
   qoder: { label: "Qoder", brand: "qoder" },
   // OpenCode（本地 opencode.db 采集型，Go 套餐额度是并列的另一条链路）：
@@ -157,6 +159,7 @@ const LOCAL_COMPARE_SOURCE: Record<CompareAgent, CompareTokenSource> = {
   cursor: "cursor",
   kimi: "kimi",
   copilot: "copilot",
+  gemini: "gemini",
   dsh: "dsh",
   opencodego: "opencode",
   minimax: "minimaxcode",

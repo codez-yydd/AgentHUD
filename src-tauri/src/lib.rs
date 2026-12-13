@@ -18,6 +18,8 @@ mod db;
 mod deepseek;
 mod dsh;
 mod gemini;
+mod gemini_usage;
+mod session_usage;
 mod grok;
 mod hud_bar;
 mod island;
@@ -868,12 +870,12 @@ fn agent_token_trend_blocking(
         "dsh" => dsh::query_trend(from_ms, to_ms, "hour"),
         "opencode" => opencode::query_trend(from_ms, to_ms, "hour"),
         "minimaxcode" => minimaxcode::query_trend(from_ms, to_ms, "hour"),
-        "copilot" => local_agents::LocalAgentSource::query_trend(
-            &copilot::Copilot, from_ms, to_ms, "hour",
-        ),
-        // Cursor 的 usage 在远端 events 接口，没有本地小时库；返回空数组
-        // 而不是报错，汇总照常展示。
-        _ => return Ok(Vec::new()),
+        // Session importers register their query implementation in local_agents.
+        // Cursor and unknown sources have no local hourly series.
+        other => match local_agents::find(other) {
+            Some(agent) => agent.query_trend(from_ms, to_ms, "hour"),
+            None => return Ok(Vec::new()),
+        },
     }?;
     Ok(buckets
         .into_iter()
@@ -1677,11 +1679,21 @@ async fn get_opencode_usage(req: LocalUsageRequest) -> Result<LocalUsageSnapshot
 #[tauri::command]
 async fn get_copilot_usage(req: LocalUsageRequest) -> Result<LocalUsageSnapshot, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let (stats, buckets) = copilot::snapshot(req.from_ms, req.to_ms, &req.bucket)?;
+        let (stats, buckets) = copilot::SOURCE.snapshot(req.from_ms, req.to_ms, &req.bucket)?;
         Ok(local_usage_snapshot(stats, buckets))
     })
     .await
     .map_err(|e| format!("Copilot CLI 查询任务失败: {e}"))?
+}
+
+#[tauri::command]
+async fn get_gemini_usage(req: LocalUsageRequest) -> Result<LocalUsageSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (stats, buckets) = gemini_usage::SOURCE.snapshot(req.from_ms, req.to_ms, &req.bucket)?;
+        Ok(local_usage_snapshot(stats, buckets))
+    })
+    .await
+    .map_err(|e| format!("Gemini CLI 查询任务失败: {e}"))?
 }
 
 fn local_usage_snapshot(stats: db::Stats, buckets: Vec<db::TrendBucketRaw>) -> LocalUsageSnapshot {
@@ -4007,6 +4019,7 @@ pub fn run() {
             dsh::has_dsh_platform_grant,
             get_opencode_usage,
             get_copilot_usage,
+            get_gemini_usage,
             get_opencode_debug,
             get_minimaxcode_usage,
             get_minimaxcode_debug,

@@ -69,6 +69,9 @@ export const stats = {
   "stats.claudeNotFound": "未检测到 Claude Code",
   "stats.claudeNotFoundHint":
     "请安装并使用 Anthropic Claude Code 产生本地会话记录\n（~/.claude/projects）后再查看",
+  "stats.geminiQuota": "Gemini 官方额度",
+  "stats.geminiEmpty": "暂无 Gemini CLI 本机用量",
+  "stats.geminiHint": "在 Gemini CLI 中完成一次任务，确认已开启会话记录。",
   "stats.copilotEmpty": "暂无 Copilot CLI 用量",
   "stats.copilotHint": "请在 GitHub Copilot CLI 中完成一次任务。旧版可能要退出会话后才会写入统计。",
   "stats.dshNotFound": "未找到 DSH 会话数据",

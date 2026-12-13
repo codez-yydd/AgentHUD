@@ -61,7 +61,7 @@ fn load_remote_usage_with(
                 )
                 .map_err(|e| e.to_string())?;
             for row in &page.rows {
-                if !SOURCES.contains(&row.source.as_str()) {
+                if !is_remote_source(&row.source) {
                     continue;
                 }
                 let project = row

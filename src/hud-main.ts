@@ -303,6 +303,8 @@ const SOURCE_LABELS: Record<string, string> = {
   opencodego: "OpenCode Go",
   minimax: "MiniMax Code",
   dsh: "DeepSeek Harness",
+  copilot: "GitHub Copilot CLI",
+  gemini: "Gemini CLI",
 };
 
 /** XML 文本转义（首字母可能来自后端 source 字符串，进 innerHTML 前兜底） */

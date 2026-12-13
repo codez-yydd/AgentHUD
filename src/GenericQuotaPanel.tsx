@@ -6,6 +6,7 @@ import type { CredentialKind, ProviderQuotaEntry } from "./types";
 import {
   AGENT_COLOR,
   CREDENTIAL_AGENT_KIND,
+  canAddCredential,
   hasCredentialEntry,
   isLocalAgent,
   type CredentialAgentId,
@@ -43,7 +44,11 @@ export const NOT_YET_PROVIDERS: readonly string[] = ["doubao"];
  * 门槛由 StatsPanel 的 tab 逻辑控制，本面板只在「已进入 tab」后渲染：
  * 无凭证 → 凭证卡引导；有凭证 → 查询中/未接入提示或配额卡。
  */
-export function GenericQuotaPanel({
+export function GenericQuotaPanel(props: GenericQuotaPanelProps) {
+  return <div className="panel-body"><ProviderQuotaSection {...props} /></div>;
+}
+
+export function ProviderQuotaSection({
   provider,
   title,
   kind,
@@ -68,11 +73,11 @@ export function GenericQuotaPanel({
   // 有凭证但额度缓存未就绪（首次添加 / 冷启动）→ 立即补刷一轮，
   // 不等 120s 通用轮询（照 ClaudeOtherAccounts 先例）
   useEffect(() => {
-    if (hasCreds && !providerQuota[provider]) {
+    if ((hasCreds || provider === "gemini") && !providerQuota[provider]) {
       void refreshProviderQuota(provider);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hasCreds]);
+  }, [provider, hasCreds]);
 
   // 额度空态三档：无凭证（凭证卡空态已含引导，不重复提示）/
   // 有凭证查询中（refreshing 或未完成首轮）/ 确认未接入
@@ -100,7 +105,7 @@ export function GenericQuotaPanel({
         : null;
 
   return (
-    <div className="panel-body">
+    <>
       {/* 页内标题行：16px 品牌块 + 来源名 + 手动刷新（查询中禁用转 40%，
           照 StatsPanel 先例；全局 ↻ 不刷 providerQuota，故保留此入口） */}
       <PageHead
@@ -134,7 +139,7 @@ export function GenericQuotaPanel({
       {/* 凭证卡按产品口径收口：不提供录入入口的 provider（现仅 moonshot）
           整块不渲染——它的额度卡照旧来自后端查询（已存在的凭证仍然生效），
           只是没有增删入口。 */}
-      {hasCredentialEntry(provider) && (
+      {canAddCredential(provider) && (
         <CredentialsCard
           provider={provider}
           kind={kind ?? CREDENTIAL_AGENT_KIND[provider]}
@@ -162,9 +167,12 @@ export function GenericQuotaPanel({
       )}
 
       {/* 每条凭证一张配额卡（共享组件，各来源页「其他账号」区复用） */}
+      {provider === "gemini" && firstRoundDone && !refreshing && !quotaError && quotaEntries.length === 0 && (
+        <div className="p-card--frame p-crednote"><p>{t("credentials.guide.gemini")}</p></div>
+      )}
       {quotaEntries.map((entry) => (
         <QuotaEntryCard key={entry.credentialId} entry={entry} accent={accent} />
       ))}
-    </div>
+    </>
   );
 }

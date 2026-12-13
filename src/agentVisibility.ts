@@ -178,7 +178,7 @@ export function isLocalAgent(id: string): boolean {
 
 /**
  * 双数据源 provider：本地数据与手动凭证是**两条并列来源**，任一可得即可出
- * 数据（后端 presence 为 OR 语义）。与纯本地型（gemini：只有本地 CLI 登录态
+ * 数据（后端 presence 为 OR 语义）。与纯本地型（gemini：额度只有本地 CLI 登录态
  * 一条路，凭证无意义）的区别在于「凭证是否真的参与查询」——
  * - opencodego：本地 opencode.db 读的是本机 CLI 用量；用户没装 CLI 时，
  *   配官方 API Key 走 opencode.ai/zen/go/v1/usage 同样能拿到官方口径数据。
@@ -202,7 +202,7 @@ export function isDualModeAgent(id: string): boolean {
 
 /**
  * 纯本地型 provider：**只有本地数据一条来源**，凭证根本不参与查询（gemini
- * 读的是 Gemini CLI 的 OAuth 登录态，没有可录入的 Key）。这类 provider 在
+ * 读取会话用量和 OAuth 登录态，没有可录入的 Key）。这类 provider 在
  * 「添加服务」浮层与设置页里都不该出现——列出来也无凭证可录。
  *
  * 注意与 LOCAL_AGENTS 的区别：LOCAL_AGENTS 表达的是「本地数据也算数据来源」
@@ -344,8 +344,7 @@ export const AGENT_COLOR_SCALE: Record<AgentId, readonly string[]> = {
  * 两个集合回答的是不同问题，不可互相替代：CREDENTIAL_AGENTS 管「凭证体系与
  * tab 显示门槛」，AGENT_GROUP 管「数据来源归类」。
  *
- * gemini 虽也有本地读取路径（见 LOCAL_AGENTS），但只有 CLI 登录态、不解析会话
- * 日志，故仍归 credential（维持既有展示行为）。
+ * Gemini CLI 用量来自本地会话，OAuth 只用于查询额度。
  * opencodego 归 local：自接入 opencode 来源起，它的用量就是解析本地库得来的
  * （并进了同步白名单）。minimax 同理——合并 MiniMax Code 后用量确实解析本地库
  * （~/.minimax），与 kimi 一样是「本地采集为主、订阅额度为辅」的形态。
@@ -360,7 +359,7 @@ export const AGENT_GROUP: Record<AgentId, AgentGroupKind> = {
   kimi: "local",
   copilot: "local",
   dsh: "local",
-  gemini: "credential",
+  gemini: "local",
   grok: "credential",
   qoder: "credential",
   opencodego: "local",
@@ -454,7 +453,7 @@ export const AGENT_VISIBILITY_OPTIONS: ReadonlyArray<{
   },
   {
     id: "gemini",
-    label: "Gemini",
+    label: "Gemini CLI",
     descriptionKey: "settings.agentGeminiDesc",
   },
   {
@@ -739,7 +738,7 @@ const SOURCE_META: Record<string, { label: string; color: string }> = {
   claude: { label: "Claude", color: AGENT_COLOR.claude },
   cursor: { label: "Cursor", color: AGENT_COLOR.cursor },
   kimi: { label: "Kimi Code", color: AGENT_COLOR.kimi },
-  gemini: { label: "Gemini", color: AGENT_COLOR.gemini },
+  gemini: { label: "Gemini CLI", color: AGENT_COLOR.gemini },
   grok: { label: "Grok", color: AGENT_COLOR.grok },
   qoder: { label: "Qoder", color: AGENT_COLOR.qoder },
   opencodego: { label: "OpenCode", color: AGENT_COLOR.opencodego },

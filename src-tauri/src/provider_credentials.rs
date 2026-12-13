@@ -318,10 +318,9 @@ fn list_meta(provider: &str) -> Result<Vec<CredentialMeta>, String> {
 
 fn has_credentials(provider: &str) -> Result<bool, String> {
     // 本地型 provider（Gemini CLI）特判：无凭证也能出数据——
-    // presence = 本地登录态存在，装了 CLI 的用户 tab 自动出现；
-    // 其凭证体系保持可用（可选添加，不做强引导）。
+    // 本地用量和 OAuth 额度独立，任一可用即可显示。
     if provider == "gemini" {
-        return Ok(crate::gemini::has_local_data());
+        return Ok(crate::gemini::has_local_data() || crate::gemini_usage::has_local_data());
     }
     // DeepSeek Harness 同为纯本地型（读 ~/.dsh 会话日志，无凭证体系）：
     // presence = 会话目录存在，装了 DSH 的用户 tab 自动出现；没装则不出现。

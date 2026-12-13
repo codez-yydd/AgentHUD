@@ -181,6 +181,9 @@ export const en: typeof zh = {
     "stats.claudeNotFound": "No Claude Code detected",
     "stats.claudeNotFoundHint":
       "Install and run Claude Code to create local sessions\n(~/.claude/projects), then check back",
+    "stats.geminiQuota": "Gemini account quotas",
+    "stats.geminiEmpty": "No local Gemini CLI usage found",
+    "stats.geminiHint": "Run a task in Gemini CLI with session recording enabled.",
     "stats.copilotEmpty": "No Copilot CLI usage found",
     "stats.copilotHint": "Run a task in GitHub Copilot CLI. Older versions may only record totals when you exit.",
     "stats.dshNotFound": "No DSH session data found",
@@ -631,7 +634,7 @@ export const en: typeof zh = {
       "DeepSeek Harness usage and cost (read from local ~/.dsh session data; add a DeepSeek platform API key to see the account balance)",
     // Credential-based providers: hidden by default; shown once enabled or a
     // credential is added (quota integrations rolling out progressively)
-    "settings.agentGeminiDesc": "Gemini CLI model quotas for OAuth accounts",
+    "settings.agentGeminiDesc": "Local Gemini CLI session usage and model quotas for OAuth accounts",
     "settings.agentGrokDesc": "Grok subscription quota (hidden by default; shown once enabled or a credential is added)",
     "settings.agentQoderDesc": "Qoder subscription quota (hidden by default; shown once enabled or a credential is added)",
     // Dual-source: local CLI data or a manual API key, either one is enough; the
@@ -1307,7 +1310,7 @@ export const en: typeof zh = {
     "credentials.guide.cursor":
       "Sign in to cursor.com → copy the Cookie request header of any request (starting with WorkosCursorSessionToken) from the F12 Network panel → paste it here; that account's plan quota will appear automatically. When the Cursor app is signed in on this machine, the main panel reads the local login state automatically — no credentials needed.",
     "credentials.guide.gemini":
-      "Install the Gemini CLI and sign in with gemini in your terminal; usage and quota are read from the local login state automatically — no credentials needed.",
+      "Sign in to Gemini CLI with Google via OAuth to see account quotas. Local usage is available without OAuth.",
     "credentials.guide.grok":
       "Install the Grok CLI and run grok login to read your monthly quota from the local login state automatically; you can also copy the key from ~/.grok/auth.json and add it as a Token.",
     "credentials.guide.qoder":

@@ -1,7 +1,7 @@
 //! GitHub Copilot CLI session-state importer. Only read local accounting events.
 //! Format reference: ccusage/ccusage rust/adapters/copilot/src/parser/session_state.rs.
 //! Detailed logs see receipts only. Legacy shutdown deltas also feed the overview.
-use crate::{db, local_agents::LocalAgentSource, projects};
+use crate::projects;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use std::{
@@ -375,228 +375,17 @@ fn read_db() -> Result<Connection, String> {
     Err("未找到 GitHub Copilot CLI 会话目录".into())
 }
 
-fn stats_at(conn: &Connection, from: i64, to: i64) -> rusqlite::Result<db::Stats> {
-    let mut stmt = conn.prepare(
-        "SELECT model_id,SUM(requests),SUM(input_tokens),SUM(output_tokens),
-        SUM(cache_read_input_tokens),SUM(cache_creation_input_tokens),SUM(reasoning_tokens),
-        SUM(computed_total_tokens) FROM usage_total WHERE started_at>=?1 AND started_at<?2
-        GROUP BY model_id ORDER BY 8 DESC,model_id",
-    )?;
-    let by_model = stmt
-        .query_map([from, to], |r| {
-            Ok(db::ModelStat {
-                model_id: r.get(0)?,
-                provider_id: "github-copilot".into(),
-                requests: r.get(1)?,
-                input_tokens: r.get(2)?,
-                output_tokens: r.get(3)?,
-                cache_read_tokens: r.get(4)?,
-                cache_write_tokens: r.get(5)?,
-                reasoning_tokens: r.get(6)?,
-                total_tokens: r.get(7)?,
-                speed: Default::default(),
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    let overall = db::OverallStat {
-        requests: by_model.iter().map(|m| m.requests).sum(),
-        input_tokens: by_model.iter().map(|m| m.input_tokens).sum(),
-        output_tokens: by_model.iter().map(|m| m.output_tokens).sum(),
-        cache_read_tokens: by_model.iter().map(|m| m.cache_read_tokens).sum(),
-        cache_write_tokens: by_model.iter().map(|m| m.cache_write_tokens).sum(),
-        reasoning_tokens: by_model.iter().map(|m| m.reasoning_tokens).sum(),
-        total_tokens: by_model.iter().map(|m| m.total_tokens).sum(),
-        speed: Default::default(),
+pub(crate) static SOURCE: crate::session_usage::SessionSource =
+    crate::session_usage::SessionSource {
+        name: "copilot",
+        present: has_local_data,
+        open: read_db,
     };
-    let (earliest_ms, latest_ms) = conn.query_row(
-        "SELECT MIN(started_at), MAX(started_at) FROM usage_total",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let current_model = conn
-        .query_row(
-            "SELECT model_id,provider_id,started_at FROM usage_total ORDER BY started_at DESC LIMIT 1",
-            [],
-            |r| Ok(db::CurrentModelStat {
-                model_id: r.get(0)?,
-                provider_id: r.get(1)?,
-                last_used_ms: r.get(2)?,
-            }),
-        )
-        .optional()?;
-    Ok(db::Stats {
-        from_ms: from,
-        to_ms: to,
-        overall,
-        by_model,
-        earliest_ms,
-        latest_ms,
-        current_model,
-    })
-}
-
-fn trend_at(
-    conn: &Connection,
-    from: i64,
-    to: i64,
-    bucket: &str,
-) -> rusqlite::Result<Vec<db::TrendBucketRaw>> {
-    let mut start = db::align_bucket_start(from, bucket);
-    let mut out = Vec::new();
-    let mut stmt = conn.prepare(
-        "SELECT model_id,SUM(requests),SUM(input_tokens),
-        SUM(output_tokens),SUM(cache_read_input_tokens),SUM(computed_total_tokens),
-        SUM(cache_creation_input_tokens) FROM usage_total WHERE started_at>=?1 AND started_at<?2 GROUP BY model_id",
-    )?;
-    while start < to && out.len() < 5000 {
-        let end = if bucket == "hour" {
-            start.saturating_add(3600000)
-        } else {
-            let next = db::align_bucket_start(start.saturating_add(36 * 3600000), bucket);
-            if next <= start {
-                break;
-            }
-            next
-        };
-        let by_model = stmt
-            .query_map([start.max(from), end.min(to)], |r| {
-                Ok(db::BucketModelStat {
-                    model_id: r.get(0)?,
-                    provider_id: "github-copilot".into(),
-                    requests: r.get(1)?,
-                    input_tokens: r.get(2)?,
-                    output_tokens: r.get(3)?,
-                    cache_read_tokens: r.get(4)?,
-                    total_tokens: r.get(5)?,
-                    cache_write_tokens: r.get(6)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        out.push(db::TrendBucketRaw {
-            label: db::bucket_label(start, bucket),
-            requests: by_model.iter().map(|m| m.requests).sum(),
-            total_tokens: by_model.iter().map(|m| m.total_tokens).sum(),
-            by_model,
-        });
-        start = end;
-    }
-    Ok(out)
-}
-
-pub(crate) struct Copilot;
-impl LocalAgentSource for Copilot {
-    fn source(&self) -> &'static str {
-        "copilot"
-    }
-    fn has_local_data(&self) -> bool {
-        has_local_data()
-    }
-    fn list_models(&self) -> Result<Vec<db::ModelInfo>, String> {
-        let conn = read_db()?;
-        let mut stmt = conn
-            .prepare("SELECT DISTINCT model_id FROM usage_total ORDER BY model_id")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok(db::ModelInfo {
-                    provider_id: "github-copilot".into(),
-                    model_id: r.get(0)?,
-                })
-            })
-            .map_err(|e| e.to_string())?;
-        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
-    }
-    fn query_stats(&self, from: i64, to: i64) -> Result<db::Stats, String> {
-        stats_at(&read_db()?, from, to).map_err(|e| e.to_string())
-    }
-    fn query_trend(
-        &self,
-        from: i64,
-        to: i64,
-        bucket: &str,
-    ) -> Result<Vec<db::TrendBucketRaw>, String> {
-        trend_at(&read_db()?, from, to, bucket).map_err(|e| e.to_string())
-    }
-    fn query_period_buckets(
-        &self,
-        periods: &[(i64, i64)],
-    ) -> Result<Vec<db::PeriodBucket>, String> {
-        let conn = read_db()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT COALESCE(SUM(computed_total_tokens),0), COALESCE(SUM(requests),0)
-             FROM usage_total WHERE started_at>=?1 AND started_at<?2",
-            )
-            .map_err(|e| e.to_string())?;
-        periods
-            .iter()
-            .map(|&(reset_at, end_at)| {
-                stmt.query_row([reset_at, end_at], |r| {
-                    Ok(db::PeriodBucket {
-                        reset_at,
-                        end_at,
-                        total_tokens: r.get(0)?,
-                        requests: r.get(1)?,
-                    })
-                })
-                .map_err(|e| e.to_string())
-            })
-            .collect()
-    }
-
-    // These connection-based projections use the same normalized model_usage
-    // columns. Never fabricate individual calls from a cumulative shutdown.
-    fn query_window_sessions(
-        &self,
-        start: i64,
-        limit: usize,
-    ) -> Result<crate::session_hud::AgentWindowSessions, String> {
-        crate::opencode::query_window_sessions_at(&read_db()?, start, limit)
-    }
-    fn query_project_model_rows(
-        &self,
-        from: i64,
-        to: i64,
-    ) -> Result<Vec<projects::ProjectModelRow>, String> {
-        crate::opencode::query_project_model_rows_at(&read_db()?, from, to)
-    }
-    fn query_project_session_counts(
-        &self,
-        from: i64,
-        to: i64,
-    ) -> Result<Vec<(String, i64)>, String> {
-        crate::opencode::query_project_session_counts_at(&read_db()?, from, to)
-    }
-    fn query_project_display_paths(&self) -> Result<Vec<(String, String)>, String> {
-        crate::opencode::query_project_display_paths_at(&read_db()?)
-    }
-    fn query_project_sessions(
-        &self,
-        key: &str,
-        from: i64,
-        to: i64,
-        offset: u32,
-        limit: u32,
-    ) -> Result<(u32, Vec<projects::ProjectSessionModelRow>), String> {
-        crate::opencode::query_project_sessions_at(&read_db()?, key, from, to, offset, limit)
-    }
-}
-
-pub fn snapshot(
-    from: i64,
-    to: i64,
-    bucket: &str,
-) -> Result<(db::Stats, Vec<db::TrendBucketRaw>), String> {
-    let mut conn = read_db()?;
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
-    let stats = stats_at(&tx, from, to).map_err(|e| e.to_string())?;
-    let trend = trend_at(&tx, from, to, bucket).map_err(|e| e.to_string())?;
-    Ok((stats, trend))
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session_usage::{stats_at, trend_at};
     use serde_json::json;
 
     struct Fixture(PathBuf);

@@ -68,7 +68,7 @@
 | Cursor | 登录账号的套餐用量、模型明细与花费 |
 | OpenCode、MiniMax Code、DeepSeek Harness | 本地请求与 Token 统计，另可查询 OpenCode Go、MiniMax 套餐或 DeepSeek 开放平台余额 |
 | GitHub Copilot CLI（实验性） | 本机 Token 用量、模型、逐次请求与会话。旧版退出时的汇总只计入用量统计，不生成虚构的请求明细 |
-| Gemini CLI | 通过本机 OAuth 登录态查询，按服务返回的 Pro、Flash、Flash Lite 分开展示余量 |
+| Gemini CLI | 本机会话用量（实验性），OAuth 登录后可按服务返回的数据查看 Pro、Flash 和 Flash Lite 额度 |
 | Kilo Code、Synthetic（实验性） | Kilo 个人余额及 Kilo Pass 当期用量，Synthetic 订阅与搜索额度。需手动添加 API Key |
 | Grok、Qoder、LongCat、MiMo、百炼、通义灵码、StepFun 等 | 通过本机登录态或手动凭证查询对应服务的额度、积分或余额 |
 
@@ -91,6 +91,7 @@
 - **ZCode** 只读访问 `~/.zcode/cli/db/db.sqlite`，环境变量 `ZBAR_DB` 可指定其他数据库。Coding Plan 优先读取 `credentials.json` 中的账号级凭证，再回退到 `config.json` 的 provider。Z.ai 也支持手动 API Key。
 - **Codex、Claude Code、Kimi Code** 分别从 `~/.codex/sessions`、`~/.claude/projects`、`~/.kimi-code/sessions` 等默认目录读取会话记录。Kimi 也支持 OAuth 登录或 API Key。Cursor 需要本机登录或受支持的 Cookie。
 - **GitHub Copilot CLI** 自动读取 `~/.copilot/session-state/*/events.jsonl`，也支持将 `COPILOT_HOME` 指向配置根目录。使用后在「用量总览」或「请求日志」筛选 Copilot。若托盘中未出现，可在「设置」开启该来源。新版按调用去重，旧版按每次退出的增量归到退出当天，未记录的请求数不会补猜。只在本机保存统计字段、模型、会话标识和项目路径，不读取浏览器登录态、不上传明细。费用按本地价格表估算，不代表 GitHub 账单或订阅余量。不含编辑器内聊天与 OpenTelemetry 日志。
+- **Gemini CLI** 从 `~/.gemini/tmp/*/chats/` 下的 JSON、JSONL 会话和下一级子代理目录读取用量。在「用量总览」和「请求日志」中选择 Gemini CLI 即可查看。用量按带 Token 统计和时间戳的模型回复计数。缓存读取包含在输入中，思考 Token 包含在输出中。项目路径来自 `.project_root`。本地索引不保存对话正文和工具结果，不上传明细。费用是本地价格表的估算值。官方额度单独查询，需要 Gemini CLI 的 Google OAuth 登录。使用自定义目录时，`ZBAR_GEMINI_HOME` 指向配置目录本身，优先于 `GEMINI_CLI_HOME/.gemini`。
 - **Claude Code 自定义目录** 优先使用 AgentHUD 进程收到的 `ZBAR_CLAUDE_HOME`，其次是 `CLAUDE_CONFIG_DIR`。两者都指向单个配置根目录，无需附加 `projects`。
 - **Kilo Code 和 Synthetic** 在「＋ 添加服务」中选择对应服务，使用个人 API Key。新接入只做额度查询，历史仅在本机保存。Kilo 不含组织余额。Synthetic 的部分补充时间不作全部重置时间展示。当前使用离线样本验证，具体套餐仍需真实账号核对。
 - **其他服务** 按应用内提示添加 API Key、Cookie 或 Token。Gemini 和 Grok 可读取本机 CLI 登录态。查询余额和订阅时，应用会访问对应服务。

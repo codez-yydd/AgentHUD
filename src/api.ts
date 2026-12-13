@@ -569,6 +569,7 @@ export type CompareTokenSource =
   | "cursor"
   | "kimi"
   | "copilot"
+  | "gemini"
   | "dsh"
   | "opencode"
   | "minimaxcode";
@@ -668,6 +669,16 @@ export async function fetchCopilotUsage(
   bucket: TrendBucket
 ): Promise<LocalUsageSnapshot> {
   return invoke<LocalUsageSnapshot>("get_copilot_usage", {
+    req: { from_ms: fromMs, to_ms: toMs, bucket },
+  });
+}
+
+export async function fetchGeminiUsage(
+  fromMs: number,
+  toMs: number,
+  bucket: TrendBucket
+): Promise<LocalUsageSnapshot> {
+  return invoke<LocalUsageSnapshot>("get_gemini_usage", {
     req: { from_ms: fromMs, to_ms: toMs, bucket },
   });
 }

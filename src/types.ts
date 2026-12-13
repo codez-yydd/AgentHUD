@@ -692,7 +692,7 @@ export interface ModelSpeedWindow {
 export interface ModelSpeedStat {
   modelId: string;
   /** 来源名（后端来源："zcode"|"codex"|"claude"|"kimi"|"dsh"|"opencode"|
-   *  "minimaxcode"|"copilot"；分组键之一） */
+   *  "minimaxcode"|"copilot"|"gemini"；分组键之一） */
   source: string;
   provider: string;
   requests: number;
@@ -1454,6 +1454,7 @@ export type RequestLogSource =
   | "claude"
   | "kimi"
   | "copilot"
+  | "gemini"
   | "dsh"
   | "opencode"
   | "minimaxcode";

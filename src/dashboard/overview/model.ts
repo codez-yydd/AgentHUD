@@ -36,6 +36,7 @@ export const USAGE_AGENT_IDS = [
   "cursor",
   "kimi",
   "copilot",
+  "gemini",
   "dsh",
   "opencodego",
   "minimax",

@@ -68,6 +68,7 @@ interface Props {
   kimi: KimiSnapshot | null;
   /** DSH（DeepSeek Harness）：纯本地采集型，快照无订阅额度窗口 */
   copilot: LocalUsageSnapshot | null;
+  gemini: LocalUsageSnapshot | null;
   dsh: DshSnapshot | null;
   /** OpenCode（本地 opencode.db 采集型）：快照同样只有 stats/trend，
    *  Go 套餐额度不在快照里（走 providerQuota["opencodego"] 另一条链路） */
@@ -270,6 +271,7 @@ function buildModelRows(
   cursor: CursorSnapshot | null,
   kimi: KimiSnapshot | null,
   copilot: LocalUsageSnapshot | null,
+  gemini: LocalUsageSnapshot | null,
   dsh: DshSnapshot | null,
   opencode: OpencodeSnapshot | null,
   minimaxcode: MinimaxcodeSnapshot | null,
@@ -400,6 +402,7 @@ function buildModelRows(
   for (const [source, label, snapshot] of [
     ["dsh", "DeepSeek Harness", dsh],
     ["copilot", "GitHub Copilot CLI", copilot],
+    ["gemini", "Gemini CLI", gemini],
   ] as const) {
     for (const m of snapshot?.stats.by_model ?? []) {
       const hasPrice = hasPositivePrice(m.model_id, pricing);
@@ -408,7 +411,7 @@ function buildModelRows(
         name: m.model_id,
         source: label,
         color: AGENT_COLOR[source],
-        barBg: source === "dsh" ? "bg-blue-500/10" : "bg-violet-500/10",
+        barBg: source === "copilot" ? "bg-violet-500/10" : "bg-blue-500/10",
         requests: m.requests,
         tokens: m.total_tokens,
         cost: modelCost(
@@ -635,6 +638,7 @@ export function SummaryTab({
   cursor,
   kimi,
   copilot,
+  gemini,
   dsh,
   opencode,
   minimaxcode,
@@ -674,6 +678,7 @@ export function SummaryTab({
     cursorError,
     kimiError,
     copilotError,
+    geminiError,
     dshError,
     opencodeError,
     minimaxcodeError,
@@ -1008,6 +1013,7 @@ export function SummaryTab({
   // token**，故这里只喂额度监控区的 metrics；花费表与趋势图走的是并列的本地
   // 用量快照（minimaxcode，见上方 minimaxcodeCostRaw/minimaxcodeTokens），
   // 两条链路不混算。
+  const geminiQuota = providerQuota.gemini?.entries.find((e) => e.status === "ok");
   const minimaxQuotaEntry = providerQuota["minimax"]?.entries?.[0];
   const minimaxMetrics: AgentSummary["metrics"] =
     minimaxQuotaEntry?.status === "ok"
@@ -1173,6 +1179,31 @@ export function SummaryTab({
       metrics: [],
     },
     {
+      id: "gemini",
+      name: "Gemini CLI",
+      color: AGENT_COLOR.gemini,
+      tintBg: "rgba(66, 133, 244, 0.07)",
+      nameClass: "text-blue-700",
+      badge: gemini?.stats.current_model?.model_id ?? null,
+      badgeClass: "bg-blue-600/12 text-blue-700",
+      badgeIsModel: true,
+      cost: (gemini?.trend ?? []).reduce(
+        (sum, point) => sum + (currency === "cny" ? point.cost_cny : point.cost_usd), 0
+      ),
+      tokens: gemini?.stats.overall.total_tokens ?? 0,
+      loaded: gemini != null || geminiError != null,
+      currentModel: gemini?.stats.current_model ?? null,
+      cacheHitPct: cacheHitPctIncluded(gemini?.stats.overall),
+      metrics: (geminiQuota?.windows ?? []).flatMap((w) =>
+        w.usedPercent == null ? [] : [{
+          label: w.title,
+          usedPct: w.usedPercent,
+          resetAt: w.resetsAt ?? null,
+        }]
+      ),
+      empty: t("summary.noQuotaData"),
+    },
+    {
       // DSH（DeepSeek Harness）：纯本地采集型（~/.dsh 会话数据），与
       // claude/kimi 同级——有花费/token 与速度，但**没有订阅额度窗口**
       // （后端无 rate_limits 字段），故 metrics 恒为空数组。
@@ -1314,6 +1345,7 @@ export function SummaryTab({
   (kimi?.trend ?? []).forEach((p) => kimiTrendMap.set(p.label, p));
   // DSH 趋势桶同样自带双货币花费（后端 get_dsh_usage 用同一套 cost_for 折算）
   const copilotTrendMap = new Map((copilot?.trend ?? []).map((p) => [p.label, p]));
+  const geminiTrendMap = new Map((gemini?.trend ?? []).map((p) => [p.label, p]));
   const dshTrendMap = new Map<string, TrendPoint>();
   (dsh?.trend ?? []).forEach((p) => dshTrendMap.set(p.label, p));
   // OpenCode 趋势桶同款（后端 get_opencode_usage 用同一套 cost_for 折算）
@@ -1341,6 +1373,7 @@ export function SummaryTab({
   cursorDailyMap.forEach((_point, label) => addTrendLabel(label));
   kimiTrendMap.forEach((_point, label) => addTrendLabel(label));
   copilotTrendMap.forEach((_point, label) => addTrendLabel(label));
+  geminiTrendMap.forEach((_point, label) => addTrendLabel(label));
   dshTrendMap.forEach((_point, label) => addTrendLabel(label));
   opencodeTrendMap.forEach((_point, label) => addTrendLabel(label));
   minimaxcodeTrendMap.forEach((_point, label) => addTrendLabel(label));
@@ -1360,6 +1393,7 @@ export function SummaryTab({
     const a = claudeTrendMap.get(label);
     const k = kimiTrendMap.get(label);
     const cp = copilotTrendMap.get(label);
+    const g = geminiTrendMap.get(label);
     const d = dshTrendMap.get(label);
     const o = opencodeTrendMap.get(label);
     const m = minimaxcodeTrendMap.get(label);
@@ -1371,6 +1405,7 @@ export function SummaryTab({
         (a?.total_tokens ?? 0) +
         (k?.total_tokens ?? 0) +
         (cp?.total_tokens ?? 0) +
+        (g?.total_tokens ?? 0) +
         (d?.total_tokens ?? 0) +
         (o?.total_tokens ?? 0) +
         (m?.total_tokens ?? 0) +
@@ -1381,6 +1416,7 @@ export function SummaryTab({
         (a?.requests ?? 0) +
         (k?.requests ?? 0) +
         (cp?.requests ?? 0) +
+        (g?.requests ?? 0) +
         (d?.requests ?? 0) +
         (o?.requests ?? 0) +
         (m?.requests ?? 0),
@@ -1390,6 +1426,7 @@ export function SummaryTab({
         (a?.cost_cny ?? 0) +
         (k?.cost_cny ?? 0) +
         (cp?.cost_cny ?? 0) +
+        (g?.cost_cny ?? 0) +
         (d?.cost_cny ?? 0) +
         (o?.cost_cny ?? 0) +
         (m?.cost_cny ?? 0) +
@@ -1400,6 +1437,7 @@ export function SummaryTab({
         (a?.cost_usd ?? 0) +
         (k?.cost_usd ?? 0) +
         (cp?.cost_usd ?? 0) +
+        (g?.cost_usd ?? 0) +
         (d?.cost_usd ?? 0) +
         (o?.cost_usd ?? 0) +
         (m?.cost_usd ?? 0) +
@@ -1417,6 +1455,7 @@ export function SummaryTab({
     cursor,
     kimi,
     copilot,
+    gemini,
     dsh,
     opencode,
     minimaxcode,

@@ -54,17 +54,24 @@ const BUILTIN_CLIENT_ID: &str =
     "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com";
 const BUILTIN_CLIENT_SECRET: &str = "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";
 
-/// Gemini 配置根目录（ZBAR_GEMINI_HOME 优先，其次 ~/.gemini/）。
-fn gemini_home() -> PathBuf {
-    if let Ok(home) = std::env::var("ZBAR_GEMINI_HOME") {
-        let home = home.trim();
-        if !home.is_empty() {
-            return PathBuf::from(home);
-        }
+/// ZBAR_GEMINI_HOME points at the config directory itself. The official CLI
+/// interprets GEMINI_CLI_HOME as its parent, just like the default home.
+fn resolve_home(app: Option<&str>, cli: Option<&str>, home: PathBuf) -> PathBuf {
+    if let Some(dir) = app.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(dir);
     }
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
+    cli.filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or(home)
         .join(".gemini")
+}
+
+pub(crate) fn gemini_home() -> PathBuf {
+    resolve_home(
+        std::env::var("ZBAR_GEMINI_HOME").ok().as_deref(),
+        std::env::var("GEMINI_CLI_HOME").ok().as_deref(),
+        dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")),
+    )
 }
 
 /// 本地登录态是否可用（provider_credentials::has_credentials 特判用）：
@@ -864,6 +871,14 @@ pub(crate) fn fetch_quota_entries() -> Vec<ProviderQuotaEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_override_and_cli_home_have_distinct_semantics() {
+        let home = PathBuf::from("default");
+        assert_eq!(resolve_home(Some("cfg"), Some("cli"), home.clone()), PathBuf::from("cfg"));
+        assert_eq!(resolve_home(Some(" "), Some("cli"), home.clone()), PathBuf::from("cli").join(".gemini"));
+        assert_eq!(resolve_home(None, None, home.clone()), home.join(".gemini"));
+    }
 
     /// 手工构造 JWT（不签名，payload 原样可解）。
     fn fake_jwt(payload_json: &str) -> String {

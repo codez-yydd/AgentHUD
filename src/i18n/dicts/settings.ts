@@ -78,7 +78,7 @@ export const settings = {
     "DeepSeek Harness 用量与花费（读取本地 ~/.dsh 会话数据；可添加 DeepSeek 平台 API Key 查看账户余额）",
   // 凭证驱动的新 provider：默认隐藏，启用或添加凭证后展示对应标签
   //（额度接入逐步上线）
-  "settings.agentGeminiDesc": "Gemini CLI 登录账号的模型额度（仅支持 OAuth）",
+  "settings.agentGeminiDesc": "读取 Gemini CLI 本机会话用量。通过 OAuth 登录后还可查看官方模型额度。",
   "settings.agentGrokDesc": "Grok 订阅额度（默认隐藏，启用或添加凭证后显示）",
   "settings.agentQoderDesc": "Qoder 订阅额度（默认隐藏，启用或添加凭证后显示）",
   // 双数据源：本地 CLI 数据或手动 API Key 任一即可出数据（面板底部有录入区，

@@ -17,7 +17,7 @@
 //!   的 load_codex_auth）
 //! - claude：ZBAR_CLAUDE_HOME → CLAUDE_CONFIG_DIR → ~/.claude（.credentials.json，见 claude.rs 的
 //!   load_claude_auth；账号 email 取自 ~/.claude.json 的 oauthAccount，见下）
-//! - gemini：ZBAR_GEMINI_HOME → ~/.gemini（oauth_creds.json，见 gemini.rs）
+//! - gemini：ZBAR_GEMINI_HOME → GEMINI_CLI_HOME/.gemini → ~/.gemini（oauth_creds.json，见 gemini.rs）
 //! - grok：GROK_HOME → ~/.grok（auth.json，见 grok.rs）
 //! - kimi：ZBAR_KIMI_HOME / KIMI_CODE_HOME → ~/.kimi-code/credentials/*.json
 //!   （多文件并存取 mtime 最新，见 kimi.rs 的 scan_cli_credentials）
@@ -551,7 +551,7 @@ fn credential_overview() -> Vec<CredentialSourceOverview> {
             &env_dir(&["ZBAR_CODEX_HOME", "CODEX_HOME"]).unwrap_or_else(|| home.join(".codex")),
         ),
         claude_overview(&claude.join(".credentials.json"), &account),
-        gemini_overview(&env_dir(&["ZBAR_GEMINI_HOME"]).unwrap_or_else(|| home.join(".gemini"))),
+        gemini_overview(&crate::gemini::gemini_home()),
         grok_overview(&env_dir(&["GROK_HOME"]).unwrap_or_else(|| home.join(".grok"))),
         kimi_overview(
             &env_dir(&["ZBAR_KIMI_HOME", "KIMI_CODE_HOME"])

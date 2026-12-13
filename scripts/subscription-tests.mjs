@@ -18,6 +18,20 @@ try {
       server.ssrLoadModule(`/src/dashboard/${page}/model.ts`)
     )
   );
+  assert(agents.PRESENCE_PROVIDERS.includes("gemini"));
+  assert(agents.CREDENTIAL_AGENTS.includes("gemini"));
+  assert(!agents.canAddCredential("gemini"));
+  assert(agents.isLocalCollectAgent("gemini"));
+  assert(overview.USAGE_AGENT_IDS.includes("gemini"));
+  assert(logs.LOG_SOURCES.includes("gemini"));
+  assert.equal(logs.sourceLabel("gemini"), "Gemini CLI");
+  assert.equal(compare.LOCAL_COMPARE_SOURCE.gemini, "gemini");
+  assert.equal(compare.remoteSourceOf("gemini"), undefined);
+  for (const lang of [zh, en]) {
+    assert(lang["settings.agentGeminiDesc"]);
+    assert(lang["stats.geminiHint"]);
+    assert(lang["stats.geminiQuota"]);
+  }
   assert(agents.PRESENCE_PROVIDERS.includes("copilot"));
   assert(!agents.CREDENTIAL_AGENTS.includes("copilot"));
   assert(agents.isLocalCollectAgent("copilot"));

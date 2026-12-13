@@ -800,6 +800,8 @@ const HUD_SOURCES: &[&str] = &[
     "dsh",
     "opencodego",
     "minimax",
+    "copilot",
+    "gemini",
 ];
 
 /// 占位条目的准入证据（纯数据，单测不必碰真实设置文件/系统时钟）。
@@ -4093,9 +4095,9 @@ mod tests {
     /// 今日有用量但没订阅：条目出现，状态是 usage（不是 unavailable）。
     #[test]
     fn 有用量无订阅的条目按用量出现() {
-        let visible = BTreeSet::from(["zai".to_string(), "codex".to_string()]);
+        let visible = BTreeSet::from(["zai", "codex", "copilot", "gemini"].map(String::from));
         let subscribed = HashSet::new();
-        let today = today_usage_with(&[("zai", 123)]);
+        let today = today_usage_with(&[("zai", 123), ("copilot", 42), ("gemini", 15)]);
         let mut agents = Vec::new();
         let evidence = PlaceholderEvidence {
             visible: &visible,
@@ -4103,8 +4105,8 @@ mod tests {
             today: Some(&today),
         };
         fill_placeholders(&mut agents, &evidence);
-        assert_eq!(names(&agents), vec!["zai"]);
-        assert_eq!(agents[0].status.as_deref(), Some("usage"));
+        assert_eq!(names(&agents), vec!["zai", "copilot", "gemini"]);
+        assert!(agents.iter().all(|a| a.status.as_deref() == Some("usage")));
         assert!(agents[0].quotas.is_empty());
     }
 

@@ -208,7 +208,7 @@ export const credentials = {
   "credentials.guide.cursor":
     "登录 cursor.com → F12 Network 面板复制任意请求的 Cookie 请求头（WorkosCursorSessionToken 开头）→ 粘贴保存，将自动展示该账号的套餐额度；本机已登录 Cursor 应用时主面板会自动读取本地登录态，无需添加凭证。",
   "credentials.guide.gemini":
-    "安装 Gemini CLI 并在终端完成 gemini 登录后，自动读取本地登录态展示用量与额度，无需添加凭证。",
+    "使用 Google 账号通过 OAuth 登录 Gemini CLI 后可查看官方额度。查看本机用量无需登录。",
   "credentials.guide.grok":
     "安装 Grok CLI 并运行 grok login 后自动读取本地登录态展示本月额度；也可从 ~/.grok/auth.json 复制 key 作为 Token 手动添加。",
   "credentials.guide.qoder":

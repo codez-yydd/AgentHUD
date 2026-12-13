@@ -39,7 +39,7 @@ mod island_usage;
 
 /// 全部来源（顺序即默认归并的稳定次序，同毫秒按此升序）。pub(crate)：
 /// model_speed（速度页多源聚合）与本模块共用同一份来源清单。
-pub(crate) const SOURCES: [&str; 8] = [
+pub(crate) const SOURCES: [&str; 9] = [
     "zcode",
     "codex",
     "claude",
@@ -48,7 +48,14 @@ pub(crate) const SOURCES: [&str; 8] = [
     "opencode",
     "minimaxcode",
     "copilot",
+    "gemini",
 ];
+
+/// Only canonical sync names can arrive in remote records. Local CLI
+/// registrations must not implicitly opt a source into remote aggregation.
+pub(crate) fn is_remote_source(source: &str) -> bool {
+    SOURCES.contains(&source) && crate::today_usage::sync_source(source) == Some(source)
+}
 
 /// 每页行数上下限与缺省（前端固定传 20；0 / 负数按缺省，超出按边界夹取）
 const DEFAULT_PAGE_SIZE: i64 = 20;
@@ -64,7 +71,7 @@ const MAX_MODEL_OPTIONS: usize = 100;
 /// 请求日志的一行（一次模型请求）。字段为 snake_case，与既有 usage 系契约一致。
 #[derive(Debug, Clone, Serialize)]
 pub struct RequestLogRow {
-    /// 来源名："zcode" | "codex" | "claude" | "kimi" | "dsh" | "opencode" | "minimaxcode" | "copilot"
+    /// 来源名："zcode" | "codex" | "claude" | "kimi" | "dsh" | "opencode" | "minimaxcode" | "copilot" | "gemini"
     pub source: String,
     /// 请求开始时间（毫秒时间戳）
     pub started_at: i64,
@@ -346,7 +353,7 @@ fn refresh_log_sources(sources: &[&str]) {
 /// 前按名分发一次）。查询本身只读派生库不触发导入，刚结束的请求要等后台
 /// 导入线程（今日用量线程等）下一轮才入库；查询前先导入一次，日志页的刷新
 /// 才能带出刚结束的请求。zcode 直接读主库、无独立导入路（返回 None）；
-/// 其余 7 个来源各返回自己的 `import_incremental`（5 秒节流在各实现内部，
+/// 其余来源各返回自己的 `import_incremental`（5 秒节流在各实现内部，
 /// 失败由调用方记日志忽略，不影响查询）。
 pub(crate) fn import_fn_for_source(source: &str) -> Option<fn() -> Result<(), String>> {
     match source {
@@ -356,6 +363,7 @@ pub(crate) fn import_fn_for_source(source: &str) -> Option<fn() -> Result<(), St
         "kimi" => Some(crate::kimi::import_incremental),
         "minimaxcode" => Some(crate::minimaxcode::import_incremental),
         "opencode" => Some(crate::opencode::import_incremental),
+        "gemini" => Some(crate::gemini_usage::import_incremental),
         "copilot" => Some(crate::copilot::import_incremental),
         _ => None,
     }
@@ -401,6 +409,7 @@ fn source_db_path(source: &str) -> Result<PathBuf, String> {
         "kimi" => crate::kimi::kimi_db_path(),
         "dsh" => crate::dsh::dsh_db_path(),
         "opencode" => crate::opencode::opencode_db_path(),
+        "gemini" => crate::gemini_usage::path(),
         "copilot" => crate::copilot::path(),
         "minimaxcode" => crate::minimaxcode::minimaxcode_db_path(),
         other => Err(format!("未知的请求日志来源: {other}")),
@@ -460,7 +469,7 @@ fn session_meta_project_expr(conn: &Connection) -> Option<String> {
 fn project_expr(conn: &Connection, source: &str) -> Option<String> {
     match source {
         "codex" | "kimi" => session_meta_project_expr(conn),
-        "claude" | "dsh" | "opencode" | "minimaxcode" | "copilot" => row_project_expr(conn),
+        "claude" | "dsh" | "opencode" | "minimaxcode" | "copilot" | "gemini" => row_project_expr(conn),
         // zcode：主库无项目列，归属在 zcode_sessions 派生库（不做跨库解析）
         _ => None,
     }
@@ -506,7 +515,7 @@ fn select_list(conn: &Connection, source: &str) -> String {
     };
     let status = if crate::db::has_column(conn, "model_usage", "status") { "status" } else { "NULL" };
     let project = project_expr(conn, source).unwrap_or_else(|| "NULL".into());
-    // 行键原料（下标 17）：本机行的稳定键取来源库行 id。七个来源都有
+    // 行键原料（下标 17）：本机行的稳定键取来源库行 id。所有来源都有
     // id 列（ZCode 主库为 TEXT、其余为 INTEGER）；个别无 id 列的旧形态（单测
     // 内存表）按既有「按库实际结构降级」风格回退 SQLite 隐式 rowid。id 理论
     // 上可为 NULL，COALESCE 到 rowid 兜底
@@ -2957,6 +2966,7 @@ fn split_remote_records(
 ) -> Vec<(&'static str, SourceTotals, Vec<RequestLogRow>)> {
     let mut lanes: Vec<(&'static str, SourceTotals, Vec<RequestLogRow>)> = sources
         .iter()
+        .filter(|s| is_remote_source(s))
         .map(|s| (*s, SourceTotals::default(), Vec::new()))
         .collect();
     for group in &resp.by_model {
@@ -3059,7 +3069,7 @@ fn fetch_remote_lane(
     limit: i64,
     device: Option<&str>,
 ) -> Result<crate::sync::RemoteUsageRecords, String> {
-    if sources == ["copilot"] {
+    if !sources.iter().any(|s| is_remote_source(s)) {
         return Ok(Default::default());
     }
     let cfg = crate::sync::load_sync_config()?;
@@ -3181,7 +3191,7 @@ where
         failed_sources.extend(failed);
         (totals, rows)
     };
-    // 远端第 8 路：「全部设备」口径或具体设备筛选时接入
+    // 远端一路：「全部设备」口径或具体设备筛选时接入
     if all_devices || device.is_some() {
         match remote_fetch() {
             Ok(resp) => {
@@ -3325,11 +3335,11 @@ pub fn collect_request_log_models(
     }
     // 远端（仅「全部设备」口径）：按真实 source 归并，只认本次来源集合里的
     // source（与明细同口径，不在集合里的来源——如 cursor——本页不展示）
-    if sources != ["copilot"] && scope_all(scope.as_deref()) {
+    if sources.iter().any(|s| is_remote_source(s)) && scope_all(scope.as_deref()) {
         match fetch_remote_model_groups(from_ms, to_ms) {
             Ok(resp) => {
                 for group in &resp.by_model {
-                    if group.model_id.is_empty() || !sources.contains(&group.source.as_str()) {
+                    if group.model_id.is_empty() || !is_remote_source(&group.source) || !sources.contains(&group.source.as_str()) {
                         continue;
                     }
                     *counts.entry(group.model_id.clone()).or_insert(0) += group.requests;
@@ -4852,12 +4862,24 @@ mod tests {
         assert_eq!(models[0].count, 2);
     }
 
-    /// 查询前增量导入的分发覆盖面：恰好是 7 个带派生库导入路的来源，
+    #[test]
+    fn only_registered_sync_sources_get_remote_lanes() {
+        let lanes = split_remote_records(Default::default(), &SOURCES);
+        let names: Vec<_> = lanes.iter().map(|lane| lane.0).collect();
+        assert_eq!(names, ["zcode","codex","claude","kimi","dsh","opencode","minimaxcode"]);
+        for source in ["copilot", "gemini"] {
+            assert!(!is_remote_source(source));
+            assert!(fetch_remote_lane(&[source], 0, 1, None, 1, None).unwrap().rows.is_empty());
+        }
+    }
+
+    /// 查询前增量导入的分发覆盖面：覆盖所有带派生库导入路的来源，
     /// zcode（直接读主库、无独立导入路）不在集合里。
     #[test]
     fn pre_query_import_covers_every_derived_source() {
         let expected = [
             "copilot",
+            "gemini",
             "claude",
             "codex",
             "dsh",

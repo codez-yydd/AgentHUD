@@ -45,6 +45,7 @@ import {
   fetchCursorUsage,
   fetchDshUsage,
   fetchCopilotUsage,
+  fetchGeminiUsage,
   fetchKimiUsage,
   fetchMinimaxcodeUsage,
   fetchOpencodeUsage,
@@ -669,7 +670,9 @@ export interface DataCacheValue {
   /** DSH 错误信息（如未安装 / 无 ~/.dsh 会话目录，不阻塞其他来源展示） */
   dshError: string | null;
   copilot: LocalUsageSnapshot | null;
+  gemini: LocalUsageSnapshot | null;
   copilotError: string | null;
+  geminiError: string | null;
 
   // ===== OpenCode 数据（当前范围，读缓存；纯本地采集型，快照只有
   //      stats/trend；Go 套餐额度在 providerQuota["opencodego"] 里）=====
@@ -1326,6 +1329,12 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
   const copilotInflight = useRef<Set<string>>(new Set());
   const copilotCacheRef = useRef(copilotCache);
   useEffect(() => { copilotCacheRef.current = copilotCache; }, [copilotCache]);
+  const [geminiCache, setGeminiCache] = useState<
+    Record<string, LocalCollectEntry<LocalUsageSnapshot>>
+  >({});
+  const geminiInflight = useRef<Set<string>>(new Set());
+  const geminiCacheRef = useRef(geminiCache);
+  useEffect(() => { geminiCacheRef.current = geminiCache; }, [geminiCache]);
   const dshInflight = useRef<Set<string>>(new Set());
   const opencodeInflight = useRef<Set<string>>(new Set());
   const minimaxcodeInflight = useRef<Set<string>>(new Set());
@@ -1886,6 +1895,22 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
           fetchLocal: fetchCopilotUsage,
           inflight: copilotInflight.current,
           setCache: setCopilotCache,
+          reloadAgentQuota: false,
+        },
+        df, key, from, to, bucket
+      ),
+    [refreshLocalCollectRange]
+  );
+
+  const refreshGeminiRange = useCallback(
+    (df: string, key: string, from: number, to: number, bucket: TrendBucket) =>
+      refreshLocalCollectRange(
+        {
+          source: null,
+          label: "Gemini CLI",
+          fetchLocal: fetchGeminiUsage,
+          inflight: geminiInflight.current,
+          setCache: setGeminiCache,
           reloadAgentQuota: false,
         },
         df, key, from, to, bucket
@@ -2489,12 +2514,12 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     const bucket = bucketOf(range);
     for (const refresh of [
       refreshZaiRange, refreshCodexRange, refreshClaudeRange, refreshKimiRange,
-      refreshDshRange, refreshCopilotRange, refreshOpencodeRange, refreshMinimaxcodeRange,
+      refreshDshRange, refreshCopilotRange, refreshGeminiRange, refreshOpencodeRange, refreshMinimaxcodeRange,
     ]) {
       void refresh(deviceFilter, key, from, to, bucket);
     }
   }, [deviceFilter, refreshZaiRange, refreshCodexRange, refreshClaudeRange, refreshKimiRange,
-    refreshDshRange, refreshCopilotRange, refreshOpencodeRange, refreshMinimaxcodeRange]);
+    refreshDshRange, refreshCopilotRange, refreshGeminiRange, refreshOpencodeRange, refreshMinimaxcodeRange]);
 
   const refreshCursorPreset = useCallback((range: RangePreset) => {
     // 每轮只在当前范围读一次汇率。
@@ -2599,6 +2624,10 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     if (!cpEntry || Date.now() - cpEntry.ts > DSH_STALE_MS) {
       refreshCopilotRange(deviceFilter, zKey, f, t, trendBucket);
     }
+    const geminiEntry = geminiCacheRef.current[zKey];
+    if (!geminiEntry || Date.now() - geminiEntry.ts > DSH_STALE_MS) {
+      refreshGeminiRange(deviceFilter, zKey, f, t, trendBucket);
+    }
     const dEntry = dshCacheRef.current[zKey];
     if (!dEntry || Date.now() - dEntry.ts > DSH_STALE_MS) {
       refreshDshRange(deviceFilter, zKey, f, t, trendBucket);
@@ -2611,7 +2640,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     if (!mEntry || Date.now() - mEntry.ts > MINIMAXCODE_STALE_MS) {
       refreshMinimaxcodeRange(deviceFilter, zKey, f, t, trendBucket);
     }
-  }, [rangesEnabled, preset, custom, deviceFilter, trendBucket, refreshZaiRange, refreshCursorRange, refreshCodexRange, refreshClaudeRange, refreshKimiRange, refreshDshRange, refreshCopilotRange, refreshOpencodeRange, refreshMinimaxcodeRange]);
+  }, [rangesEnabled, preset, custom, deviceFilter, trendBucket, refreshZaiRange, refreshCursorRange, refreshCodexRange, refreshClaudeRange, refreshKimiRange, refreshDshRange, refreshCopilotRange, refreshGeminiRange, refreshOpencodeRange, refreshMinimaxcodeRange]);
 
   // ===== 持久化：小对象（体积小，序列化无感知）state 变化即同步落盘；
   //      大缓存（zai/cursor/codex/claude/kimi/dsh/opencode/minimaxcode/
@@ -2708,13 +2737,14 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     refreshClaudeRange(deviceFilter, zKey, f, t, trendBucket);
     refreshKimiRange(deviceFilter, zKey, f, t, trendBucket);
     refreshCopilotRange(deviceFilter, zKey, f, t, trendBucket);
+    refreshGeminiRange(deviceFilter, zKey, f, t, trendBucket);
     refreshDshRange(deviceFilter, zKey, f, t, trendBucket);
     refreshOpencodeRange(deviceFilter, zKey, f, t, trendBucket);
     refreshMinimaxcodeRange(deviceFilter, zKey, f, t, trendBucket);
     refreshCursorRange(rangeKey(preset, custom), f, t);
     // 额度采样由上述后台命令写入，稍后读取以覆盖本次手动刷新产生的快照。
     window.setTimeout(loadAgentQuotaDeltas, 1_000);
-  }, [preset, custom, deviceFilter, trendBucket, refreshZaiRange, refreshCodexRange, refreshClaudeRange, refreshKimiRange, refreshDshRange, refreshCopilotRange, refreshOpencodeRange, refreshMinimaxcodeRange, refreshCursorRange, loadAgentQuotaDeltas]);
+  }, [preset, custom, deviceFilter, trendBucket, refreshZaiRange, refreshCodexRange, refreshClaudeRange, refreshKimiRange, refreshDshRange, refreshCopilotRange, refreshGeminiRange, refreshOpencodeRange, refreshMinimaxcodeRange, refreshCursorRange, loadAgentQuotaDeltas]);
 
   const refreshQuota = useCallback(() => loadQuota(), [loadQuota]);
   const refreshAccountQuotas = useCallback(
@@ -2731,6 +2761,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
   const curClaude = claudeCache[curZaiKey] ?? EMPTY_CLAUDE;
   const curKimi = kimiCache[curZaiKey] ?? EMPTY_KIMI;
   const curCopilot = copilotCache[curZaiKey] ?? EMPTY_LOCAL_USAGE;
+  const curGemini = geminiCache[curZaiKey] ?? EMPTY_LOCAL_USAGE;
   const curDsh = dshCache[curZaiKey] ?? EMPTY_LOCAL_USAGE;
   const curOpencode = opencodeCache[curZaiKey] ?? EMPTY_OPENCODE;
   const curMinimaxcode = minimaxcodeCache[curZaiKey] ?? EMPTY_MINIMAXCODE;
@@ -2744,6 +2775,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     curKimi.ts,
     curDsh.ts,
     curCopilot.ts,
+    curGemini.ts,
     curOpencode.ts,
     curMinimaxcode.ts,
   ].filter((t) => t > 0);
@@ -2756,6 +2788,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     curKimi.refreshing ||
     curDsh.refreshing ||
     curCopilot.refreshing ||
+    curGemini.refreshing ||
     curOpencode.refreshing ||
     curMinimaxcode.refreshing;
 
@@ -2837,6 +2870,10 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
         ? { ...curCopilot.snapshot, stats: foldByModelStats(curCopilot.snapshot.stats) }
         : null,
       copilotError: curCopilot.error,
+      gemini: curGemini.snapshot
+        ? { ...curGemini.snapshot, stats: foldByModelStats(curGemini.snapshot.stats) }
+        : null,
+      geminiError: curGemini.error,
       opencode: curOpencode.snapshot
         ? {
             ...curOpencode.snapshot,
@@ -2890,6 +2927,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
       curKimi,
       curDsh,
       curCopilot,
+      curGemini,
       curOpencode,
       curMinimaxcode,
       fxRate,

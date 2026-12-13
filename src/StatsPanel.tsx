@@ -27,7 +27,7 @@ import { OpencodePanel } from "./OpencodePanel";
 import { MinimaxPanel } from "./MinimaxPanel";
 import { SummaryTab } from "./SummaryTab";
 import { ProjectsPanel } from "./ProjectsPanel";
-import { GenericQuotaPanel } from "./GenericQuotaPanel";
+import { GenericQuotaPanel, ProviderQuotaSection } from "./GenericQuotaPanel";
 import { ProviderAccountsSection } from "./ProviderAccountsSection";
 import { AddServiceMenu } from "./AddServiceMenu";
 import { DropdownMenu } from "./DropdownMenu";
@@ -251,6 +251,8 @@ export function StatsPanel({
     dshError,
     copilot,
     copilotError,
+    gemini,
+    geminiError,
     opencode,
     opencodeError,
     minimaxcode,
@@ -966,6 +968,24 @@ export function StatsPanel({
           }}
           cacheRateMode="included"
         />
+      ) : tab === "gemini" ? (
+        <AgentUsagePanel
+          before={<ProviderQuotaSection provider="gemini" title={t("stats.geminiQuota")} />}
+          snapshot={gemini?.stats.earliest_ms != null ? { ...gemini, rate_limits: null } : null}
+          loading={!gemini && !geminiError}
+          error={geminiError}
+          currency={currency}
+          fxRate={fxRate}
+          trendBucket={trendBucket}
+          pricing={pricing}
+          empty={{
+            name: "Gemini CLI",
+            icon: "✦",
+            title: t("stats.geminiEmpty"),
+            hint: t("stats.geminiHint"),
+          }}
+          cacheRateMode="included"
+        />
       ) : tab === "dsh" ? (
         // DSH（DeepSeek Harness）：用量为纯本地采集（快照无 rate_limits，额度块
         // 自动不渲染）；面板底部另有「DeepSeek 平台余额」区（ProviderAccountsSection，
@@ -1050,6 +1070,7 @@ export function StatsPanel({
           cursor={cursor}
           kimi={kimi}
           copilot={copilot}
+          gemini={gemini}
           dsh={dsh}
           opencode={opencode}
           minimaxcode={minimaxcode}

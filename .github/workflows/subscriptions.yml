@@ -28,11 +28,13 @@ jobs:
           workspaces: src-tauri
       - name: Test subscription adapters with offline samples
         env:
+          ZBAR_GEMINI_HOME: ${{ runner.temp }}/agenthud-offline-gemini
           COPILOT_HOME: ${{ runner.temp }}/agenthud-offline-copilot
           ZBAR_CLAUDE_HOME: ${{ runner.temp }}/agenthud-offline-claude
         run: |
           cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- \
-            copilot:: local_agents:: model_speed:: request_logs::tests::pre_query_import \
+            copilot:: gemini_usage:: local_agents:: model_speed:: \
+            request_logs::tests::pre_query_import request_logs::tests::only_registered_sync_sources \
             subscription_quota:: gemini:: claude::tests:: \
             provider_quota_history:: provider_quota:: credential_overview:: \
             provider_credentials:: cookie_util:: longcat:: qoder:: mimo:: stepfun:: \

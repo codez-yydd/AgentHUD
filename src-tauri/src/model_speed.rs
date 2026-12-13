@@ -201,7 +201,7 @@ where
     // 来源路（与 request_logs 的远端分桶同款边界）
     let unknown = remote_rows
         .iter()
-        .filter(|row| !crate::request_logs::SOURCES.contains(&row.source.as_str()))
+        .filter(|row| !crate::request_logs::is_remote_source(&row.source))
         .count();
     if unknown > 0 {
         eprintln!("[agenthud-model-speed] 丢弃 {unknown} 条未知来源的远端明细（不在速度页来源集合）");
@@ -211,7 +211,7 @@ where
         // 远端行按真实 source 分桶进本次来源集合
         let rows: Vec<crate::sync::RemoteUsageRecord> = remote_rows
             .iter()
-            .filter(|row| row.source == source)
+            .filter(|row| row.source == source && crate::request_logs::is_remote_source(source))
             .cloned()
             .collect();
         match local_fetch(source, &rows) {
@@ -1670,6 +1670,8 @@ mod tests {
         let (out, failed) = collect_all_speeds(
             Some(Ok(vec![
                 remote_record("opencode", "m", "opencode-go", 1000, 10, Some(1000.0), None),
+                remote_record("gemini", "m", "p", 1000, 10, Some(1000.0), None),
+                remote_record("copilot", "m", "p", 1000, 10, Some(1000.0), None),
                 remote_record("cursor", "m", "p", 1000, 10, Some(1000.0), None),
             ])),
             |source, rows| {
