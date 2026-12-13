@@ -296,6 +296,7 @@ export function ModelUsagePage({
   data,
   range,
   loading,
+  previewing = false,
   error,
   device,
   deviceLabel,
@@ -305,6 +306,7 @@ export function ModelUsagePage({
   data: ModelUsageOverview | null;
   range: ModelUsageRange;
   loading: boolean;
+  previewing?: boolean;
   error: string | null;
   device: string;
   deviceLabel: string;
@@ -365,7 +367,7 @@ export function ModelUsagePage({
   const sourcesCount = data?.summary?.sourcesCount;
   const streakDays = data?.summary?.streakDays ?? 0;
   const remoteFailed = data?.failedSources.includes("remote") ?? false;
-  const scopeLabel = device === "all" && remoteFailed ? "本机" : deviceLabel;
+  const scopeLabel = previewing || (device === "all" && remoteFailed) ? "本机" : deviceLabel;
   const usageEmpty = `${rangeLabel(activeRange)}${scopeLabel}暂无模型用量记录`;
   const countsHint =
     typeof modelsCount === "number" &&
@@ -377,7 +379,9 @@ export function ModelUsagePage({
         }`
       : "";
   let hint: string;
-  if (error && data) {
+  if (previewing) {
+    hint = "本机数据 · 正在合并其他设备…";
+  } else if (error && data) {
     hint = `${rangeLabel(activeRange)} · 加载失败 · ${fmtClock(generatedAt)} 数据`;
   } else if (data?.failedSources.some((source) => source !== "remote")) {
     hint = `${rangeLabel(activeRange)} · 部分来源读取失败 · ${fmtClock(generatedAt)} 更新`;

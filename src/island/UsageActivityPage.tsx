@@ -4,7 +4,7 @@ import type { Currency, DeviceInfo } from "../types";
 import { getIslandLogDevices, IS_TAURI } from "./api";
 import { IslandSelect } from "./IslandSelect";
 import { ModelUsagePage } from "./ModelUsagePage";
-import { USAGE_SECTION_LABEL, type ModelUsageRange } from "./types";
+import { USAGE_SECTION_LABEL, type ModelUsageOverview, type ModelUsageRange } from "./types";
 
 const RequestLogsPage = lazy(() => import("./RequestLogsPage"));
 const VIEWS = [
@@ -18,9 +18,10 @@ type Props = Omit<ComponentProps<typeof ModelUsagePage>, "onRefresh" | "device" 
   currency: Currency;
   loadUsage: (range: ModelUsageRange, device: string, force?: boolean) => Promise<void>;
   dataDevice: string | null;
+  preview: ModelUsageOverview | null;
 };
 
-export const UsageActivityPage = memo(function UsageActivityPage({ active, currency, loadUsage, dataDevice, ...usage }: Props) {
+export const UsageActivityPage = memo(function UsageActivityPage({ active, currency, loadUsage, dataDevice, preview, ...usage }: Props) {
   const [view, setView] = useState<UsageView>("usage");
   const [logsOpened, setLogsOpened] = useState(false);
   const [device, setDevice] = useState("all");
@@ -53,6 +54,7 @@ export const UsageActivityPage = memo(function UsageActivityPage({ active, curre
     if (ready && view === "usage") void loadUsage(range, effectiveDevice);
   }, [ready, view, range, effectiveDevice, loadUsage]);
 
+  const localPreview = effectiveDevice === "all" && preview?.range === range ? preview : null;
   const deviceLabel = (id: string) => devices.find((entry) => entry.device_id === id)?.device_name || id.slice(0, 8);
   const deviceOptions = [
     { value: "all", label: "全部设备" },
@@ -127,7 +129,8 @@ export const UsageActivityPage = memo(function UsageActivityPage({ active, curre
       >
         <ModelUsagePage
           {...usage}
-          data={dataDevice === effectiveDevice ? usage.data : null}
+          data={localPreview ?? (dataDevice === effectiveDevice ? usage.data : null)}
+          previewing={Boolean(localPreview)}
           device={effectiveDevice}
           deviceLabel={selectedLabel}
           onRefresh={() => void loadUsage(range, effectiveDevice, true)}

@@ -1739,14 +1739,14 @@ export async function meetingOpenFolder(id: string): Promise<void> {
 }
 
 /** 灵动岛「用量」页：按时间档及设备范围汇总模型用量。 */
-export async function getModelUsage(range: ModelUsageRange, device: string): Promise<ModelUsageOverview> {
+export async function getModelUsage(range: ModelUsageRange, device: string, preview = false): Promise<ModelUsageOverview> {
   if (!IS_TAURI) {
     const m = await mocks();
     return delay({ ...m.mockModelUsage(range), generatedAt: Date.now() });
   }
   return invoke<ModelUsageOverview>("island_model_usage", {
     range,
-    scope: device === "local" ? "local" : "all",
+    scope: device === "local" ? (preview ? "local_preview" : "local") : "all",
     device: device === "local" || device === "all" ? undefined : device,
   });
 }

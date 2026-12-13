@@ -331,6 +331,16 @@ fn select_sources(agent: Option<&str>) -> Result<Vec<&'static str>, String> {
     }
 }
 
+fn refresh_log_sources(sources: &[&str]) {
+    for &source in sources {
+        if let Some(import) = import_fn_for_source(source) {
+            if let Err(e) = import() {
+                eprintln!("[agenthud-request-logs] 来源 {source} 增量导入失败: {e}");
+            }
+        }
+    }
+}
+
 /// 来源名 → 该来源的节流增量导入函数（`collect_request_logs` 读取本机各来源
 /// 前按名分发一次）。查询本身只读派生库不触发导入，刚结束的请求要等后台
 /// 导入线程（今日用量线程等）下一轮才入库；查询前先导入一次，日志页的刷新
@@ -2483,14 +2493,6 @@ pub fn collect_model_usage(
     const MAX_GROUP_ROWS: usize = 200;
 
     let device = device.map(str::trim).filter(|id| !id.is_empty());
-    if device.is_none() {
-        for import in SOURCES.into_iter().filter_map(import_fn_for_source) {
-            if let Err(e) = import() {
-                eprintln!("[agenthud-request-logs] 用量查询前增量导入失败: {e}");
-            }
-        }
-    }
-
     let pricing = crate::load_pricing().unwrap_or_default();
     let fx = crate::load_fx_rate();
     let Some(bucket_expr) = trend_bucket_expr(bucket) else {
@@ -2509,8 +2511,20 @@ pub fn collect_model_usage(
     let mut failed_sources: Vec<String> = Vec::new();
     let mut prev_summary = prev_window.map(|_| ModelUsagePrevSummary::default());
     let remote_from = prev_window.map_or(from_ms, |(prev_from, _)| from_ms.min(prev_from));
-    let remote = if scope_all(scope) || device.is_some() {
-        match island_usage::load_remote_usage(remote_from, to_ms, device, include_speed.then_some(from_ms)) {
+    // The remote staging database is independent of the local importers.
+    // A local preview only reads the last committed data while the full
+    // request owns import and refresh, so it cannot consume the throttle.
+    let remote = std::thread::scope(|threads| {
+        let pending = (scope_all(scope) || device.is_some()).then(|| {
+            threads.spawn(|| island_usage::load_remote_usage(
+                remote_from, to_ms, device, include_speed.then_some(from_ms),
+            ))
+        });
+        if device.is_none() && scope != Some("local_preview") {
+            refresh_log_sources(&SOURCES);
+        }
+        let result = pending?.join().unwrap_or_else(|_| Err("远端用量任务异常".into()));
+        match result {
             Ok(conn) => Some(conn),
             Err(e) => {
                 eprintln!("[agenthud-request-logs] 远端用量读取失败: {e}");
@@ -2518,9 +2532,7 @@ pub fn collect_model_usage(
                 None
             }
         }
-    } else {
-        None
-    };
+    });
     if remote.is_none() && device.is_some() {
         prev_summary = None;
     }
@@ -3218,29 +3230,25 @@ pub fn collect_request_logs(
         .saturating_mul(page_size)
         .min(MAX_FETCH_ROWS);
 
-    // 读取本机来源前触发一次节流增量导入（仅本机路参与）：查询只读派生库，
-    // 刚结束的请求要等后台导入线程下一轮才入库；查询前按名分发导入（5 秒
-    // 节流在各实现内部），日志页的刷新才能带出刚结束的请求。具体设备筛选
-    // 跳过本机路，无需导入。失败记日志后忽略，不影响本次查询。
-    if device_id.is_none() {
-        for source in &sources {
-            if let Some(import) = import_fn_for_source(source) {
-                if let Err(e) = import() {
-                    eprintln!(
-                        "[agenthud-request-logs] 来源 {source} 查询前增量导入失败，已跳过: {e}"
-                    );
-                }
-            }
+    let (totals, mut merged, failed_sources) = std::thread::scope(|threads| {
+        // Start HTTP before SQLite work. A single remote device has no local lane.
+        let pending = (all_devices && device_id.is_none()).then(|| {
+            threads.spawn(|| fetch_remote_lane(&sources, from_ms, to_ms, model, limit, None))
+        });
+        if device_id.is_none() {
+            refresh_log_sources(&sources);
         }
-    }
-
-    let (totals, mut merged, failed_sources) = collect_log_lanes(
-        &sources,
-        all_devices,
-        device_id,
-        |source| query_source(source, from_ms, to_ms, model, limit),
-        || fetch_remote_lane(&sources, from_ms, to_ms, model, limit, device_id),
-    );
+        collect_log_lanes(
+            &sources,
+            all_devices,
+            device_id,
+            |source| query_source(source, from_ms, to_ms, model, limit),
+            || match pending {
+                Some(handle) => handle.join().unwrap_or_else(|_| Err("远端日志任务异常".into())),
+                None => fetch_remote_lane(&sources, from_ms, to_ms, model, limit, device_id),
+            },
+        )
+    });
     let total: i64 = totals.iter().map(|(_, item)| item.requests).sum();
 
     // 时间倒序；同毫秒先按 device（None = 本机恒在前，远端行按设备 id 稳定序），

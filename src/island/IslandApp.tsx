@@ -559,7 +559,12 @@ export default function IslandApp() {
   const [modelUsageLoading, setModelUsageLoading] = useState(false);
   const [modelUsageError, setModelUsageError] = useState<string | null>(null);
   const modelUsageReqId = useRef(0);
-  const modelUsageCacheRef = useRef<{ range: ModelUsageRange; device: string; at: number } | null>(null);
+  const modelUsageCacheRef = useRef(new Map<string, ModelUsageOverview>());
+  const modelUsagePending = useRef(new Map<string, {
+    full: Promise<ModelUsageOverview>;
+    preview?: Promise<ModelUsageOverview>;
+  }>());
+  const [usagePreview, setUsagePreview] = useState<ModelUsageOverview | null>(null);
   const [weather, setWeather] = useState<WeatherState | null>(null);
   const [stocks, setStocks] = useState<StocksState | null>(null);
   const [mediaState, setMedia] = useState<MediaState>(EMPTY_MEDIA);
@@ -598,31 +603,57 @@ export default function IslandApp() {
   const [pageVisible, setPageVisible] = useState(() => !document.hidden);
 
   // 「用量」页按需拉取：仅在面板展开、位于 usage 标签且页面可见时触发；
-  // 同档位 30 秒内复用内存缓存，切换档位或手动刷新强制重拉，无常驻定时器。
+  // 分设备、日期和档位复用最近四份快照。预览只在今日全部设备冷启动时使用。
   const loadModelUsage = useCallback(
     async (targetRange: ModelUsageRange, device: string, force = false) => {
       const reqId = ++modelUsageReqId.current;
-      const cached = modelUsageCacheRef.current;
-      if (!force && cached?.range === targetRange && cached.device === device && Date.now() - cached.at < USAGE_CACHE_MS) {
-        setModelUsageLoading(false);
-        setModelUsageError(null);
-        return;
+      const key = JSON.stringify([device, targetRange, new Date().toDateString()]);
+      const cache = modelUsageCacheRef.current;
+      const pending = modelUsagePending.current;
+      const cached = cache.get(key);
+      setUsagePreview(null);
+      setModelUsageError(null);
+      if (cached) {
+        setModelUsage(cached);
+        setModelUsageDevice(device);
+        if (!force && !pending.has(key) && Date.now() - cached.generatedAt < USAGE_CACHE_MS) {
+          setModelUsageLoading(false);
+          return;
+        }
       }
       setModelUsageLoading(true);
-      setModelUsageError(null);
+      let task = pending.get(key);
+      if (!task || force) {
+        task = { full: getModelUsage(targetRange, device) };
+        if (IS_TAURI && !cached && targetRange === "today" && device === "all") {
+          task.preview = getModelUsage(targetRange, "local", true);
+        }
+        pending.set(key, task);
+      }
+      if (task.preview) {
+        void task.preview.then((snapshot) => {
+          if (reqId === modelUsageReqId.current && pending.get(key) === task && snapshot.summary.totalRequests > 0) {
+            setUsagePreview(snapshot);
+          }
+        }).catch(() => { /* 完整查询负责错误提示 */ });
+      }
       try {
-        const res = await getModelUsage(targetRange, device);
+        const res = await task.full;
         if (reqId !== modelUsageReqId.current) return;
         setModelUsage(res);
         setModelUsageDevice(device);
-        modelUsageCacheRef.current = res.failedSources.includes("remote")
-          ? null
-          : { range: targetRange, device, at: Date.now() };
+        cache.delete(key);
+        if (!res.failedSources.length) {
+          cache.set(key, res);
+          if (cache.size > 4) cache.delete(cache.keys().next().value!);
+        }
       } catch (err) {
         if (reqId !== modelUsageReqId.current) return;
         setModelUsageError(err instanceof Error ? err.message : String(err));
       } finally {
+        if (pending.get(key) === task) pending.delete(key);
         if (reqId === modelUsageReqId.current) {
+          setUsagePreview(null);
           setModelUsageLoading(false);
         }
       }
@@ -1396,7 +1427,9 @@ export default function IslandApp() {
     if (panelMounted) return;
     setClipboard([]);
     modelUsageReqId.current++;
-    modelUsageCacheRef.current = null;
+    modelUsageCacheRef.current.clear();
+    modelUsagePending.current.clear();
+    setUsagePreview(null);
     setModelUsage(null);
     setModelUsageDevice(null);
     setModelUsageLoading(false);
@@ -3353,6 +3386,7 @@ export default function IslandApp() {
             currency={todayUsage?.currency === "USD" ? "usd" : "cny"}
             data={modelUsage}
             dataDevice={modelUsageDevice}
+            preview={usagePreview}
             range={modelUsageRange}
             loading={modelUsageLoading}
             error={modelUsageError}

@@ -1823,7 +1823,10 @@ pub(crate) fn fetch_remote_usage_records_with_config(
         "{base}/usage_records?from_ms={}&to_ms={}&limit={}&offset={}",
         req.from_ms, req.to_ms, req.limit, req.offset
     );
-    let mut request = agent_with_timeouts(2, 5).get(&url);
+    // Reuse the connection across paging and log refreshes. Credentials
+    // remain request headers and are never stored on the agent.
+    static USAGE_HTTP: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    let mut request = USAGE_HTTP.get_or_init(|| agent_with_timeouts(2, 5)).get(&url);
     if !req.source.is_empty() {
         request = request.query("source", &req.source);
     }
