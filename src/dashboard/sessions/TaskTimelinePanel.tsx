@@ -1,0 +1,145 @@
+import { useMemo, useState } from "react";
+import { formatCost, formatTokensLocale } from "../../format";
+import { useI18n } from "../../i18n";
+import { EmptyState } from "../../layout";
+import type { Currency, LiveSession } from "../../types";
+import { sourceLabel } from "../logs/model";
+import { costOf } from "../overview/derive";
+import { groupTasks, targetName, trackPosition } from "./taskTimeline";
+
+const stamp = (ts: number) => {
+  const d = new Date(ts);
+  return `${d.getMonth() + 1}/${d.getDate()} ${d.toTimeString().slice(0, 8)}`;
+};
+
+function elapsed(ms: number) {
+  if (ms < 1000) return `${ms} ms`;
+  const seconds = Math.floor(ms / 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60].map(pad).join(":");
+}
+
+export function TaskTimeline({
+  sessions, currency, onOpen,
+}: {
+  sessions: LiveSession[];
+  currency: Currency;
+  onOpen: (session: LiveSession) => void;
+}) {
+  const { t, locale } = useI18n();
+  const groups = useMemo(() => groupTasks(sessions), [sessions]);
+  const [selection, setSelection] = useState<{ key: string; id: string }>();
+  const task = groups.find(group => group.key === selection?.key) ?? groups[0];
+  if (!task) {
+    return <EmptyState title={t("dashboard.sessions.tasks.empty")} hint={t("dashboard.sessions.tasks.hint")} />;
+  }
+  const chosen = task.key === selection?.key
+    ? task.members.find(m => m.session.session_id === selection.id)?.session ?? task.root
+    : task.root;
+  const requests = chosen.recent_requests ?? [];
+  return (
+    <div className="db-sessions__split">
+      <aside className="db-sessions__picks" aria-label={t("dashboard.sessions.tabTasks")}>
+        {groups.map(group => (
+          <button
+            key={group.key}
+            type="button"
+            aria-pressed={task === group}
+            className={`db-sessions__pick${task === group ? " db-sessions__pick--active" : ""}`}
+            onClick={() => setSelection({ key: group.key, id: group.root.session_id })}
+          >
+            <span className="db-sessions__pick-top">
+              <span className="db-sessions__pick-source">{sourceLabel(group.root.source)}</span>
+              <span className="db-sessions__pick-time num">{stamp(group.end)}</span>
+            </span>
+            <span className="db-sessions__pick-name" title={targetName(group.root)}>{targetName(group.root)}</span>
+            <span className="db-sessions__pick-meta num">
+              {group.missing ? t("dashboard.sessions.tasks.missing") :
+                t("dashboard.sessions.tasks.count", { n: group.members.length })} ·{" "}
+              {formatTokensLocale(group.tokens, locale)} tokens
+            </span>
+          </button>
+        ))}
+      </aside>
+      <div className="db-sessions__detail db-task">
+        <header className="db-sessions__detail-head">
+          <div>
+            <h3 className="db-sessions__detail-title">{targetName(task.root)}</h3>
+            <p className="db-sessions__detail-sub num">
+              {task.requests} {t("dashboard.sessions.context.requests")} ·{" "}
+              {formatTokensLocale(task.tokens, locale)} tokens ·{" "}
+              {task.start === task.end ? t("dashboard.sessions.tasks.point") :
+                t("dashboard.sessions.tasks.span", { time: elapsed(task.end - task.start) })}
+            </p>
+          </div>
+          <span className="db-sessions__detail-cost num">{formatCost(costOf(task.usd, task.cny, currency), currency)}</span>
+        </header>
+        {task.missing && <p className="db-sessions__detail-sub">{t("dashboard.sessions.tasks.unresolved")}</p>}
+        <div className="db-task__axis num">
+          <span>{stamp(task.start)}</span>
+          {task.start !== task.end && <span>{stamp(task.end)}</span>}
+        </div>
+        <div className="db-task__tracks">
+          {task.members.map(({ session, depth }) => {
+            const pos = trackPosition(task, session);
+            const name = targetName(session);
+            const label = depth ? t("dashboard.sessions.tasks.agent") :
+              task.missing ? t("dashboard.sessions.tasks.missing") :
+              task.members.length > 1 ? t("dashboard.sessions.tasks.main") : t("dashboard.sessions.tasks.single");
+            return (
+              <button key={session.session_id} type="button" aria-pressed={session === chosen}
+                className="db-task__row"
+                onClick={() => setSelection({ key: task.key, id: session.session_id })}
+                title={`${name} · ${session.session_id}\n${stamp(session.started_at)} – ${stamp(session.last_at)}`}
+              >
+                <span className="db-task__name" style={{ paddingLeft: Math.min(depth, 5) * 10 }}>
+                  {depth > 0 && "↳ "}{label} · {name}
+                </span>
+                <span className="db-task__meter" aria-hidden="true">
+                  <i className={pos.width === 0 ? "db-task__point" : undefined} style={{ left: `${pos.left}%`, width: `${pos.width}%` }} />
+                </span>
+                <span className="num">{formatTokensLocale(session.total_tokens, locale)}</span>
+              </button>
+            );
+          })}
+        </div>
+        <header className="db-sessions__detail-head">
+          <div>
+            <h4 className="db-sessions__detail-title">{targetName(chosen)}</h4>
+            <p className="db-sessions__detail-sub num">
+              {t("dashboard.sessions.tasks.recent", { shown: requests.length, total: chosen.requests })}
+              {" · "}{stamp(chosen.started_at)} – {stamp(chosen.last_at)}
+            </p>
+          </div>
+          <button type="button" className="db-btn" onClick={() => onOpen(chosen)}>
+            {t("dashboard.sessions.openContext")}
+          </button>
+        </header>
+        <div className="db-task__requests" key={`${task.key}/${chosen.session_id}`}>
+          <table className="db-table">
+            <thead><tr>
+              <th>{t("dashboard.logs.colTime")}</th>
+              <th>{t("dashboard.sessions.colModel")}</th>
+              <th className="db-table__num">{t("dashboard.logs.colInput")}</th>
+              <th className="db-table__num">{t("dashboard.logs.colOutput")}</th>
+              <th>{t("dashboard.logs.colStatus")}</th>
+            </tr></thead>
+            <tbody>
+              {requests.map(row => (
+                <tr key={row.row_key}>
+                  <td className="num">{stamp(row.ts)}</td>
+                  <td>{row.model_id || "—"}</td>
+                  <td className="db-table__num num">{row.input.toLocaleString()}</td>
+                  <td className="db-table__num num">{row.output.toLocaleString()}</td>
+                  <td>{row.status === "completed" ? t("dashboard.logs.statusOk") :
+                    row.status === "error" ? t("dashboard.logs.statusFailed") :
+                    row.status === "cancelled" ? t("dashboard.logs.statusCancelled") : "—"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+}

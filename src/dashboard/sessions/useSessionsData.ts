@@ -27,7 +27,7 @@ export interface SessionsFeedState {
   reload: () => void;
 }
 
-export function useSessionsFeed(windowHours: number): SessionsFeedState {
+export function useSessionsFeed(windowHours: number, includeTasks: boolean): SessionsFeedState {
   const [feed, setFeed] = useState<SessionFeed | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -42,7 +42,7 @@ export function useSessionsFeed(windowHours: number): SessionsFeedState {
     if (hasData.current) setRefreshing(true);
     else setLoading(true);
     setError(null);
-    getLiveSessions(windowHours)
+    getLiveSessions(windowHours, includeTasks)
       .then((next) => {
         if (id !== requestId.current) return;
         hasData.current = true;
@@ -59,7 +59,7 @@ export function useSessionsFeed(windowHours: number): SessionsFeedState {
         setLoading(false);
         setRefreshing(false);
       });
-  }, [windowHours]);
+  }, [windowHours, includeTasks]);
 
   useEffect(() => {
     reload();
@@ -69,7 +69,7 @@ export function useSessionsFeed(windowHours: number): SessionsFeedState {
     return () => window.clearInterval(timer);
   }, [reload]);
 
-  const current = feed?.window_hours === windowHours ? feed : null;
+  const current = feed?.window_hours === windowHours && (!includeTasks || feed.include_tasks) ? feed : null;
   return {
     feed: current,
     loading: loading || (!current && !error),

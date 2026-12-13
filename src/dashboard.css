@@ -10258,3 +10258,92 @@ body.card-resizing * {
   display: none;
 }
 
+
+/* Task timeline shares the context panel's session picker. */
+.db-task {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.db-task__axis,
+.db-task__row {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(168px, 3fr) 62px;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  font-size: 11px;
+  color: var(--db-text-dim);
+}
+
+.db-task__axis {
+  padding-block: 0;
+  font-size: 10px;
+}
+
+.db-task__axis span {
+  grid-area: 1 / 2;
+}
+
+.db-task__axis span + span {
+  justify-self: end;
+}
+
+.db-task__tracks,
+.db-task__requests {
+  overflow: auto;
+  max-height: 245px;
+}
+
+.db-task__row {
+  width: 100%;
+  min-height: 34px;
+  border-radius: 7px;
+  text-align: right;
+  cursor: pointer;
+}
+
+.db-task__row:hover { background: var(--db-hover); }
+.db-task__row[aria-pressed="true"] { background: var(--db-active-bg); }
+.db-task__row:focus-visible { outline: 2px solid var(--db-accent); outline-offset: -2px; }
+
+.db-task__name {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  text-align: left;
+  color: var(--db-text);
+}
+
+.db-task__meter {
+  position: relative;
+  height: 7px;
+  margin-inline: 3px;
+  background: var(--db-border);
+  border-radius: 8px;
+}
+
+.db-task__meter i {
+  position: absolute;
+  top: 0;
+  height: 100%;
+  min-width: 2px;
+  border-radius: inherit;
+  background: var(--db-accent);
+}
+
+.db-task__meter .db-task__point {
+  min-width: 7px;
+  transform: translateX(-50%);
+}
+
+.db-task__requests .db-table {
+  white-space: nowrap;
+  font-size: 11px;
+}
+
+.db-task .db-btn { flex: none; }
+
+.db-task__requests th {
+  position: sticky;
+  top: 0;
+}

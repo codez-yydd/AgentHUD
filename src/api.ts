@@ -817,9 +817,11 @@ export async function getReferenceTable(): Promise<ReferenceTable> {
  *  单个会话的累计值覆盖整个窗口；state 只表示「最近 3 分钟内有请求」。
  *  windowHours 缺省 / 非法由后端夹到 1~72，默认 6。 */
 export async function getLiveSessions(
-  windowHours?: number
+  windowHours?: number,
+  includeTasks = false
 ): Promise<SessionFeed> {
   return invoke<SessionFeed>("get_live_sessions", {
+    includeTasks,
     windowHours: windowHours ?? null,
   });
 }

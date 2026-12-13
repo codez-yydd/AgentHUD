@@ -1,4 +1,6 @@
-/** 会话列表与上下文趋势共用一份窗口统计。 */
+/** 实时会话、任务时间线与上下文趋势使用相同的窗口统计口径。 */
+import { TaskTimeline } from "./TaskTimelinePanel";
+import { projectName, targetName } from "./taskTimeline";
 import { useMemo, useState } from "react";
 import type { TFn } from "../../i18n";
 import { useI18n } from "../../i18n";
@@ -49,14 +51,6 @@ function relativeText(t: TFn, ms: number, now: number): string {
     });
   }
   return t("dashboard.sessions.relDays", { n: Math.floor(diff / 86_400_000) });
-}
-
-function projectName(session: LiveSession) {
-  return session.project?.split(/[\\/]/).filter(Boolean).pop() ?? "";
-}
-
-function targetName(session: LiveSession) {
-  return session.title || [projectName(session), session.session_id.slice(-8)].filter(Boolean).join(" · ");
 }
 
 function usageBreakdown(t: TFn, session: LiveSession) {
@@ -619,13 +613,13 @@ function ContextPanel({
 
 export function SessionsPage() {
   const { t, locale } = useI18n();
-  const [tab, setTab] = useState<"live" | "context">("live");
+  const [tab, setTab] = useState<"live" | "tasks" | "context">("live");
   const [windowHours, setWindowHours] = useState(6);
   const [stateFilter, setStateFilter] = useState<StateFilter>("all");
   const [sourceFilter, setSourceFilter] = useState<string>("all");
   const [target, setTarget] = useState<SessionTarget | null>(null);
   const { feed, loading, refreshing, error, lastUpdatedAt, reload } =
-    useSessionsFeed(windowHours);
+    useSessionsFeed(windowHours, tab === "tasks");
   const { currency } = useCurrencyPref();
 
   const sessions = useMemo(() => feed?.sessions ?? [], [feed]);
@@ -739,6 +733,7 @@ export function SessionsPage() {
         {(
           [
             ["live", "dashboard.sessions.tabLive"],
+            ["tasks", "dashboard.sessions.tabTasks"],
             ["context", "dashboard.sessions.tabContext"],
           ] as const
         ).map(([value, key]) => (
@@ -852,6 +847,20 @@ export function SessionsPage() {
               onOpen={openContext}
             />
           )}
+        </Card>
+      ) : tab === "tasks" ? (
+        <Card title={t("dashboard.sessions.tabTasks")} sub={t("dashboard.sessions.tasks.desc")}>
+          <TaskTimeline
+            sessions={sessions}
+            currency={currency}
+            onOpen={(session) => {
+              if (!filtered.includes(session)) {
+                setStateFilter("all");
+                setSourceFilter("all");
+              }
+              openContext(session);
+            }}
+          />
         </Card>
       ) : (
         <Card

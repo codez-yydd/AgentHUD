@@ -1,11 +1,11 @@
 //! 会话维度取数（主窗口「会话」页）。
 //!
 //! 数据源与请求日志页完全一致（`request_logs` 的本地来源，只读打开、
-//! 查询前触发节流增量导入），区别只是**把行按「来源 + 会话 id」重新分组**，回答两个
-//! 问题：
+//! 查询前触发节流增量导入），按「来源 + 会话 id」分组。
 //!
 //! - 现在有哪些会话在跑、每个会话累计花了多少（实时会话账本）；
-//! - 单个会话的上下文水位是怎么长起来的、被压缩过几次（上下文健康）。
+//! - 单个会话的上下文水位是怎么长起来的、被压缩过几次（上下文健康）；
+//! - 仅在任务页查询本地父子关系及各会话最近的请求，不改变原账本统计。
 //!
 //! # 上下文口径
 //!
@@ -19,6 +19,7 @@
 //! （≥ 10k），记一次。这个口径对"自动压缩 / 清空会话 / 换分支重开"都成立，
 //! 界面只报告大幅下降次数。
 //!
+mod lineage;
 mod metadata;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
@@ -45,6 +46,11 @@ pub struct LiveSession {
     pub source: String,
     /// 会话 id；来源库没有该列（老库 / 部分 CLI）时为空串，前端归并成「未标注会话」
     pub session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    pub parent_missing: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recent_requests: Vec<lineage::TaskRequest>,
     pub title: Option<String>,
     pub points: Vec<ContextPoint>,
     /// 项目（能低成本拿到的来源才给）
@@ -84,6 +90,7 @@ pub struct LiveSession {
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionFeed {
     pub sessions: Vec<LiveSession>,
+    pub include_tasks: bool,
     /// 查询失败的来源（库损坏 / 权限），前端弱提示「数据可能不完整」
     pub failed_sources: Vec<String>,
     /// 取数时刻（前端显示"刷新于 HH:mm:ss"）
@@ -277,6 +284,9 @@ fn aggregate(
         session_id: session_id.to_string(),
         project: agg.project,
         title: None,
+        parent_session_id: None,
+        parent_missing: false,
+        recent_requests: Vec::new(),
         points: downsample(points, MAX_CONTEXT_POINTS),
         context_limit: None,
         model_id: agg.model_id,
@@ -353,7 +363,10 @@ fn codex_metadata() -> Result<HashMap<String, crate::codex_quota_analysis::Quota
 ///
 /// 单个会话的累计值覆盖**整个查询窗口**（不是只算活跃那几分钟），否则一个
 /// 跑了 3 小时、1 分钟前还在请求的会话会被算成"只有 1 分钟的量"。
-pub fn collect_live_sessions(window_hours: Option<i64>) -> Result<SessionFeed, String> {
+pub fn collect_live_sessions(
+    window_hours: Option<i64>,
+    include_tasks: bool,
+) -> Result<SessionFeed, String> {
     let now = now_ms();
     let hours = clamp_window(window_hours);
     let from = now.saturating_sub(hours * 3_600_000);
@@ -447,6 +460,12 @@ pub fn collect_live_sessions(window_hours: Option<i64>) -> Result<SessionFeed, S
                 now,
                 &meta.background,
             );
+            if include_tasks
+                && matches!(source.as_str(), "codex" | "claude")
+                && !session_id.is_empty()
+            {
+                session.recent_requests = lineage::recent(&rows);
+            }
             let info = meta.info(&source, &session_id, &session.model_id);
             session.title = title.or(info.title);
             session.project = session.project.or(info.project);
@@ -454,6 +473,9 @@ pub fn collect_live_sessions(window_hours: Option<i64>) -> Result<SessionFeed, S
             Some(session)
         })
         .collect();
+    if include_tasks {
+        lineage::attach(&mut sessions);
+    }
     // 最近活动在前；同毫秒按来源 / 会话 id 稳定排序，避免每拍顺序抖动
     sessions.sort_by(|a, b| {
         b.last_at
@@ -464,6 +486,7 @@ pub fn collect_live_sessions(window_hours: Option<i64>) -> Result<SessionFeed, S
 
     Ok(SessionFeed {
         sessions,
+        include_tasks,
         failed_sources,
         generated_at: now,
         window_hours: hours,
@@ -492,10 +515,15 @@ fn downsample(points: Vec<ContextPoint>, target: usize) -> Vec<ContextPoint> {
 
 /// 实时会话账本（近 `window_hours` 小时，缺省 6 小时）
 #[tauri::command]
-pub async fn get_live_sessions(window_hours: Option<i64>) -> Result<SessionFeed, String> {
-    tauri::async_runtime::spawn_blocking(move || collect_live_sessions(window_hours))
-        .await
-        .map_err(|e| format!("实时会话任务失败: {e}"))?
+pub async fn get_live_sessions(
+    window_hours: Option<i64>,
+    include_tasks: Option<bool>,
+) -> Result<SessionFeed, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        collect_live_sessions(window_hours, include_tasks.unwrap_or(false))
+    })
+    .await
+    .map_err(|e| format!("实时会话任务失败: {e}"))?
 }
 
 #[cfg(test)]
@@ -590,6 +618,19 @@ mod tests {
             timing_estimated: false,
             service_tier: None,
         }
+    }
+
+    #[test]
+    fn task_requests_keep_latest_rows_even_when_context_is_empty() {
+        let mut rows: Vec<_> = (1..=101)
+            .map(|ts| make_session_row("claude", ts, 2, 3, 4, 5))
+            .collect();
+        rows.push(make_session_row("claude", 102, 0, 0, 0, 0));
+        let requests = serde_json::to_value(lineage::recent(&rows)).unwrap();
+        assert_eq!(requests.as_array().unwrap().len(), 100);
+        assert_eq!(requests[0]["ts"], 102);
+        assert_eq!(requests[1]["input"], 9);
+        assert_eq!(requests[99]["ts"], 3);
     }
 
     fn aggregate_rows(source: &str, rows: Vec<RequestLogRow>) -> LiveSession {

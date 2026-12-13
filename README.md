@@ -57,6 +57,8 @@ Filter **Overview** by date and agent. Switch between tokens, requests and estim
 
 **Live sessions** groups recent activity by session and project. A session counts as active if it had a request in the last three minutes. The token total adds up every request, including repeated cache reads. **Context usage** plots the input to each request and estimates remaining space when the model’s context limit is known. A long session can use many times the context limit in total.
 
+Open **Sessions → Task timeline** to see local Codex and Claude Code sessions alongside their subagents. Sessions are grouped only when the logs establish a link. Each task spans its first and last recorded requests, including pauses and counting overlapping time once. Select a row to inspect the session’s latest 100 requests by model, input, output and status, or jump to its context chart.
+
 | Live sessions and request counts | Input tokens and cache reads for one session |
 | --- | --- |
 | ![Live session totals](doc/img/en/dashboard-sessions.png) | ![Context usage over time](doc/img/en/dashboard-context.png) |

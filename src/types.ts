@@ -1559,6 +1559,16 @@ export interface RequestLogModelCount {
 /** 一个会话的账本行：同来源同 session_id 的全部请求聚合（窗口内）。
  *  单个会话的累计值覆盖整个查询窗口，不是只算"活跃那几分钟"。 */
 export interface LiveSession {
+  parent_session_id?: string;
+  parent_missing: boolean;
+  recent_requests?: {
+    row_key: string;
+    ts: number;
+    model_id: string;
+    input: number;
+    output: number;
+    status: "completed" | "error" | "cancelled" | null;
+  }[];
   title: string | null;
   points: ContextPoint[];
   source: RequestLogSource;
@@ -1595,6 +1605,7 @@ export interface LiveSession {
 
 /** 实时会话账本的一次取数结果 */
 export interface SessionFeed {
+  include_tasks: boolean;
   sessions: LiveSession[];
   /** 查询失败的来源名（库损坏 / 权限；未安装不算） */
   failed_sources: string[];
