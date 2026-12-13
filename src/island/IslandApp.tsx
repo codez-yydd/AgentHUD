@@ -346,6 +346,7 @@ import {
   currentLyricLine,
   fmtClock,
   fmtMoney,
+  fmtMoneyCompact,
   fmtTokens,
   Icon,
   type IconName,
@@ -4496,13 +4497,15 @@ function ringPeriods(quotas: HudBarQuota[]) {
   });
 }
 
-/** 环下标：订阅档位。OpenCode Go 的档位就是产品名；DSH 没有订阅，
- *  只有开放平台余额；其它无 plan 的余额型条目标「余额」。 */
+/** 环下标：订阅档位。OpenCode Go 的档位就是产品名；DSH 没有订阅，只有开放
+ *  平台余额，有余额时直接显示金额（收纳在环下方，用紧凑格式），余额尚未取到
+ *  的占位态仍标「余额」；其它无 plan 的余额型条目也标「余额」。 */
 function planTag(agent: HudBarAgent): string {
   const plan = agent.plan?.trim();
   if (plan) return plan;
   if (agent.source === "opencodego") return "Go";
-  if (agent.source === "dsh" || agent.balance) return "余额";
+  if (agent.balance) return fmtMoneyCompact(agent.balance.amount, agent.balance.currency);
+  if (agent.source === "dsh") return "余额";
   return "";
 }
 
@@ -4534,6 +4537,9 @@ function PillAgent({ agent, plan, periods, ringsOnly, dynamicColor }: {
         strokeWidth: 3.7,
       }] : [];
   const balance = agent.balance;
+  // 只有余额、没有任何额度窗口的条目（收起态里画虚线环的那种），环下标显示的
+  // 是金额；金额需要和旁边的百分比列同一视觉档位，故单独挂 is-amount。
+  const amountOnly = Boolean(balance) && !quota && periods.length === 0;
   const offline = !quota && !balance && agent.status === "unavailable";
   const ariaBits: string[] = [agentLabel(agent.source)];
   if (agent.account) ariaBits.push(`· ${agent.account}`);
@@ -4614,7 +4620,11 @@ function PillAgent({ agent, plan, periods, ringsOnly, dynamicColor }: {
           </span>
         ) : null}
       </span>
-      {plan ? <span className="pill-ring-plan" aria-hidden="true">{plan}</span> : null}
+      {plan ? (
+        <span className={`pill-ring-plan${amountOnly ? " is-amount" : ""}`} aria-hidden="true">
+          {plan}
+        </span>
+      ) : null}
     </span>
   );
 }

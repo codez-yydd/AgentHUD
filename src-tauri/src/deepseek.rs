@@ -163,7 +163,8 @@ const LOCAL_SUMMARY_URL: &str = "https://platform.deepseek.com/api/v0/users/get_
 const LOCAL_UA_TEMPLATE: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DeepSeek Harness/{version} Chrome/132.0.6834.83 Electron/34.0.0 Safari/537.36";
 
 /// DSH 版本兜底常量：探测失败时用它（接口已实测不校验版本号，仅为仿真完整）。
-const LOCAL_VERSION_FALLBACK: &str = "44.7.0";
+/// 与 0.3.0 这一代 DSH 对齐；探测到真实值时优先用真实值。
+const LOCAL_VERSION_FALLBACK: &str = "0.3.0";
 
 /// 登录态失效消息（401 或业务 code==40003）。
 const LOCAL_EXPIRED_MESSAGE: &str = "DSH 登录态已过期,请在 DeepSeek Harness 重新登录";
@@ -174,22 +175,70 @@ const LOCAL_VERSION_SEARCH_DIRS: &[&str] = &[
     "Programs/DeepSeek Harness",
 ];
 
-/// 读单个 version 文件的候选内容（取首个非空行，仅接受数字/点组成的版本号）。
-fn version_from_file(path: &std::path::Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let line = text.lines().find_map(|l| {
-        let l = l.trim();
-        (!l.is_empty()).then_some(l)
-    })?;
-    let valid = !line.is_empty()
-        && line.len() <= 32
-        && line.chars().all(|c| c.is_ascii_digit() || c == '.');
-    valid.then(|| line.to_string())
+/// 版本号合法性校验：长度 ≤ 32，仅 ascii 字母数字 / `.` / `-` / `+`。
+///
+/// 0.3.0-rc.1 起 DSH 版本号带预发布后缀（`0.3.0-rc.1`），旧的「只允许数字+点」
+/// 校验会把真实版本判非法；放宽后 `44.11.5` 仍合法，空串 / 含空白 / 超长值
+/// 一律拒绝（避免把任意文件内容塞进请求头）。
+fn is_valid_version(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 32
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
 }
 
-/// 探测 DSH 版本（可选）：从常见安装目录的 version 文件读取，读不到用兜底常量。
+/// 从 DSH 运行时清单（`~/.dsh/dsh-runtimes/<runtime>/runtime.json`）文本里取
+/// `desktopVersion`（纯函数，便于单测）。字段缺失 / 非字符串 / JSON 坏 / 值非法
+/// → None（静默，交给下一级探测）。
+fn version_from_runtime_json(text: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let version = v.get("desktopVersion")?.as_str()?.trim();
+    is_valid_version(version).then(|| version.to_string())
+}
+
+/// 读单个 version 文件的候选内容（取首个非空行，须通过版本号校验）。
+fn version_from_file(path: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    is_valid_version(line).then(|| line.to_string())
+}
+
+/// 从 DSH 运行时清单目录探测版本：`<dsh_home>/dsh-runtimes/*/runtime.json`。
+/// 根目录与 dsh.rs 读日志/凭证同口径（`ZBAR_DSH_HOME` 覆盖时同样生效）；
+/// 目录不存在（便携/旧版）→ None；按目录名排序，多 runtime 时结果稳定。
+fn version_from_runtimes() -> Option<String> {
+    let root = crate::dsh::dsh_home_path().join("dsh-runtimes");
+    let mut dirs: Vec<std::path::PathBuf> = std::fs::read_dir(&root)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    dirs.into_iter().find_map(|dir| {
+        let text = std::fs::read_to_string(dir.join("runtime.json")).ok()?;
+        version_from_runtime_json(&text)
+    })
+}
+
+/// 探测 DSH 版本（可选）：**仅**用于 User-Agent 与 `x-client-version` 请求头
+/// （平台接口实测不校验版本号），探测失败退回 `LOCAL_VERSION_FALLBACK` 不影响
+/// 功能。来源优先级：
+///
+/// 1. `<dsh_home>\dsh-runtimes\<runtime>\runtime.json` 的 `desktopVersion`
+///    （dsh_home 默认 `%USERPROFILE%\.dsh`，`ZBAR_DSH_HOME` 可覆盖）——
+///    0.3.0-rc.1 起的真机权威来源（实测 `0.3.0-rc.1`，带预发布后缀）；
+/// 2. 常见安装目录的 `version` 文件（旧版 DSH 形态；注意某些部署下该文件是
+///    Electron 版本如 `44.11.5`，不是 DSH 版本，故只作次选）；
+/// 3. 兜底常量。
+///
 /// 探测过程只读文件、失败静默，绝不 panic。
 fn detect_local_version() -> String {
+    // ① 运行时清单（新版权威来源；目录不存在即静默跳过）
+    if let Some(v) = version_from_runtimes() {
+        return v;
+    }
+    // ② 安装目录的 version 文件（旧版 DSH 形态）
     // D:\app\DeepSeek Harness 这类盘符安装路径也纳入探测（Windows 常见部署形态）。
     let mut dirs: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
@@ -207,6 +256,7 @@ fn detect_local_version() -> String {
             }
         }
     }
+    // ③ 兜底常量
     LOCAL_VERSION_FALLBACK.to_string()
 }
 
@@ -619,5 +669,74 @@ mod tests {
         assert!(entry_from_local_raw(&empty_normals).is_none());
         let no_normals = ok_raw(r#"{"code":0,"data":{"biz_code":0,"biz_data":{}}}"#);
         assert!(entry_from_local_raw(&no_normals).is_none());
+    }
+
+    // ============================================================
+    // DSH 版本探测（UA / x-client-version 用）
+    // ============================================================
+
+    /// 运行时清单（0.3.0-rc.1 真机形状，含一堆无关字段）→ desktopVersion；
+    /// 缺字段 / 非字符串 / 坏 JSON / 非法值一律 None（交给下一级探测）。
+    #[test]
+    fn reads_desktop_version_from_runtime_json() {
+        let text = r#"{
+          "desktopVersion": "0.3.0-rc.1",
+          "platform": "win32",
+          "arch": "x64",
+          "payloadDigest": "2b3f001d2591893b2ccf7980ade3a400",
+          "python": "3.12.14",
+          "node": "24.22.3",
+          "pythonPackages": {"numpy": "2.3.5", "pandas": "3.0.1"}
+        }"#;
+        assert_eq!(
+            version_from_runtime_json(text).as_deref(),
+            Some("0.3.0-rc.1")
+        );
+        // 缺字段 / 非字符串 / 坏 JSON → None
+        assert!(version_from_runtime_json(r#"{"platform":"win32"}"#).is_none());
+        assert!(version_from_runtime_json(r#"{"desktopVersion":1}"#).is_none());
+        assert!(version_from_runtime_json("{not json").is_none());
+        // 非法值同样拒绝（含空白 / 空串）
+        assert!(version_from_runtime_json(r#"{"desktopVersion":"0.3 0"}"#).is_none());
+        assert!(version_from_runtime_json(r#"{"desktopVersion":""}"#).is_none());
+    }
+
+    /// 版本号校验放宽到允许预发布/构建后缀，同时仍拒绝空白、空串与超长值。
+    #[test]
+    fn version_validation_accepts_prerelease_suffix() {
+        assert!(is_valid_version("0.3.0-rc.1"), "预发布后缀必须合法");
+        assert!(is_valid_version("44.11.5"), "纯数字版本仍合法");
+        assert!(is_valid_version("0.3.0+build.5"));
+        assert!(!is_valid_version(""));
+        assert!(!is_valid_version("0.3 0"));
+        assert!(!is_valid_version("0.3.0\n"));
+        assert!(!is_valid_version("v0.3/0"));
+        assert!(is_valid_version(&"9".repeat(32)), "长度上限为 32");
+        assert!(!is_valid_version(&"9".repeat(33)), "超长值必须拒绝");
+        // 兜底常量本身必须是合法版本号（否则 UA 头会被拼成非法值）
+        assert!(is_valid_version(LOCAL_VERSION_FALLBACK));
+    }
+
+    /// version 文件读取：取首个非空行，接受预发布后缀；空文件 / 非法内容 → None。
+    #[test]
+    fn version_file_accepts_prerelease() {
+        let dir = std::env::temp_dir().join(format!("agenthud-dsh-version-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("version");
+
+        std::fs::write(&path, "\n  \n0.3.0-rc.1\n").unwrap();
+        assert_eq!(version_from_file(&path).as_deref(), Some("0.3.0-rc.1"));
+        // 旧形态 Electron 版本同样通过校验（探测优先级由调用方决定）
+        std::fs::write(&path, "44.11.5\r\n").unwrap();
+        assert_eq!(version_from_file(&path).as_deref(), Some("44.11.5"));
+        // 非法内容 / 空文件 / 文件不存在 → None
+        std::fs::write(&path, "not a version").unwrap();
+        assert!(version_from_file(&path).is_none());
+        std::fs::write(&path, "   \n\n").unwrap();
+        assert!(version_from_file(&path).is_none());
+        assert!(version_from_file(&dir.join("nope")).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
