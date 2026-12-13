@@ -47,7 +47,7 @@ export function TaskTimeline({
   if (reminder && !match) {
     return (
       <EmptyState
-        title={t("dashboard.sessions.tasks.notFound")}
+        title={t(reminder.quota_end ? "dashboard.codexChanges.notFound" : "dashboard.sessions.tasks.notFound")}
         hint={t(reminder.task_key ? "dashboard.sessions.tasks.notIndexed" : "dashboard.sessions.tasks.expired")}
         action={<button type="button" className="db-btn" onClick={onDismiss}>
           {t("dashboard.sessions.tasks.showAll")}
@@ -109,7 +109,9 @@ export function TaskTimeline({
         </header>
         {match && reminder?.time && (
           <p className="db-sessions__detail-sub">
-            {t("dashboard.sessions.tasks.fromReminder", { source: sourceLabel(reminder.source), time: stamp(reminder.time) })}
+            {reminder.quota_end
+              ? t("dashboard.codexChanges.link", { start: stamp(reminder.time), end: stamp(reminder.quota_end) })
+              : t("dashboard.sessions.tasks.fromReminder", { source: sourceLabel(reminder.source), time: stamp(reminder.time) })}
           </p>
         )}
         {costs && <TaskCosts costs={costs} currency={currency} missing={task.missing} />}

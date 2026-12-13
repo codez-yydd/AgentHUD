@@ -118,12 +118,8 @@ export function useQuotaData(): QuotaCockpitState {
    *  用 ref 而非 state 依赖，保持 loadLocal 引用稳定） */
   const hasDataRef = useRef(false);
 
-  /** 纯本地读取：三路历史 + 账号列表并行，各路独立容错 */
-  const loadLocal = useCallback(async () => {
-    const reqId = ++loadReqId.current;
+  const loadCodex = useCallback((reqId: number) => {
     const isCurrent = () => reqId === loadReqId.current;
-    const nowMs = Date.now();
-    const fromMs = startOfDaysAgo(QUOTA_COCKPIT_DAYS, nowMs);
     if (loadAgentVisibility().codex === false) {
       setCodexAnalysisStatus("hidden");
       setCodexAnalysis(null);
@@ -141,6 +137,15 @@ export function useQuotaData(): QuotaCockpitState {
         },
       );
     }
+  }, []);
+
+  /** 纯本地读取：三路历史 + 账号列表并行，各路独立容错 */
+  const loadLocal = useCallback(async () => {
+    const reqId = ++loadReqId.current;
+    const isCurrent = () => reqId === loadReqId.current;
+    const nowMs = Date.now();
+    const fromMs = startOfDaysAgo(QUOTA_COCKPIT_DAYS, nowMs);
+    loadCodex(reqId);
 
     const [zaiRes, agentRes, providerRes, accountsRes] = await Promise.allSettled([
       getQuotaHistory(true, fromMs),
@@ -203,7 +208,7 @@ export function useQuotaData(): QuotaCockpitState {
     hasDataRef.current = true;
     setData({ series, latestSampleAt, sourcesWithData });
     setLoading(false);
-  }, [t]);
+  }, [t, loadCodex]);
 
   /** live 刷新：按可见性与凭证探测确定目标源，逐源容错并行查询，
    *  全部结束后重读本地历史（live 成功的源已把新采样写进历史表） */
@@ -289,9 +294,22 @@ export function useQuotaData(): QuotaCockpitState {
     await loadLocal();
   }, [loadLocal]);
 
+  // A live reading is held back until late request settlements can arrive.
+  // Re-read local data once after that boundary without polling the provider.
+  const pendingUntil = codexAnalysis?.changes_pending_until;
+  useEffect(() => {
+    if (!pendingUntil || refreshing) return;
+    const reqId = loadReqId.current;
+    const timer = window.setTimeout(() => {
+      if (reqId === loadReqId.current) loadCodex(reqId);
+    }, Math.max(0, pendingUntil - Date.now()) + 250);
+    return () => window.clearTimeout(timer);
+  }, [pendingUntil, refreshing, loadCodex]);
+
   // 首载：纯本地读取（零 HTTP）
   useEffect(() => {
     const subscription = listen("zbar://account-changed", () => {
+      loadReqId.current++;
       setCodexAnalysis(null);
       setCodexAnalysisStatus("loading");
       void fetchQuota().catch(() => {}).then(() => loadLocal());

@@ -868,7 +868,30 @@ export interface CodexQuotaScenario {
   estimate: CodexQuotaEstimate | null;
 }
 
+export interface CodexQuotaChange {
+  minutes: 300 | 10080 | 43200;
+  start: number;
+  end: number;
+  reset_at: number;
+  before_used: number;
+  after_used: number;
+  requests: number;
+  tokens: number;
+  session_count: number;
+  incomplete: boolean;
+  sessions: {
+    task_key: string;
+    title: string | null;
+    requests: number;
+    tokens: number;
+    cached: number;
+    output: number;
+  }[];
+}
+
 export interface CodexQuotaAnalysis {
+  changes: CodexQuotaChange[] | null;
+  changes_pending_until: number | null;
   plan: string | null;
   fast_reference: number | null;
   windows: {
@@ -1574,6 +1597,8 @@ export interface TaskReminder {
   source: "codex" | "claude";
   task_key: string | null;
   time: number | null;
+  /** Set only by the local quota cockpit when opening a matched session. */
+  quota_end?: number;
 }
 
 export interface TaskModel {

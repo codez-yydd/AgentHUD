@@ -73,7 +73,8 @@ export function CodexQuotaCard({
   const emptyHint = status === "loading" ? "dashboard.codexQuota.loading"
     : status === "error" ? "dashboard.codexQuota.error"
       : analysis == null ? "dashboard.codexQuota.signIn"
-        : analysis.windows.length === 0 ? "dashboard.codexQuota.noObservation"
+        : analysis.windows.length === 0 ? (analysis.changes?.some(change => change.minutes === 43200)
+          ? "dashboard.codexChanges.noForecast" : "dashboard.codexQuota.noObservation")
           : null;
 
   return (

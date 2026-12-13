@@ -10400,3 +10400,81 @@ body.card-resizing * {
   font-weight: 500;
   color: var(--db-text-dim);
 }
+
+/* Codex live quota intervals, separate from model forecasts. */
+.db-quota-changes__grid {
+  display: grid;
+  grid-template-columns: 230px minmax(0, 1fr);
+  gap: 20px;
+  margin-bottom: 12px;
+}
+
+.db-quota-changes__intervals,
+.db-quota-changes__sessions {
+  overflow: auto;
+  max-height: 215px;
+}
+
+.db-quota-changes__intervals {
+  display: grid;
+  align-content: start;
+  gap: 6px;
+  padding-right: 3px;
+}
+
+.db-quota-changes__interval {
+  display: grid;
+  grid-template-columns: auto auto;
+  gap: 4px;
+  align-items: baseline;
+  border-radius: 9px;
+  border: 1px solid var(--db-border);
+  color: var(--db-text-dim);
+  font-size: 11px;
+  text-align: left;
+  padding: 9px 10px;
+  cursor: pointer;
+}
+
+.db-quota-changes__interval > span:first-child { grid-column: 1 / -1; }
+.db-quota-changes__interval strong { font-size: 13px; color: var(--db-text); }
+.db-quota-changes__interval > span:last-child { text-align: right; }
+.db-quota-changes__interval:hover { background: var(--db-hover); }
+.db-quota-changes__interval[aria-pressed="true"] {
+  border-color: var(--db-accent);
+  background: color-mix(in srgb, var(--db-accent) 7%, transparent);
+}
+
+.db-quota-changes__detail {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 10px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.db-quota-changes__sessions .db-table { font-size: 12px; white-space: nowrap; }
+.db-quota-changes__sessions th { position: sticky; top: 0; }
+.db-quota-changes__sessions td:first-child { width: 100%; max-width: 0; min-width: 120px; }
+.db-quota-changes__sessions button {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  color: var(--db-accent);
+  cursor: pointer;
+}
+
+.db-quota-changes__sessions button span:first-child {
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.db-quota-changes button:focus-visible { outline: 2px solid var(--db-accent); outline-offset: -2px; }
+
+@media (max-width: 1050px) {
+  .db-quota-changes__grid { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .db-quota-changes__intervals { grid-auto-flow: column; grid-auto-columns: 224px; }
+}

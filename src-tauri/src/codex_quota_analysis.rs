@@ -1,5 +1,7 @@
 //! Local-only calibration from fresh account quota observations and settled Codex requests.
 
+mod changes;
+
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -316,6 +318,8 @@ impl crate::Billable for ModelTokens<'_> {
 }
 
 struct Request {
+    session_id: String,
+    total_tokens: i64,
     at: i64,
     model: String,
     tier: Option<String>,
@@ -339,18 +343,21 @@ fn load_requests(
 ) -> rusqlite::Result<Vec<Request>> {
     let mut stmt = conn.prepare(
         "SELECT started_at, model_id, service_tier, quota_account_scope,
-                input_tokens, cache_read_input_tokens, output_tokens, quota_pool_id
+                input_tokens, cache_read_input_tokens, output_tokens, quota_pool_id,
+                session_id, computed_total_tokens
          FROM model_usage
          WHERE started_at > ?1 AND started_at <= ?2 AND event_seq > 0
            AND (input_tokens != 0 OR output_tokens != 0 OR cache_read_input_tokens != 0)
            AND (quota_account_scope = ?3 OR
                 (quota_account_scope IS NULL AND quota_pool_id = 'codex'))
-         ORDER BY started_at",
+         ORDER BY started_at, event_seq",
     )?;
     let rows = stmt.query_map(params![cutoff, now, account], |row| {
         let row_account: Option<String> = row.get(3)?;
         let pool: Option<String> = row.get(7)?;
         Ok(Request {
+            session_id: row.get(8)?,
+            total_tokens: row.get(9)?,
             at: row.get(0)?,
             model: row.get(1)?,
             tier: row.get(2)?,
@@ -599,6 +606,8 @@ fn fitted_rate(
 
 #[derive(Serialize)]
 pub(crate) struct QuotaAnalysis {
+    changes: Option<Vec<changes::Change>>,
+    changes_pending_until: Option<i64>,
     plan: Option<String>,
     fast_reference: Option<f64>,
     windows: Vec<WindowAnalysis>,
@@ -779,6 +788,8 @@ mod tests {
             observed(13, 310, 3.0),
         ];
         let request = |minute, attributable| Request {
+            session_id: "demo".into(),
+            total_tokens: 12,
             at: minute * MINUTE_MS,
             model: "test-model".into(),
             tier: Some("priority".into()),
@@ -1118,12 +1129,22 @@ pub(crate) fn analyze() -> Result<Option<QuotaAnalysis>, String> {
             }
         })
         .collect();
+    // Keep chart failures separate from forecasts. Only load display names
+    // when a confirmed local session actually occurs in a change interval.
+    let changes = changes::recent(
+        &conn, &account, current_epoch, &requests, now, crate::session_inspect::codex_titles,
+    ).ok();
+    let changes_pending_until = current_epoch.last()
+        .map(|(o, _)| o.observed_at + SETTLE_DELAY_MS)
+        .filter(|time| *time > now);
     // A refresh running concurrently with a login change must not publish
     // anything computed using the previous account.
     if crate::codex::current_quota_account().as_deref() != Some(account.as_str()) {
         return Ok(None);
     }
     Ok(Some(QuotaAnalysis {
+        changes,
+        changes_pending_until,
         plan,
         fast_reference,
         windows,

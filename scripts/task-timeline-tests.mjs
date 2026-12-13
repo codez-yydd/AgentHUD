@@ -1,9 +1,12 @@
 // Synthetic ledger rows exercise the actual dashboard model without opening any logs.
 import assert from "node:assert/strict";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
 
 const server = await createServer({
   configFile: false,
+  esbuild: { jsx: "automatic" },
   server: { middlewareMode: true, hmr: false, watch: null },
   optimizeDeps: { noDiscovery: true },
 });
@@ -57,6 +60,12 @@ try {
   assert.deepEqual(toolTracks([]), []);
   const notice = { source: "codex", task_key: "c123456789abcdef", time: 1000 };
   assert.ok(isTaskReminder(notice));
+  const interval = { ...notice, quota_end: 5000 };
+  assert.ok(isTaskReminder(interval));
+  assert.equal(isTaskReminder({ ...interval, source: "claude" }), false);
+  for (const quota_end of [999, 1000, NaN, "5000"]) {
+    assert.equal(isTaskReminder({ ...notice, quota_end }), false);
+  }
   assert.equal(isTaskReminder({ ...notice, time: undefined }), false);
   assert.equal(isTaskReminder({ ...notice, source: "other" }), false);
   assert.equal(isTaskReminder({ ...notice, task_key: "../example" }), false);
@@ -68,11 +77,33 @@ try {
   nested.task_key = notice.task_key;
   sameId.task_key = notice.task_key;
   const linked = locateReminder(groups, notice);
+  assert.equal(locateReminder(groups, interval).task, linked.task);
   assert.equal(linked.task, codex);
   assert.equal(linked.session, nested);
   assert.equal(locateReminder(groups, { ...notice, source: "claude" }).task, claude);
   first.task_key = notice.task_key;
   assert.equal(locateReminder(groups, notice), null);
+  assert.equal(locateReminder(groups, interval), null);
+
+  const { I18nProvider } = await server.ssrLoadModule("/src/i18n/index.tsx");
+  const { CodexChanges } = await server.ssrLoadModule("/src/dashboard/quota/CodexChanges.tsx");
+  const renderChanges = changes => renderToStaticMarkup(createElement(I18nProvider, null,
+    createElement(CodexChanges, { analysis: { changes }, onOpenTask() {} })));
+  const drop = {
+    minutes: 300, start: 1000, end: 5000, reset_at: 70000, before_used: 21, after_used: 24,
+    requests: 0, tokens: 0, session_count: 0, incomplete: false, sessions: [],
+  };
+  const matched = {
+    ...drop, requests: 1, tokens: 120, session_count: 1, incomplete: true,
+    sessions: [{ task_key: notice.task_key, title: "demo", requests: 1, cached: 30, output: 50, tokens: 120 }],
+  };
+  const markup = renderChanges([matched, { ...drop, minutes: 43200 }]);
+  assert.match(markup, /79% → 76%/);
+  assert.equal(markup.match(/class="db-seg__btn\b/g)?.length, 2);
+  assert.match(markup, /demo/);
+  assert.match(markup, /db-task__partial/);
+  assert.doesNotMatch(renderChanges([drop]), /<table/);
+  assert.notEqual(renderChanges([]), renderChanges(null));
 
   const model = (model_id, requests, cost_usd, unpriced_requests = 0) => ({
     model_id, requests, total_tokens: requests * 200, cost_usd, cost_cny: cost_usd * 7,
@@ -114,7 +145,7 @@ try {
     assert.match(brands.NOTIFY_BRAND_ICONS[source], /^data:image\/svg/);
     assert.notEqual(pulse.notifyPulseColor(source, {}, "fallback"), "fallback");
   }
-  console.log("Task grouping, cost breakdown, tool intervals and reminder navigation passed.");
+  console.log("Task grouping, costs, tool intervals, quota changes and reminder navigation passed.");
 } finally {
   await server.close();
 }

@@ -32,6 +32,8 @@ import { Card, PageTitleWithDesc, Skeleton } from "./primitives";
 import { RefreshIcon } from "./icons";
 import { RemainingTrendCard } from "./quota/RemainingTrendCard";
 import { CockpitDeck } from "./quota/CockpitDeck";
+import type { TaskReminder } from "../types";
+import { CodexChanges } from "./quota/CodexChanges";
 import { CodexQuotaCard } from "./quota/CodexQuotaCard";
 import { InstrumentCard } from "./quota/InstrumentCard";
 import { ResetRail } from "./quota/ResetRail";
@@ -94,7 +96,7 @@ function startOfTrendWindow(nowMs: number): number {
   return d.getTime();
 }
 
-export function QuotaPage() {
+export function QuotaPage({ onOpenTask }: { onOpenTask: (target: TaskReminder) => void }) {
   const { t } = useI18n();
   const state = useQuotaData();
   const nowMs = useNow(30_000);
@@ -173,6 +175,10 @@ export function QuotaPage() {
           status={state.codexAnalysisStatus}
           now={nowMs}
         />
+      )}
+
+      {state.codexAnalysisStatus === "loaded" && state.codexAnalysis && (
+        <CodexChanges analysis={state.codexAnalysis} onOpenTask={onOpenTask} />
       )}
 
       {/* 单通道本地历史读取失败：弱提示（该通道按暂无历史数据降级）；

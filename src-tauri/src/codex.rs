@@ -74,7 +74,7 @@ const WINDOW_SCAN_ROWS: i64 = 2000;
 /// synchronous=NORMAL 取舍：WAL 模式下仅在 checkpoint 时 fsync，掉电至多
 /// 丢最后一个提交的事务；file_progress 与数据行同事务、丢失后一起回退，
 /// 幂等重导即可补齐——统计型数据可接受，换来批量导入的写放大大幅下降。
-const SCHEMA_SQL: &str = "PRAGMA journal_mode=WAL;
+pub(crate) const SCHEMA_SQL: &str = "PRAGMA journal_mode=WAL;
      PRAGMA synchronous=NORMAL;
      CREATE TABLE IF NOT EXISTS model_usage (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -3377,8 +3377,9 @@ fn parse_live_limits(
         for (primary, window) in [(true, rate.primary_window), (false, rate.secondary_window)] {
             let Some(w) = window else { continue };
             limits.set_window(primary, w.limit_window_seconds, w.used_percent, w.reset_at);
-            // The burn-rate estimator is calibrated for 5h and weekly samples only.
-            if let (Some(secs @ (18_000 | 604_800)), Some(used_pct), Some(reset_at)) = (
+            // Keep explicit 30-day readings for retrospective comparisons.
+            // Forecasting still selects only 5-hour and weekly windows.
+            if let (Some(secs @ (18_000 | 604_800 | 2_592_000)), Some(used_pct), Some(reset_at)) = (
                 w.limit_window_seconds,
                 w.used_percent,
                 w.reset_at.and_then(|s| s.checked_mul(1000)),
@@ -3486,8 +3487,9 @@ mod tests {
         let (limits, observations) = parse_live_limits(serde_json::from_value(raw).unwrap(), 1);
         assert_eq!(limits.thirty_day_pct, Some(0.0));
         assert_eq!(limits.secondary_pct, Some(80.0));
-        assert_eq!(observations.len(), 1);
-        assert_eq!(observations[0].window_minutes, 10080);
+        assert_eq!(observations.len(), 2);
+        assert_eq!(observations[0].window_minutes, 43200);
+        assert_eq!(observations[1].window_minutes, 10080);
         let explicit = serde_json::json!({"rate_limit":{
             "primary_window":{"limit_window_seconds":18000,"used_percent":8},
             "secondary_window":{"limit_window_seconds":2592000,"used_percent":100}

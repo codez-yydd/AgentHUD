@@ -105,9 +105,11 @@ export function toolTracks(calls: SessionToolCall[]) {
 
 export function isTaskReminder(value: unknown): value is TaskReminder {
   if (!value || typeof value !== "object") return false;
-  const { source, task_key, time } = value as Partial<TaskReminder>;
+  const { source, task_key, time, quota_end } = value as Partial<TaskReminder>;
   return (source === "codex" || source === "claude")
     && (task_key === null || (typeof task_key === "string" && /^[0-9a-f]{16}$/.test(task_key)))
+    && (quota_end === undefined || (source === "codex" && typeof time === "number"
+      && Number.isSafeInteger(quota_end) && quota_end > time))
     && (time === null || (typeof time === "number" && Number.isSafeInteger(time) && time > 0));
 }
 

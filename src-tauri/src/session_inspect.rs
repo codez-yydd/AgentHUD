@@ -377,7 +377,7 @@ fn aggregate(
 }
 
 // Read only display names, never use the conversation body as a title.
-fn codex_titles() -> HashMap<String, String> {
+pub(crate) fn codex_titles() -> HashMap<String, String> {
     use std::io::{BufRead, BufReader};
     let mut titles = HashMap::new();
     if let Ok(file) = std::fs::File::open(crate::codex::codex_home().join("session_index.jsonl")) {
@@ -393,6 +393,13 @@ fn codex_titles() -> HashMap<String, String> {
         }
     }
     titles
+}
+
+pub(crate) fn codex_paths(
+    conn: &rusqlite::Connection,
+    active: &std::collections::HashSet<&str>,
+) -> rusqlite::Result<HashMap<String, Option<std::path::PathBuf>>> {
+    lineage::indexed_paths(conn, "codex", active)
 }
 
 fn codex_metadata() -> Result<HashMap<String, crate::codex_quota_analysis::QuotaContext>, String> {
