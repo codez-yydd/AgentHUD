@@ -1,0 +1,48 @@
+[
+  {
+    "input": {
+      "membershipType": "pro",
+      "individualUsage": {
+        "plan": { "totalPercentUsed": 12.5 },
+        "onDemand": { "enabled": true, "remaining": 250 }
+      }
+    },
+    "usedPercent": { "cursor_total": 12.5 },
+    "balanceUsd": 2.5
+  },
+  {
+    "input": {
+      "individualUsage": { "plan": { "apiPercentUsed": 0, "totalPercentUsed": 10 } }
+    },
+    "usedPercent": { "api": 0 }
+  },
+  {
+    "input": {
+      "membershipType": "free",
+      "individualUsage": { "plan": { "totalPercentUsed": 0 } }
+    },
+    "usedPercent": {}
+  },
+  {
+    "input": {
+      "membershipType": "pro",
+      "individualUsage": { "plan": { "totalPercentUsed": 0 } }
+    },
+    "usedPercent": { "cursor_total": 0 }
+  },
+  {
+    "input": {
+      "membershipType": "pro",
+      "individualUsage": { "plan": { "enabled": false, "totalPercentUsed": 75 } }
+    },
+    "usedPercent": {}
+  },
+  {
+    "input": {
+      "membershipType": "team",
+      "individualUsage": { "plan": { "autoPercentUsed": 100, "apiPercentUsed": 30 } },
+      "teamUsage": { "pooled": { "remaining": 900 } }
+    },
+    "usedPercent": { "auto": 100, "api": 30 }
+  }
+]

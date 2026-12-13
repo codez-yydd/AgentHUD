@@ -1,0 +1,133 @@
+// Reject unknown keys and unbounded strings before running fixture tests.
+// Never include user input, file contents or parser exceptions in CI logs.
+import assert from "node:assert/strict";
+import { lstatSync, readFileSync, readdirSync } from "node:fs";
+
+const dir = new URL("../src-tauri/fixtures/quota/", import.meta.url);
+const object = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+const fields = (spec) => (value) => object(value) && Object.entries(value).every(
+  ([key, v]) => Object.hasOwn(spec, key) && spec[key](v)
+);
+const optional = (check) => (v) => v === null || check(v);
+const oneOf = (...allowed) => (v) => allowed.includes(v);
+const list = (check) => (v) => Array.isArray(v) && v.length <= 32 && v.every(check);
+const amount = (v) => Number.isFinite(v) && v >= 0 && v <= 1_000_000;
+const pct = (v) => amount(v) && v <= 100;
+const timestamp = oneOf("2030-01-01T00:00:00Z");
+const claudeWindow = { utilization: optional(pct), resets_at: optional(timestamp) };
+const claude = optional(fields(claudeWindow));
+const codex = optional(fields({
+  used_percent: optional(pct),
+  window_minutes: oneOf(300, 10080),
+  resets_at: optional(oneOf(1893456000)),
+}));
+const demand = fields({ enabled: oneOf(true, false), remaining: amount });
+const counter = fields({
+  requests: amount, used: amount, limit: amount, remaining: amount,
+  percentRemaining: pct, percentUsed: pct, nextRegenAt: timestamp, renewsAt: timestamp,
+});
+const providers = {
+  claude: {
+    windows: ["hour5", "weekly", "opus_weekly", "sonnet_weekly"],
+    input: fields({
+      five_hour: claude, seven_day: claude, seven_day_opus: claude, seven_day_sonnet: claude,
+      limits: optional(list(fields({
+        ...claudeWindow, weekly_scoped: oneOf(true, false),
+        scope: oneOf("Opus", "Sonnet", "All models"), limit_type: oneOf("five_hour", "seven_day"),
+      }))),
+    }),
+  },
+  codex: {
+    windows: ["hour5", "weekly"],
+    input: fields({ primary: codex, secondary: codex }),
+  },
+  cursor: {
+    windows: ["auto", "api", "cursor_total"],
+    input: fields({
+      membershipType: oneOf("free", "hobby", "team", "pro", "pro_plus", "ultra", "business"),
+      individualUsage: fields({
+        plan: fields({
+          enabled: oneOf(true, false), autoPercentUsed: optional(pct),
+          apiPercentUsed: optional(pct), totalPercentUsed: optional(pct),
+        }),
+        onDemand: demand,
+      }),
+      teamUsage: fields({ pooled: demand, onDemand: demand }),
+    }),
+  },
+  gemini: {
+    windows: ["pro", "flash", "flash_lite"],
+    input: fields({
+      buckets: list(fields({
+        modelId: oneOf("gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite"),
+        remainingFraction: optional((v) => amount(v) && v <= 1), resetTime: timestamp,
+      })),
+    }),
+  },
+  kilo: {
+    windows: ["kilo_pass"],
+    input: fields({
+      balance: amount,
+      subscription: optional(fields({
+        status: oneOf("active", "trialing", "past_due", "canceled"),
+        currentPeriodBaseCreditsUsd: amount, currentPeriodBonusCreditsUsd: amount,
+        currentPeriodUsageUsd: amount, nextBillingAt: timestamp,
+      })),
+    }),
+  },
+  synthetic: {
+    windows: ["weekly", "hour5", "subscription", "search_hourly"],
+    input: fields({
+      planWeeklyLimit: counter, weeklyTokenLimit: counter, rollingFiveHourLimit: counter,
+      search: fields({ hourly: counter }), subscription: counter,
+    }),
+  },
+};
+
+function accepts(provider, raw) {
+  try {
+    const cases = JSON.parse(raw);
+    // Reject shadowed keys and noncanonical escapes that JSON.parse would discard.
+    if (JSON.stringify(cases) !== raw.replace(/"(?:[^"\\]|\\.)*"|\s+/gu,
+        (match) => match.startsWith('"') ? match : "")) return false;
+    const byWindow = (check) => fields(Object.fromEntries(provider.windows.map((k) => [k, check])));
+    const validate = fields({
+      input: provider.input, usedPercent: byWindow(pct), resetMs: byWindow(oneOf(1893456000000)),
+      balanceUsd: amount,
+    });
+    return list((v) => validate(v) && object(v.input) && object(v.usedPercent)
+      && Object.keys(v.resetMs ?? {}).every((key) => Object.hasOwn(v.usedPercent, key))
+    )(cases) && cases.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+const names = Object.keys(providers);
+const entries = readdirSync(dir);
+if (entries.length !== names.length || !names.every((k) => entries.includes(k + ".json"))) {
+  throw new Error("Unexpected or missing quota sample file. Check the list in check-quota-samples.mjs.");
+}
+let count = 0;
+for (const [name, provider] of Object.entries(providers)) {
+  const path = new URL(name + ".json", dir);
+  const file = lstatSync(path);
+  if (!file.isFile() || file.size > 32768) throw new Error("Expected a small, regular quota sample file.");
+  const raw = readFileSync(path, "utf8");
+  if (!accepts(provider, raw)) {
+    throw new Error(name + ".json failed the sample check. Use only synthetic fields from CONTRIBUTING.md.");
+  }
+  count += JSON.parse(raw).length;
+}
+
+// Test the guard independently of the checked-in examples.
+for (const bad of [
+  { input: { email: "example" }, usedPercent: {} },
+  { input: { membershipType: "example" }, usedPercent: {} },
+  { input: { individualUsage: { plan: { token: 0 } } }, usedPercent: {} },
+  { input: { individualUsage: { plan: { apiPercentUsed: "example" } } }, usedPercent: {} },
+  { input: {}, usedPercent: { label: 10 } },
+  { input: {}, usedPercent: {}, resetMs: { api: 1893456000000 } },
+]) assert(!accepts(providers.cursor, JSON.stringify([bad])));
+assert(!accepts(providers.cursor, '[{"input":{"cookie":0},"input":{},"usedPercent":{}}]'));
+console.log(`Checked ${count} synthetic quota samples across ${names.length} services.`);

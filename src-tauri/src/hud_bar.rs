@@ -897,6 +897,7 @@ fn quota_label(key: &str) -> Option<(&'static str, &'static str)> {
         "monthly" => Some(("每月", "mo")),
         "cursor_auto" => Some(("Auto", "Auto")),
         "cursor_api" => Some(("API", "API")),
+        "cursor_total" => Some(("总额", "Plan")),
         _ => None,
     }
 }
@@ -1096,6 +1097,9 @@ pub(crate) fn cursor_agent() -> Option<HudBarAgent> {
         .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
         .map(|value| value.timestamp_millis());
     let mut quotas = Vec::new();
+    if let Some(window) = quota_window("cursor_total", plan.total_only_pct(), reset) {
+        quotas.push(window);
+    }
     if let Some(window) = quota_window("cursor_auto", plan.auto_pct, reset) {
         quotas.push(window);
     }

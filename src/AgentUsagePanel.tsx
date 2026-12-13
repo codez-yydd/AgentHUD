@@ -1,3 +1,4 @@
+import { claudeModelWindows } from "./agentQuota";
 import { useState, type ReactNode } from "react";
 import type {
   AgentQuotaDelta,
@@ -197,13 +198,6 @@ export function AgentUsagePanel({
         ? ov.cache_read_tokens / ov.input_tokens
         : 0;
 
-  // 额度块渲染条件：至少一行有百分比数据（中转模式 rate_limits 为 null，不渲染）
-  const hasRateRow =
-    rate &&
-    (rate.primary_pct != null ||
-      rate.secondary_pct != null ||
-      rate.monthly_pct != null);
-
   // 额度卡行：后端返回什么就显示什么行（不做写死、不过滤）。
   // remaining = 100 − 已用百分比（环/条与百分比统一按「剩余」着色）。
   const quotaRows: QuotaCardRow[] = [];
@@ -228,20 +222,13 @@ export function AgentUsagePanel({
     }
     // 模型专属周窗口（仅 Claude：API 返回 seven_day_opus/sonnet 或
     // limits[].weekly_scoped 才有值，缺省完全不渲染该行）
-    if (rate.opus_weekly_pct != null) {
+    for (const w of claudeModelWindows(rate)) {
+      if (w.pct == null) continue;
       quotaRows.push({
-        key: "opus-weekly",
-        label: t("stats.claudeOpusWeekly"),
-        remaining: Math.max(0, 100 - rate.opus_weekly_pct),
-        resetAt: rate.opus_weekly_reset_at ?? null,
-      });
-    }
-    if (rate.sonnet_weekly_pct != null) {
-      quotaRows.push({
-        key: "sonnet-weekly",
-        label: t("stats.claudeSonnetWeekly"),
-        remaining: Math.max(0, 100 - rate.sonnet_weekly_pct),
-        resetAt: rate.sonnet_weekly_reset_at ?? null,
+        key: w.key,
+        label: t(w.title),
+        remaining: Math.max(0, 100 - w.pct),
+        resetAt: w.reset ?? null,
       });
     }
     // 超额消费金额行（仅 Claude extra_usage：月度超额金额，美元计价；
@@ -271,6 +258,8 @@ export function AgentUsagePanel({
       });
     }
   }
+
+  const hasRateRow = quotaRows.length > 0;
 
   // ===== 总花费卡的指标条：请求 / 缓存率 / 输出 + 速度类（有的才加，
   //       口径与改版前 SpeedMetricsGrid 完全一致），合起来 3 个或 6 个 =====

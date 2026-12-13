@@ -1,0 +1,14 @@
+[
+  {
+    "input": { "primary": { "used_percent": 25, "window_minutes": 10080, "resets_at": 1893456000 } },
+    "usedPercent": { "weekly": 25 },
+    "resetMs": { "weekly": 1893456000000 }
+  },
+  {
+    "input": {
+      "primary": { "used_percent": 0, "window_minutes": 300 },
+      "secondary": { "used_percent": 100 }
+    },
+    "usedPercent": { "hour5": 0, "weekly": 100 }
+  }
+]

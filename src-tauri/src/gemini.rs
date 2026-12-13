@@ -873,6 +873,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn community_quota_samples_gemini() {
+        for case in crate::quota_samples::cases(include_str!("../fixtures/quota/gemini.json")) {
+            let raw = Ok((200, Some(case.input.to_string())));
+            let entry = entry_from_quota_raw(&raw, None, &CodeAssistStatus::default());
+            assert_eq!(entry.status, "ok");
+            case.check(&entry.windows, None);
+        }
+    }
+
+    #[test]
     fn app_override_and_cli_home_have_distinct_semantics() {
         let home = PathBuf::from("default");
         assert_eq!(resolve_home(Some("cfg"), Some("cli"), home.clone()), PathBuf::from("cfg"));

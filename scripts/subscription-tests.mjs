@@ -18,6 +18,19 @@ try {
       server.ssrLoadModule(`/src/dashboard/${page}/model.ts`)
     )
   );
+  const { cursorTotalOnly, claudeModelWindows } = await server.ssrLoadModule("/src/agentQuota.ts");
+  assert.equal(cursorTotalOnly({ total_pct: 0 }), 0);
+  assert.equal(cursorTotalOnly({ total_pct: 12.5 }), 12.5);
+  assert.equal(cursorTotalOnly({ auto_pct: 0, total_pct: 80 }), null);
+  assert.equal(cursorTotalOnly({ api_pct: 10, total_pct: 80 }), null);
+  assert.equal(cursorTotalOnly({ enabled: false, total_pct: 100 }), null);
+  assert.equal(cursorTotalOnly({ total_pct: NaN }), null);
+  const scoped = claudeModelWindows({ opus_weekly_pct: 0, sonnet_weekly_pct: 25 });
+  assert.deepEqual(scoped.map((w) => w.pct), [0, 25]);
+  for (const lang of [zh, en]) {
+    assert(lang["cursor.planTotal"]);
+    for (const row of scoped) assert(lang[row.title]);
+  }
   assert(agents.PRESENCE_PROVIDERS.includes("gemini"));
   assert(agents.CREDENTIAL_AGENTS.includes("gemini"));
   assert(!agents.canAddCredential("gemini"));

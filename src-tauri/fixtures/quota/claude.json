@@ -1,0 +1,23 @@
+[
+  {
+    "input": {
+      "five_hour": null,
+      "seven_day": { "utilization": 0, "resets_at": "2030-01-01T00:00:00Z" },
+      "limits": null
+    },
+    "usedPercent": { "weekly": 0 },
+    "resetMs": { "weekly": 1893456000000 }
+  },
+  {
+    "input": {
+      "seven_day_opus": { "utilization": null },
+      "seven_day_sonnet": { "utilization": 0 },
+      "limits": [
+        { "weekly_scoped": true, "scope": "Opus", "utilization": 25 },
+        { "weekly_scoped": true, "scope": "Sonnet", "utilization": 50 },
+        { "weekly_scoped": true, "scope": "All models", "utilization": 95 }
+      ]
+    },
+    "usedPercent": { "opus_weekly": 25, "sonnet_weekly": 0 }
+  }
+]

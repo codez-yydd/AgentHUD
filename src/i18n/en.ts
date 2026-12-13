@@ -228,6 +228,7 @@ export const en: typeof zh = {
     "cursor.loginHint":
       "Sign in to the Cursor app; local usage is read automatically",
     "cursor.unknown": "Unknown",
+    "cursor.planTotal": "Plan total",
     "cursor.planQuota": "Plan quotas",
     // Primary-row labels in the plan quota card head (spacing between the
     // English window name and the remaining marker)

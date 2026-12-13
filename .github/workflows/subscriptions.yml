@@ -35,7 +35,7 @@ jobs:
           cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- \
             copilot:: gemini_usage:: local_agents:: model_speed:: \
             request_logs::tests::pre_query_import request_logs::tests::only_registered_sync_sources \
-            subscription_quota:: gemini:: claude::tests:: \
+            community_quota_samples subscription_quota:: gemini:: claude::tests:: \
             provider_quota_history:: provider_quota:: credential_overview:: \
             provider_credentials:: cookie_util:: longcat:: qoder:: mimo:: stepfun:: \
             alibabatoken:: codex_quota_analysis:: agent_quota_history::

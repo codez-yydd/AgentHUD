@@ -1,0 +1,17 @@
+name: "申请私下联系 · Request a private contact"
+description: "仅请求联系方式。此处公开，请勿描述安全问题。Public contact request only. Omit all details."
+title: "[Contact] Request a private reporting channel"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **这条 Issue 和你的 GitHub 用户名对所有人可见。** 保留默认标题，只勾选下方选项。不要添加联系方式、问题描述、截图或附件。
+        **This issue and your GitHub username will be public.** Keep the default title and check the box below. Omit contact details, findings, screenshots and files.
+        等待仓库维护者提供私下沟通方式。Wait for a repository maintainer to provide a private channel.
+  - type: checkboxes
+    id: request
+    attributes:
+      label: "联系请求 · Contact request"
+      options:
+        - label: "请维护者提供私下沟通渠道。Please provide a private reporting channel."
+          required: true

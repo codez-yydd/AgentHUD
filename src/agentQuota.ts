@@ -5,8 +5,26 @@ import type {
   AgentQuotaSnapshot,
   AgentQuotaWindow,
   AgentQuotaWindowKey,
+  ClaudeRateLimits,
+  CursorPlanInfo,
   RemoteAgentQuotaSnapshot,
 } from "./types";
+
+/** Never combine a plan-wide reading with the Auto or API pool. */
+export function cursorTotalOnly(plan?: CursorPlanInfo | null): number | null {
+  if (!plan || plan.enabled === false || plan.auto_pct != null || plan.api_pct != null) return null;
+  return plan.total_pct != null && isValidUsedPct(plan.total_pct) ? plan.total_pct : null;
+}
+
+/** Claude can report a model-specific window without an overall weekly cap. */
+export function claudeModelWindows(rate: Pick<ClaudeRateLimits,
+  "opus_weekly_pct" | "opus_weekly_reset_at" | "sonnet_weekly_pct" | "sonnet_weekly_reset_at"
+>) {
+  return [
+    { key: "opus-weekly", title: "stats.claudeOpusWeekly", pct: rate.opus_weekly_pct, reset: rate.opus_weekly_reset_at },
+    { key: "sonnet-weekly", title: "stats.claudeSonnetWeekly", pct: rate.sonnet_weekly_pct, reset: rate.sonnet_weekly_reset_at },
+  ] as const;
+}
 
 export function todayStartMs(nowMs = Date.now()): number {
   const date = new Date(nowMs);

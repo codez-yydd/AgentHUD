@@ -61,6 +61,7 @@ const WINDOW_TITLE_KEYS: Record<string, MessageKey> = {
   subscription: "credentials.windowTitle.subscription",
   auto: "credentials.windowTitle.auto",
   api: "credentials.windowTitle.api",
+  cursor_total: "cursor.planTotal",
 };
 
 /** 单条凭证的配额卡（QuotaCard）：备注名 + 套餐/状态胶囊 + 主行环 +

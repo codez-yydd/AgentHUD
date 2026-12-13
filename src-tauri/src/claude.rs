@@ -2949,7 +2949,7 @@ struct OAuthUsageResponse {
     /// limits[] 补充窗口（带 weekly_scoped 标识的模型专属行，见
     /// apply_scoped_weekly_limit）
     #[serde(default)]
-    limits: Vec<OAuthLimit>,
+    limits: Option<Vec<OAuthLimit>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3021,7 +3021,8 @@ fn apply_scoped_weekly_limit(
     } else {
         return;
     };
-    if slot.is_none() {
+    // A null placeholder can be filled by a scoped limit. An explicit zero wins.
+    if slot.as_ref().and_then(|w| w.utilization).is_none() {
         *slot = Some(OAuthWindow {
             utilization: limit.utilization,
             resets_at: limit.resets_at.clone(),
@@ -3038,7 +3039,7 @@ pub(crate) fn parse_usage_response(
         ClaudeUsageFailure::Other(format!("解析实时额度失败: {e}"))
     })?;
     // limits[] 中带 weekly_scoped 标识的模型专属窗口补位（顶层字段优先）
-    let limits = std::mem::take(&mut resp.limits);
+    let limits = resp.limits.take().unwrap_or_default();
     for limit in &limits {
         apply_scoped_weekly_limit(&mut resp.seven_day_sonnet, &mut resp.seven_day_opus, limit);
     }
@@ -3445,6 +3446,14 @@ mod tests {
 
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn community_quota_samples_claude() {
+        for case in crate::quota_samples::cases(include_str!("../fixtures/quota/claude.json")) {
+            let limits = parse_usage_response(&case.input.to_string()).unwrap();
+            case.check(&quota_windows_from_limits(&limits), None);
+        }
+    }
 
     /// 凭据 JSON 解析：标准结构 / 缺 accessToken 报错 / 无 claudeAiOauth 报错。
     #[test]

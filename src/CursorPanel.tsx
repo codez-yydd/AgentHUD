@@ -1,3 +1,4 @@
+import { cursorTotalOnly } from "./agentQuota";
 import { useState } from "react";
 import type {
   AgentQuotaDelta,
@@ -223,6 +224,14 @@ function CursorPanelContent({
       delta: apiQuotaDelta,
     });
   }
+  const totalOnly = cursorTotalOnly(plan);
+  if (totalOnly != null) {
+    planRows.push({
+      key: "cursor_total",
+      label: t("cursor.planTotal"),
+      remaining: 100 - totalOnly,
+    });
+  }
   const odRow = onDemandRow(onDemand, currency, fxRate, t);
   if (odRow) planRows.push(odRow);
 
@@ -283,10 +292,7 @@ function CursorPanelContent({
           title={t("cursor.planQuota")}
           rows={planRows}
           notice={
-            plan != null &&
-            plan.auto_pct == null &&
-            plan.api_pct == null &&
-            odRow == null
+            plan != null && planRows.length === 0
               ? { tone: "neutral", text: t("cursor.noQuotaData") }
               : undefined
           }

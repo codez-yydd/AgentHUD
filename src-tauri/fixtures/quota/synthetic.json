@@ -1,0 +1,13 @@
+[
+  {
+    "input": {
+      "planWeeklyLimit": { "percentRemaining": 0.5, "nextRegenAt": "2030-01-01T00:00:00Z" },
+      "search": { "hourly": { "limit": 20, "remaining": 5 } }
+    },
+    "usedPercent": { "weekly": 99.5, "search_hourly": 75 }
+  },
+  {
+    "input": { "subscription": { "requests": 0, "limit": 10 } },
+    "usedPercent": { "subscription": 0 }
+  }
+]

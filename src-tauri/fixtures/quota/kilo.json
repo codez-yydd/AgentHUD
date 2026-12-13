@@ -1,0 +1,22 @@
+[
+  {
+    "input": {
+      "balance": 0,
+      "subscription": {
+        "status": "active",
+        "currentPeriodBaseCreditsUsd": 40,
+        "currentPeriodBonusCreditsUsd": 10,
+        "currentPeriodUsageUsd": 25,
+        "nextBillingAt": "2030-01-01T00:00:00Z"
+      }
+    },
+    "usedPercent": { "kilo_pass": 50 },
+    "resetMs": { "kilo_pass": 1893456000000 },
+    "balanceUsd": 0
+  },
+  {
+    "input": { "balance": 2, "subscription": null },
+    "usedPercent": {},
+    "balanceUsd": 2
+  }
+]

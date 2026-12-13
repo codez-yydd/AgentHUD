@@ -1208,6 +1208,32 @@ fn calculate_today_quota(events: &[UsageEvent], plan: &CursorPlanInfo) -> Cursor
     }
 }
 
+/// Both login paths use the personal plan. Pooled team credit has a
+/// different owner. Never infer an Auto or API percentage from the total.
+fn plan_from_summary(summary: &UsageSummary) -> Option<CursorPlanInfo> {
+    let p = summary.individual_usage.as_ref()?.plan.as_ref()?;
+    let percent = |value: Option<f64>| value.filter(|v| v.is_finite() && *v >= 0.0).map(|v| v.min(100.0));
+    let mut plan = CursorPlanInfo {
+        enabled: p.enabled,
+        used_cents: p.used,
+        limit_cents: p.limit,
+        remaining_cents: p.remaining,
+        total_pct: percent(p.total_percent_used),
+        auto_pct: percent(p.auto_percent_used),
+        api_pct: percent(p.api_percent_used),
+    };
+    if p.enabled == Some(false) || !plan_is_paid(summary.membership_type.as_deref(), &plan) {
+        plan.total_pct = None;
+    }
+    Some(plan)
+}
+
+impl CursorPlanInfo {
+    pub(crate) fn total_only_pct(&self) -> Option<f64> {
+        self.total_pct.filter(|_| self.auto_pct.is_none() && self.api_pct.is_none())
+    }
+}
+
 /// 拉取 Cursor 完整用量快照（套餐 + events 明细）
 pub fn fetch_cursor_snapshot(from_ms: i64, to_ms: i64) -> Result<CursorSnapshot, String> {
     let cfg = load_cursor_config()?;
@@ -1217,19 +1243,7 @@ pub fn fetch_cursor_snapshot(from_ms: i64, to_ms: i64) -> Result<CursorSnapshot,
     let summary = fetch_usage_summary(&cookie)?;
     let auth = fetch_auth_me(&cookie).unwrap_or_default();
 
-    let plan = summary
-        .individual_usage
-        .as_ref()
-        .and_then(|iu| iu.plan.as_ref())
-        .map(|p| CursorPlanInfo {
-            enabled: p.enabled,
-            used_cents: p.used,
-            limit_cents: p.limit,
-            remaining_cents: p.remaining,
-            total_pct: p.total_percent_used,
-            auto_pct: p.auto_percent_used,
-            api_pct: p.api_percent_used,
-        });
+    let plan = plan_from_summary(&summary);
 
     // events 可能较慢 / 失败，不阻断套餐展示，但透传错误信息
     let mut events_error: Option<String> = None;
@@ -1435,28 +1449,23 @@ fn quota_parts_from_summary(
     Option<ProviderQuotaBalance>,
 ) {
     let mut windows = Vec::new();
-    if let Some(plan) = summary.individual_usage.as_ref().and_then(|iu| iu.plan.as_ref()) {
-        if let Some(pct) = plan.auto_percent_used {
-            windows.push(ProviderQuotaWindow {
-                key: "auto".into(),
-                title: "Auto".into(),
-                used_percent: Some(pct),
-                used: None,
-                total: None,
-                unit: None,
-                resets_at: None,
-            });
-        }
-        if let Some(pct) = plan.api_percent_used {
-            windows.push(ProviderQuotaWindow {
-                key: "api".into(),
-                title: "API".into(),
-                used_percent: Some(pct),
-                used: None,
-                total: None,
-                unit: None,
-                resets_at: None,
-            });
+    if let Some(plan) = plan_from_summary(summary) {
+        for (key, title, pct) in [
+            ("auto", "Auto", plan.auto_pct),
+            ("api", "API", plan.api_pct),
+            ("cursor_total", "套餐总额度", plan.total_only_pct()),
+        ] {
+            if let Some(pct) = pct {
+                windows.push(ProviderQuotaWindow {
+                    key: key.into(),
+                    title: title.into(),
+                    used_percent: Some(pct),
+                    used: None,
+                    total: None,
+                    unit: None,
+                    resets_at: None,
+                });
+            }
         }
     }
     let plan_name = summary.membership_type.clone();
@@ -1525,6 +1534,18 @@ pub(crate) fn fetch_manual_quota_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn community_quota_samples_cursor() {
+        for case in crate::quota_samples::cases(include_str!("../fixtures/quota/cursor.json")) {
+            let summary: UsageSummary = serde_json::from_value(case.input.clone()).unwrap();
+            let (windows, _, balance) = quota_parts_from_summary(&summary);
+            case.check(&windows, balance.map(|b| b.amount));
+            let plan = plan_from_summary(&summary).unwrap();
+            assert_eq!(plan.total_only_pct(), windows.iter()
+                .find(|w| w.key == "cursor_total").and_then(|w| w.used_percent));
+        }
+    }
 
     #[test]
     fn cursor_model_daily_splits_by_local_day() {

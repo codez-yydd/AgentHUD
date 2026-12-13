@@ -117,6 +117,7 @@ export const stats = {
   "cursor.notLoggedIn": "未检测到 Cursor 登录",
   "cursor.loginHint": "请在 Cursor 应用中登录，登录后自动读取本地用量",
   "cursor.unknown": "未知",
+  "cursor.planTotal": "套餐总额度",
   "cursor.planQuota": "套餐额度",
   // 额度卡卡头主行文案（QuotaCardRow.headLabel）：英文窗口名直接拼「剩余」
   // 会挤成「Auto剩余」，改带空格的专用文案（英文是「X left」语序）

@@ -54,6 +54,8 @@ mod provider_quota_history;
 mod qoder;
 mod quota;
 mod quota_history;
+#[cfg(test)]
+mod quota_samples;
 // 额度重置提醒：额度窗口临近重置时弹系统通知（只读内存登记表，不发网络请求）
 mod quota_reminder;
 mod request_logs;

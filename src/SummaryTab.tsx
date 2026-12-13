@@ -1,3 +1,4 @@
+import { claudeModelWindows, cursorTotalOnly } from "./agentQuota";
 import type {
   AccountQuotaEntry,
   AgentQuotaDelta,
@@ -819,7 +820,11 @@ export function SummaryTab({
         ]
       : []),
   ];
+  const cursorTotal = cursorTotalOnly(plan);
   const cursorMetrics = [
+    ...(cursorTotal != null
+      ? [{ label: t("cursor.planTotal"), usedPct: cursorTotal }]
+      : []),
     ...(plan?.auto_pct != null
       ? [{ label: "Auto", usedPct: plan.auto_pct, delta: agentQuotaDeltas.cursor?.cursor_auto }]
       : []),
@@ -863,8 +868,7 @@ export function SummaryTab({
 
   // Claude 额度：仅订阅登录机器上有实时值（中转模式 rate_limits 为 null → 空 metrics 走文案）
   const claudeMetrics =
-    claudeRate &&
-    (claudeRate.primary_pct != null || claudeRate.secondary_pct != null)
+    claudeRate
       ? [
           ...(claudeRate.primary_pct != null
             ? [
@@ -885,6 +889,9 @@ export function SummaryTab({
                 },
               ]
             : []),
+          ...claudeModelWindows(claudeRate).flatMap((w) =>
+            w.pct == null ? [] : [{ label: t(w.title), usedPct: w.pct, resetAt: w.reset ?? null }]
+          ),
         ]
       : [];
   // 注意：正则匹配 Rust 后端返回的中文错误串（未找到/未安装/会话目录），仅做布尔分支，不能翻译

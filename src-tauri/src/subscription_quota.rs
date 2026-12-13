@@ -258,6 +258,28 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn community_quota_samples_synthetic() {
+        for case in crate::quota_samples::cases(include_str!("../fixtures/quota/synthetic.json")) {
+            let entry = query(Service::Synthetic, &credential(), |_| Ok(case.input.clone()));
+            assert_eq!(entry.status, "ok");
+            case.check(&entry.windows, entry.balance.map(|b| b.amount));
+        }
+    }
+
+    #[test]
+    fn community_quota_samples_kilo() {
+        for case in crate::quota_samples::cases(include_str!("../fixtures/quota/kilo.json")) {
+            let entry = query(Service::Kilo, &credential(), |url| match url {
+                KILO_BALANCE => Ok(json!({"balance": case.input["balance"]})),
+                KILO_PASS => Ok(json!({"subscription": case.input["subscription"]})),
+                _ => panic!("unexpected endpoint"),
+            });
+            assert_eq!(entry.status, "ok");
+            case.check(&entry.windows, entry.balance.map(|b| b.amount));
+        }
+    }
+
     fn credential() -> CredentialQuerySnapshot {
         CredentialQuerySnapshot {
             id: "c1".into(),

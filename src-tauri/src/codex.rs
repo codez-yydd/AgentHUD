@@ -3388,6 +3388,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn community_quota_samples_codex() {
+        for case in crate::quota_samples::cases(include_str!("../fixtures/quota/codex.json")) {
+            let payload: RateLimitsPayload = serde_json::from_value(case.input.clone()).unwrap();
+            let limits = to_rate_limits(&payload);
+            let slots = [
+                ("hour5", limits.primary_pct, limits.primary_reset_at),
+                ("weekly", limits.secondary_pct, limits.secondary_reset_at),
+            ];
+            case.check_values(slots.into_iter().filter_map(|(k, p, t)| Some((k, p?, t))), None);
+            let history = agent_windows_from_rate_limits(&payload);
+            case.check_values(history.iter().map(|w| (w.key.as_str(), w.used_pct, w.reset_at)), None);
+        }
+    }
+
+    #[test]
     fn backfill_extracts_only_quota_events() {
         let body = "x".repeat(1024 * 1024);
         let mut event = serde_json::json!({

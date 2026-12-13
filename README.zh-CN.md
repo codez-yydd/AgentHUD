@@ -65,7 +65,7 @@
 | --- | --- |
 | Codex、Claude Code | 本机会话与模型用量，订阅的 5 小时和周额度。Claude 还可显示服务返回的独立模型额度和额外消费 |
 | ZCode / Z.ai、Kimi Code | 本地用量、速度、套餐余量与重置时间。GLM Coding Plan 可查看 MCP 月额度，Kimi 可查看加油包 |
-| Cursor | 登录账号的套餐用量、模型明细与花费 |
+| Cursor | 套餐用量、模型明细与花费。有 Auto 或 API 分项时分别显示。付费套餐只返回总百分比时，托盘面板显示套餐总额度 |
 | OpenCode、MiniMax Code、DeepSeek Harness | 本地请求与 Token 统计，另可查询 OpenCode Go、MiniMax 套餐或 DeepSeek 开放平台余额 |
 | GitHub Copilot CLI（实验性） | 本机 Token 用量、模型、逐次请求与会话。旧版退出时的汇总只计入用量统计，不生成虚构的请求明细 |
 | Gemini CLI | 本机会话用量（实验性），OAuth 登录后可按服务返回的数据查看 Pro、Flash 和 Flash Lite 额度 |
@@ -155,6 +155,7 @@ npm run tauri dev
 | --- | --- |
 | `npm run dev` | 启动前端，在 `http://localhost:1420/island.html` 预览带演示数据的灵动岛 |
 | `npm run build` / `npm run preview` | 类型检查并构建前端 / 预览构建结果 |
+| `npm run test:subscriptions` | 检查六个服务的模拟样本和前端订阅逻辑 |
 | `npm run test:speed` | 验证速度统计 |
 | `npm run tauri build` | 构建当前平台安装包，输出到 `src-tauri/target/release/bundle/` |
 
@@ -172,6 +173,8 @@ GitHub Actions 构建 Windows x64 NSIS 和 macOS 双架构安装包，发布签�
 ## 社区与许可
 
 如果 AgentHUD 帮你省去了切换多个窗口查额度的麻烦，欢迎在 [GitHub 上点个 Star](https://github.com/codez-yydd/AgentHUD)。反馈问题时请附上系统、版本和 Agent 名称，并隐去账号与凭证。
+
+[反馈额度或用量差异](https://github.com/codez-yydd/AgentHUD/issues/new?template=quota.yml) · [如何贡献模拟样本](CONTRIBUTING.md) · [安全问题联系](SECURITY.md)
 
 [GitHub](https://github.com/codez-yydd/AgentHUD) · [Gitee](https://gitee.com/codezwx/AgentHUD) · [问题反馈](https://github.com/codez-yydd/AgentHUD/issues) · [发行说明](.github/release-notes/)
 

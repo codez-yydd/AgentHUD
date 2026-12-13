@@ -1,0 +1,93 @@
+name: "额度或用量读数有误 · Quota or usage mismatch"
+description: "用几项手填读数说明差异，无需原始日志。Compare readings without attaching logs."
+title: "[Quota] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **这是公开页面。请只填写读数。** 请勿上传截图、原始响应、会话、账号、路径、密钥、Cookie 或请求头。
+        **This page is public.** Only share the readings you choose. Leave out screenshots, raw responses, sessions, accounts, paths, keys, cookies and headers.
+        [安全问题请先申请私下联系 · Request a private contact for security issues](https://github.com/codez-yydd/AgentHUD/blob/main/SECURITY.md)
+  - type: dropdown
+    id: agent
+    attributes:
+      label: "产品 · Agent"
+      options:
+        - Claude Code
+        - Codex
+        - Cursor
+        - Gemini CLI
+        - GitHub Copilot CLI
+        - Kilo Code
+        - Synthetic
+        - "其他 · Other (name in title)"
+    validations:
+      required: true
+  - type: dropdown
+    id: system
+    attributes:
+      label: "操作系统 · OS"
+      options:
+        - macOS
+        - Windows
+        - Linux
+        - iOS
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: "AgentHUD 和客户端版本 · AgentHUD and client versions"
+      placeholder: "AgentHUD 2.x, CLI 1.x"
+    validations:
+      required: true
+  - type: input
+    id: plan
+    attributes:
+      label: "公开套餐名和地区（选填）· Public plan and region (optional)"
+      description: "不填公司、组织或个人名称。Omit organization and account names."
+      placeholder: "Pro, Global"
+  - type: dropdown
+    id: metric
+    attributes:
+      label: "比较项目 · Reading"
+      options:
+        - "个人订阅额度 · Individual quota"
+        - "模型专属额度 · Model quota"
+        - "组织共享额度 · Shared quota"
+        - "重置时间 · Reset time"
+        - "余额 · Balance"
+        - "本机用量 · Local usage"
+        - "费用估算 · Estimated cost"
+    validations:
+      required: true
+  - type: input
+    id: observed
+    attributes:
+      label: "核对日期、时间和时区 · Observation date, time and time zone"
+      placeholder: "2030-01-01 10:00 UTC+08"
+    validations:
+      required: true
+  - type: input
+    id: official
+    attributes:
+      label: "官网或客户端读数 · Official reading"
+      description: "写清周期、单位、已用或剩余。Include the period, units and used or remaining."
+      placeholder: "5h · 75% remaining"
+    validations:
+      required: true
+  - type: input
+    id: displayed
+    attributes:
+      label: "AgentHUD 同期读数 · AgentHUD reading at the same time"
+      description: "缺失请写“未显示”。If missing, write “missing”."
+      placeholder: "5h · 25% remaining"
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: "公开前确认 · Before posting"
+      options:
+        - label: "我已检查标题和各栏，没有附带私人信息或原始文件。I checked the title and all entries for private data and removed attachments."
+          required: true

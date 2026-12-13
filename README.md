@@ -65,7 +65,7 @@ Filter **Overview** by date and agent. Switch between tokens, requests and estim
 | --- | --- |
 | Codex, Claude Code | Local sessions and model usage, five-hour and weekly subscription limits. Claude can also report model-specific limits and extra usage |
 | ZCode / Z.ai, Kimi Code | Local usage, speed, plan limits and resets. GLM Coding Plan includes monthly MCP usage, and Kimi supports booster balances |
-| Cursor | Plan usage, model breakdown and cost for the signed-in account |
+| Cursor | Plan usage, model breakdown and cost. The tray shows separate Auto and API pools when available, or the paid plan total when that is the only percentage returned |
 | OpenCode, MiniMax Code, DeepSeek Harness | Local requests and tokens, plus OpenCode Go or MiniMax plan usage and DeepSeek platform balances |
 | GitHub Copilot CLI (experimental) | Local model and token totals, per-call logs and sessions. Legacy shutdown totals contribute to usage summaries only |
 | Gemini CLI | Local session usage (experimental) and separate Pro, Flash and Flash Lite quotas when available via OAuth |
@@ -155,6 +155,7 @@ npm run tauri dev
 | --- | --- |
 | `npm run dev` | Start the frontend and preview the island with sample data at `http://localhost:1420/island.html` |
 | `npm run build` / `npm run preview` | Type-check and build the frontend / preview the result |
+| `npm run test:subscriptions` | Check synthetic samples for six services and test subscription UI logic |
 | `npm run test:speed` | Check speed calculations |
 | `npm run tauri build` | Build installers for the current platform in `src-tauri/target/release/bundle/` |
 
@@ -172,6 +173,8 @@ GitHub Actions builds Windows x64 NSIS and both macOS architectures and publishe
 ## Community and license
 
 If AgentHUD saves you a few trips between quota pages, [give it a star on GitHub](https://github.com/codez-yydd/AgentHUD). When reporting an issue, include your OS, app version and agent name. Redact account details and credentials.
+
+[Report a quota or usage mismatch](https://github.com/codez-yydd/AgentHUD/issues/new?template=quota.yml) · [Contribute synthetic samples](CONTRIBUTING.md) · [Security contact](SECURITY.md)
 
 [GitHub](https://github.com/codez-yydd/AgentHUD) · [Gitee](https://gitee.com/codezwx/AgentHUD) · [Issues](https://github.com/codez-yydd/AgentHUD/issues) · [Release notes](.github/release-notes/)
 
