@@ -56,12 +56,13 @@ impl Source {
         }
     }
 
-    fn item(self, event: Event) -> NotifyItem {
+    fn item(self, event: Event, path: &Path) -> NotifyItem {
         let name = match self {
             Self::Codex => "Codex",
             Self::Claude => "Claude Code",
         };
         NotifyItem {
+            task_key: Some(crate::session_inspect::task_key(self.kind(), path)),
             id: super::SYNTH_ID.fetch_sub(1, std::sync::atomic::Ordering::Relaxed),
             kind: self.kind().into(),
             name: name.into(),
@@ -437,7 +438,7 @@ impl Watcher {
         for log in logs.iter().take(MAX_FILES) {
             let cursor = self.cursors.entry(log.path.clone()).or_default();
             if let Some(events) = cursor.scan(source, log, since, now) {
-                items.extend(events.into_iter().map(|e| source.item(e)));
+                items.extend(events.into_iter().map(|e| source.item(e, &log.path)));
             }
         }
         self.cursors
@@ -561,6 +562,9 @@ mod tests {
         let items = s.poll(220);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].time, 210);
+        let key = crate::session_inspect::task_key("codex", &s.path);
+        assert_eq!(items[0].task_key.as_ref(), Some(&key));
+        assert!(!serde_json::to_string(&items).unwrap().contains(&key));
         assert_eq!(items[0].body, "本轮回复结束");
         assert!(!serde_json::to_string(&items).unwrap().contains("private"));
         assert!(s.poll(240).is_empty());

@@ -35,6 +35,7 @@
 //! 可能触发 WebView2 死锁（见 Tauri 的 WebviewWindowBuilder::new 文档）。
 
 use crate::webview_args::MergedRendererBuilder;
+use serde::Serialize;
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
@@ -88,10 +89,21 @@ fn normalize_dashboard_page(page: Option<&str>) -> Option<&str> {
     }
 }
 
-/// 向主窗口 WebView 发跳页事件（emit_to 定向 main-window，不广播到面板/
-/// 宠物等其余窗口）。发送失败静默：导航是锦上添花，窗口本身已打开聚焦
-fn emit_dashboard_navigate(app: &AppHandle, page: Option<&str>) {
-    if let Some(page) = normalize_dashboard_page(page) {
+/// Keep the ordinary string page API. A reminder carries a process-local
+/// lookup key to the dashboard only, never a file path or conversation text.
+#[derive(Clone, Debug, Serialize)]
+#[serde(untagged)]
+pub(crate) enum Destination {
+    Page(String),
+    Task {
+        source: String,
+        task_key: Option<String>,
+        time: Option<i64>,
+    },
+}
+
+fn emit_dashboard_navigate(app: &AppHandle, page: Option<&Destination>) {
+    if let Some(page) = page {
         let _ = app.emit_to(MAIN_WINDOW_LABEL, DASHBOARD_NAVIGATE_EVENT, page);
     }
 }
@@ -102,17 +114,17 @@ fn emit_dashboard_navigate(app: &AppHandle, page: Option<&str>) {
 /// [`take_pending_dashboard_page`] 原子取走并清空——无论 emit 是否被前端
 /// 收到，导航意图都不会丢。静态 Mutex 即可：page 是单值低频写入，后台开窗路径写入、
 /// 前端命令线程读取，锁内无任何阻塞操作。
-static PENDING_PAGE: Mutex<Option<String>> = Mutex::new(None);
+static PENDING_PAGE: Mutex<Option<Destination>> = Mutex::new(None);
 
 /// 记录最近一次打开的页面，未指定页面时清空旧值。
-fn set_pending_page(page: Option<&str>) {
+fn set_pending_page(page: Option<&Destination>) {
     if let Ok(mut guard) = PENDING_PAGE.lock() {
-        *guard = page.map(str::to_owned);
+        *guard = page.cloned();
     }
 }
 
 /// 取走待补发跳页（原子取出并清空，避免重复消费）
-fn take_pending_page() -> Option<String> {
+fn take_pending_page() -> Option<Destination> {
     PENDING_PAGE
         .lock()
         .ok()
@@ -122,7 +134,7 @@ fn take_pending_page() -> Option<String> {
 /// 前端启动补发命令：DashboardApp 挂载完成后调用，取走冷建时暂存的跳页
 /// 意图（None = 无待补发，emit 路径已生效或本次打开不带 page）。
 #[tauri::command]
-pub fn take_pending_dashboard_page() -> Option<String> {
+pub(crate) fn take_pending_dashboard_page() -> Option<Destination> {
     take_pending_page()
 }
 
@@ -133,8 +145,13 @@ pub fn take_pending_dashboard_page() -> Option<String> {
 ///   跳页（如面板价格入口传 "pricing"）；缺省/非法只开窗不导航。
 #[tauri::command]
 pub async fn open_main_window(app: AppHandle, page: Option<String>) -> Result<(), String> {
+    let page = normalize_dashboard_page(page.as_deref()).map(|p| Destination::Page(p.to_owned()));
+    open_destination(app, page).await
+}
+
+pub(crate) async fn open_destination(app: AppHandle, page: Option<Destination>) -> Result<(), String> {
     let task = tauri::async_runtime::spawn_blocking(move || {
-        open_main_window_from_worker(&app, page.as_deref())
+        open_main_window_from_worker(&app, page.as_ref())
     });
     tokio::time::timeout(MAIN_WINDOW_OP_TIMEOUT, task)
         .await
@@ -153,11 +170,11 @@ pub fn open_main_window_from_tray(app: &AppHandle, page: Option<&str>) {
     });
 }
 
-fn open_main_window_from_worker(app: &AppHandle, page: Option<&str>) -> Result<(), String> {
+fn open_main_window_from_worker(app: &AppHandle, page: Option<&Destination>) -> Result<(), String> {
     let _open = MAIN_WINDOW_OPEN
         .lock()
         .map_err(|e| format!("无法锁定主窗口打开流程: {e}"))?;
-    set_pending_page(normalize_dashboard_page(page));
+    set_pending_page(page);
     // 普通应用策略让主窗口进入 macOS 的 Command+Tab 和 Dock。
     #[cfg(target_os = "macos")]
     {
@@ -320,6 +337,23 @@ fn set_taskbar_icon(window: tauri::WebviewWindow) -> tauri::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::normalize_dashboard_page;
+
+    #[test]
+    fn pending_navigation_preserves_latest_target_and_legacy_pages() {
+        use super::{set_pending_page, take_pending_page, Destination};
+        let page = Destination::Page("tasks".into());
+        assert_eq!(serde_json::to_value(&page).unwrap(), "tasks");
+        set_pending_page(Some(&page));
+        let task = Destination::Task {
+            source: "claude".into(),
+            task_key: Some("abcdeffedcba0123".into()),
+            time: Some(123),
+        };
+        set_pending_page(Some(&task));
+        assert_eq!(serde_json::to_value(take_pending_page()).unwrap(),
+            serde_json::json!({"source":"claude","task_key":"abcdeffedcba0123","time":123}));
+        assert!(take_pending_page().is_none());
+    }
 
     #[test]
     fn 合法页id原样放行() {

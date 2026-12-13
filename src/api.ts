@@ -56,6 +56,7 @@ import type {
   RequestLogSource,
   RequestLogsPage,
   SessionFeed,
+  TaskReminder,
   SessionToolFeed,
   SessionsPage,
   PetConfig,
@@ -525,8 +526,8 @@ export async function openMainWindow(page?: string): Promise<void> {
 /** 主窗口挂载完成后取走冷建时暂存的跳页意图（None = 无待补发）。
  *  只应由 dashboard.html 的 DashboardApp 调用一次：Rust 侧原子取出并
  *  清空，重复调用恒为 None。 */
-export async function takePendingDashboardPage(): Promise<string | null> {
-  return invoke<string | null>("take_pending_dashboard_page");
+export async function takePendingDashboardPage(): Promise<string | TaskReminder | null> {
+  return invoke<string | TaskReminder | null>("take_pending_dashboard_page");
 }
 
 // ===== 周额度追踪 / 对比页 =====

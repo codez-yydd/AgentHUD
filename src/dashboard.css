@@ -10366,3 +10366,37 @@ body.card-resizing * {
 .db-task__times { display: block; min-width: 128px; }
 .db-task__partial { font-size: 11px; color: var(--db-quota-warn); }
 .db-task__failure { color: var(--db-quota-danger); margin-right: 4px; }
+
+.db-task-cost {
+  color: var(--db-text-dim);
+  font-size: 11px;
+  border: 1px solid var(--db-border);
+  border-radius: 9px;
+  padding: 8px 10px;
+}
+
+.db-task-cost summary {
+  cursor: pointer;
+  line-height: 1.65;
+}
+
+.db-task-cost summary span {
+  display: inline-block;
+  margin-right: 12px;
+}
+
+.db-task-cost summary span:first-child {
+  font-weight: 600;
+  color: var(--db-text);
+}
+
+.db-task-cost__share { color: var(--db-accent); }
+.db-task-cost[open] summary { margin-bottom: 8px; }
+.db-task-cost .db-sessions__note { margin-top: 6px; }
+
+.db-task-cost__selected {
+  margin-left: 10px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--db-text-dim);
+}

@@ -1569,9 +1569,29 @@ export interface SessionToolFeed {
   partial: boolean;
 }
 
+/** Target supplied by the desktop when a specific task notice is opened. */
+export interface TaskReminder {
+  source: "codex" | "claude";
+  task_key: string | null;
+  time: number | null;
+}
+
+export interface TaskModel {
+  model_id: string;
+  requests: number;
+  total_tokens: number;
+  cost_usd: number;
+  cost_cny: number;
+  unpriced_requests: number;
+  retries: number;
+}
+
 /** 一个会话的账本行：同来源同 session_id 的全部请求聚合（窗口内）。
  *  单个会话的累计值覆盖整个查询窗口，不是只算"活跃那几分钟"。 */
 export interface LiveSession {
+  task_key?: string;
+  task_models?: TaskModel[];
+  unpriced_requests: number;
   parent_session_id?: string;
   parent_missing: boolean;
   recent_requests?: {

@@ -448,7 +448,7 @@ export default function NotifyPopup() {
     const kind = item.kind || "other";
     // 复用既有的「打开来源应用」命令（聚焦已运行窗口 → 常见安装路径），
     // exe 为空时传 null，交给 Rust 走内置逻辑
-    void invoke("island_notify_open", { kind, exe: item.exe || null }).catch(() => {});
+    void invoke("island_notify_open", { kind, exe: item.exe || null, itemId: item.id }).catch(() => {});
   };
 
   /** 复制验证码：复用岛内 `copyText`（shot_copy_text），不引入剪贴板插件。

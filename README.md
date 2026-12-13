@@ -59,9 +59,11 @@ Filter **Overview** by date and agent. Switch between tokens, requests and estim
 
 Open **Sessions → Task timeline** to see local Codex and Claude Code sessions alongside their subagents. Sessions are grouped only when the logs establish a link. Each task spans its first and last recorded requests, including pauses and counting overlapping time once. Select a row to inspect the session’s latest 100 requests by model, input, output and status, or jump to its context chart.
 
+Expand **Cost breakdown** to compare estimated main-session and subagent costs and review requests, tokens and costs by model. The breakdown covers all requests in the selected period. If model prices are missing, only known costs are shown and the subagent percentage is omitted. Recorded retries are shown separately and never used as a cost multiplier. Estimates do not measure subscription quota consumption or actual charges.
+
 Choose **Tool calls** to see up to 100 recent calls in the selected session. Bars show the interval between logged calls and results. Missing endpoints have no estimated duration. A returned result alone does not confirm success. The view reads up to the last 8 MiB of the local log plus Codex session metadata. It displays built-in tool names, groups custom tools under MCP or Other, and omits arguments and result text.
 
-In **Island → Messages → +**, add Codex or Claude to enable local reminders. Both are off by default. The island reports the end of a reply, a request error or a prompt for input when the main session logs a matching event. Codex can also report interruptions. Notifications show only the source and status. Click a message to open the task timeline. A reply can end while other work continues.
+In **Island → Messages → +**, add Codex or Claude to enable local reminders. Both are off by default. The island reports the end of a reply, a request error or a prompt for input when the main session logs a matching event. Codex can also report interruptions. Notifications show only the source and status. Click a message or desktop popup to select its session in the task timeline. If the log has not been indexed, the match is ambiguous or the reminder has expired, you can refresh or browse all tasks. A reply can end while other work continues.
 
 | Live sessions and request counts | Input tokens and cache reads for one session |
 | --- | --- |

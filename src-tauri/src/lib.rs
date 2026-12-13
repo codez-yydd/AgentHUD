@@ -161,6 +161,16 @@ pub(crate) fn cost_for<B: Billable>(s: &B, map: &BTreeMap<String, ModelPrice>) -
 }
 
 pub(crate) fn cost_for_source<B: Billable>(s: &B, map: &BTreeMap<String, ModelPrice>, source: &str) -> f64 {
+    priced_cost_for_source(s, map, source).unwrap_or_default()
+}
+
+/// Preserve the distinction between an explicitly free model and a missing
+/// local price. Existing totals retain their zero fallback.
+pub(crate) fn priced_cost_for_source<B: Billable>(
+    s: &B,
+    map: &BTreeMap<String, ModelPrice>,
+    source: &str,
+) -> Option<f64> {
     let separate = matches!(source, "claude" | "kimi");
     // 计费公式本体在 pricing::price_cost（与「等价花费」共用同一份，避免两处算歪）
     let lookup = |p: &ModelPrice| {
@@ -176,17 +186,17 @@ pub(crate) fn cost_for_source<B: Billable>(s: &B, map: &BTreeMap<String, ModelPr
     };
     for cand in pricing::model_id_candidates(s.model_id()) {
         if let Some(p) = map.get(cand) {
-            return lookup(p);
+            return Some(lookup(p));
         }
         let target = pricing::normalize_dots(&cand.to_lowercase());
         if let Some((_, p)) = map
             .iter()
             .find(|(k, _)| pricing::normalize_dots(&k.to_lowercase()) == target)
         {
-            return lookup(p);
+            return Some(lookup(p));
         }
     }
-    0.0
+    None
 }
 
 /// 当前 USD→CNY 汇率（与 Cursor 配置共用同一来源，每日自动更新；非法值回退 7.2）。

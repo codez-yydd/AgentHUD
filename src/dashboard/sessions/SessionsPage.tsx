@@ -1,12 +1,12 @@
 /** 实时会话、任务时间线与上下文趋势使用相同的窗口统计口径。 */
 import { TaskTimeline } from "./TaskTimelinePanel";
-import { projectName, targetName } from "./taskTimeline";
+import { estimatedCost, projectName, reminderWindow, targetName } from "./taskTimeline";
 import { useMemo, useState } from "react";
 import type { TFn } from "../../i18n";
 import { useI18n } from "../../i18n";
 import { AlertBanner, EmptyState } from "../../layout";
 import { DropdownMenu } from "../../DropdownMenu";
-import { formatCost, formatTokensLocale } from "../../format";
+import { formatTokensLocale } from "../../format";
 import { useCurrencyPref } from "../settings/currencyPref";
 import { costOf } from "../overview/derive";
 import { sourceLabel, sourceShortLabel } from "../logs/model";
@@ -16,6 +16,7 @@ import type {
   Currency,
   LiveSession,
   RequestLogSource,
+  TaskReminder,
 } from "../../types";
 import {
   useSessionsFeed,
@@ -255,9 +256,10 @@ function LiveTable({
                 <td className="db-table__num db-sessions__col-context">
                   <ContextMeter session={session} locale={locale} />
                 </td>
-                <td className="db-table__num db-sessions__col-cost num">
-                  {cost > 0 ? (
-                    formatCost(cost, currency)
+                <td className="db-table__num db-sessions__col-cost num"
+                  title={session.unpriced_requests ? t("dashboard.sessions.cost.partial", { n: session.unpriced_requests }) : undefined}>
+                  {cost > 0 || (session.total_tokens && !session.unpriced_requests) ? (
+                    estimatedCost(cost, currency, session.unpriced_requests)
                   ) : (
                     <span className="db-table__dash">—</span>
                   )}
@@ -553,7 +555,7 @@ function ContextPanel({
                 </p>
               </div>
               <span className="db-sessions__detail-cost num">
-                {formatCost(costOf(context.cost_usd, context.cost_cny, currency), currency)}
+                {estimatedCost(costOf(context.cost_usd, context.cost_cny, currency), currency, context.unpriced_requests)}
               </span>
             </header>
 
@@ -611,10 +613,14 @@ function ContextPanel({
   );
 }
 
-export function SessionsPage({ initialTab = "live" }: { initialTab?: "live" | "tasks" }) {
+export function SessionsPage({ initialTab = "live", reminder }: {
+  initialTab?: "live" | "tasks";
+  reminder?: TaskReminder;
+}) {
   const { t, locale } = useI18n();
   const [tab, setTab] = useState<"live" | "tasks" | "context">(initialTab);
-  const [windowHours, setWindowHours] = useState(6);
+  const [windowHours, setWindowHours] = useState(() => reminderWindow(reminder, Date.now()));
+  const [landing, setLanding] = useState(reminder);
   const [stateFilter, setStateFilter] = useState<StateFilter>("all");
   const [sourceFilter, setSourceFilter] = useState<string>("all");
   const [target, setTarget] = useState<SessionTarget | null>(null);
@@ -657,6 +663,7 @@ export function SessionsPage({ initialTab = "live" }: { initialTab?: "live" | "t
     (sum, session) => sum + session.requests,
     0
   );
+  const unpriced = sessions.reduce((sum, item) => sum + (item.unpriced_requests ?? 0), 0);
   const totalCost = sessions.reduce(
     (sum, session) => sum + costOf(session.cost_usd, session.cost_cny, currency),
     0
@@ -784,8 +791,10 @@ export function SessionsPage({ initialTab = "live" }: { initialTab?: "live" | "t
         />
         <Metric
           label={t("dashboard.sessions.metricCost")}
-          value={formatCost(totalCost, currency)}
-          sub={currency.toUpperCase() + " · " + t("dashboard.sessions.metricSources") + " " + activeSources}
+          value={estimatedCost(totalCost, currency, unpriced)}
+          title={unpriced ? t("dashboard.sessions.cost.partial", { n: unpriced }) : undefined}
+          sub={unpriced ? t("dashboard.sessions.cost.missing", { n: unpriced })
+            : currency.toUpperCase() + " · " + t("dashboard.sessions.metricSources") + " " + activeSources}
         />
       </div>
 
@@ -797,7 +806,7 @@ export function SessionsPage({ initialTab = "live" }: { initialTab?: "live" | "t
             ))}
           </div>
         </Card>
-      ) : isEmpty ? (
+      ) : isEmpty && !(tab === "tasks" && landing) ? (
         <EmptyState
           title={t("dashboard.sessions.emptyTitle")}
           hint={t("dashboard.sessions.emptyHint")}
@@ -851,6 +860,8 @@ export function SessionsPage({ initialTab = "live" }: { initialTab?: "live" | "t
       ) : tab === "tasks" ? (
         <Card title={t("dashboard.sessions.tabTasks")} sub={t("dashboard.sessions.tasks.desc")}>
           <TaskTimeline
+            reminder={landing}
+            onDismiss={() => setLanding(undefined)}
             generatedAt={now}
             windowHours={windowHours}
             sessions={sessions}

@@ -16,7 +16,9 @@ import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { useFirstShow } from "../useFirstShow";
 import type { ComponentType } from "react";
 import type { MouseEvent as ReactMouseEvent } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { takePendingDashboardPage } from "../api";
+import type { TaskReminder } from "../types";
+import { isTaskReminder } from "./sessions/taskTimeline";
 import { listen } from "@tauri-apps/api/event";
 import { LanguageToggle, ThemeToggle } from "../layout";
 import { APPEARANCE_CHANGED_EVENT, loadTheme, type Theme } from "../appearance";
@@ -286,16 +288,19 @@ function SidebarShellTop() {
 export function DashboardApp() {
   const { locale, setLocale, t } = useI18n();
   // Task reminders deep-link into the Sessions tab, including on cold start.
-  const [route, setView] = useState<View | "tasks">("overview");
+  const [route, setView] = useState<View | "tasks" | TaskReminder>("overview");
+  const navigationRevision = useRef(0);
   const [taskVisit, setTaskVisit] = useState(0);
-  const view = route === "tasks" ? "sessions" : route;
-  const openRoute = (page: string) => {
-    if (page === "tasks") setTaskVisit(n => n + 1);
-    setView(page as View | "tasks");
+  const reminder = typeof route === "object" ? route : undefined;
+  const view = typeof route === "object" || route === "tasks" ? "sessions" : route;
+  const openRoute = (page: unknown) => {
+    if (!isTaskReminder(page) && !(typeof page === "string" && NAVIGATABLE_VIEWS.includes(page))) return;
+    navigationRevision.current++;
+    if (page === "tasks" || typeof page === "object") setTaskVisit(n => n + 1);
+    setView(page as View | "tasks" | TaskReminder);
   };
   const shown = useFirstShow();
   const [navigationReady, setNavigationReady] = useState(false);
-  const navigationRevision = useRef(0);
   // 表格横滚右缘渐隐的开关维护（全程持有，不随页面切换销毁）
   useTableScrollFade();
   // Agent 展示可见性联动（自悬浮窗 App.tsx 迁移）：主窗口在场的全程持有
@@ -357,11 +362,8 @@ export function DashboardApp() {
   useEffect(() => {
     let dispose: (() => void) | undefined;
     let cancelled = false;
-    listen<string>(DASHBOARD_NAVIGATE_EVENT, (event) => {
-      if (NAVIGATABLE_VIEWS.includes(event.payload)) {
-        navigationRevision.current++;
-        openRoute(event.payload);
-      }
+    listen<unknown>(DASHBOARD_NAVIGATE_EVENT, (event) => {
+      if (!cancelled) openRoute(event.payload);
     })
       .then((unlisten) => {
         if (cancelled) unlisten();
@@ -381,11 +383,9 @@ export function DashboardApp() {
   useEffect(() => {
     if (!shown) return;
     const revision = navigationRevision.current;
-    invoke<string | null>("take_pending_dashboard_page")
+    takePendingDashboardPage()
       .then((page) => {
-        if (revision === navigationRevision.current && page && NAVIGATABLE_VIEWS.includes(page)) {
-          openRoute(page);
-        }
+        if (revision === navigationRevision.current) openRoute(page);
       })
       .catch(() => {
         /* 非 Tauri 调试或领取失败时保持当前页 */
@@ -459,7 +459,11 @@ export function DashboardApp() {
               ) : view === "logs" ? (
                 <LogsPage />
               ) : view === "sessions" ? (
-                <SessionsPage key={route === "tasks" ? taskVisit : "sessions"} initialTab={route === "tasks" ? "tasks" : "live"} />
+                <SessionsPage
+                  key={route === "tasks" || reminder ? taskVisit : "sessions"}
+                  initialTab={route === "tasks" || reminder ? "tasks" : "live"}
+                  reminder={reminder}
+                />
               ) : view === "speed" ? (
                 <SpeedPage />
               ) : view === "compare" ? (

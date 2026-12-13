@@ -136,6 +136,7 @@ pub(super) fn start(app: AppHandle, gen: u64) {
 /// 用邮件 `Date` 头会让轮询间隔内才检测到的邮件超时、几乎弹不出卡。
 fn code_item(id: i64, mail: MailCode, now_ms: i64) -> NotifyItem {
     NotifyItem {
+        task_key: None,
         id,
         kind: MAIL.into(),
         name: "邮件".into(),
@@ -214,6 +215,7 @@ fn poll(app: &AppHandle, gen: u64, runtime: &Runtime) {
             }
             if !changed {
                 let item = NotifyItem {
+                    task_key: None,
                     id: SYNTH_ID.fetch_sub(1, Ordering::SeqCst),
                     kind: MAIL.into(),
                     name: "邮件".into(),

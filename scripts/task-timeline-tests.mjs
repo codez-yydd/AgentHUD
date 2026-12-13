@@ -8,7 +8,7 @@ const server = await createServer({
   optimizeDeps: { noDiscovery: true },
 });
 try {
-  const { groupTasks, trackPosition, targetName, toolTracks } = await server.ssrLoadModule(
+  const { groupTasks, trackPosition, targetName, toolTracks, locateReminder, reminderWindow, isTaskReminder, taskCosts, estimatedCost } = await server.ssrLoadModule(
     "/src/dashboard/sessions/taskTimeline.ts"
   );
   const row = (id, parent, start, end, source = "codex") => ({
@@ -55,6 +55,50 @@ try {
     [[0, 100, 200], [25, 25, 50], [100, 0, null], [20, 0, null]]);
   assert.equal(toolTracks([{ started_at: 0, ended_at: 0 }])[0].duration, 0);
   assert.deepEqual(toolTracks([]), []);
+  const notice = { source: "codex", task_key: "c123456789abcdef", time: 1000 };
+  assert.ok(isTaskReminder(notice));
+  assert.equal(isTaskReminder({ ...notice, time: undefined }), false);
+  assert.equal(isTaskReminder({ ...notice, source: "other" }), false);
+  assert.equal(isTaskReminder({ ...notice, task_key: "../example" }), false);
+  assert.equal(reminderWindow(notice, notice.time + 7200000), 6);
+  assert.equal(reminderWindow(notice, notice.time + 21600000), 24);
+  assert.equal(reminderWindow(notice, notice.time + 86400000), 72);
+  assert.equal(locateReminder(groups, notice), null);
+  assert.equal(locateReminder(groups, { ...notice, task_key: null }), null);
+  nested.task_key = notice.task_key;
+  sameId.task_key = notice.task_key;
+  const linked = locateReminder(groups, notice);
+  assert.equal(linked.task, codex);
+  assert.equal(linked.session, nested);
+  assert.equal(locateReminder(groups, { ...notice, source: "claude" }).task, claude);
+  first.task_key = notice.task_key;
+  assert.equal(locateReminder(groups, notice), null);
+
+  const model = (model_id, requests, cost_usd, unpriced_requests = 0) => ({
+    model_id, requests, total_tokens: requests * 200, cost_usd, cost_cny: cost_usd * 7,
+    retries: 0, unpriced_requests,
+  });
+  assert.equal(taskCosts(codex), null);
+  root.task_models = [model("early", 1, 0.25), model("late", 1, 0.75)];
+  first.task_models = [model("late", 2, 1)];
+  parallel.task_models = [model("early", 2, 1)];
+  nested.task_models = [{ ...model("late", 2, 1), retries: 3 }];
+  const spend = taskCosts(codex);
+  assert.deepEqual([spend.main.cost_usd, spend.agents.cost_usd, spend.total.cost_usd], [1, 3, 4]);
+  assert.equal(spend.agents.cost_cny, 21);
+  assert.equal(spend.total.retries, 3);
+  assert.equal(spend.total.requests, 8);
+  assert.equal(spend.total.total_tokens, codex.tokens);
+  assert.deepEqual(spend.models.map(m => [m.model_id, m.requests, m.cost_usd]),
+    [["late", 5, 2.75], ["early", 3, 1.25]]);
+  nested.task_models = [model("unknown", 2, 0, 2)];
+  const partial = taskCosts(codex);
+  assert.equal(partial.total.unpriced_requests, 2);
+  assert.equal(partial.total.cost_usd, 3);
+  assert.equal(estimatedCost(3, "usd", 2), "$3.00*");
+  assert.equal(estimatedCost(0, "cny", 2), "—");
+  assert.equal(estimatedCost(0, "cny", 0), "¥0.00");
+
   const [settings, brands, pulse] = await Promise.all([
     server.ssrLoadModule("/src/dashboard/islandSettings/wset/schema.ts"),
     server.ssrLoadModule("/src/island/notifyBrand.tsx"),
@@ -70,7 +114,7 @@ try {
     assert.match(brands.NOTIFY_BRAND_ICONS[source], /^data:image\/svg/);
     assert.notEqual(pulse.notifyPulseColor(source, {}, "fallback"), "fallback");
   }
-  console.log("Task grouping, tool intervals and island reminder settings passed.");
+  console.log("Task grouping, cost breakdown, tool intervals and reminder navigation passed.");
 } finally {
   await server.close();
 }

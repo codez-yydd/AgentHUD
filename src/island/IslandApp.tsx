@@ -2415,8 +2415,8 @@ export default function IslandApp() {
     }, 150);
   };
 
-  const openNotifyModule = (kind: string, exe?: string) => {
-    void openNotifyApp(kind, exe).then(applyNotifyState).catch((e) => showToast(String(e)));
+  const openNotifyModule = (kind: string, exe?: string, itemId?: number) => {
+    void openNotifyApp(kind, exe, itemId).then(applyNotifyState).catch((e) => showToast(String(e)));
   };
 
   const refreshAll = () => {
@@ -3371,7 +3371,7 @@ export default function IslandApp() {
             onMarkReadKind={markNotifyKindRead}
             onClear={clearNotifyKind}
             onModulesChange={changeNotifyModules}
-            onOpenItem={(item) => openNotifyModule(item.kind, item.exe)}
+            onOpenItem={(item) => openNotifyModule(item.kind, item.exe, item.id)}
             onOpenModule={openNotifyModule}
             onOpenSettings={() => {
               void openNotifySettings().catch(() => showToast("无法打开通知设置"));

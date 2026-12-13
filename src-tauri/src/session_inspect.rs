@@ -23,6 +23,7 @@
 mod fixture;
 mod lineage;
 pub(crate) use lineage::read_meta as read_codex_meta;
+
 mod metadata;
 pub(crate) mod tools;
 use serde::Serialize;
@@ -30,6 +31,16 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::pricing::ModelPrice;
 use crate::request_logs::{query_source, RequestLogRow, SOURCES};
+
+/// A per-process link between the local notification and the exact indexed
+/// transcript. It is deliberately unstable across launches and never persisted.
+pub(crate) fn task_key(source: &str, path: &std::path::Path) -> String {
+    use std::hash::{BuildHasher, RandomState};
+    use std::sync::OnceLock;
+    static KEYS: OnceLock<RandomState> = OnceLock::new();
+    let hash = KEYS.get_or_init(RandomState::new).hash_one((source, path));
+    format!("{hash:016x}")
+}
 
 /// 判定「运行中」的活跃窗口：最近一次请求距现在不超过这个值
 const ACTIVE_WINDOW_MS: i64 = 3 * 60 * 1000;
@@ -43,6 +54,19 @@ const MAX_CONTEXT_POINTS: usize = 600;
 const COMPACT_DROP_RATIO: f64 = 0.45;
 const COMPACT_MIN_TOKENS: i64 = 10_000;
 
+/// Full-window totals, calculated before the 100-row preview limit. Retry
+/// counts are metadata, not additional billable rows.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct TaskModel {
+    pub model_id: String,
+    pub requests: i64,
+    pub total_tokens: i64,
+    pub cost_usd: f64,
+    pub cost_cny: f64,
+    pub unpriced_requests: i64,
+    pub retries: i64,
+}
+
 /// 一个会话的账本行（一次会话 = 同来源同 session_id 的全部请求）
 #[derive(Debug, Clone, Serialize)]
 pub struct LiveSession {
@@ -51,10 +75,14 @@ pub struct LiveSession {
     /// 会话 id；来源库没有该列（老库 / 部分 CLI）时为空串，前端归并成「未标注会话」
     pub session_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
     pub parent_missing: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub recent_requests: Vec<lineage::TaskRequest>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub task_models: Vec<TaskModel>,
     pub title: Option<String>,
     pub points: Vec<ContextPoint>,
     /// 项目（能低成本拿到的来源才给）
@@ -72,6 +100,7 @@ pub struct LiveSession {
     pub total_tokens: i64,
     pub cost_usd: f64,
     pub cost_cny: f64,
+    pub unpriced_requests: i64,
     /// 最近一次请求的 prompt 侧 token（≈ 当前上下文占用）
     pub context_last: i64,
     /// 会话内 prompt 侧峰值
@@ -197,6 +226,7 @@ struct Agg {
     cache_write_tokens: i64,
     total_tokens: i64,
     cost_usd: f64,
+    unpriced_requests: i64,
     context_last: i64,
     context_peak: i64,
     compactions: i64,
@@ -215,7 +245,10 @@ fn aggregate(
     fx: f64,
     now: i64,
     background: &std::collections::HashSet<String>,
+    include_tasks: bool,
 ) -> LiveSession {
+    let task = include_tasks && matches!(source, "codex" | "claude") && !session_id.is_empty();
+    let mut models = BTreeMap::new();
     let mut agg = Agg {
         started_at: rows.first().map(|row| row.started_at).unwrap_or(now),
         ..Agg::default()
@@ -230,13 +263,30 @@ fn aggregate(
         agg.cache_read_tokens += row.cache_read_tokens.max(0);
         agg.cache_write_tokens += row.cache_write_tokens.max(0);
         // Legacy OpenCode and MiniMax import rows omit cache writes from total.
-        agg.total_tokens += if row.total_tokens > 0 && !matches!(source, "opencode" | "minimaxcode")
-        {
+        let tokens = if row.total_tokens > 0 && !matches!(source, "opencode" | "minimaxcode") {
             row.total_tokens
         } else {
             prompt.saturating_add(row.output_tokens.max(0))
         };
-        agg.cost_usd += crate::cost_for_source(row, pricing, &row.source);
+        agg.total_tokens += tokens;
+        let cost = crate::priced_cost_for_source(row, pricing, &row.source);
+        let unpriced = i64::from(tokens > 0 && cost.is_none());
+        agg.unpriced_requests += unpriced;
+        agg.cost_usd += cost.unwrap_or_default();
+        if task {
+            let model = models
+                .entry(row.model_id.as_str())
+                .or_insert_with(|| TaskModel {
+                    model_id: row.model_id.clone(),
+                    ..Default::default()
+                });
+            model.requests += 1;
+            model.total_tokens += tokens;
+            model.cost_usd += cost.unwrap_or_default();
+            model.cost_cny = model.cost_usd * fx;
+            model.unpriced_requests += unpriced;
+            model.retries += row.retry_count.max(0);
+        }
         agg.last_at = agg.last_at.max(row.started_at);
         // Background title generation counts towards cost, never context.
         if background.contains(&row.row_key) {
@@ -288,9 +338,15 @@ fn aggregate(
         session_id: session_id.to_string(),
         project: agg.project,
         title: None,
+        task_key: None,
         parent_session_id: None,
         parent_missing: false,
-        recent_requests: Vec::new(),
+        recent_requests: if task {
+            lineage::recent(rows)
+        } else {
+            Vec::new()
+        },
+        task_models: models.into_values().collect(),
         points: downsample(points, MAX_CONTEXT_POINTS),
         context_limit: None,
         model_id: agg.model_id,
@@ -304,6 +360,7 @@ fn aggregate(
         total_tokens: agg.total_tokens,
         cost_usd: agg.cost_usd,
         cost_cny: agg.cost_usd * fx,
+        unpriced_requests: agg.unpriced_requests,
         context_last: agg.context_last,
         context_peak: agg.context_peak,
         compactions: agg.compactions,
@@ -463,13 +520,8 @@ pub fn collect_live_sessions(
                 fx,
                 now,
                 &meta.background,
+                include_tasks,
             );
-            if include_tasks
-                && matches!(source.as_str(), "codex" | "claude")
-                && !session_id.is_empty()
-            {
-                session.recent_requests = lineage::recent(&rows);
-            }
             let info = meta.info(&source, &session_id, &session.model_id);
             session.title = title.or(info.title);
             session.project = session.project.or(info.project);
@@ -647,7 +699,48 @@ mod tests {
             7.0,
             10_000,
             &Default::default(),
+            false,
         )
+    }
+
+    #[test]
+    fn task_breakdown_covers_full_window_and_preserves_missing_price() {
+        let mut rows: Vec<_> = (0..101)
+            .map(|i| make_session_row("claude", i, 10_000, 0, 0, 0))
+            .collect();
+        rows[0].retry_count = 3;
+        rows[1].model_id = "free".into();
+        rows[2].model_id = "unknown".into();
+        let prices = BTreeMap::from([
+            (
+                "claude-sonnet".into(),
+                ModelPrice {
+                    input: 2.0,
+                    ..Default::default()
+                },
+            ),
+            ("free".into(), ModelPrice::default()),
+        ]);
+        let s = aggregate(
+            "claude",
+            "demo",
+            &rows,
+            &prices,
+            7.0,
+            200,
+            &Default::default(),
+            true,
+        );
+        assert_eq!(s.recent_requests.len(), 100);
+        assert_eq!(s.task_models.len(), 3);
+        let m = &s.task_models[0];
+        assert_eq!((m.requests, m.retries, m.total_tokens), (99, 3, 990_000));
+        assert!((m.cost_usd - 1.98).abs() < 1e-9);
+        assert!((m.cost_cny - s.cost_cny).abs() < 1e-9);
+        assert_eq!(s.task_models[1].unpriced_requests, 0);
+        assert_eq!(s.task_models[2].unpriced_requests, 1);
+        assert_eq!(s.unpriced_requests, 1);
+        assert!(aggregate_rows("claude", rows).task_models.is_empty());
     }
 
     #[test]
@@ -677,6 +770,7 @@ mod tests {
             1.0,
             3,
             &[rows[1].row_key.clone()].into(),
+            false,
         );
         assert_eq!(
             (s.requests, s.total_tokens, s.context_last, s.compactions),

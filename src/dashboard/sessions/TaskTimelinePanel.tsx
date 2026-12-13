@@ -1,12 +1,13 @@
-import { useMemo, useState } from "react";
-import { formatCost, formatTokensLocale } from "../../format";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { formatTokensLocale } from "../../format";
 import { useI18n } from "../../i18n";
 import { EmptyState } from "../../layout";
-import type { Currency, LiveSession } from "../../types";
+import type { Currency, LiveSession, TaskReminder } from "../../types";
 import { sourceLabel } from "../logs/model";
 import { costOf } from "../overview/derive";
 import { ToolActivity } from "./ToolActivity";
-import { groupTasks, targetName, trackPosition } from "./taskTimeline";
+import { TaskCosts } from "./TaskCosts";
+import { estimatedCost, groupTasks, locateReminder, targetName, taskCosts, trackPosition } from "./taskTimeline";
 
 const stamp = (ts: number) => {
   const d = new Date(ts);
@@ -21,9 +22,11 @@ function elapsed(ms: number) {
 }
 
 export function TaskTimeline({
-  sessions, currency, onOpen, generatedAt, windowHours,
+  sessions, currency, onOpen, generatedAt, windowHours, reminder, onDismiss,
 }: {
   sessions: LiveSession[];
+  reminder?: TaskReminder;
+  onDismiss: () => void;
   generatedAt: number;
   windowHours: number;
   currency: Currency;
@@ -33,13 +36,31 @@ export function TaskTimeline({
   const groups = useMemo(() => groupTasks(sessions), [sessions]);
   const [showTools, setToolsOpen] = useState(false);
   const [selection, setSelection] = useState<{ key: string; id: string }>();
-  const task = groups.find(group => group.key === selection?.key) ?? groups[0];
+  const match = reminder ? locateReminder(groups, reminder) : null;
+  const task = reminder ? match?.task : groups.find(group => group.key === selection?.key) ?? groups[0];
+  const costs = useMemo(() => task && taskCosts(task), [task]);
+  const activePick = useRef<HTMLButtonElement>(null);
+  const linkedKey = match?.task.key;
+  useEffect(() => {
+    if (linkedKey) activePick.current?.scrollIntoView({ block: "nearest" });
+  }, [linkedKey]);
+  if (reminder && !match) {
+    return (
+      <EmptyState
+        title={t("dashboard.sessions.tasks.notFound")}
+        hint={t(reminder.task_key ? "dashboard.sessions.tasks.notIndexed" : "dashboard.sessions.tasks.expired")}
+        action={<button type="button" className="db-btn" onClick={onDismiss}>
+          {t("dashboard.sessions.tasks.showAll")}
+        </button>}
+      />
+    );
+  }
   if (!task) {
     return <EmptyState title={t("dashboard.sessions.tasks.empty")} hint={t("dashboard.sessions.tasks.hint")} />;
   }
-  const chosen = task.key === selection?.key
+  const chosen = match?.session ?? (task.key === selection?.key
     ? task.members.find(m => m.session.session_id === selection.id)?.session ?? task.root
-    : task.root;
+    : task.root);
   // If the selected row ages out, do not scan the automatic fallback's log.
   const toolsOpen = showTools && selection?.key === task.key && chosen.session_id === selection.id;
   const requests = chosen.recent_requests ?? [];
@@ -49,10 +70,14 @@ export function TaskTimeline({
         {groups.map(group => (
           <button
             key={group.key}
+            ref={task === group ? activePick : null}
             type="button"
             aria-pressed={task === group}
             className={`db-sessions__pick${task === group ? " db-sessions__pick--active" : ""}`}
-            onClick={() => setSelection({ key: group.key, id: group.root.session_id })}
+            onClick={() => {
+              onDismiss();
+              setSelection({ key: group.key, id: group.root.session_id });
+            }}
           >
             <span className="db-sessions__pick-top">
               <span className="db-sessions__pick-source">{sourceLabel(group.root.source)}</span>
@@ -78,8 +103,19 @@ export function TaskTimeline({
                 t("dashboard.sessions.tasks.span", { time: elapsed(task.end - task.start) })}
             </p>
           </div>
-          <span className="db-sessions__detail-cost num">{formatCost(costOf(task.usd, task.cny, currency), currency)}</span>
+          <span className="db-sessions__detail-cost num">
+            {estimatedCost(costOf(task.usd, task.cny, currency), currency, costs?.total.unpriced_requests)}
+          </span>
         </header>
+        {match && reminder?.time && (
+          <p className="db-sessions__detail-sub">
+            {t("dashboard.sessions.tasks.fromReminder", { source: sourceLabel(reminder.source), time: stamp(reminder.time) })}
+          </p>
+        )}
+        {costs && <TaskCosts costs={costs} currency={currency} missing={task.missing} />}
+        {!!costs?.total.unpriced_requests && (
+          <p className="db-task__partial">{t("dashboard.sessions.cost.partial", { n: costs.total.unpriced_requests })}</p>
+        )}
         {task.missing && <p className="db-sessions__detail-sub">{t("dashboard.sessions.tasks.unresolved")}</p>}
         <div className="db-task__axis num">
           <span>{stamp(task.start)}</span>
@@ -95,7 +131,10 @@ export function TaskTimeline({
             return (
               <button key={session.session_id} type="button" aria-pressed={session === chosen}
                 className="db-task__row"
-                onClick={() => setSelection({ key: task.key, id: session.session_id })}
+                onClick={() => {
+                  onDismiss();
+                  setSelection({ key: task.key, id: session.session_id });
+                }}
                 title={`${name} · ${session.session_id}\n${stamp(session.started_at)} – ${stamp(session.last_at)}`}
               >
                 <span className="db-task__name" style={{ paddingLeft: Math.min(depth, 5) * 10 }}>
@@ -111,7 +150,14 @@ export function TaskTimeline({
         </div>
         <header className="db-sessions__detail-head">
           <div>
-            <h4 className="db-sessions__detail-title">{targetName(chosen)}</h4>
+            <h4 className="db-sessions__detail-title">
+              {targetName(chosen)}
+              {task.members.length > 1 && (
+                <span className="db-task-cost__selected num">
+                  {estimatedCost(costOf(chosen.cost_usd, chosen.cost_cny, currency), currency, chosen.unpriced_requests)}
+                </span>
+              )}
+            </h4>
             <p className="db-sessions__detail-sub num">
               {toolsOpen ? t("dashboard.sessions.tools.period", { hours: windowHours }) : (
                 <>{t("dashboard.sessions.tasks.recent", { shown: requests.length, total: chosen.requests })}

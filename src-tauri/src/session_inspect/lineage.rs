@@ -157,16 +157,22 @@ pub(super) fn readable_log(real_root: &Path, relative: &Path, path: &Path) -> bo
     path.canonicalize().ok().as_ref() == Some(&real_root.join(relative)) && path.is_file()
 }
 
+#[derive(Default)]
+struct Resolved {
+    links: HashMap<String, Link>,
+    keys: HashMap<String, String>,
+}
+
 fn resolve(
     conn: &rusqlite::Connection,
     root: &Path,
     source: &str,
     active: &HashSet<&str>,
-) -> rusqlite::Result<HashMap<String, Link>> {
+) -> rusqlite::Result<Resolved> {
     let paths = indexed_paths(conn, source, active)?;
-    let mut links = HashMap::new();
+    let mut resolved = Resolved::default();
     let Ok(real_root) = root.canonicalize() else {
-        return Ok(links);
+        return Ok(resolved);
     };
     let mut aliases: HashMap<String, Option<&str>> = HashMap::new();
     let mut parents = Vec::new();
@@ -175,6 +181,11 @@ fn resolve(
         let Some(relative) = checked_relative(root, path) else {
             continue;
         };
+        if readable_log(&real_root, relative, path) {
+            resolved
+                .keys
+                .insert(id.clone(), super::task_key(source, path));
+        }
         if source == "claude" {
             if let Some((project, owner)) = claude_owner(relative) {
                 let main = root.join(project).join(format!("{owner}.jsonl"));
@@ -183,13 +194,13 @@ fn resolve(
                 } else {
                     Link::Missing
                 };
-                links.insert(id.clone(), link);
+                resolved.links.insert(id.clone(), link);
             }
         } else {
             if !path
                 .file_name()
                 .is_some_and(|n| n.to_string_lossy().starts_with("rollout-"))
-                || !readable_log(&real_root, relative, path)
+                || !resolved.keys.contains_key(id)
             {
                 continue;
             }
@@ -211,9 +222,9 @@ fn resolve(
             }
             _ => Link::Missing,
         };
-        links.insert(id.clone(), link);
+        resolved.links.insert(id.clone(), link);
     }
-    Ok(links)
+    Ok(resolved)
 }
 
 pub(super) fn attach(sessions: &mut [LiveSession]) {
@@ -234,11 +245,12 @@ pub(super) fn attach(sessions: &mut [LiveSession]) {
         let (Ok(root), Ok(Some(conn))) = (root, crate::request_logs::open_source(source)) else {
             continue;
         };
-        let Ok(mut links) = resolve(&conn, &root, source, &active) else {
+        let Ok(mut resolved) = resolve(&conn, &root, source, &active) else {
             continue;
         };
         for session in sessions.iter_mut().filter(|s| s.source == source) {
-            match links.remove(&session.session_id) {
+            session.task_key = resolved.keys.remove(&session.session_id);
+            match resolved.links.remove(&session.session_id) {
                 Some(Link::Parent(id)) => session.parent_session_id = Some(id),
                 Some(Link::Missing) => session.parent_missing = true,
                 None => {}
@@ -257,7 +269,9 @@ mod tests {
     use super::super::fixture::Fixture;
     impl Fixture {
         fn links(&self, source: &str, ids: &[&str]) -> HashMap<String, Link> {
-            resolve(&self.db, &self.dir, source, &ids.iter().copied().collect()).unwrap()
+            resolve(&self.db, &self.dir, source, &ids.iter().copied().collect())
+                .unwrap()
+                .links
         }
         fn codex(&self, file: &str, payload: serde_json::Value) {
             self.index(
@@ -269,6 +283,26 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn reminder_key_requires_one_registered_file_and_the_same_source() {
+        let f = Fixture::new();
+        let path = format!("proj/{ROOT}.jsonl");
+        f.index(&path, "");
+        let key = crate::session_inspect::task_key("claude", &f.dir.join(&path));
+        let read = || {
+            resolve(&f.db, &f.dir, "claude", &HashSet::from([ROOT]))
+                .unwrap()
+                .keys
+        };
+        assert_eq!(read()[ROOT], key);
+        assert_ne!(
+            crate::session_inspect::task_key("codex", &f.dir.join(&path)),
+            key
+        );
+        f.index(&format!("other/{ROOT}.jsonl"), "");
+        assert!(!read().contains_key(ROOT));
+    }
+
     #[test]
     fn codex_links_direct_and_nested_metadata_only_with_unique_identity() {
         let f = Fixture::new();

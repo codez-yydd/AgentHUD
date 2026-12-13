@@ -1,4 +1,5 @@
-import type { LiveSession, SessionToolCall } from "../../types";
+import { formatCost } from "../../format";
+import type { Currency, LiveSession, SessionToolCall, TaskModel, TaskReminder } from "../../types";
 
 export function projectName(session: LiveSession) {
   return session.project?.split(/[\\/]/).filter(Boolean).pop() ?? "";
@@ -100,4 +101,78 @@ export function toolTracks(calls: SessionToolCall[]) {
       duration,
     };
   });
+}
+
+export function isTaskReminder(value: unknown): value is TaskReminder {
+  if (!value || typeof value !== "object") return false;
+  const { source, task_key, time } = value as Partial<TaskReminder>;
+  return (source === "codex" || source === "claude")
+    && (task_key === null || (typeof task_key === "string" && /^[0-9a-f]{16}$/.test(task_key)))
+    && (time === null || (typeof time === "number" && Number.isSafeInteger(time) && time > 0));
+}
+
+export function reminderWindow(reminder: TaskReminder | undefined, now: number) {
+  if (!reminder?.time) return 6;
+  const hours = (now - reminder.time) / 3_600_000;
+  return hours < 6 ? 6 : hours < 24 ? 24 : 72;
+}
+
+/** A stale or ambiguous reminder must never open the newest unrelated task. */
+export function locateReminder(groups: TaskGroup[], reminder: TaskReminder) {
+  if (!reminder.task_key) return null;
+  let found: { task: TaskGroup; session: LiveSession } | null = null;
+  for (const task of groups) {
+    for (const { session } of task.members) {
+      if (session.source !== reminder.source || session.task_key !== reminder.task_key) continue;
+      if (found) return null;
+      found = { task, session };
+    }
+  }
+  return found;
+}
+
+type Totals = Omit<TaskModel, "model_id">;
+
+function emptyTotals(): Totals {
+  return { requests: 0, total_tokens: 0, retries: 0, cost_usd: 0, cost_cny: 0, unpriced_requests: 0 };
+}
+
+function addTotals(total: Totals, model: TaskModel) {
+  total.requests += model.requests;
+  total.total_tokens += model.total_tokens;
+  total.cost_usd += model.cost_usd;
+  total.cost_cny += model.cost_cny;
+  total.unpriced_requests += model.unpriced_requests;
+  total.retries += model.retries;
+}
+
+/** Roles and models are alternative views of the same full-window costs.
+ * Never assign a session's full spend to its last model or multiply by retries. */
+export function taskCosts(task: TaskGroup) {
+  const main = emptyTotals();
+  const agents = emptyTotals();
+  const total = emptyTotals();
+  const models = new Map<string, TaskModel>();
+  for (const { session, depth } of task.members) {
+    for (const row of session.task_models ?? []) {
+      const model = models.get(row.model_id) ?? { ...emptyTotals(), model_id: row.model_id };
+      addTotals(model, row);
+      models.set(row.model_id, model);
+      addTotals(depth === 0 ? main : agents, row);
+      addTotals(total, row);
+    }
+  }
+  if (!total.requests || total.requests !== task.requests) return null;
+  return {
+    main, agents, total,
+    models: [...models.values()].sort((a, b) =>
+      b.cost_usd - a.cost_usd || b.total_tokens - a.total_tokens || a.model_id.localeCompare(b.model_id)
+    ),
+  };
+}
+
+
+export function estimatedCost(cost: number, currency: Currency, missing = 0) {
+  if (!missing) return formatCost(cost, currency);
+  return cost ? formatCost(cost, currency) + "*" : "—";
 }

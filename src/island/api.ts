@@ -1157,9 +1157,9 @@ export async function islandAudioPeak(): Promise<number> {
   return invoke<number>("island_audio_peak");
 }
 
-export async function openNotifyApp(kind: string, exe?: string): Promise<NotifyState> {
+export async function openNotifyApp(kind: string, exe?: string, itemId?: number): Promise<NotifyState> {
   if (!IS_TAURI) return markNotifyReadKind(kind);
-  return invoke<NotifyState>("island_notify_open", { kind, exe: exe || null });
+  return invoke<NotifyState>("island_notify_open", { kind, exe: exe || null, itemId: itemId ?? null });
 }
 
 export async function openNotifySettings(): Promise<void> {

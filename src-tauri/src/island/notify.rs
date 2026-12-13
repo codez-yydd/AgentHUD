@@ -70,6 +70,10 @@ fn running(gen: u64) -> bool {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NotifyItem {
+    /// Rust-only, evicted with this item. The island and popup receive only
+    /// the existing notification ID for navigation.
+    #[serde(skip)]
+    pub(super) task_key: Option<String>,
     pub id: i64,
     pub kind: String,
     pub name: String,
@@ -100,6 +104,15 @@ struct NotifyInbox {
 }
 
 impl NotifyInbox {
+    fn task_destination(&self, source: &str, item_id: i64) -> crate::main_window::Destination {
+        let item = self.items.iter().find(|i| i.id == item_id && i.kind == source);
+        crate::main_window::Destination::Task {
+            source: source.to_owned(),
+            task_key: item.and_then(|i| i.task_key.clone()),
+            time: item.map(|i| i.time),
+        }
+    }
+
     fn push(&mut self, item: NotifyItem) {
         if item.kind == "wechat" {
             if item.read {
@@ -323,6 +336,7 @@ fn flash_item(exe: &str, prefs: &NotifyPrefs, id: i64, now_ms: i64) -> Option<No
         return None;
     }
     Some(NotifyItem {
+        task_key: None,
         id,
         kind: kind.to_string(),
         name: name.to_string(),
@@ -525,6 +539,7 @@ fn rows_to_items(
             String::new()
         };
         out.push(NotifyItem {
+            task_key: None,
             id,
             kind: kind.to_string(),
             name: name.to_string(),
@@ -694,6 +709,7 @@ fn start_session_watch(app: AppHandle, gen: u64) {
                     for completion in completions {
                         changed |= push_item(
                             NotifyItem {
+                                task_key: None,
                                 id: SYNTH_ID.fetch_sub(1, Ordering::Relaxed),
                                 kind: "dsh".into(),
                                 name: "DeepSeek".into(),
@@ -851,13 +867,27 @@ pub async fn island_notify_open(
     app: AppHandle,
     kind: String,
     exe: Option<String>,
+    item_id: Option<i64>,
 ) -> Result<NotifyState, String> {
     if super::task_module(&kind) {
-        crate::main_window::open_main_window(app, Some("tasks".into())).await?;
+        let destination = match item_id {
+            Some(id) => INBOX.lock().map_err(|_| "无法读取任务提醒")?.task_destination(&kind, id),
+            None => crate::main_window::Destination::Page("tasks".into()),
+        };
+        crate::main_window::open_destination(app, Some(destination)).await?;
+        if let Some(id) = item_id {
+            if let Ok(mut inbox) = INBOX.lock() {
+                if let Some(item) = inbox.items.iter_mut().find(|i| i.id == id && i.kind == kind) {
+                    item.read = true;
+                }
+            }
+        } else {
+            mark_kind_read(&kind);
+        }
     } else {
         open_message_app(&kind, exe.as_deref())?;
+        mark_kind_read(&kind);
     }
-    mark_kind_read(&kind);
     if let Some(app) = app_slot().lock().ok().and_then(|g| g.clone()) {
         emit(&app);
     }
@@ -1207,6 +1237,7 @@ mod win {
         // 未开启正文预览：不做 UIA 读取，直接出一条「新消息」（sender/body 空）。
         if !prefs.body_preview(kind) {
             let new_item = NotifyItem {
+                task_key: None,
                 id: SYNTH_ID.fetch_sub(1, Ordering::SeqCst),
                 kind: kind.to_string(),
                 name: name.to_string(),
@@ -1236,6 +1267,7 @@ mod win {
                 // 读取期间配置可能被改：再确认一次模块开关（关掉就丢弃）。
                 let prefs = NotifyPrefs::from_config();
                 let new_item = NotifyItem {
+                    task_key: None,
                     id: SYNTH_ID.fetch_sub(1, Ordering::SeqCst),
                     kind: kind.to_string(),
                     name: name.to_string(),
@@ -2045,6 +2077,7 @@ mod tests {
 
     fn item(kind: &str, read: bool) -> NotifyItem {
         NotifyItem {
+            task_key: None,
             id: 1,
             kind: kind.to_string(),
             name: kind.to_string(),
@@ -2055,6 +2088,26 @@ mod tests {
             read,
             exe: String::new(),
         }
+    }
+
+    #[test]
+    fn reminder_targets_are_private_and_follow_inbox_eviction() {
+        let mut inbox = NotifyInbox::default();
+        for (id, key) in [(-1, "first"), (-2, "second")] {
+            let mut notice = item("codex", false);
+            notice.id = id;
+            notice.task_key = Some(key.into());
+            assert!(!serde_json::to_string(&notice).unwrap().contains(key));
+            inbox.push(notice);
+        }
+        let destination = |inbox: &NotifyInbox, source: &str, id| {
+            serde_json::to_value(inbox.task_destination(source, id)).unwrap()
+        };
+        assert_eq!(destination(&inbox, "codex", -1)["task_key"], "first");
+        assert_eq!(destination(&inbox, "codex", -2)["task_key"], "second");
+        assert!(destination(&inbox, "claude", -2)["task_key"].is_null());
+        inbox.clear(Some("codex"));
+        assert!(destination(&inbox, "codex", -1)["task_key"].is_null());
     }
 
     fn texts(items: &[&str]) -> Vec<String> {

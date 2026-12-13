@@ -754,6 +754,7 @@ mod tests {
 
     fn item(id: i64) -> NotifyItem {
         NotifyItem {
+            task_key: None,
             id,
             kind: "qq".into(),
             name: "QQ".into(),
