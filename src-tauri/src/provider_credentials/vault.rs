@@ -1,0 +1,400 @@
+//! Encrypt the whole provider file, including labels and check messages. System
+//! stores only hold fixed-size keys, even for multi-account files and large cookies.
+use super::{atomic_write, ProviderFile};
+use aes_gcm::{
+    aead::{Aead, Payload},
+    Aes256Gcm, KeyInit, Nonce,
+};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use zeroize::Zeroizing;
+
+// A string version makes older clients reject this file instead of interpreting
+// missing entries as an empty list and overwriting encrypted credentials.
+const FORMAT: &str = "agenthud.credentials.v2";
+const UNAVAILABLE: &str = "系统凭据库不可用，请解锁或恢复系统凭据库后重试。原凭证文件已保留。";
+const INVALID: &str = "无法验证加密凭证，请检查系统账号和凭据库。原文件已保留。";
+
+type Secret = Zeroizing<Vec<u8>>;
+
+pub(super) struct Key {
+    id: String,
+    secret: Secret,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Envelope {
+    version: String,
+    key_id: String,
+    nonce: String,
+    ciphertext: String,
+}
+
+trait KeyStore {
+    fn get(&self, id: &str) -> Result<Secret, String>;
+    fn put(&self, id: &str, secret: &[u8]) -> Result<(), String>;
+    fn remove(&self, id: &str);
+}
+
+struct SystemStore;
+
+impl SystemStore {
+    fn entry(id: &str) -> Result<keyring::Entry, String> {
+        keyring::Entry::new(FORMAT, id).map_err(|_| UNAVAILABLE.to_owned())
+    }
+}
+
+impl KeyStore for SystemStore {
+    fn get(&self, id: &str) -> Result<Secret, String> {
+        Self::entry(id)?
+            .get_secret()
+            .map(Zeroizing::new)
+            .map_err(|_| UNAVAILABLE.to_owned())
+    }
+
+    fn put(&self, id: &str, secret: &[u8]) -> Result<(), String> {
+        Self::entry(id)?
+            .set_secret(secret)
+            .map_err(|_| UNAVAILABLE.to_owned())
+    }
+
+    fn remove(&self, id: &str) {
+        if let Ok(entry) = Self::entry(id) {
+            let _ = entry.delete_credential();
+        }
+    }
+}
+
+fn random<const N: usize>() -> Result<[u8; N], String> {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes).map_err(|_| "无法生成安全随机数")?;
+    Ok(bytes)
+}
+
+fn aad(provider: &str, id: &str) -> String {
+    format!("{FORMAT}/{provider}/{id}")
+}
+
+fn decrypt(provider: &str, envelope: &Envelope, secret: &[u8]) -> Result<Secret, String> {
+    let nonce: [u8; 12] = STANDARD
+        .decode(&envelope.nonce)
+        .map_err(|_| INVALID)?
+        .try_into()
+        .map_err(|_| INVALID)?;
+    let ciphertext = STANDARD.decode(&envelope.ciphertext).map_err(|_| INVALID)?;
+    Aes256Gcm::new_from_slice(secret)
+        .map_err(|_| INVALID)?
+        .decrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: &ciphertext,
+                aad: aad(provider, &envelope.key_id).as_bytes(),
+            },
+        )
+        .map(Zeroizing::new)
+        .map_err(|_| INVALID.to_owned())
+}
+
+fn seal(provider: &str, key: &Key, data: &[u8]) -> Result<String, String> {
+    let nonce = random::<12>()?;
+    let ciphertext = Aes256Gcm::new_from_slice(&key.secret)
+        .map_err(|_| INVALID)?
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: data,
+                aad: aad(provider, &key.id).as_bytes(),
+            },
+        )
+        .map_err(|_| INVALID)?;
+    let envelope = Envelope {
+        version: FORMAT.into(),
+        key_id: key.id.clone(),
+        nonce: STANDARD.encode(nonce),
+        ciphertext: STANDARD.encode(ciphertext),
+    };
+    if decrypt(provider, &envelope, &key.secret)?.as_slice() != data {
+        return Err(INVALID.into());
+    }
+    serde_json::to_string(&envelope).map_err(|_| INVALID.into())
+}
+
+// Read the new key back before committing. If anything fails, only the new
+// random key is discarded. Never regenerate a key for an existing envelope.
+fn initialize(
+    path: &Path,
+    provider: &str,
+    data: &[u8],
+    store: &impl KeyStore,
+) -> Result<Key, String> {
+    let id = format!("{provider}-{}", uuid::Uuid::new_v4());
+    let secret = Zeroizing::new(random::<32>()?);
+    store.put(&id, secret.as_ref())?;
+    let result = (|| {
+        let key = Key {
+            id: id.clone(),
+            secret: store.get(&id)?,
+        };
+        if key.secret.as_slice() != secret.as_ref() {
+            return Err(UNAVAILABLE.into());
+        }
+        atomic_write(path, &seal(provider, &key, data)?)?;
+        Ok(key)
+    })();
+    if result.is_err() {
+        store.remove(&id);
+    }
+    result
+}
+
+fn open(path: &Path, provider: &str, store: &impl KeyStore) -> Result<ProviderFile, String> {
+    let raw = match std::fs::read(path) {
+        Ok(bytes) => Zeroizing::new(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ProviderFile::empty()),
+        Err(_) => return Err(format!("无法访问凭证文件（{provider}），请检查文件权限")),
+    };
+    #[derive(Deserialize)]
+    struct Header {
+        version: serde_json::Value,
+    }
+    let malformed = || format!("凭证文件解析失败（{provider}）");
+    let header: Header = serde_json::from_slice(&raw).map_err(|_| malformed())?;
+    if header.version == 1 {
+        let mut file: ProviderFile = serde_json::from_slice(&raw).map_err(|_| malformed())?;
+        if !file.entries.is_empty() {
+            // Preserve the original bytes and verify them before replacing v1.
+            file.key = Some(initialize(path, provider, &raw, store)?);
+        }
+        return Ok(file);
+    }
+    if header.version != FORMAT {
+        return Err("凭证文件版本不受支持，请更新 AgentHUD".into());
+    }
+    let envelope: Envelope = serde_json::from_slice(&raw).map_err(|_| INVALID)?;
+    let suffix = envelope
+        .key_id
+        .strip_prefix(&format!("{provider}-"))
+        .ok_or(INVALID)?;
+    uuid::Uuid::parse_str(suffix).map_err(|_| INVALID)?;
+    let secret = store.get(&envelope.key_id)?;
+    let plaintext = decrypt(provider, &envelope, &secret)?;
+    let mut file: ProviderFile = serde_json::from_slice(&plaintext).map_err(|_| INVALID)?;
+    if file.version != 1 {
+        return Err(INVALID.into());
+    }
+    file.key = Some(Key {
+        id: envelope.key_id,
+        secret,
+    });
+    Ok(file)
+}
+
+fn write(
+    path: &Path,
+    provider: &str,
+    file: &ProviderFile,
+    store: &impl KeyStore,
+) -> Result<(), String> {
+    if file.entries.is_empty() {
+        // No secrets: keep presence checks cheap and avoid a keychain prompt.
+        atomic_write(path, r#"{"version":1,"entries":[]}"#)?;
+        if let Some(key) = &file.key {
+            store.remove(&key.id);
+        }
+        return Ok(());
+    }
+    let data = Zeroizing::new(serde_json::to_vec(file).map_err(|_| "序列化凭证失败")?);
+    if let Some(key) = &file.key {
+        atomic_write(path, &seal(provider, key, &data)?)
+    } else {
+        initialize(path, provider, &data, store).map(|_| ())
+    }
+}
+
+pub(super) fn load(path: &Path, provider: &str) -> Result<ProviderFile, String> {
+    open(path, provider, &SystemStore)
+}
+
+pub(super) fn save(path: &Path, provider: &str, file: &ProviderFile) -> Result<(), String> {
+    write(path, provider, file, &SystemStore)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::RefCell, collections::HashMap, fs, path::PathBuf};
+
+    #[derive(Default)]
+    struct Fake {
+        keys: RefCell<HashMap<String, Vec<u8>>>,
+        fail_read: bool,
+        fail_write: bool,
+    }
+    impl KeyStore for Fake {
+        fn get(&self, id: &str) -> Result<Secret, String> {
+            if self.fail_read {
+                return Err(UNAVAILABLE.into());
+            }
+            self.keys
+                .borrow()
+                .get(id)
+                .cloned()
+                .map(Zeroizing::new)
+                .ok_or_else(|| UNAVAILABLE.into())
+        }
+        fn put(&self, id: &str, secret: &[u8]) -> Result<(), String> {
+            if self.fail_write {
+                return Err(UNAVAILABLE.into());
+            }
+            assert!(self
+                .keys
+                .borrow_mut()
+                .insert(id.into(), secret.to_vec())
+                .is_none());
+            Ok(())
+        }
+        fn remove(&self, id: &str) {
+            self.keys.borrow_mut().remove(id);
+        }
+    }
+
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("agenthud-vault-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&dir).unwrap();
+            Self(dir.join("test.json"))
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(self.0.parent().unwrap());
+        }
+    }
+
+    const LEGACY: &str = r#"{"version":1,"entries":[
+        {"id":"one","label":"private-user","kind":"apiKey","secret":"fixture-key","created_at":1,"updated_at":2},
+        {"id":"two","label":"备用","kind":"cookie","secret":"fixture-cookie","region":"cn","created_at":3,"updated_at":4,"last_check":{"status":"ok","at":5}}
+    ]}"#;
+
+    #[test]
+    fn migration_preserves_accounts_and_reuses_key_with_new_nonce() {
+        let f = Fixture::new();
+        let store = Fake::default();
+        fs::write(&f.0, LEGACY).unwrap();
+        open(&f.0, "test", &store).unwrap();
+        let raw = fs::read_to_string(&f.0).unwrap();
+        for private in ["private-user", "fixture-key", "fixture-cookie", "entries"] {
+            assert!(!raw.contains(private));
+        }
+        assert!(serde_json::from_str::<ProviderFile>(&raw).is_err());
+        assert!(super::super::has_credentials_at(&f.0));
+        let mut file = open(&f.0, "test", &store).unwrap();
+        assert_eq!(
+            serde_json::to_value(&file).unwrap()["entries"][1]["last_check"]["at"],
+            5
+        );
+        assert_eq!(file.entries[0].secret, "fixture-key");
+        assert_eq!(file.entries[1].label, "备用");
+        assert_eq!(file.entries[1].region.as_deref(), Some("cn"));
+        assert_eq!(fs::read_to_string(&f.0).unwrap(), raw);
+        file.entries[1].secret = "long cookie".repeat(8192);
+        write(&f.0, "test", &file, &store).unwrap();
+        let next: Envelope = serde_json::from_slice(&fs::read(&f.0).unwrap()).unwrap();
+        assert_ne!(
+            next.nonce,
+            serde_json::from_str::<Envelope>(&raw).unwrap().nonce
+        );
+        assert_eq!(store.keys.borrow().len(), 1);
+        let mut updated = open(&f.0, "test", &store).unwrap();
+        assert_eq!(updated.entries[1].secret, file.entries[1].secret);
+        updated.entries.clear();
+        write(&f.0, "test", &updated, &store).unwrap();
+        assert!(!super::super::has_credentials_at(&f.0));
+        assert!(store.keys.borrow().is_empty());
+    }
+
+    #[test]
+    fn failed_migration_is_retryable_without_plaintext_backup() {
+        let f = Fixture::new();
+        fs::write(&f.0, LEGACY).unwrap();
+        for store in [
+            Fake {
+                fail_read: true,
+                ..Fake::default()
+            },
+            Fake {
+                fail_write: true,
+                ..Fake::default()
+            },
+        ] {
+            let error = open(&f.0, "test", &store).err().unwrap();
+            assert_eq!(error, UNAVAILABLE);
+            assert!(store.keys.borrow().is_empty());
+            assert_eq!(fs::read_to_string(&f.0).unwrap(), LEGACY);
+        }
+        let store = Fake::default();
+        assert!(initialize(f.0.parent().unwrap(), "test", LEGACY.as_bytes(), &store).is_err());
+        assert!(store.keys.borrow().is_empty());
+        assert_eq!(fs::read_dir(f.0.parent().unwrap()).unwrap().count(), 1);
+        assert_eq!(open(&f.0, "test", &store).unwrap().entries.len(), 2);
+    }
+
+    #[test]
+    fn protected_records_never_regenerate_missing_keys_or_accept_tampering() {
+        let f = Fixture::new();
+        let store = Fake::default();
+        let file = serde_json::from_str::<ProviderFile>(LEGACY).unwrap();
+        write(&f.0, "test", &file, &store).unwrap();
+        let raw = fs::read_to_string(&f.0).unwrap();
+        let missing = Fake::default();
+        assert!(open(&f.0, "test", &missing).is_err());
+        assert!(missing.keys.borrow().is_empty());
+        assert!(open(&f.0, "other", &store).is_err());
+        assert_eq!(fs::read_to_string(&f.0).unwrap(), raw);
+        let mut envelope = serde_json::from_str::<Envelope>(&raw).unwrap();
+        let mut data = STANDARD.decode(&envelope.ciphertext).unwrap();
+        data[0] ^= 1;
+        envelope.ciphertext = STANDARD.encode(data);
+        let changed = serde_json::to_string(&envelope).unwrap();
+        fs::write(&f.0, &changed).unwrap();
+        assert_eq!(open(&f.0, "test", &store).err().unwrap(), INVALID);
+        assert_eq!(fs::read_to_string(&f.0).unwrap(), changed);
+        fs::write(&f.0, &raw).unwrap();
+        assert_eq!(open(&f.0, "test", &store).unwrap().entries.len(), 2);
+    }
+
+    #[test]
+    fn unrecognized_files_are_never_rewritten() {
+        let f = Fixture::new();
+        let store = Fake::default();
+        for raw in [
+            r#"{"version":4,"entries":[]}"#,
+            r#"{"version":1,"entries":[{"secret":"fixture-key"}]}"#,
+            "not JSON",
+        ] {
+            fs::write(&f.0, raw).unwrap();
+            let error = open(&f.0, "test", &store).err().unwrap();
+            assert!(!error.contains("fixture-key"));
+            assert_eq!(fs::read_to_string(&f.0).unwrap(), raw);
+        }
+        assert!(store.keys.borrow().is_empty());
+    }
+
+    #[test]
+    #[ignore = "explicit local check using a temporary OS credential"]
+    fn system_key_round_trip() {
+        let f = Fixture::new();
+        let file = serde_json::from_str::<ProviderFile>(LEGACY).unwrap();
+        save(&f.0, "vaulttest", &file).unwrap();
+        let header: Envelope = serde_json::from_slice(&fs::read(&f.0).unwrap()).unwrap();
+        let result = load(&f.0, "vaulttest");
+        SystemStore.remove(&header.key_id);
+        assert!(matches!(
+            SystemStore::entry(&header.key_id).unwrap().get_secret(),
+            Err(keyring::Error::NoEntry)
+        ));
+        assert_eq!(result.unwrap().entries[0].secret, "fixture-key");
+    }
+}

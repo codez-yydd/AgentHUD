@@ -31,6 +31,7 @@ import type {
   ModelSpeedScope,
   ModelSpeedWindow,
   ModelsdevSyncResult,
+  LocalUsageSnapshot,
   OpencodeSnapshot,
   PricingConfig,
   PricingDiff,
@@ -567,6 +568,7 @@ export type CompareTokenSource =
   | "claude"
   | "cursor"
   | "kimi"
+  | "copilot"
   | "dsh"
   | "opencode"
   | "minimaxcode";
@@ -655,6 +657,17 @@ export async function fetchDshUsage(
   bucket: TrendBucket
 ): Promise<DshSnapshot> {
   return invoke<DshSnapshot>("get_dsh_usage", {
+    req: { from_ms: fromMs, to_ms: toMs, bucket },
+  });
+}
+
+/** Local Copilot CLI session accounting only. No quota or remote endpoint. */
+export async function fetchCopilotUsage(
+  fromMs: number,
+  toMs: number,
+  bucket: TrendBucket
+): Promise<LocalUsageSnapshot> {
+  return invoke<LocalUsageSnapshot>("get_copilot_usage", {
     req: { from_ms: fromMs, to_ms: toMs, bucket },
   });
 }
@@ -1133,7 +1146,12 @@ export async function removeProviderCredential(
   await invoke("remove_provider_credentials", { provider, id });
 }
 
-/** 重置某 provider 的凭证文件：删除后重建空骨架（持锁执行）。
+/** 系统凭据库不可用、解密失败及未知版本都应保留原文件，不能提示重置。 */
+export function isCredResettableError(message: string): boolean {
+  return message.includes("凭证文件解析失败（");
+}
+
+/** 重置某 provider 的凭证文件：原子替换为空骨架（持锁执行）。
  *  凭证文件损坏（JSON 解析失败）导致列表读取失败、增删改全废时的自愈
  *  入口，会清除该服务全部已存凭证——前端凭证卡二次确认后才调用。 */
 export async function resetProviderCredentials(

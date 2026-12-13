@@ -648,6 +648,7 @@ export type StatsTab =
   | "cursor"
   | "kimi"
   // 本地采集型（读取本地会话数据，无凭证可录、无订阅额度窗口）
+  | "copilot"
   | "dsh"
   // 凭证驱动的新 provider（通用额度面板，数据接入逐步上线）
   | "gemini"
@@ -690,8 +691,8 @@ export interface ModelSpeedWindow {
  *  null = 对应统计无可信样本/老库降级） */
 export interface ModelSpeedStat {
   modelId: string;
-  /** 来源名（后端 7 路："zcode"|"codex"|"claude"|"kimi"|"dsh"|"opencode"|
-   *  "minimaxcode"；分组键之一） */
+  /** 来源名（后端来源："zcode"|"codex"|"claude"|"kimi"|"dsh"|"opencode"|
+   *  "minimaxcode"|"copilot"；分组键之一） */
   source: string;
   provider: string;
   requests: number;
@@ -953,6 +954,12 @@ export interface ClaudeSnapshot {
   rate_limits_error?: string | null;
 }
 
+/** 本地用量与趋势。字段中不含订阅余额。 */
+export interface LocalUsageSnapshot {
+  stats: Stats;
+  trend: TrendPoint[];
+}
+
 // ===== DSH（DeepSeek Harness）用量统计（与 Rust dsh 模块结构一一对应）=====
 
 /** DSH 用量快照（get_dsh_usage 返回）。
@@ -960,10 +967,7 @@ export interface ClaudeSnapshot {
  *  本地采集型无订阅额度窗口，故**不含** rate_limits / rate_limits_error
  *  （额度区在通用面板里自动不渲染）。速度口径由后端置为 generation
  *  （真生成窗口）且 TTFT 有真值，展示层不出现 ≈ 前缀。 */
-export interface DshSnapshot {
-  stats: Stats;
-  trend: TrendPoint[];
-}
+export type DshSnapshot = LocalUsageSnapshot;
 
 // ===== OpenCode 用量统计（与 Rust opencode 模块结构一一对应）=====
 
@@ -975,10 +979,7 @@ export interface DshSnapshot {
  *  速度口径由后端置为 request_average（逐条 assistant 消息的平均），展示层
  *  自动加 ≈ 前缀；缓存率沿用 included 口径——本库归一化时把 cache_read 并进
  *  input_tokens（见 opencode.rs 模块头），故分母用 input 与 Codex 同款。 */
-export interface OpencodeSnapshot {
-  stats: Stats;
-  trend: TrendPoint[];
-}
+export type OpencodeSnapshot = LocalUsageSnapshot;
 
 // ===== MiniMax Code 用量统计（与 Rust minimaxcode 模块结构一一对应）=====
 
@@ -1452,6 +1453,7 @@ export type RequestLogSource =
   | "codex"
   | "claude"
   | "kimi"
+  | "copilot"
   | "dsh"
   | "opencode"
   | "minimaxcode";

@@ -26,6 +26,7 @@ export const AGENT_BRAND: Record<string, BrandIconName | null> = {
   claude: "claude",
   cursor: "cursor",
   kimi: "kimi",
+  copilot: "copilot",
   dsh: "dsh",
   gemini: "gemini",
   grok: "grok",

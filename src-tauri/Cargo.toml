@@ -48,6 +48,8 @@ webpki-roots = "1"
 base64 = "0.22"
 # 账号切换与额度查询：解密 ZCode 凭证（AES-256-GCM）
 aes-gcm = "0.10"
+zeroize = "1.8"
+getrandom = "0.3"
 sha2 = "0.10"
 # 自定义宠物导入与截图：图片解码/编码（png + jpeg + webp）
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
@@ -80,6 +82,7 @@ tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6.3", features = ["apple-native"] }
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 # 录屏 MP4 封装：VideoToolbox 出 H.264 裸流，mp4 crate 写容器（纯 Rust）
 mp4 = "0.14"
@@ -95,7 +98,11 @@ objc2-foundation = { version = "0.3", features = ["NSProcessInfo"] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["CGColorSpace", "CGDataProvider", "CGImage"] }
 objc2-vision = { version = "0.3", default-features = false, features = ["VNObservation", "VNRecognizeTextRequest", "VNRequest", "VNRequestHandler", "objc2-core-graphics"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6.3", features = ["sync-secret-service", "crypto-rust"] }
+
 [target.'cfg(windows)'.dependencies]
+keyring = { version = "3.6.3", features = ["windows-native"] }
 # 复用 Tauri 已锁定的 WebView2 接口，按窗口切换内存目标。
 webview2-com = "0.38.2"
 # 读取 Windows 系统代理设置（HKCU Internet Settings），wham/usage 实时额度查询用

@@ -1251,6 +1251,7 @@ pub(crate) fn query_trend_at(
                     input_tokens: row.get(3)?,
                     output_tokens: row.get(4)?,
                     cache_read_tokens: row.get(5)?,
+                    cache_write_tokens: 0,
                     total_tokens: row.get(6)?,
                 })
             })

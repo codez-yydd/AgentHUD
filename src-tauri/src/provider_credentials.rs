@@ -8,15 +8,17 @@
 //!
 //! 工程护栏（对齐 accounts.rs）：
 //! - provider id 只允许小写字母数字，防 `<provider>.json` 路径注入；
-//! - 全部写操作持模块级互斥锁串行化，读路径无锁（文件级 tmp+rename 原子写）；
+//! - 凭证读写及首次迁移持锁，presence 只探测文件，不访问系统凭据库；
 //! - 目录 0700 / 文件 0600（Unix；Windows 走 ACL 不处理）；
 //! - secret 永不进入任何日志；错误消息不含 secret 片段；
 //! - 前端永远拿不到明文：list 只返回掩码元数据（前 6 后 4），编辑时
 //!   secret 留空表示不变更（update 的入参口径）。
 //!
-//! 字段契约：磁盘 JSON 用 snake_case（version/entries/created_at/last_check），
+//! 字段契约：v1 明文在首次使用时迁移为 v2 加密文件，密钥由系统托管，
 //! 返回前端的 CredentialMeta 用 camelCase（与 types.ts 的 ProviderCredentialMeta
 //! 一一对应，参照 agent_theme 模块的 rename_all 先例）。
+
+mod vault;
 
 use crate::pricing::config_dir;
 use serde::{Deserialize, Serialize};
@@ -60,7 +62,7 @@ struct CredentialEntry {
     label: String,
     /// "apiKey" | "cookie" | "token"
     kind: String,
-    /// 凭证明文（仅落本机私有目录，永不返回前端）
+    /// 内存中用于查询，写入时由 vault 整体加密
     secret: String,
     /// Some("cn") | Some("global") | None
     #[serde(default)]
@@ -100,12 +102,19 @@ impl From<&CredentialEntry> for CredentialMeta {
     }
 }
 
-/// 磁盘上的 provider 凭证文件整体。
-#[derive(Debug, Serialize, Deserialize)]
+/// 解密后的凭证与操作期间持有的密钥。
+#[derive(Serialize, Deserialize)]
 struct ProviderFile {
     version: i32,
-    #[serde(default)]
     entries: Vec<CredentialEntry>,
+    #[serde(skip)]
+    key: Option<vault::Key>,
+}
+
+impl ProviderFile {
+    fn empty() -> Self {
+        Self { version: 1, entries: Vec::new(), key: None }
+    }
 }
 
 // ============================================================
@@ -206,9 +215,14 @@ pub(crate) fn atomic_write(path: &Path, contents: &str) -> Result<(), String> {
         .unwrap_or_else(|| "file".into());
     // 每次写入使用独立的临时文件，并发保存时不会截断彼此的内容。
     let tmp = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
         .open(&tmp)
         .map_err(|e| format!("创建临时文件失败: {e}"))?;
     harden_file(&tmp);
@@ -225,34 +239,23 @@ pub(crate) fn atomic_write(path: &Path, contents: &str) -> Result<(), String> {
     result
 }
 
-/// 读取 provider 文件；不存在视为空（首次添加前无需预建）。
-/// 文件损坏（手改出错的 JSON）返回错误提示重写，不静默清空用户凭证。
+/// 首次读取可能需要迁移，调用方必须持有 provider_lock。
 fn load_provider(provider: &str) -> Result<ProviderFile, String> {
-    let path = provider_path(provider)?;
-    match fs::read_to_string(&path) {
-        Ok(raw) => serde_json::from_str(&raw)
-            .map_err(|e| format!("凭证文件解析失败（{provider}）: {e}")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Ok(ProviderFile { version: 1, entries: vec![] })
-        }
-        Err(e) => Err(format!("读取凭证文件失败（{provider}）: {e}")),
-    }
+    vault::load(&provider_path(provider)?, provider)
 }
 
 fn save_provider(provider: &str, file: &ProviderFile) -> Result<(), String> {
     let dir = credentials_dir()?;
     fs::create_dir_all(&dir).map_err(|e| format!("创建凭证目录失败: {e}"))?;
     harden_dir(&dir);
-    let data = serde_json::to_string_pretty(file)
-        .map_err(|e| format!("序列化凭证失败: {e}"))?;
-    atomic_write(&dir.join(format!("{provider}.json")), &data)
+    vault::save(&provider_path(provider)?, provider, file)
 }
 
-/// secret 掩码：前 6 后 4；短串（<=10 字符）只露首尾各 2 位，避免整串泄露。
+/// secret 掩码：前 6 后 4；5–10 字符只露首尾各 2 位，更短时全部隐藏，避免整串泄露。
 fn mask_secret(secret: &str) -> String {
     let chars: Vec<char> = secret.chars().collect();
     let n = chars.len();
-    if n == 0 {
+    if n <= 4 {
         return "…".to_string();
     }
     if n <= 10 {
@@ -305,6 +308,7 @@ fn find_entry(file: &ProviderFile, id: &str) -> Option<usize> {
 // ============================================================
 
 fn list_meta(provider: &str) -> Result<Vec<CredentialMeta>, String> {
+    let _guard = provider_lock().lock().unwrap_or_else(|e| e.into_inner());
     Ok(load_provider(provider)?
         .entries
         .iter()
@@ -321,6 +325,9 @@ fn has_credentials(provider: &str) -> Result<bool, String> {
     }
     // DeepSeek Harness 同为纯本地型（读 ~/.dsh 会话日志，无凭证体系）：
     // presence = 会话目录存在，装了 DSH 的用户 tab 自动出现；没装则不出现。
+    if provider == "copilot" {
+        return Ok(crate::copilot::has_local_data());
+    }
     if provider == "dsh" {
         return Ok(crate::dsh::has_local_data());
     }
@@ -441,7 +448,7 @@ pub(crate) fn add_entry_if_empty(
     Ok(true)
 }
 
-/// 重置某 provider 的凭证文件：删除后重建空骨架（持锁，避免与并发写交错）。
+/// 重置某 provider 的凭证文件：原子替换为空骨架（持锁，避免与并发写交错）。
 /// 凭证文件损坏（JSON 解析失败）时 list/add/update/remove 全部失败，此为
 /// 前端「重置凭证文件」自愈入口的内部实现；provider 合法性由 provider_path
 /// 校验（防路径注入）。文件不存在视为已重置（幂等）。
@@ -449,14 +456,13 @@ fn reset_provider(provider: &str) -> Result<(), String> {
     let _guard = provider_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let path = provider_path(provider)?;
-    match fs::remove_file(&path) {
-        Ok(()) => {}
-        // 文件本就不存在：与「已重置」等价，继续重建骨架保证幂等
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("删除凭证文件失败: {e}")),
+    // 只有无法解析的旧文件能重置。锁定、缺少密钥或未知版本时保留原文件。
+    match load_provider(provider) {
+        Err(e) if e.starts_with("凭证文件解析失败") => save_provider(provider, &ProviderFile::empty()),
+        Ok(file) if file.entries.is_empty() => Ok(()),
+        Err(e) => Err(e),
+        Ok(_) => Err("凭证文件可正常读取，请逐条删除凭证".into()),
     }
-    save_provider(provider, &ProviderFile { version: 1, entries: vec![] })
 }
 
 /// 更新凭证。三个可选字段的语义：
@@ -543,12 +549,13 @@ pub(crate) struct CredentialQuerySnapshot {
     pub region: Option<String>,
 }
 
-/// 读取某 provider 全部凭证的查询快照（只读，不改任何状态）。
+/// 读取查询快照，首次访问迁移 v1 文件。
 /// 供 provider_quota 在持锁窗口外取快照：先快照 → 网络查询 → 再回写，
 /// 避免持 PROVIDER_LOCK 做网络请求。文件不存在视为空。
 pub(crate) fn load_query_snapshots(
     provider: &str,
 ) -> Result<Vec<CredentialQuerySnapshot>, String> {
+    let _guard = provider_lock().lock().unwrap_or_else(|e| e.into_inner());
     Ok(load_provider(provider)?
         .entries
         .into_iter()
@@ -710,7 +717,8 @@ mod tests {
         // 长串：前 6 后 4
         assert_eq!(mask_secret("sk-1234567890abcdef"), "sk-123…cdef");
         // 短串：只露首尾 2 位
-        assert_eq!(mask_secret("abc"), "ab…bc");
+        assert_eq!(mask_secret("a"), "…");
+        assert_eq!(mask_secret("abc"), "…");
         assert_eq!(mask_secret("1234567890"), "12…90");
         assert_eq!(mask_secret(""), "…");
         // 掩码永远短于明文（长串 6+1+4=11 < 明文）

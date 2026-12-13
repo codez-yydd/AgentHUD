@@ -8,6 +8,7 @@ import type {
   CurrentModel,
   CursorSnapshot,
   DshSnapshot,
+  LocalUsageSnapshot,
   KimiSnapshot,
   MinimaxcodeSnapshot,
   ModelStat,
@@ -66,6 +67,7 @@ interface Props {
   cursor: CursorSnapshot | null;
   kimi: KimiSnapshot | null;
   /** DSH（DeepSeek Harness）：纯本地采集型，快照无订阅额度窗口 */
+  copilot: LocalUsageSnapshot | null;
   dsh: DshSnapshot | null;
   /** OpenCode（本地 opencode.db 采集型）：快照同样只有 stats/trend，
    *  Go 套餐额度不在快照里（走 providerQuota["opencodego"] 另一条链路） */
@@ -267,6 +269,7 @@ function buildModelRows(
   claude: ClaudeSnapshot | null,
   cursor: CursorSnapshot | null,
   kimi: KimiSnapshot | null,
+  copilot: LocalUsageSnapshot | null,
   dsh: DshSnapshot | null,
   opencode: OpencodeSnapshot | null,
   minimaxcode: MinimaxcodeSnapshot | null,
@@ -394,28 +397,33 @@ function buildModelRows(
   // DSH（DeepSeek Harness）：与 Codex/Claude/Kimi 行同款（DeepSeek 蓝）。
   // 其 provider 是自由字符串（deepseek-account / 第三方路由），故 key 带
   // provider_id 避免同名模型跨 provider 撞行。
-  for (const m of dsh?.stats.by_model ?? []) {
-    const hasPrice = hasPositivePrice(m.model_id, pricing);
-    rows.push({
-      key: `dsh:${m.provider_id}:${m.model_id}`,
-      name: m.model_id,
-      source: "DeepSeek Harness",
-      color: AGENT_COLOR.dsh,
-      barBg: "bg-blue-500/10",
-      requests: m.requests,
-      tokens: m.total_tokens,
-      cost: modelCost(
-        m.model_id,
-        m.input_tokens,
-        m.output_tokens,
-        m.cache_read_tokens,
-        pricing,
-        currency,
-        fxRate, "dsh", m.cache_write_tokens
-      ),
-      hasPrice,
-      mergedNote: mergedNoteOf(m),
-    });
+  for (const [source, label, snapshot] of [
+    ["dsh", "DeepSeek Harness", dsh],
+    ["copilot", "GitHub Copilot CLI", copilot],
+  ] as const) {
+    for (const m of snapshot?.stats.by_model ?? []) {
+      const hasPrice = hasPositivePrice(m.model_id, pricing);
+      rows.push({
+        key: `${source}:${m.provider_id}:${m.model_id}`,
+        name: m.model_id,
+        source: label,
+        color: AGENT_COLOR[source],
+        barBg: source === "dsh" ? "bg-blue-500/10" : "bg-violet-500/10",
+        requests: m.requests,
+        tokens: m.total_tokens,
+        cost: modelCost(
+          m.model_id,
+          m.input_tokens,
+          m.output_tokens,
+          m.cache_read_tokens,
+          pricing,
+          currency,
+          fxRate, source, m.cache_write_tokens
+        ),
+        hasPrice,
+        mergedNote: mergedNoteOf(m),
+      });
+    }
   }
 
   // OpenCode：与 Codex/Claude/Kimi 行同款（orange 品牌色，同面板主题色）。
@@ -626,6 +634,7 @@ export function SummaryTab({
   claude,
   cursor,
   kimi,
+  copilot,
   dsh,
   opencode,
   minimaxcode,
@@ -664,6 +673,7 @@ export function SummaryTab({
     claudeError,
     cursorError,
     kimiError,
+    copilotError,
     dshError,
     opencodeError,
     minimaxcodeError,
@@ -1145,6 +1155,24 @@ export function SummaryTab({
       empty: kimiEmpty,
     },
     {
+      id: "copilot",
+      name: "GitHub Copilot CLI",
+      color: AGENT_COLOR.copilot,
+      tintBg: "rgba(115, 86, 215, 0.07)",
+      nameClass: "text-violet-700",
+      badge: copilot?.stats.current_model?.model_id ?? null,
+      badgeClass: "bg-violet-600/12 text-violet-700",
+      badgeIsModel: true,
+      cost: (copilot?.trend ?? []).reduce(
+        (sum, point) => sum + (currency === "cny" ? point.cost_cny : point.cost_usd), 0
+      ),
+      tokens: copilot?.stats.overall.total_tokens ?? 0,
+      loaded: copilot != null || copilotError != null,
+      currentModel: copilot?.stats.current_model ?? null,
+      cacheHitPct: cacheHitPctIncluded(copilot?.stats.overall),
+      metrics: [],
+    },
+    {
       // DSH（DeepSeek Harness）：纯本地采集型（~/.dsh 会话数据），与
       // claude/kimi 同级——有花费/token 与速度，但**没有订阅额度窗口**
       // （后端无 rate_limits 字段），故 metrics 恒为空数组。
@@ -1285,6 +1313,7 @@ export function SummaryTab({
   const kimiTrendMap = new Map<string, TrendPoint>();
   (kimi?.trend ?? []).forEach((p) => kimiTrendMap.set(p.label, p));
   // DSH 趋势桶同样自带双货币花费（后端 get_dsh_usage 用同一套 cost_for 折算）
+  const copilotTrendMap = new Map((copilot?.trend ?? []).map((p) => [p.label, p]));
   const dshTrendMap = new Map<string, TrendPoint>();
   (dsh?.trend ?? []).forEach((p) => dshTrendMap.set(p.label, p));
   // OpenCode 趋势桶同款（后端 get_opencode_usage 用同一套 cost_for 折算）
@@ -1311,6 +1340,7 @@ export function SummaryTab({
   claudeTrendMap.forEach((_point, label) => addTrendLabel(label));
   cursorDailyMap.forEach((_point, label) => addTrendLabel(label));
   kimiTrendMap.forEach((_point, label) => addTrendLabel(label));
+  copilotTrendMap.forEach((_point, label) => addTrendLabel(label));
   dshTrendMap.forEach((_point, label) => addTrendLabel(label));
   opencodeTrendMap.forEach((_point, label) => addTrendLabel(label));
   minimaxcodeTrendMap.forEach((_point, label) => addTrendLabel(label));
@@ -1329,6 +1359,7 @@ export function SummaryTab({
     const x = codexTrendMap.get(label);
     const a = claudeTrendMap.get(label);
     const k = kimiTrendMap.get(label);
+    const cp = copilotTrendMap.get(label);
     const d = dshTrendMap.get(label);
     const o = opencodeTrendMap.get(label);
     const m = minimaxcodeTrendMap.get(label);
@@ -1339,6 +1370,7 @@ export function SummaryTab({
         (x?.total_tokens ?? 0) +
         (a?.total_tokens ?? 0) +
         (k?.total_tokens ?? 0) +
+        (cp?.total_tokens ?? 0) +
         (d?.total_tokens ?? 0) +
         (o?.total_tokens ?? 0) +
         (m?.total_tokens ?? 0) +
@@ -1348,6 +1380,7 @@ export function SummaryTab({
         (x?.requests ?? 0) +
         (a?.requests ?? 0) +
         (k?.requests ?? 0) +
+        (cp?.requests ?? 0) +
         (d?.requests ?? 0) +
         (o?.requests ?? 0) +
         (m?.requests ?? 0),
@@ -1356,6 +1389,7 @@ export function SummaryTab({
         (x?.cost_cny ?? 0) +
         (a?.cost_cny ?? 0) +
         (k?.cost_cny ?? 0) +
+        (cp?.cost_cny ?? 0) +
         (d?.cost_cny ?? 0) +
         (o?.cost_cny ?? 0) +
         (m?.cost_cny ?? 0) +
@@ -1365,6 +1399,7 @@ export function SummaryTab({
         (x?.cost_usd ?? 0) +
         (a?.cost_usd ?? 0) +
         (k?.cost_usd ?? 0) +
+        (cp?.cost_usd ?? 0) +
         (d?.cost_usd ?? 0) +
         (o?.cost_usd ?? 0) +
         (m?.cost_usd ?? 0) +
@@ -1381,6 +1416,7 @@ export function SummaryTab({
     claude,
     cursor,
     kimi,
+    copilot,
     dsh,
     opencode,
     minimaxcode,

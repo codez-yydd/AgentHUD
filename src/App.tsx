@@ -204,6 +204,7 @@ export default function App() {
     const prev = prevPresenceRef.current;
     const next: Record<string, boolean> = { ...prev };
     const pairs: ReadonlyArray<{ probe: string; agent: AgentId }> = [
+      { probe: "copilot", agent: "copilot" },
       ...CREDENTIAL_AGENTS.map((id) => ({
         probe: id as string,
         agent: id as AgentId,

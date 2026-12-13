@@ -62,6 +62,7 @@ import {
   fetchClaudeUsage,
   fetchCodexUsage,
   fetchCursorUsage,
+  fetchCopilotUsage,
   fetchDshUsage,
   fetchKimiUsage,
   fetchMinimaxcodeUsage,
@@ -375,6 +376,10 @@ async function loadAgentDays(
     }
     case "kimi": {
       addTrendDays((await fetchKimiUsage(fromMs, toMs, TREND_BUCKET)).trend, days);
+      break;
+    }
+    case "copilot": {
+      addTrendDays((await fetchCopilotUsage(fromMs, toMs, TREND_BUCKET)).trend, days);
       break;
     }
     case "dsh": {

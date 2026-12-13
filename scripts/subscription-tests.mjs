@@ -8,11 +8,33 @@ const server = await createServer({
   optimizeDeps: { noDiscovery: true },
 });
 try {
-  const [agents, model, { zh }, { en }] = await Promise.all(
-    ["agentVisibility", "dashboard/quota/model", "i18n/zh", "i18n/en"].map(
+  const [agents, model, { zh }, { en }, { isCredResettableError }] = await Promise.all(
+    ["agentVisibility", "dashboard/quota/model", "i18n/zh", "i18n/en", "api"].map(
       (name) => server.ssrLoadModule(`/src/${name}.ts`)
     )
   );
+  const [logs, overview, compare] = await Promise.all(
+    ["logs", "overview", "compare"].map((page) =>
+      server.ssrLoadModule(`/src/dashboard/${page}/model.ts`)
+    )
+  );
+  assert(agents.PRESENCE_PROVIDERS.includes("copilot"));
+  assert(!agents.CREDENTIAL_AGENTS.includes("copilot"));
+  assert(agents.isLocalCollectAgent("copilot"));
+  assert(overview.USAGE_AGENT_IDS.includes("copilot"));
+  assert.equal(overview.agentLabel("copilot"), "GitHub Copilot CLI");
+  assert(logs.LOG_SOURCES.includes("copilot"));
+  assert.equal(logs.sourceLabel("copilot"), "GitHub Copilot CLI");
+  assert.equal(compare.LOCAL_COMPARE_SOURCE.copilot, "copilot");
+  assert.equal(compare.remoteSourceOf("copilot"), undefined);
+  for (const lang of [zh, en]) {
+    assert(lang["settings.agentCopilotDesc"]);
+    assert(lang["stats.copilotHint"]);
+  }
+  assert(isCredResettableError("读取凭证失败：凭证文件解析失败（kilo）"));
+  for (const message of ["系统凭据库不可用", "无法验证加密凭证", "凭证文件版本不受支持", "无法访问凭证文件"]) {
+    assert(!isCredResettableError(message));
+  }
   for (const id of ["kilo", "synthetic"]) {
     assert(agents.CREDENTIAL_AGENTS.includes(id));
     assert(agents.PRESENCE_PROVIDERS.includes(id));

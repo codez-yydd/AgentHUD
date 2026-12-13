@@ -1,6 +1,6 @@
 //! 会话维度取数（主窗口「会话」页）。
 //!
-//! 数据源与请求日志页完全一致（`request_logs` 的 7 个本地来源，只读打开、
+//! 数据源与请求日志页完全一致（`request_logs` 的本地来源，只读打开、
 //! 查询前触发节流增量导入），区别只是**把行按「来源 + 会话 id」重新分组**，回答两个
 //! 问题：
 //!
@@ -135,6 +135,10 @@ pub(crate) fn prompt_tokens_of(
     cache_read_tokens: i64,
     cache_write_tokens: i64,
 ) -> i64 {
+    // Copilot CLI input includes both cache reads and writes.
+    if source == "copilot" {
+        return input_tokens.max(0);
+    }
     let base = input_tokens
         .max(0)
         .saturating_add(cache_write_tokens.max(0));

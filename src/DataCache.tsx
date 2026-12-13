@@ -19,6 +19,7 @@ import type {
   CursorSnapshot,
   DeviceInfo,
   DshSnapshot,
+  LocalUsageSnapshot,
   KimiSnapshot,
   MinimaxcodeSnapshot,
   ModelStat,
@@ -43,6 +44,7 @@ import {
   fetchCodexUsage,
   fetchCursorUsage,
   fetchDshUsage,
+  fetchCopilotUsage,
   fetchKimiUsage,
   fetchMinimaxcodeUsage,
   fetchOpencodeUsage,
@@ -355,7 +357,7 @@ function emptyLocalCollectEntry<
  *  四源共用：新增同类来源只需在 DataCache 里再声明一次这组字段。 */
 interface LocalCollectAgent<T extends LocalCollectSnapshot> {
   /** 远端同步协议里的来源名（server 白名单同值，**不是** UI 侧 AgentId） */
-  source: "kimi" | "dsh" | "opencode" | "minimaxcode";
+  source: "kimi" | "dsh" | "opencode" | "minimaxcode" | null;
   /** 完全无数据时的错误文案填充名（与各 EMPTY_* 的展示名一致） */
   label: string;
   fetchLocal: (from: number, to: number, bucket: TrendBucket) => Promise<T>;
@@ -367,7 +369,7 @@ interface LocalCollectAgent<T extends LocalCollectSnapshot> {
    *  置空（Kimi 的 rate_limits 是本机 OAuth 查询结果；DSH 无额度窗口；
    *  OpenCode / MiniMax Code 的套餐额度走 providerQuota 另一条链路——
    *  远端只有明细，本来就没有这些数据）。 */
-  makeRemoteOnly: (
+  makeRemoteOnly?: (
     remote: RemoteUsage,
     pricing: PricingConfig,
     fxRate: number,
@@ -455,7 +457,7 @@ async function refreshLocalCollectRangeImpl<T extends LocalCollectSnapshot>(
           })
       );
     }
-    if (wantRemote && ctx.syncConfig) {
+    if (source && makeRemoteOnly && wantRemote && ctx.syncConfig) {
       const opts =
         df === "all"
           ? { excludeDevice: ctx.syncConfig.device_id, source }
@@ -479,7 +481,7 @@ async function refreshLocalCollectRangeImpl<T extends LocalCollectSnapshot>(
     let snapshot: T | null;
     if (df === "local") {
       snapshot = local;
-    } else if (remote && !local) {
+    } else if (remote && !local && makeRemoteOnly) {
       snapshot = makeRemoteOnly(remote, ctx.pricing, ctx.fxRate, bucket);
     } else if (local && remote) {
       snapshot = {
@@ -569,7 +571,7 @@ const EMPTY_KIMI: KimiEntry = emptyLocalCollectEntry();
  *  rate_limits 字段）。 */
 type DshEntry = LocalCollectEntry<DshSnapshot>;
 
-const EMPTY_DSH: DshEntry = emptyLocalCollectEntry();
+const EMPTY_LOCAL_USAGE: DshEntry = emptyLocalCollectEntry();
 
 /** OpenCode 快照条目：与 DshEntry 同款形状同款理由——本地采集型快照
  *  **不含** rate_limits（Go 套餐额度是并列的另一条来源，走 providerQuota），
@@ -666,6 +668,8 @@ export interface DataCacheValue {
   dsh: DshSnapshot | null;
   /** DSH 错误信息（如未安装 / 无 ~/.dsh 会话目录，不阻塞其他来源展示） */
   dshError: string | null;
+  copilot: LocalUsageSnapshot | null;
+  copilotError: string | null;
 
   // ===== OpenCode 数据（当前范围，读缓存；纯本地采集型，快照只有
   //      stats/trend；Go 套餐额度在 providerQuota["opencodego"] 里）=====
@@ -1155,18 +1159,21 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
   const [credentials, setCredentials] = useState<
     Record<string, ProviderCredentialMeta[]>
   >({});
-  const credentialsInflight = useRef<Set<string>>(new Set());
+  // 同一服务并发读取共用结果和失败原因，避免凭据库锁定时后来的调用误判为成功。
+  const credentialsInflight = useRef(new Map<string, Promise<void>>());
 
   const refreshCredentials = useCallback((provider: string): Promise<void> => {
-    if (credentialsInflight.current.has(provider)) return Promise.resolve();
-    credentialsInflight.current.add(provider);
-    return listProviderCredentials(provider)
+    const pending = credentialsInflight.current.get(provider);
+    if (pending) return pending;
+    const request = listProviderCredentials(provider)
       .then((entries) => {
         setCredentials((prev) => ({ ...prev, [provider]: entries }));
       })
       .finally(() => {
         credentialsInflight.current.delete(provider);
       });
+    credentialsInflight.current.set(provider, request);
+    return request;
   }, []);
 
   // ===== 通用 provider 额度缓存（120s 独立轮询 + 手动刷新）=====
@@ -1209,6 +1216,8 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
    *  消费登记项触发，不再登记，防无限循环）。 */
   const refreshProviderQuota = useCallback(
     (provider: string, opts?: { force?: boolean }): Promise<void> => {
+      // Copilot presence 表示本地会话目录存在，不触发凭证查询。
+      if (provider === "copilot") return Promise.resolve();
       // 单轮查询（去重检查在外层）：inflight 标记 → 查询 → 回写/保旧
       const runRound = (): Promise<void> => {
         providerQuotaInflight.current.add(provider);
@@ -1311,6 +1320,12 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
   const codexInflight = useRef<Set<string>>(new Set());
   const claudeInflight = useRef<Set<string>>(new Set());
   const kimiInflight = useRef<Set<string>>(new Set());
+  const [copilotCache, setCopilotCache] = useState<
+    Record<string, LocalCollectEntry<LocalUsageSnapshot>>
+  >({});
+  const copilotInflight = useRef<Set<string>>(new Set());
+  const copilotCacheRef = useRef(copilotCache);
+  useEffect(() => { copilotCacheRef.current = copilotCache; }, [copilotCache]);
   const dshInflight = useRef<Set<string>>(new Set());
   const opencodeInflight = useRef<Set<string>>(new Set());
   const minimaxcodeInflight = useRef<Set<string>>(new Set());
@@ -1857,6 +1872,23 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
         from,
         to,
         bucket
+      ),
+    [refreshLocalCollectRange]
+  );
+
+  // Copilot CLI has no sync source or quota endpoint.
+  const refreshCopilotRange = useCallback(
+    (df: string, key: string, from: number, to: number, bucket: TrendBucket) =>
+      refreshLocalCollectRange(
+        {
+          source: null,
+          label: "GitHub Copilot CLI",
+          fetchLocal: fetchCopilotUsage,
+          inflight: copilotInflight.current,
+          setCache: setCopilotCache,
+          reloadAgentQuota: false,
+        },
+        df, key, from, to, bucket
       ),
     [refreshLocalCollectRange]
   );
@@ -2457,12 +2489,12 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     const bucket = bucketOf(range);
     for (const refresh of [
       refreshZaiRange, refreshCodexRange, refreshClaudeRange, refreshKimiRange,
-      refreshDshRange, refreshOpencodeRange, refreshMinimaxcodeRange,
+      refreshDshRange, refreshCopilotRange, refreshOpencodeRange, refreshMinimaxcodeRange,
     ]) {
       void refresh(deviceFilter, key, from, to, bucket);
     }
   }, [deviceFilter, refreshZaiRange, refreshCodexRange, refreshClaudeRange, refreshKimiRange,
-    refreshDshRange, refreshOpencodeRange, refreshMinimaxcodeRange]);
+    refreshDshRange, refreshCopilotRange, refreshOpencodeRange, refreshMinimaxcodeRange]);
 
   const refreshCursorPreset = useCallback((range: RangePreset) => {
     // 每轮只在当前范围读一次汇率。
@@ -2563,6 +2595,10 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     if (!kEntry || Date.now() - kEntry.ts > KIMI_STALE_MS) {
       refreshKimiRange(deviceFilter, zKey, f, t, trendBucket);
     }
+    const cpEntry = copilotCacheRef.current[zKey];
+    if (!cpEntry || Date.now() - cpEntry.ts > DSH_STALE_MS) {
+      refreshCopilotRange(deviceFilter, zKey, f, t, trendBucket);
+    }
     const dEntry = dshCacheRef.current[zKey];
     if (!dEntry || Date.now() - dEntry.ts > DSH_STALE_MS) {
       refreshDshRange(deviceFilter, zKey, f, t, trendBucket);
@@ -2575,7 +2611,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     if (!mEntry || Date.now() - mEntry.ts > MINIMAXCODE_STALE_MS) {
       refreshMinimaxcodeRange(deviceFilter, zKey, f, t, trendBucket);
     }
-  }, [rangesEnabled, preset, custom, deviceFilter, trendBucket, refreshZaiRange, refreshCursorRange, refreshCodexRange, refreshClaudeRange, refreshKimiRange, refreshDshRange, refreshOpencodeRange, refreshMinimaxcodeRange]);
+  }, [rangesEnabled, preset, custom, deviceFilter, trendBucket, refreshZaiRange, refreshCursorRange, refreshCodexRange, refreshClaudeRange, refreshKimiRange, refreshDshRange, refreshCopilotRange, refreshOpencodeRange, refreshMinimaxcodeRange]);
 
   // ===== 持久化：小对象（体积小，序列化无感知）state 变化即同步落盘；
   //      大缓存（zai/cursor/codex/claude/kimi/dsh/opencode/minimaxcode/
@@ -2671,13 +2707,14 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     refreshCodexRange(deviceFilter, zKey, f, t, trendBucket);
     refreshClaudeRange(deviceFilter, zKey, f, t, trendBucket);
     refreshKimiRange(deviceFilter, zKey, f, t, trendBucket);
+    refreshCopilotRange(deviceFilter, zKey, f, t, trendBucket);
     refreshDshRange(deviceFilter, zKey, f, t, trendBucket);
     refreshOpencodeRange(deviceFilter, zKey, f, t, trendBucket);
     refreshMinimaxcodeRange(deviceFilter, zKey, f, t, trendBucket);
     refreshCursorRange(rangeKey(preset, custom), f, t);
     // 额度采样由上述后台命令写入，稍后读取以覆盖本次手动刷新产生的快照。
     window.setTimeout(loadAgentQuotaDeltas, 1_000);
-  }, [preset, custom, deviceFilter, trendBucket, refreshZaiRange, refreshCodexRange, refreshClaudeRange, refreshKimiRange, refreshDshRange, refreshOpencodeRange, refreshMinimaxcodeRange, refreshCursorRange, loadAgentQuotaDeltas]);
+  }, [preset, custom, deviceFilter, trendBucket, refreshZaiRange, refreshCodexRange, refreshClaudeRange, refreshKimiRange, refreshDshRange, refreshCopilotRange, refreshOpencodeRange, refreshMinimaxcodeRange, refreshCursorRange, loadAgentQuotaDeltas]);
 
   const refreshQuota = useCallback(() => loadQuota(), [loadQuota]);
   const refreshAccountQuotas = useCallback(
@@ -2693,7 +2730,8 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
   const curCodex = codexCache[curZaiKey] ?? EMPTY_CODEX;
   const curClaude = claudeCache[curZaiKey] ?? EMPTY_CLAUDE;
   const curKimi = kimiCache[curZaiKey] ?? EMPTY_KIMI;
-  const curDsh = dshCache[curZaiKey] ?? EMPTY_DSH;
+  const curCopilot = copilotCache[curZaiKey] ?? EMPTY_LOCAL_USAGE;
+  const curDsh = dshCache[curZaiKey] ?? EMPTY_LOCAL_USAGE;
   const curOpencode = opencodeCache[curZaiKey] ?? EMPTY_OPENCODE;
   const curMinimaxcode = minimaxcodeCache[curZaiKey] ?? EMPTY_MINIMAXCODE;
 
@@ -2705,6 +2743,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     curClaude.ts,
     curKimi.ts,
     curDsh.ts,
+    curCopilot.ts,
     curOpencode.ts,
     curMinimaxcode.ts,
   ].filter((t) => t > 0);
@@ -2716,6 +2755,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     curClaude.refreshing ||
     curKimi.refreshing ||
     curDsh.refreshing ||
+    curCopilot.refreshing ||
     curOpencode.refreshing ||
     curMinimaxcode.refreshing;
 
@@ -2793,6 +2833,10 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
           }
         : curDsh.snapshot,
       dshError: curDsh.error,
+      copilot: curCopilot.snapshot
+        ? { ...curCopilot.snapshot, stats: foldByModelStats(curCopilot.snapshot.stats) }
+        : null,
+      copilotError: curCopilot.error,
       opencode: curOpencode.snapshot
         ? {
             ...curOpencode.snapshot,
@@ -2845,6 +2889,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
       curCursor,
       curKimi,
       curDsh,
+      curCopilot,
       curOpencode,
       curMinimaxcode,
       fxRate,

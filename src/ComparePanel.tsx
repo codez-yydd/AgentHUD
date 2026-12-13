@@ -62,6 +62,7 @@ type CompareAgent =
   | "claude"
   | "cursor"
   | "kimi"
+  | "copilot"
   | "dsh"
   | "opencodego"
   | "minimax";
@@ -71,6 +72,7 @@ const COMPARE_AGENTS: CompareAgent[] = [
   "claude",
   "cursor",
   "kimi",
+  "copilot",
   "dsh",
   "opencodego",
   "minimax",
@@ -89,6 +91,7 @@ const AGENT_META: Record<
   // 同值），其他设备上传的 DSH 用量能和本机一起计入对比；无周额度窗口
   // （AGENT_WINDOW_KEY 不登记 → 不建额度系列）。
   dsh: { label: "DeepSeek Harness", brand: "dsh", remoteSource: "dsh" },
+  copilot: { label: "GitHub Copilot CLI", brand: "copilot" },
   // 凭证驱动的新 provider（对比页暂未纳入，元数据先补齐保证类型完整）
   gemini: { label: "Gemini", brand: "gemini" },
   grok: { label: "Grok", brand: "grok" },
@@ -153,6 +156,7 @@ const LOCAL_COMPARE_SOURCE: Record<CompareAgent, CompareTokenSource> = {
   claude: "claude",
   cursor: "cursor",
   kimi: "kimi",
+  copilot: "copilot",
   dsh: "dsh",
   opencodego: "opencode",
   minimax: "minimaxcode",

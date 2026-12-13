@@ -142,8 +142,9 @@ export function ManualCredentialsSection() {
 
   // 卸载后丢弃在途响应（本页可被侧栏切走）
   const aliveRef = useRef(true);
-  useEffect(() => () => {
-    aliveRef.current = false;
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => { aliveRef.current = false; };
   }, []);
 
   const load = useCallback(async () => {
@@ -290,13 +291,24 @@ export function ManualCredentialsSection() {
 
         {loadError && (
           <AlertBanner type="error">
-            {t("dashboard.accounts.manualLoadError", { error: loadError })}
+            {t("dashboard.accounts.manualLoadError", { error: loadError })}{" "}
+            <button
+              type="button"
+              className="db-btn db-btn--sm"
+              disabled={loading || busy}
+              onClick={() => {
+                setLoading(true);
+                void load();
+              }}
+            >
+              {t("dashboard.accounts.retry")}
+            </button>
           </AlertBanner>
         )}
 
         {loading ? (
           <Skeleton className="h-20 w-full" />
-        ) : (
+        ) : loadError && rows.length === 0 ? null : (
           <div className="db-table-wrap">
             <table className="db-table db-acc-manual">
               <thead>

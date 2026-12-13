@@ -73,6 +73,7 @@ export const settings = {
   // DeepSeek Harness：本地采集型（用量无凭证可录），但面板底部提供
   // 「DeepSeek 平台余额」区（手动 DeepSeek 开放平台 API Key），仍为默认隐藏，
   // 由设置页开关控制（这是没装过 DSH、只想看余额的用户进入面板的唯一入口）
+  "settings.agentCopilotDesc": "读取 GitHub Copilot CLI 本机会话用量，不查询订阅额度，不上传记录。",
   "settings.agentDshDesc":
     "DeepSeek Harness 用量与花费（读取本地 ~/.dsh 会话数据；可添加 DeepSeek 平台 API Key 查看账户余额）",
   // 凭证驱动的新 provider：默认隐藏，启用或添加凭证后展示对应标签

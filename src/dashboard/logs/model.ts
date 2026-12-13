@@ -43,6 +43,7 @@ export const LOG_SOURCES: RequestLogSource[] = [
   "dsh",
   "opencode",
   "minimaxcode",
+  "copilot",
 ];
 
 /** 来源 → UI 侧 AgentId：显示名与品牌元数据复用总览页同一份（速度页
@@ -53,6 +54,7 @@ export const SOURCE_AGENT: Record<RequestLogSource, UsageAgentId> = {
   codex: "codex",
   claude: "claude",
   kimi: "kimi",
+  copilot: "copilot",
   dsh: "dsh",
   opencode: "opencodego",
   minimaxcode: "minimax",
@@ -70,6 +72,7 @@ const SOURCE_SHORT: Record<RequestLogSource, string> = {
   codex: "Codex",
   claude: "Claude",
   kimi: "Kimi",
+  copilot: "Copilot",
   dsh: "DSH",
   opencode: "OpenCode",
   minimaxcode: "MiniMax",

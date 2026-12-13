@@ -1,5 +1,5 @@
 /**
- * 请求日志页（主窗口第四页）：7 个本地来源的请求级明细，按时间倒序分页；
+ * 请求日志页（主窗口第四页）：本地来源的请求级明细，按时间倒序分页；
  * 数据范围「全部设备」时后端再并入同步服务端上其他设备的明细（远端行带
  * device 字段，耗时 / 首字 / 速度恒为「—」）。
  *
@@ -759,7 +759,7 @@ export function LogsPage() {
     return options;
   }, [devices, device, syncConfig, deviceLabel, t]);
 
-  // 来源下拉：全部 + 7 个来源（显示名与总览页 agentLabel 同一份品牌元数据）
+  // 来源下拉：全部 + 各来源（显示名与总览页 agentLabel 同一份品牌元数据）
   const sourceOptions: DropdownOption[] = useMemo(
     () => [
       { value: "", label: t("dashboard.logs.sourceAll") },

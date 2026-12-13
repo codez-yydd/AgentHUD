@@ -666,7 +666,7 @@ export const dashboard = {
   "dashboard.accounts.manualTitle": "手动凭证",
   "dashboard.accounts.manualSub": "{count} 条凭证",
   "dashboard.accounts.manualHint":
-    "在本应用里保存的各服务 API Key / Cookie / Token，只显示掩码。保存后悬浮窗对应服务会自动出现并刷新额度；凭证文件只存在本机（~/.agenthud/credentials/）。",
+    "新凭证在本机加密保存，密钥由系统凭据库保管。旧文件首次读取时自动迁移。如遇凭据库锁定，请解锁后重新加载。",
   "dashboard.accounts.manualService": "服务",
   "dashboard.accounts.manualColSecret": "Key",
   "dashboard.accounts.manualColCheck": "最近校验",

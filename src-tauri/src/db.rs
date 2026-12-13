@@ -843,6 +843,9 @@ pub struct BucketModelStat {
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cache_read_tokens: i64,
+    /// Explicit cache writes when reported by the source (included in Copilot input).
+    #[serde(default)]
+    pub cache_write_tokens: i64,
     pub total_tokens: i64,
 }
 
@@ -946,6 +949,7 @@ pub fn query_trend(
                     input_tokens: row.get(3)?,
                     output_tokens: row.get(4)?,
                     cache_read_tokens: row.get(5)?,
+                    cache_write_tokens: 0,
                     total_tokens: row.get(6)?,
                 })
             })

@@ -9,6 +9,7 @@ mod alibaba;
 mod alibabatoken;
 mod claude;
 mod codex;
+mod copilot;
 mod codex_quota_analysis;
 mod cookie_util;
 mod credential_overview;
@@ -138,6 +139,7 @@ impl Billable for db::BucketModelStat {
     fn cache_read_tokens(&self) -> i64 {
         self.cache_read_tokens
     }
+    fn cache_write_tokens(&self) -> i64 { self.cache_write_tokens }
     fn total_tokens(&self) -> i64 { self.total_tokens }
 }
 
@@ -866,6 +868,9 @@ fn agent_token_trend_blocking(
         "dsh" => dsh::query_trend(from_ms, to_ms, "hour"),
         "opencode" => opencode::query_trend(from_ms, to_ms, "hour"),
         "minimaxcode" => minimaxcode::query_trend(from_ms, to_ms, "hour"),
+        "copilot" => local_agents::LocalAgentSource::query_trend(
+            &copilot::Copilot, from_ms, to_ms, "hour",
+        ),
         // Cursor 的 usage 在远端 events 接口，没有本地小时库；返回空数组
         // 而不是报错，汇总照常展示。
         _ => return Ok(Vec::new()),
@@ -1636,7 +1641,7 @@ async fn get_dsh_debug() -> Result<dsh::DshDebugInfo, String> {
 
 /// get_opencode_usage 的入参：时间范围 + 分桶粒度（"hour" | "day"）
 #[derive(Debug, Deserialize)]
-struct OpencodeUsageRequest {
+struct LocalUsageRequest {
     from_ms: i64,
     to_ms: i64,
     bucket: String,
@@ -1646,7 +1651,7 @@ struct OpencodeUsageRequest {
 /// 趋势（含花费）。**无额度字段**：Go 套餐额度走 opencodego 服务（官方
 /// /zen/go/v1/usage 或本地估算），本命令只出「本地会话用量」。
 #[derive(Debug, Serialize)]
-struct OpencodeSnapshot {
+struct LocalUsageSnapshot {
     stats: db::Stats,
     trend: Vec<TrendBucket>,
 }
@@ -1659,36 +1664,50 @@ struct OpencodeSnapshot {
 /// `reported_cost_usd`（见 opencode.rs 模块头）；本命令暂仍按本项目价格表
 /// 重算，需要官方口径时改用 opencode::query_reported_cost。
 #[tauri::command]
-async fn get_opencode_usage(req: OpencodeUsageRequest) -> Result<OpencodeSnapshot, String> {
+async fn get_opencode_usage(req: LocalUsageRequest) -> Result<LocalUsageSnapshot, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let stats = opencode::query_stats(req.from_ms, req.to_ms)?;
         let buckets = opencode::query_trend(req.from_ms, req.to_ms, &req.bucket)?;
-        let pricing = load_pricing().unwrap_or_default();
-
-        let fx = load_fx_rate();
-        let trend = buckets
-            .into_iter()
-            .map(|b| {
-                let cost_usd = b
-                    .by_model
-                    .iter()
-                    .map(|m| cost_for(m, &pricing.usd))
-                    .sum::<f64>();
-                TrendBucket {
-                    label: b.label,
-                    total_tokens: b.total_tokens,
-                    requests: b.requests,
-                    cost_cny: cost_usd * fx,
-                    cost_usd,
-                    by_model: bucket_models(&b.by_model),
-                }
-            })
-            .collect();
-
-        Ok(OpencodeSnapshot { stats, trend })
+        Ok(local_usage_snapshot(stats, buckets))
     })
     .await
     .map_err(|e| format!("OpenCode 查询任务失败: {e}"))?
+}
+
+#[tauri::command]
+async fn get_copilot_usage(req: LocalUsageRequest) -> Result<LocalUsageSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (stats, buckets) = copilot::snapshot(req.from_ms, req.to_ms, &req.bucket)?;
+        Ok(local_usage_snapshot(stats, buckets))
+    })
+    .await
+    .map_err(|e| format!("Copilot CLI 查询任务失败: {e}"))?
+}
+
+fn local_usage_snapshot(stats: db::Stats, buckets: Vec<db::TrendBucketRaw>) -> LocalUsageSnapshot {
+    let pricing = load_pricing().unwrap_or_default();
+
+    let fx = load_fx_rate();
+    let trend = buckets
+        .into_iter()
+        .map(|b| {
+            let cost_usd = b
+                .by_model
+                .iter()
+                .map(|m| cost_for(m, &pricing.usd))
+                .sum::<f64>();
+            TrendBucket {
+                label: b.label,
+                total_tokens: b.total_tokens,
+                requests: b.requests,
+                cost_cny: cost_usd * fx,
+                cost_usd,
+                by_model: bucket_models(&b.by_model),
+            }
+        })
+        .collect();
+
+    LocalUsageSnapshot { stats, trend }
 }
 
 /// 诊断 OpenCode 数据导入（排查"暂无数据"问题）
@@ -1710,7 +1729,7 @@ struct MinimaxcodeUsageRequest {
 }
 
 /// get_minimaxcode_usage 返回的 MiniMax Code 快照：本地 runtime-state.sqlite
-/// 导入库的统计 + 趋势（含花费）。字段与 `OpencodeSnapshot` 逐字段一致
+/// 导入库的统计 + 趋势（含花费）。字段与 `LocalUsageSnapshot` 逐字段一致
 /// （前端复用同一个用量面板组件，形状不同会渲染不出来），故与 OpenCode 一样
 /// **不含额度字段**：Coding Plan 额度是并列的另一条来源，走 get_provider_quota
 /// （provider 仍是既有的 `minimax`），本命令只出「本地用量」。
@@ -3987,10 +4006,11 @@ pub fn run() {
             // App 层 deepseek presence 探测：本地 DSH 平台登录态（grant）是否存在
             dsh::has_dsh_platform_grant,
             get_opencode_usage,
+            get_copilot_usage,
             get_opencode_debug,
             get_minimaxcode_usage,
             get_minimaxcode_debug,
-            // 主窗口「请求日志」页：7 个本地来源（scope=all 并入远端其他设备）
+            // 主窗口「请求日志」页：本地来源（scope=all 并入远端其他设备）
             // 的请求级明细分页 + 模型筛选清单（async 命令，内部 spawn_blocking）
             request_logs::get_request_logs,
             request_logs::get_request_log_models,
@@ -4137,7 +4157,7 @@ pub fn run() {
             island::stocks::island_stocks_refresh,
             island::stocks::island_stock_search,
             island::stocks::island_stock_minute,
-            // 模型用量（本机 7 个请求来源聚合）
+            // 模型用量（本机请求来源聚合）
             island::island_model_usage,
             // 媒体（Windows SMTC）
             island::media::island_media,

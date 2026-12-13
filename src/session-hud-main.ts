@@ -265,6 +265,7 @@ const AGENT_LABELS: Record<string, string> = {
   codex: "Codex",
   kimi: "Kimi Code",
   cursor: "Cursor",
+  copilot: "Copilot CLI",
   dsh: "DeepSeek Harness",
   // 键必须是后端来源名 "opencode"（Rust session_hud 的分组标识取自
   // local_agents::OPENCODE），不是 UI 侧的面板 id "opencodego"——

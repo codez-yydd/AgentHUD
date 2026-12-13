@@ -21,6 +21,7 @@ import { CodexPanel } from "./CodexPanel";
 import { ClaudePanel } from "./ClaudePanel";
 import { CursorPanel } from "./CursorPanel";
 import { KimiPanel } from "./KimiPanel";
+import { AgentUsagePanel } from "./AgentUsagePanel";
 import { DshPanel } from "./DshPanel";
 import { OpencodePanel } from "./OpencodePanel";
 import { MinimaxPanel } from "./MinimaxPanel";
@@ -248,6 +249,8 @@ export function StatsPanel({
     kimiError,
     dsh,
     dshError,
+    copilot,
+    copilotError,
     opencode,
     opencodeError,
     minimaxcode,
@@ -946,6 +949,23 @@ export function StatsPanel({
           pricing={pricing}
           agentQuotaDelta={agentQuotaDeltas.kimi?.weekly}
         />
+      ) : tab === "copilot" ? (
+        <AgentUsagePanel
+          snapshot={copilot ? { ...copilot, rate_limits: null } : null}
+          loading={!copilot && !copilotError}
+          error={copilotError}
+          currency={currency}
+          fxRate={fxRate}
+          trendBucket={trendBucket}
+          pricing={pricing}
+          empty={{
+            name: "GitHub Copilot CLI",
+            icon: "◈",
+            title: t("stats.copilotEmpty"),
+            hint: t("stats.copilotHint"),
+          }}
+          cacheRateMode="included"
+        />
       ) : tab === "dsh" ? (
         // DSH（DeepSeek Harness）：用量为纯本地采集（快照无 rate_limits，额度块
         // 自动不渲染）；面板底部另有「DeepSeek 平台余额」区（ProviderAccountsSection，
@@ -1029,6 +1049,7 @@ export function StatsPanel({
           claude={claude}
           cursor={cursor}
           kimi={kimi}
+          copilot={copilot}
           dsh={dsh}
           opencode={opencode}
           minimaxcode={minimaxcode}

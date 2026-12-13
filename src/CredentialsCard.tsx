@@ -8,6 +8,7 @@ import type {
 } from "./types";
 import {
   addProviderCredential,
+  isCredResettableError,
   pollKimiDeviceAuth,
   removeProviderCredential,
   resetProviderCredentials,
@@ -101,11 +102,13 @@ export function CredentialsCard({
   // 首挂载加载；读取失败只提示一次（旧缓存/事件刷新静默保留旧值）
   const [loadError, setLoadError] = useState<string | null>(null);
   useEffect(() => {
-    if (entries === undefined) {
-      refreshCredentials(provider).catch((e) =>
-        setLoadError(t("credentials.loadFail", { msg: String(e) }))
-      );
-    }
+    setLoadError(null);
+    if (entries !== undefined) return;
+    let active = true;
+    refreshCredentials(provider).catch((e) => {
+      if (active) setLoadError(t("credentials.loadFail", { msg: String(e) }));
+    });
+    return () => { active = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [provider, entries === undefined]);
 
@@ -228,7 +231,7 @@ export function CredentialsCard({
     }
   };
 
-  // 凭证文件损坏自愈：删除该 provider 凭证文件并重建空骨架（二次确认后执行），
+  // 凭证文件损坏自愈：原子替换损坏的文件（二次确认后执行），
   // 成功后清掉错误态并重拉列表，恢复增删改链路
   const [confirmReset, setConfirmReset] = useState(false);
   const handleReset = async () => {
@@ -407,12 +410,22 @@ export function CredentialsCard({
           <button
             onClick={() => {
               setActionError(null);
-              setConfirmReset(true);
+              if (isCredResettableError(loadError)) {
+                setConfirmReset(true);
+                return;
+              }
+              setBusy(true);
+              refreshCredentials(provider)
+                .then(() => notifyCredentialsChanged(provider))
+                .catch((e) => setLoadError(t("credentials.loadFail", { msg: String(e) })))
+                .finally(() => setBusy(false));
             }}
             disabled={busy}
             className="p-quotaerr__btn mt-1.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
           >
-            {t("credentials.resetFile")}
+            {isCredResettableError(loadError)
+              ? t("credentials.resetFile")
+              : t("dashboard.accounts.retry")}
           </button>
         </div>
       )}

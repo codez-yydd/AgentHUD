@@ -11,7 +11,7 @@ import type { MessageKey } from "./i18n";
 import { useI18n } from "./i18n";
 import { useDataCache } from "./DataCache";
 import type { AgentQuotaDelta, ProviderQuotaEntry } from "./types";
-import { resetProviderCredentials } from "./api";
+import { isCredResettableError, resetProviderCredentials } from "./api";
 import { notifyCredentialsChanged } from "./agentVisibility";
 import { QuotaCard, type QuotaCardRow } from "./panelCards";
 import { formatResetStamp } from "./format";
@@ -269,20 +269,6 @@ export function QuotaEntryCard({
       foot={foot}
       compact={compact}
     />
-  );
-}
-
-/**
- * 凭证文件损坏类错误的判定：Rust provider_credentials.rs 的 load_provider
- * 有两条同类错误前缀（均为硬编码中文、不受界面语言影响，includes 匹配可靠）：
- * - 「凭证文件解析失败（{provider}）: …」——合法 UTF-8 但 JSON 解析失败
- *   （典型：全 NUL 坏文件）；
- * - 「读取凭证文件失败（{provider}）: …」——非 UTF-8 乱码等读盘失败。
- * 两者都是「文件在但读不出」的同一故障形态，自愈入口相同，一并匹配。
- */
-function isCredResettableError(message: string): boolean {
-  return (
-    message.includes("凭证文件解析失败") || message.includes("读取凭证文件失败")
   );
 }
 

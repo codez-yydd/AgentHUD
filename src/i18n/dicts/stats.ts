@@ -69,6 +69,8 @@ export const stats = {
   "stats.claudeNotFound": "未检测到 Claude Code",
   "stats.claudeNotFoundHint":
     "请安装并使用 Anthropic Claude Code 产生本地会话记录\n（~/.claude/projects）后再查看",
+  "stats.copilotEmpty": "暂无 Copilot CLI 用量",
+  "stats.copilotHint": "请在 GitHub Copilot CLI 中完成一次任务。旧版可能要退出会话后才会写入统计。",
   "stats.dshNotFound": "未找到 DSH 会话数据",
   "stats.dshNotFoundHint":
     "请确认 DeepSeek Harness 已安装并使用过；数据读取自 ~/.dsh 会话目录。",

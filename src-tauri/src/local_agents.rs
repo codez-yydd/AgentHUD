@@ -751,7 +751,7 @@ impl LocalAgentSource for MinimaxcodeSource {
 // ============================================================
 // 注册表
 // ============================================================
-/// 四个实现各一份静态实例（零成本单元结构体，无内部状态）。
+/// 各实现各一份静态实例（零成本单元结构体，无内部状态）。
 static KIMI_SOURCE: KimiSource = KimiSource;
 static DSH_SOURCE: DshSource = DshSource;
 static OPENCODE_SOURCE: OpencodeSource = OpencodeSource;
@@ -761,7 +761,7 @@ static MINIMAXCODE_SOURCE: MinimaxcodeSource = MinimaxcodeSource;
 /// 数组顺序 = 各集成面里该族的稳定顺序（悬浮窗固定序、项目页默认来源顺序）；
 /// 用切片而不是定长数组，是为了让「加一行」真的只加一行（不必再改长度）。
 static SOURCES: &[&'static dyn LocalAgentSource] =
-    &[&KIMI_SOURCE, &DSH_SOURCE, &OPENCODE_SOURCE, &MINIMAXCODE_SOURCE];
+    &[&KIMI_SOURCE, &DSH_SOURCE, &OPENCODE_SOURCE, &MINIMAXCODE_SOURCE, &crate::copilot::Copilot];
 
 /// 全部本地读取型来源（顺序即注册顺序）。
 pub fn all() -> &'static [&'static dyn LocalAgentSource] {
@@ -1165,8 +1165,8 @@ mod tests {
         let names: Vec<&str> = all().iter().map(|s| s.source()).collect();
         assert_eq!(
             names,
-            [KIMI, DSH, OPENCODE, MINIMAXCODE],
-            "注册表覆盖 kimi/dsh/opencode/minimaxcode（顺序即各组固定序）"
+            [KIMI, DSH, OPENCODE, MINIMAXCODE, "copilot"],
+            "注册表覆盖 kimi/dsh/opencode/minimaxcode/copilot（顺序即各组固定序）"
         );
         // 名字唯一（否则 find 会静默取第一个，两个实现互相遮蔽）
         let mut uniq = names.clone();
@@ -1221,7 +1221,7 @@ mod tests {
     #[test]
     fn 注册表_待上传只计有游标的来源() {
         let cfg = SyncConfig::default();
-        // 生产注册表：四个来源都已接入同步上传（各自独立的 rowid 游标字段，
+        // 生产注册表：以下四个来源已接入同步上传（各自独立的 rowid 游标字段，
         // 命名口径 SyncConfig::last_uploaded_<source>_rowid），故都参与计数
         //（本断言只读游标字段，不触发任何派生库查询）
         assert_eq!(
@@ -1241,6 +1241,7 @@ mod tests {
             Some(cfg.last_uploaded_minimaxcode_rowid)
         );
 
+        assert!(find("copilot").unwrap().sync_cursor(&cfg).is_none());
         // 无游标来源（未来新增但尚未接入同步的 agent）：max_rowid 再大也计 0，
         // 不产生「永远有待上传」的假信号
         assert_eq!(NO_CURSOR.pending_rows(&cfg), 0);

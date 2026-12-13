@@ -26,7 +26,7 @@ import { CODEX_MODES } from "../../codexUsage";
 import { AGENT_VISIBILITY_OPTIONS } from "../../agentVisibility";
 
 /** 支持用量统计的 Agent（顺序即默认展示顺序）。
- *  这 8 个 agent id 同时是 BrandIcon 品牌名与 AGENT_COLOR / AGENT_GROUP 的
+ *  这些 agent id 同时是 BrandIcon 品牌名与 AGENT_COLOR / AGENT_GROUP 的
  *  键，展示时无需再做域映射；opencodego / minimax 的后端来源名异名
  *  （opencode / minimaxcode）只在需要传 source 的接口上才关心。 */
 export const USAGE_AGENT_IDS = [
@@ -35,6 +35,7 @@ export const USAGE_AGENT_IDS = [
   "claude",
   "cursor",
   "kimi",
+  "copilot",
   "dsh",
   "opencodego",
   "minimax",

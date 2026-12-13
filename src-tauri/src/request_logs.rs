@@ -39,7 +39,7 @@ mod island_usage;
 
 /// 全部来源（顺序即默认归并的稳定次序，同毫秒按此升序）。pub(crate)：
 /// model_speed（速度页多源聚合）与本模块共用同一份来源清单。
-pub(crate) const SOURCES: [&str; 7] = [
+pub(crate) const SOURCES: [&str; 8] = [
     "zcode",
     "codex",
     "claude",
@@ -47,6 +47,7 @@ pub(crate) const SOURCES: [&str; 7] = [
     "dsh",
     "opencode",
     "minimaxcode",
+    "copilot",
 ];
 
 /// 每页行数上下限与缺省（前端固定传 20；0 / 负数按缺省，超出按边界夹取）
@@ -63,7 +64,7 @@ const MAX_MODEL_OPTIONS: usize = 100;
 /// 请求日志的一行（一次模型请求）。字段为 snake_case，与既有 usage 系契约一致。
 #[derive(Debug, Clone, Serialize)]
 pub struct RequestLogRow {
-    /// 来源名："zcode" | "codex" | "claude" | "kimi" | "dsh" | "opencode" | "minimaxcode"
+    /// 来源名："zcode" | "codex" | "claude" | "kimi" | "dsh" | "opencode" | "minimaxcode" | "copilot"
     pub source: String,
     /// 请求开始时间（毫秒时间戳）
     pub started_at: i64,
@@ -345,7 +346,7 @@ fn refresh_log_sources(sources: &[&str]) {
 /// 前按名分发一次）。查询本身只读派生库不触发导入，刚结束的请求要等后台
 /// 导入线程（今日用量线程等）下一轮才入库；查询前先导入一次，日志页的刷新
 /// 才能带出刚结束的请求。zcode 直接读主库、无独立导入路（返回 None）；
-/// 其余 6 个来源各返回自己的 `import_incremental`（5 秒节流在各实现内部，
+/// 其余 7 个来源各返回自己的 `import_incremental`（5 秒节流在各实现内部，
 /// 失败由调用方记日志忽略，不影响查询）。
 pub(crate) fn import_fn_for_source(source: &str) -> Option<fn() -> Result<(), String>> {
     match source {
@@ -355,6 +356,7 @@ pub(crate) fn import_fn_for_source(source: &str) -> Option<fn() -> Result<(), St
         "kimi" => Some(crate::kimi::import_incremental),
         "minimaxcode" => Some(crate::minimaxcode::import_incremental),
         "opencode" => Some(crate::opencode::import_incremental),
+        "copilot" => Some(crate::copilot::import_incremental),
         _ => None,
     }
 }
@@ -399,6 +401,7 @@ fn source_db_path(source: &str) -> Result<PathBuf, String> {
         "kimi" => crate::kimi::kimi_db_path(),
         "dsh" => crate::dsh::dsh_db_path(),
         "opencode" => crate::opencode::opencode_db_path(),
+        "copilot" => crate::copilot::path(),
         "minimaxcode" => crate::minimaxcode::minimaxcode_db_path(),
         other => Err(format!("未知的请求日志来源: {other}")),
     }
@@ -457,7 +460,7 @@ fn session_meta_project_expr(conn: &Connection) -> Option<String> {
 fn project_expr(conn: &Connection, source: &str) -> Option<String> {
     match source {
         "codex" | "kimi" => session_meta_project_expr(conn),
-        "claude" | "dsh" | "opencode" | "minimaxcode" => row_project_expr(conn),
+        "claude" | "dsh" | "opencode" | "minimaxcode" | "copilot" => row_project_expr(conn),
         // zcode：主库无项目列，归属在 zcode_sessions 派生库（不做跨库解析）
         _ => None,
     }
@@ -1086,7 +1089,7 @@ fn query_source_trend(
     Ok(merged.into_values().collect())
 }
 
-/// 托盘菜单「用量」页的一次取数：本机 7 个请求级来源的汇总 + 趋势一次
+/// 托盘菜单「用量」页的一次取数：本机各请求级来源的汇总 + 趋势一次
 /// 打开各来源库完成（避免 summary/trend 两个命令重复打开 SQLite 库），
 /// 有同步配置时再并入服务端其他设备（分片查询，见 merge_remote_usage）。
 /// 单个来源打开 / 查询失败只记日志并计入 failed_sources，其余来源照常返回。
@@ -2472,7 +2475,7 @@ fn summarize_model_usage(
     summary
 }
 
-/// 灵动岛「用量」页按请求日志的设备范围聚合 7 个请求来源。
+/// 灵动岛「用量」页按请求日志的设备范围聚合各请求来源。
 /// - `bucket`：趋势粒度（"hour" | "day" | "month"，由调用方按时间档决定）；
 /// - `prev_window`：上一等长周期的窗口（None = 该档无环比，「全部」档）。
 ///
@@ -2809,14 +2812,25 @@ pub(crate) fn query_source(
     let Some(conn) = open_source(source)? else {
         return Ok((SourceTotals::default(), Vec::new()));
     };
-    let totals = query_source_totals(&conn, from_ms, to_ms, model)
+    query_source_at(&conn, source, from_ms, to_ms, model, limit)
+}
+
+pub(crate) fn query_source_at(
+    conn: &Connection,
+    source: &str,
+    from_ms: i64,
+    to_ms: i64,
+    model: Option<&str>,
+    limit: i64,
+) -> Result<(SourceTotals, Vec<RequestLogRow>), String> {
+    let totals = query_source_totals(conn, from_ms, to_ms, model)
         .map_err(|e| format!("统计 {source} 请求条数失败: {e}"))?;
     if totals.requests == 0 {
         return Ok((totals, Vec::new()));
     }
     let sql = format!(
         "SELECT {} FROM model_usage {WHERE_LOG} ORDER BY started_at DESC LIMIT ?4",
-        select_list(&conn, source)
+        select_list(conn, source)
     );
     let mut stmt = conn
         .prepare(&sql)
@@ -3045,6 +3059,9 @@ fn fetch_remote_lane(
     limit: i64,
     device: Option<&str>,
 ) -> Result<crate::sync::RemoteUsageRecords, String> {
+    if sources == ["copilot"] {
+        return Ok(Default::default());
+    }
     let cfg = crate::sync::load_sync_config()?;
     if !cfg.enabled || cfg.device_token.is_empty() || cfg.device_id.is_empty() {
         return Err("同步未启用或未注册设备".into());
@@ -3193,13 +3210,13 @@ fn sort_merged_rows(merged: &mut [RequestLogRow]) {
     });
 }
 
-/// 请求日志分页的同步实现：7 个本地来源合并后按时间倒序；scope = "all" 时
+/// 请求日志分页的同步实现：本地来源合并后按时间倒序；scope = "all" 时
 /// 并入同步服务端上其他设备的明细（见模块头「全部设备口径」）；device 非空
 /// 时只查该远端设备（见模块头「具体设备筛选」）。lib.rs 注册的
 /// async 命令把它卸载到阻塞线程池（本地是多库 SQLite 查询、scope=all 时还有
 /// 同步 HTTP，不能跑在主线程）；单测直接构造调用。
 ///
-/// - `agent`：来源筛选（None / 空串 = 全部 7 源；只认 SOURCES 里的来源名）；
+/// - `agent`：来源筛选（None / 空串 = 全部来源；只认 SOURCES 里的来源名）；
 /// - `model`：模型 id 精确筛选（None = 不筛）；
 /// - `scope`：数据口径（None / "local" = 仅本机；"all" = 本机 + 其他设备）；
 /// - `device`：具体远端设备筛选（None / 空串 / 纯空白 = 不按设备筛；非空时
@@ -3308,7 +3325,7 @@ pub fn collect_request_log_models(
     }
     // 远端（仅「全部设备」口径）：按真实 source 归并，只认本次来源集合里的
     // source（与明细同口径，不在集合里的来源——如 cursor——本页不展示）
-    if scope_all(scope.as_deref()) {
+    if sources != ["copilot"] && scope_all(scope.as_deref()) {
         match fetch_remote_model_groups(from_ms, to_ms) {
             Ok(resp) => {
                 for group in &resp.by_model {
@@ -4835,11 +4852,12 @@ mod tests {
         assert_eq!(models[0].count, 2);
     }
 
-    /// 查询前增量导入的分发覆盖面：恰好是 6 个带派生库导入路的来源，
+    /// 查询前增量导入的分发覆盖面：恰好是 7 个带派生库导入路的来源，
     /// zcode（直接读主库、无独立导入路）不在集合里。
     #[test]
-    fn pre_query_import_covers_exactly_six_sources() {
-        let expected: [&str; 6] = [
+    fn pre_query_import_covers_every_derived_source() {
+        let expected = [
+            "copilot",
             "claude",
             "codex",
             "dsh",

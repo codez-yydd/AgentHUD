@@ -181,6 +181,8 @@ export const en: typeof zh = {
     "stats.claudeNotFound": "No Claude Code detected",
     "stats.claudeNotFoundHint":
       "Install and run Claude Code to create local sessions\n(~/.claude/projects), then check back",
+    "stats.copilotEmpty": "No Copilot CLI usage found",
+    "stats.copilotHint": "Run a task in GitHub Copilot CLI. Older versions may only record totals when you exit.",
     "stats.dshNotFound": "No DSH session data found",
     "stats.dshNotFoundHint":
       "Make sure DeepSeek Harness is installed and has been used; data is read from the ~/.dsh session directory.",
@@ -624,6 +626,7 @@ export const en: typeof zh = {
     // but the panel bottom hosts the DeepSeek platform balance section (manual
     // DeepSeek open-platform API key); still hidden by default and controlled by
     // the settings toggle — the only way in for users who never ran DSH
+    "settings.agentCopilotDesc": "Local GitHub Copilot CLI token usage. No subscription quota or cloud sync.",
     "settings.agentDshDesc":
       "DeepSeek Harness usage and cost (read from local ~/.dsh session data; add a DeepSeek platform API key to see the account balance)",
     // Credential-based providers: hidden by default; shown once enabled or a
@@ -1319,8 +1322,8 @@ export const en: typeof zh = {
       "Create an API key under \"API Key Management\" on the Moonshot platform (platform.moonshot.cn; global: platform.moonshot.ai) and paste it here; your balance with granted/topped-up breakdown will appear automatically. The region must match the site where the key was created (for a global-site key, select Global).",
     "credentials.guide.deepseek":
       "Create an API key under \"API Keys\" on the DeepSeek platform (platform.deepseek.com) and paste it here; your balance with granted/topped-up breakdown will appear automatically.",
-    "credentials.guide.kilo": "Open Your Profile on app.kilo.ai and paste your personal API key. Shows personal balance and Kilo Pass usage when available. Organization credit pools are excluded. Keys are stored locally in plain text.",
-    "credentials.guide.synthetic": "Create a key at synthetic.new and paste it here to check subscription and search quotas. Keys are stored locally in plain text.",
+    "credentials.guide.kilo": "Open Your Profile on app.kilo.ai and paste your personal API key. Shows personal balance and Kilo Pass usage when available. Organization credit pools are excluded. Keys are encrypted on this device.",
+    "credentials.guide.synthetic": "Create a key at synthetic.new and paste it here to check subscription and search quotas. Keys are encrypted on this device.",
     "credentials.guide.longcat":
       "Sign in to longcat.chat → open the platform/usage page → copy the Cookie request header of any request (or the whole \"Copy as cURL\") from the F12 Network panel → paste it here; token quota and fuel-package balance will appear automatically.",
     "credentials.guide.mimo":
@@ -2019,7 +2022,7 @@ export const en: typeof zh = {
     "dashboard.accounts.manualTitle": "Manual credentials",
     "dashboard.accounts.manualSub": "{count} credentials",
     "dashboard.accounts.manualHint":
-      "API keys / cookies / tokens saved in this app, shown masked only. Once saved, the matching service appears in the floating panel and refreshes its quota automatically; credential files stay on this machine (~/.agenthud/credentials/).",
+      "New credentials are encrypted locally using keys in your system credential store. Existing files are upgraded on first access. Unlock the store and reload if prompted.",
     "dashboard.accounts.manualService": "Service",
     "dashboard.accounts.manualColSecret": "Key",
     "dashboard.accounts.manualColCheck": "Last check",

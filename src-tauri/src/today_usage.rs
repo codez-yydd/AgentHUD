@@ -260,6 +260,7 @@ const SOURCE_NAMES: &[(&str, Option<&str>, &str)] = &[
     ("codex", Some("codex"), "codex"),
     ("claude", Some("claude"), "claude"),
     ("cursor", None, "cursor"),
+    ("copilot", None, "copilot"),
     ("kimi", Some("kimi"), "kimi"),
     ("dsh", Some("dsh"), "dsh"),
     ("opencodego", Some("opencode"), "opencode"),
