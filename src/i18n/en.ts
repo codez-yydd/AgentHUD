@@ -1565,6 +1565,10 @@ export const en: typeof zh = {
     "dashboard.overview.colModelInputHint":
       "Input side: total − output, including cache read and cache write",
     "dashboard.overview.colModelOutput": "Output tokens",
+    "dashboard.overview.colModelCacheRate": "Cache hit rate",
+    "dashboard.overview.colModelCacheRateHint": "Cache read tokens ÷ input-side tokens (total minus output, including cache reads and writes); — when data is incomplete",
+    "dashboard.overview.colModelOutputShare": "Output share",
+    "dashboard.overview.colModelOutputShareHint": "Output tokens ÷ total tokens for this model; — when data is incomplete",
     "dashboard.overview.colModelTotal": "Total tokens",
     "dashboard.overview.colShare": "Share",
     "dashboard.overview.modelEmpty": "No model usage in this range",

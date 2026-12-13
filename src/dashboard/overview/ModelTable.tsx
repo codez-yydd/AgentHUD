@@ -135,6 +135,12 @@ export function ModelTable({
                     <th className="db-table__num">
                       {t("dashboard.overview.colModelOutput")}
                     </th>
+                    <th className="db-table__num" title={t("dashboard.overview.colModelCacheRateHint")}>
+                      {t("dashboard.overview.colModelCacheRate")}
+                    </th>
+                    <th className="db-table__num" title={t("dashboard.overview.colModelOutputShareHint")}>
+                      {t("dashboard.overview.colModelOutputShare")}
+                    </th>
                     <th className="db-table__num">
                       {t("dashboard.overview.colModelTotal")}
                     </th>
@@ -180,6 +186,12 @@ export function ModelTable({
                         {row.unsplit || row.output <= 0
                           ? "—"
                           : formatTokensLocale(row.output, locale)}
+                      </td>
+                      <td className="db-table__num num">
+                        {row.cacheRate == null ? "—" : shareText(row.cacheRate)}
+                      </td>
+                      <td className="db-table__num num">
+                        {row.outputShare == null ? "—" : shareText(row.outputShare)}
                       </td>
                       <td className="db-table__num num">
                         {formatTokensLocale(row.total, locale)}

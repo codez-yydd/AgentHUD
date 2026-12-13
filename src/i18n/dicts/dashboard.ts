@@ -246,6 +246,10 @@ export const dashboard = {
   "dashboard.overview.colModelInputHint":
     "输入侧口径：总量 − 输出，含缓存读与缓存写",
   "dashboard.overview.colModelOutput": "输出 Token",
+  "dashboard.overview.colModelCacheRate": "缓存率",
+  "dashboard.overview.colModelCacheRateHint": "缓存读取 Token ÷ 输入侧 Token（总量减输出，含缓存读写）；数据不完整时显示 —",
+  "dashboard.overview.colModelOutputShare": "输出占比",
+  "dashboard.overview.colModelOutputShareHint": "输出 Token ÷ 该模型总 Token；数据不完整时显示 —",
   "dashboard.overview.colModelTotal": "总 Token",
   "dashboard.overview.colShare": "占比",
   "dashboard.overview.modelEmpty": "该范围内暂无模型用量",

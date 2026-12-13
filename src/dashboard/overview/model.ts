@@ -101,6 +101,8 @@ export interface DayModelAgg {
   output: number;
   cacheRead: number;
   total: number;
+  cacheKnown: boolean;
+  outputKnown: boolean;
 }
 
 /** 单日聚合（跨 Agent 合并或单 Agent 各自一份） */
@@ -137,7 +139,7 @@ function addCodexModes(day: DayAgg, source: CodexUsageByMode | undefined): void 
 }
 
 export function emptyModelAgg(): DayModelAgg {
-  return { requests: 0, input: 0, output: 0, cacheRead: 0, total: 0 };
+  return { requests: 0, input: 0, output: 0, cacheRead: 0, total: 0, cacheKnown: true, outputKnown: true };
 }
 
 /** 把 src 模型聚合累加进 target（原地修改） */
@@ -147,6 +149,8 @@ export function addModelInto(target: DayModelAgg, src: DayModelAgg): void {
   target.output += src.output;
   target.cacheRead += src.cacheRead;
   target.total += src.total;
+  target.cacheKnown &&= src.cacheKnown;
+  target.outputKnown &&= src.outputKnown;
 }
 
 /** 深拷贝一张「模型 → 聚合」表（合并结果与来源解耦：合并后的表可能继续被
@@ -263,6 +267,8 @@ export function addTrendDays(
       agg.input += m.input_tokens ?? 0;
       agg.output += m.output_tokens ?? 0;
       agg.cacheRead += m.cache_read_tokens ?? 0;
+      agg.cacheKnown &&= m.cache_read_tokens != null;
+      agg.outputKnown &&= m.output_tokens != null;
       agg.total += m.total_tokens;
       day.byModel.set(m.model_id, agg);
     }
@@ -425,6 +431,8 @@ export function addRemoteTrendDays(
       agg.input += m.input_tokens ?? 0;
       agg.output += m.output_tokens ?? 0;
       agg.cacheRead += m.cache_read_tokens ?? 0;
+      agg.cacheKnown &&= m.cache_read_tokens != null;
+      agg.outputKnown &&= m.output_tokens != null;
       agg.total += m.total_tokens;
       day.byModel.set(m.model_id, agg);
     }

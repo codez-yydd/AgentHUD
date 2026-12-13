@@ -498,6 +498,8 @@ export interface ModelRow {
   input: number;
   output: number;
   total: number;
+  cacheRate: number | null;
+  outputShare: number | null;
   costUsd: number;
   costCny: number;
   /** 占比（0-1，分母 = 范围内全部行 total 之和，含未拆分行） */
@@ -596,6 +598,8 @@ export function buildModelRows(
       group.agg.output += src.output;
       group.agg.cacheRead += src.cacheRead;
       group.agg.total += src.total;
+      group.agg.cacheKnown &&= src.cacheKnown;
+      group.agg.outputKnown &&= src.outputKnown;
     }
     const writes = billingSource === "claude" || billingSource === "kimi" ? Math.max(0, src.total - src.input - src.output - src.cacheRead) : 0;
     group.costUsd += cursorCostUsd ?? (raw.pricing ? modelCost(modelId, src.input, src.output, src.cacheRead, raw.pricing, "usd", raw.fxRate, billingSource, writes) : 0);
@@ -659,6 +663,8 @@ export function buildModelRows(
           output: model.output,
           cacheRead: model.cacheRead,
           total: model.total,
+          cacheKnown: model.cacheRead != null,
+          outputKnown: model.output != null,
         },
         model.costUsd
       );
@@ -690,6 +696,10 @@ export function buildModelRows(
       input: Math.max(0, model.total - model.output),
       output: model.output,
       total: model.total,
+      cacheRate: model.cacheKnown && model.outputKnown && model.total > model.output
+        ? model.cacheRead / (model.total - model.output) : null,
+      outputShare: model.outputKnown && model.total > 0
+        ? model.output / model.total : null,
       costUsd,
       costCny: costUsd * raw.fxRate,
       share: 0,
@@ -705,6 +715,8 @@ export function buildModelRows(
       input: unsplitTotal,
       output: 0,
       total: unsplitTotal,
+      cacheRate: null,
+      outputShare: null,
       costUsd: 0,
       costCny: 0,
       share: 0,

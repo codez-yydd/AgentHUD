@@ -159,8 +159,24 @@ fn open_main_window_from_worker(app: &AppHandle, page: Option<&str>) -> Result<(
     set_pending_page(normalize_dashboard_page(page));
     // 普通应用策略让主窗口进入 macOS 的 Command+Tab 和 Dock。
     #[cfg(target_os = "macos")]
-    app.set_activation_policy(tauri::ActivationPolicy::Regular)
-        .map_err(|e| format!("切换应用激活策略失败: {e}"))?;
+    {
+        app.set_activation_policy(tauri::ActivationPolicy::Regular)
+            .map_err(|e| format!("切换应用激活策略失败: {e}"))?;
+        // 开发模式运行裸二进制；切换激活策略后重新指定应用图标，
+        // 避免 Dock 和应用切换器继承启动它的终端图标。
+        app.run_on_main_thread(|| {
+            use objc2::{AllocAnyThread, MainThreadMarker};
+            use objc2_app_kit::{NSApplication, NSImage};
+            use objc2_foundation::NSData;
+
+            if let Some(mtm) = MainThreadMarker::new() {
+                let data = NSData::with_bytes(include_bytes!("../icons/icon.icns"));
+                if let Some(icon) = NSImage::initWithData(NSImage::alloc(), &data) {
+                    unsafe { NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&icon)) };
+                }
+            }
+        }).map_err(|e| format!("设置应用图标失败: {e}"))?;
+    }
     if let Some(win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         // 秒开路径：显示 → 取消最小化 → 聚焦（顺序固定，最小化状态下
         // 直接 set_focus 在 Windows 上不会还原窗口）。预建的隐藏窗口与
