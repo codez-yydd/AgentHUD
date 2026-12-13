@@ -10,6 +10,12 @@ import type { QuotaRisk } from "./model";
  *  其余未知键原样展示 */
 export function windowLabel(t: TFn, key: string): string {
   switch (key) {
+    case "kilo_pass":
+      return "Kilo Pass";
+    case "subscription":
+      return t("credentials.windowTitle.subscription");
+    case "search_hourly":
+      return t("credentials.windowTitle.search_hourly");
     case "hour5":
       return t("dashboard.quota.win.hour5");
     case "weekly":

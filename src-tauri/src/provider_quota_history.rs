@@ -1,9 +1,9 @@
 //! 全量 provider 额度快照历史（方案 B：手机端零配置看全部 agent 额度）。
 //!
 //! 与 agent_quota_history（CLI 登录态通道：codex / claude / cursor / kimi）
-//! 分开存储：本文件覆盖其余 11 个凭证型 provider（deepseek / moonshot /
+//! 分开存储：本文件覆盖原有 11 个凭证型 provider（deepseek / moonshot /
 //! minimax / opencodego / alibaba / qoder / longcat / mimo / stepfun / grok /
-//! alibabatoken），把 provider_quota.rs 每轮查询的归一结果
+//! alibabatoken）和仅限本机的 Kilo / Synthetic，把 provider_quota.rs 每轮查询的归一结果
 //! （ProviderQuotaEntry）采样为快照追加到 ~/.agenthud/provider_quota_history.jsonl，
 //! 供 sync.rs 按 `last_uploaded_provider_quota_ts` 游标增量上传到
 //! agent_quota_snapshots 通道（与 CLI 快照混在同一请求字段里，由 source 区分）。
@@ -44,9 +44,9 @@ static APPEND_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 /// 同 (source, label) 的最近采样秒，用于同秒去重。
 static LAST_TS_BY_KEY: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
 
-/// 纳入 provider 快照采集的来源（与 server/db.py 的 AGENT_QUOTA_WINDOWS
+/// 允许同步的 provider 来源（与 server/db.py 的 AGENT_QUOTA_WINDOWS
 /// proto 7 扩展清单保持一致；kimi 走 CLI 通道不在此列）。
-pub const PROVIDER_SNAPSHOT_SOURCES: [&str; 11] = [
+const SYNC_SOURCES: [&str; 11] = [
     "deepseek",
     "moonshot",
     "minimax",
@@ -62,7 +62,7 @@ pub const PROVIDER_SNAPSHOT_SOURCES: [&str; 11] = [
 
 /// provider 是否纳入快照采集。
 pub fn is_provider_snapshot_source(provider: &str) -> bool {
-    PROVIDER_SNAPSHOT_SOURCES.contains(&provider)
+    SYNC_SOURCES.contains(&provider) || matches!(provider, "kilo" | "synthetic")
 }
 
 pub fn history_path() -> Result<PathBuf, String> {
@@ -329,7 +329,7 @@ fn try_cleanup(path: &std::path::Path) -> Result<(), String> {
     fs::rename(&tmp, path).map_err(|e| format!("替换 provider 额度快照文件失败: {e}"))
 }
 
-/// 按范围或上传游标筛选时仍只接收 provider 来源。
+/// 按范围读取所有本机 provider 来源。
 fn load_matching(path: &std::path::Path, keep: impl Fn(i64) -> bool) -> Result<Vec<AgentQuotaSnapshot>, String> {
     crate::agent_quota_history::collect_history(path, |s| {
         keep(s.ts) && is_provider_snapshot_source(&s.source)
@@ -341,7 +341,14 @@ pub fn load_range(from_ms: i64, to_ms: i64) -> Result<Vec<AgentQuotaSnapshot>, S
 }
 
 pub fn load_after(cursor: i64) -> Result<Vec<AgentQuotaSnapshot>, String> {
-    load_matching(&history_path()?, |ts| ts > cursor)
+    load_for_sync(&history_path()?, cursor)
+}
+
+fn load_for_sync(path: &std::path::Path, cursor: i64) -> Result<Vec<AgentQuotaSnapshot>, String> {
+    // 旧服务端不接受未知 source，不能让单个新来源阻塞整批上传。
+    crate::agent_quota_history::collect_history(path, |s| {
+        s.ts > cursor && SYNC_SOURCES.contains(&s.source.as_str())
+    })
 }
 
 /// 删除 provider 额度快照历史（与 CLI 通道的清理入口对称）。
@@ -460,8 +467,27 @@ mod tests {
         assert!(!is_provider_snapshot_source("gemini"));
         assert!(!is_provider_snapshot_source("claude"));
         assert!(!is_provider_snapshot_source("cursor"));
+        for source in ["kilo", "synthetic"] {
+            assert!(is_provider_snapshot_source(source));
+            assert!(!SYNC_SOURCES.contains(&source));
+        }
         assert!(is_provider_snapshot_source("deepseek"));
         assert!(is_provider_snapshot_source("alibabatoken"));
+    }
+
+    #[test]
+    fn local_subscriptions_stay_out_of_sync_batches() {
+        let path = std::env::temp_dir().join(format!("provider-history-{}.jsonl", uuid::Uuid::new_v4()));
+        let lines = ["kilo", "deepseek", "synthetic"].map(|source| {
+            serde_json::to_string(&entry_to_snapshot(source, &entry("ok"))).unwrap()
+        });
+        fs::write(&path, lines.join("\n")).unwrap();
+        let local = load_matching(&path, |_| true).unwrap();
+        let upload = load_for_sync(&path, 0).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(local.len(), 3);
+        assert_eq!(upload.len(), 1);
+        assert_eq!(upload[0].source, "deepseek");
     }
 
     /// 区间过滤（临时历史文件）：[from, to) 半开区间——

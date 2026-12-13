@@ -6973,6 +6973,7 @@ dependencies = [
  "dirs 5.0.1",
  "encoding_rs",
  "gif",
+ "icu_normalizer",
  "image",
  "mp4",
  "objc2",

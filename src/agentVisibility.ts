@@ -18,6 +18,8 @@ export type AgentId =
   | "moonshot"
   | "deepseek"
   | "longcat"
+  | "kilo"
+  | "synthetic"
   | "mimo"
   | "alibaba"
   | "alibabatoken"
@@ -75,6 +77,8 @@ export const CREDENTIAL_AGENTS: readonly CredentialAgentId[] = [
   "opencodego",
   "minimax",
   "longcat",
+  "kilo",
+  "synthetic",
   "mimo",
   "alibaba",
   "alibabatoken",
@@ -279,6 +283,8 @@ export const AGENT_COLOR: Record<AgentId, string> = {
   deepseek: "#4D6BFE",
   // 亮黄在暗色主题下文字对比度不足，正文色用深一档
   longcat: "#ffd100",
+  kilo: "#7353ba",
+  synthetic: "#00887b",
   mimo: "#ff6900",
   alibaba: "#ff6a00",
   alibabatoken: "#ff9240",
@@ -303,6 +309,8 @@ export const AGENT_COLOR_SCALE: Record<AgentId, readonly string[]> = {
   moonshot: ["#3833b4", "#4540d6", "#6b66e0", "#918ce9"],
   deepseek: ["#3a53d0", "#4D6BFE", "#7a90fe", "#a6b4fe"],
   longcat: ["#c9a400", "#e6bd00", "#ffd100", "#ffdb4d"],
+  kilo: ["#58349e", "#7353ba", "#9779d5", "#c1ace9"],
+  synthetic: ["#006b61", "#00887b", "#36aaa0", "#7ad3c9"],
   mimo: ["#d95700", "#ff6900", "#ff8733", "#ffa466"],
   alibaba: ["#d95700", "#ff6a00", "#ff8833", "#ffa666"],
   alibabatoken: ["#e5772c", "#ff9240", "#ffa866", "#ffbd8c"],
@@ -355,6 +363,8 @@ export const AGENT_GROUP: Record<AgentId, AgentGroupKind> = {
   moonshot: "local",
   deepseek: "credential",
   longcat: "credential",
+  kilo: "credential",
+  synthetic: "credential",
   mimo: "credential",
   alibaba: "credential",
   alibabatoken: "credential",
@@ -458,6 +468,16 @@ export const AGENT_VISIBILITY_OPTIONS: ReadonlyArray<{
     descriptionKey: "settings.agentLongcatDesc",
   },
   {
+    id: "kilo",
+    label: "Kilo Code",
+    descriptionKey: "settings.agentKiloDesc",
+  },
+  {
+    id: "synthetic",
+    label: "Synthetic",
+    descriptionKey: "settings.agentSyntheticDesc",
+  },
+  {
     id: "mimo",
     label: "MiMo",
     descriptionKey: "settings.agentMimoDesc",
@@ -500,6 +520,8 @@ export const CREDENTIAL_AGENT_KIND: Record<CredentialAgentId, "apiKey" | "cookie
   moonshot: "apiKey",
   deepseek: "apiKey",
   longcat: "cookie",
+  kilo: "apiKey",
+  synthetic: "apiKey",
   // MiMo 凭证是浏览器复制的 Cookie（需含 api-platform_serviceToken 与 userId）
   mimo: "cookie",
   alibaba: "apiKey",
@@ -578,6 +600,8 @@ const DEFAULT_VISIBILITY: AgentVisibility = {
   moonshot: false,
   deepseek: false,
   longcat: false,
+  kilo: false,
+  synthetic: false,
   mimo: false,
   alibaba: false,
   alibabatoken: false,
@@ -712,6 +736,8 @@ const SOURCE_META: Record<string, { label: string; color: string }> = {
   moonshot: { label: "Kimi", color: AGENT_COLOR.moonshot },
   deepseek: { label: "DeepSeek", color: AGENT_COLOR.deepseek },
   longcat: { label: "LongCat", color: AGENT_COLOR.longcat },
+  kilo: { label: "Kilo Code", color: AGENT_COLOR.kilo },
+  synthetic: { label: "Synthetic", color: AGENT_COLOR.synthetic },
   mimo: { label: "MiMo", color: AGENT_COLOR.mimo },
   alibaba: { label: "通义灵码", color: AGENT_COLOR.alibaba },
   alibabatoken: { label: "百炼Token包", color: AGENT_COLOR.alibabatoken },

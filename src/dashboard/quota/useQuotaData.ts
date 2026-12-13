@@ -18,7 +18,7 @@
  * live 目标集合：
  * - zai + codex/claude/cursor/kimi：按 agent 展示开关过滤（用户隐藏的源
  *   不主动查询，尊重设置语义）；
- * - 11 个凭证型 provider：历史里出现过的源 ∪ 本机有凭证的源
+ * - 凭证型 provider：历史里出现过的源 ∪ 本机有凭证的源
  *   （hasProviderCredentials 逐源探测，均为本地文件检查）。
  */
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -51,7 +51,7 @@ import {
 /** 历史取数窗口：与对比页 COMPARE_HISTORY_DAYS 一致（快照保留期即 90 天） */
 export const QUOTA_COCKPIT_DAYS = 90;
 
-/** provider 通道的 live 查询目标全集（与 Rust PROVIDER_SNAPSHOT_SOURCES 同集） */
+/** provider 通道的 live 查询目标全集（与 Rust is_provider_snapshot_source 同集） */
 const PROVIDER_LIVE_SOURCES: readonly QuotaCockpitSource[] =
   QUOTA_COCKPIT_SOURCES.filter(
     (s) => s !== "zai" && !["codex", "claude", "cursor", "kimi"].includes(s)

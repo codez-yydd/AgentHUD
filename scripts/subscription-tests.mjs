@@ -1,0 +1,57 @@
+// Exercise the real desktop registries and dashboard projection with offline samples.
+import assert from "node:assert/strict";
+import { createServer } from "vite";
+
+const server = await createServer({
+  configFile: false,
+  server: { middlewareMode: true, hmr: false, watch: null },
+  optimizeDeps: { noDiscovery: true },
+});
+try {
+  const [agents, model, { zh }, { en }] = await Promise.all(
+    ["agentVisibility", "dashboard/quota/model", "i18n/zh", "i18n/en"].map(
+      (name) => server.ssrLoadModule(`/src/${name}.ts`)
+    )
+  );
+  for (const id of ["kilo", "synthetic"]) {
+    assert(agents.CREDENTIAL_AGENTS.includes(id));
+    assert(agents.PRESENCE_PROVIDERS.includes(id));
+    assert(agents.canAddCredential(id));
+    assert.equal(agents.CREDENTIAL_AGENT_KIND[id], "apiKey");
+    const option = agents.AGENT_VISIBILITY_OPTIONS.find((item) => item.id === id);
+    assert.equal(option.label, model.sourceLabelOf(id));
+    for (const lang of [zh, en]) {
+      assert(lang[option.descriptionKey]);
+      assert(lang[`credentials.guide.${id}`]);
+      assert(lang[`credentials.guideBrief.${id}`]);
+    }
+  }
+  for (const key of ["flash_lite", "subscription", "search_hourly"]) {
+    for (const lang of [zh, en]) assert(lang[`credentials.windowTitle.${key}`]);
+  }
+  const sample = (source, ts, key, pct, label = "A") => ({
+    source, ts, label, windows: key ? [{ key, used_pct: pct, reset_at: null }] : [],
+  });
+  const series = model.buildCockpitSeries({
+    zai: [], agent: [], accounts: null,
+    provider: [
+      sample("kilo", 1, "kilo_pass", 50),
+      sample("kilo", 2, null, null),
+      sample("kilo", 2, "kilo_pass", 25, "B"),
+      sample("synthetic", 3, "weekly", 99.5),
+      sample("synthetic", 1, "subscription", 60),
+      sample("synthetic", 2, "weekly", 40),
+    ],
+  });
+  assert.equal(series.length, 2);
+  const kilo = series.find((s) => s.source === "kilo");
+  assert.equal(kilo.accountName, "B");
+  assert.equal(model.worstRemainingOf(kilo), 75);
+  const synthetic = series.find((s) => s.source === "synthetic");
+  assert.deepEqual(synthetic.windows.map((w) => w.key), ["weekly"]);
+  assert.equal(synthetic.windows[0].samples.length, 2);
+  assert.equal(model.worstRemainingOf(synthetic), 0.5);
+  console.log("Subscription registration, translations and dashboard samples passed.");
+} finally {
+  await server.close();
+}

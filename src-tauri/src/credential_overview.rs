@@ -15,7 +15,7 @@
 //! 里锚定对应出处，两侧路径规则需保持同步：
 //! - codex：ZBAR_CODEX_HOME / CODEX_HOME → ~/.codex（auth.json，见 codex.rs
 //!   的 load_codex_auth）
-//! - claude：ZBAR_CLAUDE_HOME → ~/.claude（.credentials.json，见 claude.rs 的
+//! - claude：ZBAR_CLAUDE_HOME → CLAUDE_CONFIG_DIR → ~/.claude（.credentials.json，见 claude.rs 的
 //!   load_claude_auth；账号 email 取自 ~/.claude.json 的 oauthAccount，见下）
 //! - gemini：ZBAR_GEMINI_HOME → ~/.gemini（oauth_creds.json，见 gemini.rs）
 //! - grok：GROK_HOME → ~/.grok（auth.json，见 grok.rs）
@@ -540,16 +540,17 @@ fn home() -> PathBuf {
 /// 任何单源异常都只体现在该源条目的 error 字段，本函数不返回 Err。
 fn credential_overview() -> Vec<CredentialSourceOverview> {
     let home = home();
+    let claude = crate::claude::config_root();
+    let account = if claude == home.join(".claude") {
+        home.join(".claude.json")
+    } else {
+        claude.join(".claude.json")
+    };
     vec![
         codex_overview(
             &env_dir(&["ZBAR_CODEX_HOME", "CODEX_HOME"]).unwrap_or_else(|| home.join(".codex")),
         ),
-        claude_overview(
-            &env_dir(&["ZBAR_CLAUDE_HOME"])
-                .unwrap_or_else(|| home.join(".claude"))
-                .join(".credentials.json"),
-            &home.join(".claude.json"),
-        ),
+        claude_overview(&claude.join(".credentials.json"), &account),
         gemini_overview(&env_dir(&["ZBAR_GEMINI_HOME"]).unwrap_or_else(|| home.join(".gemini"))),
         grok_overview(&env_dir(&["GROK_HOME"]).unwrap_or_else(|| home.join(".grok"))),
         kimi_overview(

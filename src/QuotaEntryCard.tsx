@@ -56,6 +56,9 @@ const WINDOW_TITLE_KEYS: Record<string, MessageKey> = {
   extra_usage: "credentials.windowTitle.extra_usage",
   pro: "credentials.windowTitle.pro",
   flash: "credentials.windowTitle.flash",
+  flash_lite: "credentials.windowTitle.flash_lite",
+  search_hourly: "credentials.windowTitle.search_hourly",
+  subscription: "credentials.windowTitle.subscription",
   auto: "credentials.windowTitle.auto",
   api: "credentials.windowTitle.api",
 };

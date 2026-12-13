@@ -114,6 +114,9 @@ export const credentials = {
   "credentials.windowTitle.sonnet_weekly": "Sonnet 周额度",
   "credentials.windowTitle.extra_usage": "超额消费",
   "credentials.windowTitle.pro": "Pro 模型",
+  "credentials.windowTitle.flash_lite": "Flash Lite 模型",
+  "credentials.windowTitle.search_hourly": "每小时搜索",
+  "credentials.windowTitle.subscription": "订阅请求",
   "credentials.windowTitle.flash": "Flash 模型",
   "credentials.windowTitle.auto": "Auto",
   "credentials.windowTitle.api": "API",
@@ -158,6 +161,8 @@ export const credentials = {
     "在 Moonshot 开放平台的「API Key 管理页」创建 API Key。",
   "credentials.guideBrief.deepseek":
     "在 DeepSeek 开放平台（platform.deepseek.com）的「API Keys」页创建 API Key。",
+  "credentials.guideBrief.kilo": "在 app.kilo.ai 的个人资料页复制个人 API Key。",
+  "credentials.guideBrief.synthetic": "在 synthetic.new 创建 API Key。",
   "credentials.guideBrief.longcat": "登录 longcat.chat，打开 platform/usage 用量页。",
   "credentials.guideBrief.mimo":
     "登录小米 MiMo 开放平台（platform.xiaomimimo.com）；或使用 Token Plan 专用 API Key（tp- 开头）。",
@@ -218,6 +223,8 @@ export const credentials = {
     "在 Moonshot 开放平台的「API Key 管理页」（platform.moonshot.cn，国际站为 platform.moonshot.ai）创建 API Key 后粘贴保存，将自动展示账户余额与赠送/充值拆分；区域需与所填 Key 的获取站点一致（国际站 Key 请选国际站）。",
   "credentials.guide.deepseek":
     "在 DeepSeek 开放平台（platform.deepseek.com）的「API Keys」页创建 API Key 后粘贴保存，将自动展示账户余额与赠送/充值拆分。",
+  "credentials.guide.kilo": "在 app.kilo.ai 个人账号的 Your Profile 页面复制 API Key，粘贴后可查个人余额和可用的 Kilo Pass 当期用量。不含组织额度。密钥明文保存在本机。",
+  "credentials.guide.synthetic": "在 synthetic.new 创建 API Key，粘贴后可查询订阅和搜索额度。密钥明文保存在本机。",
   "credentials.guide.longcat":
     "登录 longcat.chat → 打开 platform/usage 用量页 → F12 Network 面板复制任意请求的 Cookie 请求头（或整段 Copy as cURL）→ 粘贴保存，将自动展示 Token 配额与加油包剩余。",
   "credentials.guide.mimo":

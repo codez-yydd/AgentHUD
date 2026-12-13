@@ -67,7 +67,9 @@ Filter **Overview** by date and agent. Switch between tokens, requests and estim
 | ZCode / Z.ai, Kimi Code | Local usage, speed, plan limits and resets. GLM Coding Plan includes monthly MCP usage, and Kimi supports booster balances |
 | Cursor | Plan usage, model breakdown and cost for the signed-in account |
 | OpenCode, MiniMax Code, DeepSeek Harness | Local requests and tokens, plus OpenCode Go or MiniMax plan usage and DeepSeek platform balances |
-| Gemini, Grok, Qoder, LongCat, MiMo, Alibaba Cloud Bailian, Tongyi Lingma, StepFun and others | Provider-specific limits, credits or balances via local sign-in or manual credentials |
+| Gemini CLI | Local OAuth sign-in, with separate Pro, Flash and Flash Lite quotas when reported |
+| Kilo Code and Synthetic (experimental) | Personal Kilo balance and current Kilo Pass usage, Synthetic subscription and search quotas. Requires a manual API key |
+| Grok, Qoder, LongCat, MiMo, Alibaba Cloud Bailian, Tongyi Lingma, StepFun and others | Provider-specific limits, credits or balances via local sign-in or manual credentials |
 
 Available fields depend on the provider. With an API proxy, local usage can still be available even when subscription limits are unavailable. For providers that accept manual credentials, use **+ Add service** to check a plan without installing its CLI.
 
@@ -87,6 +89,8 @@ Open **Settings** in the main window for data sources, currency, exchange rates,
 
 - **ZCode** usage comes from a read-only connection to `~/.zcode/cli/db/db.sqlite`. Set `ZBAR_DB` to override the path. For Coding Plan, AgentHUD checks account credentials in `credentials.json` before falling back to the provider in `config.json`. Z.ai also accepts a manual API key.
 - **Codex, Claude Code and Kimi Code** use local session records. Default locations include `~/.codex/sessions`, `~/.claude/projects` and `~/.kimi-code/sessions` respectively. Kimi also supports OAuth or an API key. Cursor requires a local sign-in or a supported cookie.
+- **Custom Claude Code profiles** use `ZBAR_CLAUDE_HOME` first, then `CLAUDE_CONFIG_DIR`, as passed to the AgentHUD process. Specify a single configuration root without the `projects` suffix.
+- **Kilo Code and Synthetic** use personal API keys entered under **+ Add service**. These integrations only query quotas and keep their history on this device. Kilo excludes organization balances. Synthetic partial refills are omitted from full reset times. Both integrations have offline sample coverage and still need live plan verification.
 - **Other providers** accept API keys, cookies or tokens as indicated in the app. Gemini and Grok can use local CLI sign-ins. Quota and balance queries contact the relevant provider.
 - **Account files** stay local. Manual credentials are stored in plain text under `~/.agenthud/credentials/`. ZCode account snapshots live in `~/.agenthud/accounts/`. Usage sync excludes both directories. Keep them out of public issue reports.
 

@@ -19,6 +19,7 @@
 //! 「接入中」提示）。
 
 use crate::provider_credentials;
+use crate::subscription_quota::{self, Service};
 use serde::{Deserialize, Serialize};
 
 // ============================================================
@@ -258,6 +259,8 @@ pub(crate) fn query_provider_quota(
         //（主面板 get_cursor_usage 已展示，避免双查询）；无手动凭证时上方
         // 空快照早返回已给出空 Vec。
         "cursor" => crate::cursor::fetch_manual_quota_entries(&snapshots),
+        "kilo" => subscription_quota::fetch(Service::Kilo, &snapshots),
+        "synthetic" => subscription_quota::fetch(Service::Synthetic, &snapshots),
         // cookie 型：凭证 kind=cookie 的 secret 是浏览器 Cookie（或整段
         // cURL 粘贴），由 cookie_util 归一后做浏览器仿真请求
         "qoder" => crate::qoder::fetch_quota_entries(&snapshots),
@@ -307,7 +310,7 @@ pub(crate) fn query_provider_quota(
             );
         }
     }
-    // 4. 采样写入 provider 快照历史（方案 B：全量额度同步）。仅覆盖 11 个
+    // 4. 采样写入 provider 快照历史（方案 B：全量额度同步）。覆盖已注册的
     //    凭证型 provider（gemini / codex / claude / cursor / kimi 不在此列，
     //    见 provider_quota_history 模块注释）；失败只记日志不影响查询结果。
     //    每条凭证一条快照（label 区分），余额型 / 错误态同样落盘。

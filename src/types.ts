@@ -424,7 +424,7 @@ export interface QuotaHistoryWindow {
 }
 
 /** provider 通道额度快照（provider_quota_history 一行）：结构与 Rust 侧
- *  AgentQuotaSnapshot 一致，source 为 provider 名（11 个凭证型来源），
+ *  AgentQuotaSnapshot 一致，source 为 provider 名（凭证型来源），
  *  label 为凭证备注名（同 provider 多凭证的账号维度）。used_pct 均为已用
  *  口径，剩余 = 100 − 已用。 */
 export interface ProviderQuotaHistorySnapshot {
@@ -658,6 +658,8 @@ export type StatsTab =
   | "moonshot"
   | "deepseek"
   | "longcat"
+  | "kilo"
+  | "synthetic"
   | "mimo"
   | "alibaba"
   | "alibabatoken"

@@ -117,6 +117,8 @@ const AGENT_META: Record<
   moonshot: { label: "Kimi", brand: "moonshot" },
   deepseek: { label: "DeepSeek", brand: "deepseek" },
   longcat: { label: "LongCat", brand: "longcat" },
+  kilo: { label: "Kilo Code", brand: "kilo" },
+  synthetic: { label: "Synthetic", brand: "synthetic" },
   mimo: { label: "MiMo", brand: "mimo" },
   alibaba: { label: "通义灵码", brand: "alibaba" },
   alibabatoken: { label: "百炼Token包", brand: "alibabatoken" },

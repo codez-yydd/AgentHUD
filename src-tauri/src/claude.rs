@@ -40,17 +40,27 @@ use crate::pricing::config_dir;
 /// 笔为界保证查询成本有硬上限；最新会话（排序前几名）必然在内层结果中
 const WINDOW_SCAN_ROWS: i64 = 2000;
 
-/// Claude projects 目录路径（不做存在性检查，供诊断展示）。
-/// 环境变量 ZBAR_CLAUDE_HOME（指向 .claude 根目录）优先，否则 ~/.claude/projects。
+/// 会话、账号概览和订阅查询必须选择同一个配置目录。
+fn resolve_config_dir(override_dir: Option<String>, cli_dir: Option<String>, home: &Path) -> PathBuf {
+    [override_dir, cli_dir]
+        .into_iter()
+        .flatten()
+        .map(|s| s.trim().to_owned())
+        .find(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".claude"))
+}
+
+pub(crate) fn config_root() -> PathBuf {
+    resolve_config_dir(
+        std::env::var("ZBAR_CLAUDE_HOME").ok(),
+        std::env::var("CLAUDE_CONFIG_DIR").ok(),
+        &dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")),
+    )
+}
+
 fn projects_dir_path() -> PathBuf {
-    if let Ok(home) = std::env::var("ZBAR_CLAUDE_HOME") {
-        let home = home.trim();
-        if !home.is_empty() {
-            return PathBuf::from(home).join("projects");
-        }
-    }
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    home.join(".claude").join("projects")
+    config_root().join("projects")
 }
 
 /// 定位 Claude 会话目录。目录不存在返回友好中文错误（调用方按需容错降级）。
@@ -2859,23 +2869,23 @@ fn parse_credentials_json(data: &str) -> Result<ClaudeAuth, ClaudeUsageFailure> 
     })
 }
 
-/// 读取 Claude Code 登录凭证：
-/// 1. ZBAR_CLAUDE_HOME 环境变量或 ~/.claude 下的 .credentials.json
-///    （Windows/Linux 的标准位置）；
-/// 2. macOS 上凭据在登录钥匙串（服务名 "Claude Code-credentials"），经
-///    `security find-generic-password -w` 读取（只读；若系统弹窗询问则取消，
-///    读取失败按"无凭据"降级，不影响 token 统计）。
+/// Claude Code scopes macOS Keychain services by the literal profile path.
+/// Do not canonicalize it or retry a missing custom profile with another account.
+#[cfg(target_os = "macos")]
+fn claude_keychain_service(profile: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let service = "Claude Code-credentials";
+    if profile.is_empty() {
+        return service.into();
+    }
+    let normalized = icu_normalizer::ComposingNormalizer::new_nfc().normalize(profile);
+    let hash = format!("{:x}", Sha256::digest(normalized.as_bytes()));
+    format!("{service}-{}", &hash[..8])
+}
+
+/// 自定义目录可能属于不同账号，不能回退到默认账号的钥匙串。
 fn load_claude_auth() -> Result<ClaudeAuth, ClaudeUsageFailure> {
-    let root = std::env::var("ZBAR_CLAUDE_HOME")
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            dirs::home_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join(".claude")
-        });
+    let root = config_root();
     let path = root.join(".credentials.json");
     if path.exists() {
         let data = std::fs::read_to_string(&path).map_err(|e| {
@@ -2886,8 +2896,18 @@ fn load_claude_auth() -> Result<ClaudeAuth, ClaudeUsageFailure> {
 
     #[cfg(target_os = "macos")]
     {
+        let profile = std::env::var("CLAUDE_SECURESTORAGE_CONFIG_DIR").unwrap_or_else(|_| {
+            if std::env::var("CLAUDE_CONFIG_DIR").unwrap_or_default().trim().is_empty()
+                && dirs::home_dir().is_some_and(|home| root == home.join(".claude"))
+            {
+                String::new()
+            } else {
+                root.to_string_lossy().into_owned()
+            }
+        });
+        let service = claude_keychain_service(&profile);
         let out = std::process::Command::new("security")
-            .args(["find-generic-password", "-s", "Claude Code-credentials", "-w"])
+            .args(["find-generic-password", "-s", &service, "-w"])
             .output();
         if let Ok(o) = out {
             if o.status.success() {
@@ -3405,6 +3425,23 @@ pub fn debug_info() -> Result<ClaudeDebugInfo, String> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn claude_config_keychain_profile() {
+        assert_eq!(claude_keychain_service(""), "Claude Code-credentials");
+        assert_eq!(claude_keychain_service("/tmp/claude-work"), "Claude Code-credentials-bfc1769a");
+        assert_eq!(claude_keychain_service("café"), claude_keychain_service("cafe\u{301}"));
+    }
+
+    #[test]
+    fn claude_config_precedence() {
+        let home = Path::new("home");
+        let cli = Some("work".to_owned());
+        assert_eq!(resolve_config_dir(None, None, home), home.join(".claude"));
+        assert_eq!(resolve_config_dir(Some(" ".into()), cli.clone(), home), Path::new("work"));
+        assert_eq!(resolve_config_dir(Some("custom".into()), cli, home), Path::new("custom"));
+    }
+
     use super::*;
     use std::collections::BTreeMap;
 

@@ -14,11 +14,10 @@
 //!    达 MAX_REFRESH_FAILURES 次后熔断，停止自动重试（复用 kimi.rs
 //!    「OAuth 自动续期熔断」状态机，见 GEMINI_REFRESH_CIRCUIT），
 //!    refresh_token 变化（重新运行 gemini 登录）自动恢复；
-//! 3. loadCodeAssist 拿 cloudaicompanionProject；ineligibleTiers 出现
-//!    UNSUPPORTED_CLIENT → 「账号不支持 Code Assist」；
+//! 3. loadCodeAssist 拿 cloudaicompanionProject；识别当前套餐，其他档位不可用不影响当前套餐；
 //! 4. 无 project → 回退 cloudresourcemanager 项目列表选 gen-lang-client*；
 //! 5. retrieveUserQuota 拿 buckets（modelId + remainingFraction + resetTime），
-//!    同模型取最低 remainingFraction，Pro 主窗口 / Flash 副窗口。
+//!    同模型取最低 remainingFraction，Pro、Flash、Flash Lite 单独显示。
 //!
 //! 工程纪律（对齐 provider_quota.rs / opencodego.rs）：
 //! - 网络：ureq 同步请求 + 15s 超时 + codex::resolve_proxy，调用方
@@ -159,12 +158,13 @@ fn decode_jwt_email(id_token: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-/// loadCodeAssist 响应里关心的两个字段。
+/// loadCodeAssist 的项目与订阅信息。
 #[derive(Debug, Default)]
 struct CodeAssistStatus {
     /// cloudaicompanionProject（字符串或 {id|projectId} 对象两种形态）
     project_id: Option<String>,
-    /// ineligibleTiers[].reasonCode 含 UNSUPPORTED_CLIENT（消费级账号已下线）
+    plan: Option<String>,
+    /// 不可用的档位，只有额度接口同时拒绝时才用于解释错误。
     unsupported_client: bool,
 }
 
@@ -198,7 +198,20 @@ fn parse_code_assist(body: &serde_json::Value) -> CodeAssistStatus {
             })
         })
         .unwrap_or(false);
+    let plan = body
+        .pointer("/paidTier/name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| match body.pointer("/currentTier/id")?.as_str()? {
+            "standard-tier" => Some("Paid"),
+            "free-tier" => Some("Free"),
+            "legacy-tier" => Some("Legacy"),
+            _ => None,
+        })
+        .map(str::to_owned);
     CodeAssistStatus {
+        plan,
         project_id,
         unsupported_client,
     }
@@ -257,7 +270,7 @@ fn parse_quota_buckets(body: &serde_json::Value) -> std::collections::BTreeMap<S
         ) else {
             continue;
         };
-        if !fraction.is_finite() {
+        if !(0.0..=1.0).contains(&fraction) {
             continue;
         }
         let resets_at_ms = bucket
@@ -285,21 +298,22 @@ fn parse_iso_ms(value: &str) -> Option<i64> {
         .map(|dt| dt.timestamp_millis())
 }
 
-/// 模型分组键：pro / flash（flash-lite 归入 flash 组；不含两者的模型不展示，
-/// 与 CodexBar 窗口口径一致）。
+/// 按完整段匹配，避免把 preview 或 experimental 前后缀误读为套餐。
 fn model_group(model_id: &str) -> Option<&'static str> {
-    let lower = model_id.to_lowercase();
-    if lower.contains("pro") {
-        Some("pro")
-    } else if lower.contains("flash") {
-        Some("flash")
-    } else {
-        None
+    let lower = model_id.to_ascii_lowercase();
+    let mut parts = lower.split(['-', '_', '/']);
+    while let Some(part) = parts.next() {
+        match part {
+            "pro" => return Some("pro"),
+            "flash" if parts.next() == Some("lite") => return Some("flash_lite"),
+            "flash" => return Some("flash"),
+            _ => {}
+        }
     }
+    None
 }
 
-/// 模型聚合 → 展示窗口（纯函数）：每组取组内最低剩余；Pro 窗口在前（主窗口），
-/// Flash 在后（副窗口）；仅一组时该组即主窗口。usedPercent = (1 - remaining) * 100。
+/// 每组取组内最低剩余和同一桶的重置时间。
 fn build_windows(quotas: &std::collections::BTreeMap<String, ModelQuota>) -> Vec<ProviderQuotaWindow> {
     let mut groups: std::collections::BTreeMap<&'static str, ModelQuota> =
         std::collections::BTreeMap::new();
@@ -315,17 +329,16 @@ fn build_windows(quotas: &std::collections::BTreeMap<String, ModelQuota>) -> Vec
             }
         }
     }
-    // 输出顺序：pro（主窗口）→ flash（副窗口），与 key 排序解耦
-    ["pro", "flash"]
-        .iter()
-        .filter_map(|key| {
-            groups.get(*key).map(|q| ProviderQuotaWindow {
+    [
+        ("pro", "Pro 模型"),
+        ("flash", "Flash 模型"),
+        ("flash_lite", "Flash Lite 模型"),
+    ]
+        .into_iter()
+        .filter_map(|(key, title)| {
+            groups.get(key).map(|q| ProviderQuotaWindow {
                 key: key.to_string(),
-                title: if *key == "pro" {
-                    "Pro 模型".to_string()
-                } else {
-                    "Flash 模型".to_string()
-                },
+                title: title.to_string(),
                 used_percent: Some(((1.0 - q.remaining) * 100.0).clamp(0.0, 100.0)),
                 used: None,
                 total: None,
@@ -670,15 +683,16 @@ fn fetch_user_quota_raw(
 /// (error 账号不支持) > 非 200(error) > buckets 空(error) > 成功(ok)。
 fn entry_from_quota_raw(
     raw: &Result<(u16, Option<String>), String>,
-    email: Option<&str>,
+    account: Option<&str>,
+    assist: &CodeAssistStatus,
 ) -> ProviderQuotaEntry {
     let fail = |status: &str, message: String| ProviderQuotaEntry {
         credential_id: "local".to_string(),
-        label: "Gemini CLI 账号".to_string(),
+        label: account.unwrap_or("Gemini CLI 账号").to_string(),
         status: status.to_string(),
         windows: vec![],
         balance: None,
-        plan_name: email.map(str::to_string),
+        plan_name: assist.plan.clone(),
         message: Some(message),
         updated_at: now_ms(),
     };
@@ -690,7 +704,7 @@ fn entry_from_quota_raw(
     }
     let body_text = body.as_deref().unwrap_or_default();
     if *http_status == 403 {
-        if body_text.contains("SUBSCRIPTION_REQUIRED") {
+        if body_text.contains("SUBSCRIPTION_REQUIRED") || (assist.unsupported_client && assist.plan.is_none()) {
             return fail("error", "当前 Google 账号不支持 Code Assist 配额查询".to_string());
         }
         return fail("error", format!("Gemini 配额查询失败（HTTP 403）"));
@@ -708,11 +722,11 @@ fn entry_from_quota_raw(
     }
     ProviderQuotaEntry {
         credential_id: "local".to_string(),
-        label: "Gemini CLI 账号".to_string(),
+        label: account.unwrap_or("Gemini CLI 账号").to_string(),
         status: "ok".to_string(),
         windows,
         balance: None,
-        plan_name: email.map(str::to_string),
+        plan_name: assist.plan.clone(),
         message: None,
         updated_at: now_ms(),
     }
@@ -727,7 +741,7 @@ fn entry_from_quota_raw(
 /// - oauth_creds.json 不存在 → 空 Vec（前端 tab 不出现，presence 同口径）；
 /// - settings.json 显式 api-key / vertex-ai → pending 提示；
 /// - 凭证解析失败 / 刷新失败 / 查询失败 → error 条目（中文原因）；
-/// - 成功 → ok 条目（Pro 主窗 + Flash 副窗，plan_name 为账号 email）。
+/// - 成功 → ok 条目（账号与订阅名分开）。
 fn fetch_entries_from(home: &std::path::Path) -> Vec<ProviderQuotaEntry> {
     let creds_path = home.join("oauth_creds.json");
     if !creds_path.exists() {
@@ -831,22 +845,11 @@ fn fetch_entries_from(home: &std::path::Path) -> Vec<ProviderQuotaEntry> {
     let email = decode_jwt_email(creds.id_token.as_deref());
 
     // 项目发现：loadCodeAssist → cloudresourcemanager 回退
-    let mut project_id: Option<String> = None;
-    match fetch_code_assist_status(&agent, access_token) {
-        Ok(status) => {
-            if status.unsupported_client {
-                return vec![error("当前 Google 账号不支持 Code Assist 配额查询".to_string())];
-            }
-            project_id = status.project_id;
-        }
-        Err(e) => eprintln!("[agenthud-gemini] loadCodeAssist 失败（继续回退项目发现）: {e}"),
-    }
-    if project_id.is_none() {
-        project_id = discover_project(&agent, access_token);
-    }
-
-    let raw = fetch_user_quota_raw(&agent, access_token, project_id.as_deref());
-    vec![entry_from_quota_raw(&raw, email.as_deref())]
+    let assist = fetch_code_assist_status(&agent, access_token).unwrap_or_default();
+    let project = assist.project_id.clone()
+        .or_else(|| discover_project(&agent, access_token));
+    let raw = fetch_user_quota_raw(&agent, access_token, project.as_deref());
+    vec![entry_from_quota_raw(&raw, email.as_deref(), &assist)]
 }
 
 /// 查询入口（provider_quota 早返回分支调用）：以 ~/.gemini 为根。
@@ -965,6 +968,19 @@ mod tests {
         let s = parse_code_assist(&v);
         assert_eq!(s.project_id.as_deref(), Some("gen-lang-client-abc"));
         assert!(s.unsupported_client);
+        assert_eq!(s.plan.as_deref(), Some("Paid"));
+        let paid = parse_code_assist(&serde_json::json!({
+            "paidTier": {"name": "Google AI Pro"},
+            "currentTier": {"id":"free-tier"},
+            "ineligibleTiers": [{"reasonCode":"UNSUPPORTED_CLIENT"}]
+        }));
+        assert_eq!(paid.plan.as_deref(), Some("Google AI Pro"));
+        let raw = Ok((200, Some(r#"{"buckets":[{"modelId":"gemini-3-flash-lite-preview","remainingFraction":0},{"modelId":"gemini-3-pro","remainingFraction":1.2}]}"#.into())));
+        let entry = entry_from_quota_raw(&raw, None, &paid);
+        assert_eq!(entry.status, "ok");
+        assert_eq!(entry.windows.len(), 1);
+        assert_eq!(entry.windows[0].key, "flash_lite");
+        assert_eq!(entry.windows[0].used_percent, Some(100.0));
 
         // 对象形态（id / projectId 键）
         let v = serde_json::json!({ "cloudaicompanionProject": { "id": "proj-1" } });
@@ -1020,7 +1036,7 @@ mod tests {
                 // flash 0.8 → 20%
                 { "modelId": "gemini-2.5-flash", "remainingFraction": 0.8,
                   "resetTime": "2026-08-30T00:00:00Z" },
-                // flash-lite 归入 flash 组且更低 → flash 组取 0.25
+                // Flash Lite 单独计量
                 { "modelId": "gemini-2.5-flash-lite", "remainingFraction": 0.25,
                   "resetTime": "2026-08-31T00:00:00Z" },
                 // 脏桶：缺 fraction / 缺 modelId → 跳过
@@ -1033,16 +1049,18 @@ mod tests {
         assert_eq!(quotas.len(), 3);
         assert!((quotas["gemini-2.5-pro"].remaining - 0.5).abs() < 1e-9);
         let windows = build_windows(&quotas);
-        assert_eq!(windows.len(), 2);
+        assert_eq!(windows.len(), 3);
         // 主窗口 Pro 在前
         assert_eq!(windows[0].key, "pro");
         assert_eq!(windows[0].title, "Pro 模型");
         assert!((windows[0].used_percent.unwrap() - 50.0).abs() < 1e-9);
         // 最低桶自己的 resetTime（含毫秒的 ISO 也可解析）
         assert_eq!(windows[0].resets_at, parse_iso_ms("2026-08-30T12:34:56.789Z"));
-        // flash 组跨模型取最低（flash-lite 0.25 → 75%）
+        // Flash 不受 Lite 影响
         assert_eq!(windows[1].key, "flash");
-        assert!((windows[1].used_percent.unwrap() - 75.0).abs() < 1e-9);
+        assert!((windows[1].used_percent.unwrap() - 20.0).abs() < 1e-9);
+        assert_eq!(windows[2].key, "flash_lite");
+        assert_eq!(windows[2].used_percent, Some(75.0));
 
         // 仅 Flash 一组 → 单窗口即主窗口（windows[0]）
         let v = serde_json::json!({
@@ -1067,42 +1085,42 @@ mod tests {
     fn quota_entry_mapping() {
         // 403 + SUBSCRIPTION_REQUIRED → 账号不支持
         let raw = Ok((403, Some(r#"{"error":{"code":403,"status":"SUBSCRIPTION_REQUIRED"}}"#.into())));
-        let entry = entry_from_quota_raw(&raw, None);
+        let entry = entry_from_quota_raw(&raw, None, &CodeAssistStatus::default());
         assert_eq!(entry.status, "error");
         assert_eq!(entry.message.as_deref(), Some("当前 Google 账号不支持 Code Assist 配额查询"));
         // 403 其他原因 → 常规错误
         let raw = Ok((403, Some("forbidden".into())));
-        let entry = entry_from_quota_raw(&raw, None);
+        let entry = entry_from_quota_raw(&raw, None, &CodeAssistStatus::default());
         assert_eq!(entry.status, "error");
         assert!(entry.message.unwrap().contains("403"));
 
         // 401 → expired 重登提示
         let raw = Ok((401, Some("unauthorized".into())));
-        let entry = entry_from_quota_raw(&raw, None);
+        let entry = entry_from_quota_raw(&raw, None, &CodeAssistStatus::default());
         assert_eq!(entry.status, "expired");
         assert!(entry.message.unwrap().contains("gemini 登录"));
 
         // 网络层失败 → error 透传原因
         let raw: Result<(u16, Option<String>), String> = Err("网络错误或服务不可用: timeout".into());
-        let entry = entry_from_quota_raw(&raw, None);
+        let entry = entry_from_quota_raw(&raw, None, &CodeAssistStatus::default());
         assert_eq!(entry.status, "error");
         assert!(entry.message.unwrap().contains("网络错误"));
 
-        // 成功：ok + email 作 plan_name
+        // 无套餐字段时保留账号名，不推断套餐
         let raw = Ok((200, Some(
             r#"{"buckets":[{"modelId":"gemini-2.5-pro","remainingFraction":0.75,"resetTime":"2026-08-30T00:00:00Z"}]}"#.into(),
         )));
-        let entry = entry_from_quota_raw(&raw, Some("dev@example.com"));
+        let entry = entry_from_quota_raw(&raw, Some("dev@example.com"), &CodeAssistStatus::default());
         assert_eq!(entry.status, "ok");
         assert_eq!(entry.credential_id, "local");
-        assert_eq!(entry.label, "Gemini CLI 账号");
-        assert_eq!(entry.plan_name.as_deref(), Some("dev@example.com"));
+        assert_eq!(entry.label, "dev@example.com");
+        assert_eq!(entry.plan_name, None);
         assert_eq!(entry.windows.len(), 1);
         assert!((entry.windows[0].used_percent.unwrap() - 25.0).abs() < 1e-9);
 
         // 200 但 buckets 缺失 → error（不产出空 ok 条目）
         let raw = Ok((200, Some("{}".into())));
-        let entry = entry_from_quota_raw(&raw, None);
+        let entry = entry_from_quota_raw(&raw, None, &CodeAssistStatus::default());
         assert_eq!(entry.status, "error");
     }
 

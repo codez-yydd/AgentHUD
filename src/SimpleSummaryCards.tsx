@@ -35,6 +35,8 @@ export const AGENT_BRAND: Record<string, BrandIconName | null> = {
   moonshot: "moonshot",
   deepseek: "deepseek",
   longcat: "longcat",
+  kilo: "kilo",
+  synthetic: "synthetic",
   mimo: "mimo",
   alibaba: "alibaba",
   alibabatoken: "alibabatoken",

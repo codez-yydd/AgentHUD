@@ -628,7 +628,7 @@ export const en: typeof zh = {
       "DeepSeek Harness usage and cost (read from local ~/.dsh session data; add a DeepSeek platform API key to see the account balance)",
     // Credential-based providers: hidden by default; shown once enabled or a
     // credential is added (quota integrations rolling out progressively)
-    "settings.agentGeminiDesc": "Gemini subscription quota (hidden by default; shown once enabled or a credential is added)",
+    "settings.agentGeminiDesc": "Gemini CLI model quotas for OAuth accounts",
     "settings.agentGrokDesc": "Grok subscription quota (hidden by default; shown once enabled or a credential is added)",
     "settings.agentQoderDesc": "Qoder subscription quota (hidden by default; shown once enabled or a credential is added)",
     // Dual-source: local CLI data or a manual API key, either one is enough; the
@@ -648,6 +648,8 @@ export const en: typeof zh = {
     // inside the DeepSeek Harness panel (provider id stays deepseek, see
     // agentVisibility.CREDENTIAL_AGENT_ALIAS); worded like the zh entry
     "settings.agentDeepseekDesc": "DeepSeek balance (hidden by default)",
+    "settings.agentKiloDesc": "Kilo Code personal balance and Kilo Pass usage",
+    "settings.agentSyntheticDesc": "Synthetic subscription and hourly search quotas",
     "settings.agentLongcatDesc": "LongCat subscription quota (hidden by default; shown once enabled or a credential is added)",
     "settings.agentMimoDesc": "MiMo subscription quota (hidden by default; shown once enabled or a credential is added)",
     "settings.agentAlibabaDesc": "Alibaba Coding Plan (Tongyi Lingma) quota (hidden by default; shown once enabled or a credential is added)",
@@ -1202,6 +1204,9 @@ export const en: typeof zh = {
     "credentials.windowTitle.sonnet_weekly": "Sonnet weekly",
     "credentials.windowTitle.extra_usage": "Extra usage",
     "credentials.windowTitle.pro": "Pro model",
+    "credentials.windowTitle.flash_lite": "Flash Lite model",
+    "credentials.windowTitle.search_hourly": "Hourly search",
+    "credentials.windowTitle.subscription": "Subscription requests",
     "credentials.windowTitle.flash": "Flash model",
     "credentials.windowTitle.auto": "Auto",
     "credentials.windowTitle.api": "API",
@@ -1249,6 +1254,8 @@ export const en: typeof zh = {
       "Create an API key under \"API Key Management\" on the Moonshot platform.",
     "credentials.guideBrief.deepseek":
       "Create an API key under \"API Keys\" on the DeepSeek platform (platform.deepseek.com).",
+    "credentials.guideBrief.kilo": "Copy your personal API key from Your Profile on app.kilo.ai.",
+    "credentials.guideBrief.synthetic": "Create an API key at synthetic.new.",
     "credentials.guideBrief.longcat":
       "Sign in to longcat.chat and open the platform/usage page.",
     "credentials.guideBrief.mimo":
@@ -1312,6 +1319,8 @@ export const en: typeof zh = {
       "Create an API key under \"API Key Management\" on the Moonshot platform (platform.moonshot.cn; global: platform.moonshot.ai) and paste it here; your balance with granted/topped-up breakdown will appear automatically. The region must match the site where the key was created (for a global-site key, select Global).",
     "credentials.guide.deepseek":
       "Create an API key under \"API Keys\" on the DeepSeek platform (platform.deepseek.com) and paste it here; your balance with granted/topped-up breakdown will appear automatically.",
+    "credentials.guide.kilo": "Open Your Profile on app.kilo.ai and paste your personal API key. Shows personal balance and Kilo Pass usage when available. Organization credit pools are excluded. Keys are stored locally in plain text.",
+    "credentials.guide.synthetic": "Create a key at synthetic.new and paste it here to check subscription and search quotas. Keys are stored locally in plain text.",
     "credentials.guide.longcat":
       "Sign in to longcat.chat → open the platform/usage page → copy the Cookie request header of any request (or the whole \"Copy as cURL\") from the F12 Network panel → paste it here; token quota and fuel-package balance will appear automatically.",
     "credentials.guide.mimo":

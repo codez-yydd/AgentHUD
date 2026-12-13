@@ -67,7 +67,9 @@
 | ZCode / Z.ai、Kimi Code | 本地用量、速度、套餐余量与重置时间。GLM Coding Plan 可查看 MCP 月额度，Kimi 可查看加油包 |
 | Cursor | 登录账号的套餐用量、模型明细与花费 |
 | OpenCode、MiniMax Code、DeepSeek Harness | 本地请求与 Token 统计，另可查询 OpenCode Go、MiniMax 套餐或 DeepSeek 开放平台余额 |
-| Gemini、Grok、Qoder、LongCat、MiMo、百炼、通义灵码、StepFun 等 | 通过本机登录态或手动凭证查询对应服务的额度、积分或余额 |
+| Gemini CLI | 通过本机 OAuth 登录态查询，按服务返回的 Pro、Flash、Flash Lite 分开展示余量 |
+| Kilo Code、Synthetic（实验性） | Kilo 个人余额及 Kilo Pass 当期用量，Synthetic 订阅与搜索额度。需手动添加 API Key |
+| Grok、Qoder、LongCat、MiMo、百炼、通义灵码、StepFun 等 | 通过本机登录态或手动凭证查询对应服务的额度、积分或余额 |
 
 各服务提供的字段不同。使用 API 中转时，本地用量仍可统计，但订阅额度可能不可用。只想查套餐的用户也可通过「＋ 添加服务」接入支持手动凭证的服务。
 
@@ -87,6 +89,8 @@
 
 - **ZCode** 只读访问 `~/.zcode/cli/db/db.sqlite`，环境变量 `ZBAR_DB` 可指定其他数据库。Coding Plan 优先读取 `credentials.json` 中的账号级凭证，再回退到 `config.json` 的 provider。Z.ai 也支持手动 API Key。
 - **Codex、Claude Code、Kimi Code** 分别从 `~/.codex/sessions`、`~/.claude/projects`、`~/.kimi-code/sessions` 等默认目录读取会话记录。Kimi 也支持 OAuth 登录或 API Key。Cursor 需要本机登录或受支持的 Cookie。
+- **Claude Code 自定义目录** 优先使用 AgentHUD 进程收到的 `ZBAR_CLAUDE_HOME`，其次是 `CLAUDE_CONFIG_DIR`。两者都指向单个配置根目录，无需附加 `projects`。
+- **Kilo Code 和 Synthetic** 在「＋ 添加服务」中选择对应服务，使用个人 API Key。新接入只做额度查询，历史仅在本机保存。Kilo 不含组织余额。Synthetic 的部分补充时间不作全部重置时间展示。当前使用离线样本验证，具体套餐仍需真实账号核对。
 - **其他服务** 按应用内提示添加 API Key、Cookie 或 Token。Gemini 和 Grok 可读取本机 CLI 登录态。查询余额和订阅时，应用会访问对应服务。
 - **账号数据** 保存在本机。手动凭证明文存于 `~/.agenthud/credentials/`，ZCode 账号切换快照位于 `~/.agenthud/accounts/`。这两类文件不参与用量同步，请勿公开或随问题报告上传。
 

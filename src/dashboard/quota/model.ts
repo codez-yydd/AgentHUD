@@ -6,7 +6,7 @@
  *   窗口 = 周额度 weekly / 5 小时窗 hour5 / MCP 月度 mcp）；
  * - codex / claude / cursor / kimi：agent_quota_history（CLI 登录态通道），
  *   源级粒度（每源一个系列，窗口键 hour5 / weekly / cursor_auto / cursor_api）；
- * - 其余 11 个凭证型 provider：provider_quota_history，**凭证 label 维度**
+ * - 其余凭证型 provider：provider_quota_history，**凭证 label 维度**
  *   （每凭证一个系列，窗口键为各 provider 归一后的稳定键：hour5 / weekly /
  *   monthly / credits 等）。
  *
@@ -42,6 +42,8 @@ export type QuotaCockpitSource =
   | "alibaba"
   | "qoder"
   | "longcat"
+  | "kilo"
+  | "synthetic"
   | "mimo"
   | "stepfun"
   | "grok"
@@ -60,6 +62,8 @@ export const QUOTA_COCKPIT_SOURCES: readonly QuotaCockpitSource[] = [
   "alibaba",
   "qoder",
   "longcat",
+  "kilo",
+  "synthetic",
   "mimo",
   "stepfun",
   "grok",
@@ -92,6 +96,8 @@ const SOURCE_META: Record<
   alibaba: { label: "通义灵码", brand: "alibaba" },
   qoder: { label: "Qoder", brand: "qoder" },
   longcat: { label: "LongCat", brand: "longcat" },
+  kilo: { label: "Kilo Code", brand: "kilo" },
+  synthetic: { label: "Synthetic", brand: "synthetic" },
   mimo: { label: "MiMo", brand: "mimo" },
   stepfun: { label: "StepFun", brand: "stepfun" },
   grok: { label: "Grok", brand: "grok" },
@@ -286,7 +292,7 @@ export function buildCockpitSeries(input: CockpitBuildInput): CockpitSeries[] {
     for (const snap of input.provider) {
       const source = snap.source as QuotaCockpitSource;
       if (!QUOTA_COCKPIT_SOURCES.includes(source) || CLI_SOURCES.includes(source)) {
-        continue; // 防御：只认 provider 通道的 11 个来源
+        continue; // 防御：只认已注册的 provider 来源
       }
       if (!Number.isFinite(snap.ts)) continue;
       const key = `${snap.source}|${snap.label ?? ""}`;
@@ -300,7 +306,14 @@ export function buildCockpitSeries(input: CockpitBuildInput): CockpitSeries[] {
       const sep = key.indexOf("|");
       const source = key.slice(0, sep) as QuotaCockpitSource;
       const label = sep >= 0 ? key.slice(sep + 1) : "";
-      const seriesWindows = windowsFromAgentSnaps(snaps);
+      let seriesWindows = windowsFromAgentSnaps(snaps);
+      // Kilo Pass 可取消，Synthetic 可切换套餐。保留当前窗口的历史曲线，
+      // 不把已撤销的窗口或查询失败前的旧值当作当前可用额度。
+      if (source === "kilo" || source === "synthetic") {
+        const latest = snaps.reduce((a, b) => (a.ts > b.ts ? a : b));
+        const active = new Set(latest.windows.map((w) => w.key));
+        seriesWindows = seriesWindows.filter((w) => active.has(w.key));
+      }
       if (seriesWindows.length === 0) continue;
       const name = label || null;
       series.push({

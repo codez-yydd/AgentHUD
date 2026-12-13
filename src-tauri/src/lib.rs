@@ -46,6 +46,7 @@ mod pricing_sync;
 mod projects;
 mod provider_credentials;
 mod provider_quota;
+mod subscription_quota;
 mod provider_quota_history;
 mod qoder;
 mod quota;
@@ -708,7 +709,7 @@ async fn get_codex_quota_analysis() -> Result<Option<codex_quota_analysis::Quota
         .map_err(|e| format!("读取 Codex 额度分析任务失败: {e}"))?
 }
 
-/// 读取 provider 通道额度快照历史（provider_quota_history：11 个凭证型
+/// 读取 provider 通道额度快照历史（provider_quota_history：凭证型
 /// provider，每条凭证一条快照按 label 区分）。主窗口「额度驾驶舱」页
 /// （QuotaPage）的纯本地历史读取，不发 HTTP。复用 AgentQuotaHistoryRequest
 /// 的 {from_ms, to_ms} 形状，spawn_blocking 卸载全文件逐行解析。
