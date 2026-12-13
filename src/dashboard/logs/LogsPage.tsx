@@ -302,7 +302,7 @@ function LogsMetrics({
   const tokenTitle = (hintKey: MessageKey, n: number | null | undefined): string =>
     n == null ? t(hintKey) : `${exactCount(n, locale)} · ${t(hintKey)}`;
   // value = null → 灰化「—」；title 只在该格确实没有值（或有口径说明）时给
-  const cells: { key: string; label: string; value: string | null; title?: string }[] = [
+  const cells: { key: string; label: string; value: string | null; title?: string; detail?: string }[] = [
     {
       key: "requests",
       label: t("dashboard.logs.metricsRequests"),
@@ -336,7 +336,9 @@ function LogsMetrics({
       title: tokenTitle(
         "dashboard.logs.metricsOutputTokensHint",
         summary?.output_tokens
-      ),
+      ) + ` · ${t("dashboard.logs.metricsOutputShareHint")}`,
+      detail: summary && summary.total_tokens > 0
+        ? formatPct(summary.output_tokens / summary.total_tokens) : "—",
     },
     {
       key: "cost",
@@ -354,7 +356,7 @@ function LogsMetrics({
   ];
   return (
     <div
-      className={`db-logs-metrics${busy ? " db-logs-metrics--busy" : ""}`}
+      className={`db-logs-metrics db-logs-metrics--single-row${busy ? " db-logs-metrics--busy" : ""}`}
       aria-busy={busy || undefined}
     >
       {cells.map((cell) => (
@@ -369,6 +371,11 @@ function LogsMetrics({
               }`}
             >
               {cell.value ?? "—"}
+            </span>
+          )}
+          {!placeholder && cell.detail != null && (
+            <span className="db-logs-metric__detail" aria-label={`${t("dashboard.logs.metricsOutputShare")}: ${cell.detail}`}>
+              ({cell.detail})
             </span>
           )}
         </div>

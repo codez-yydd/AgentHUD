@@ -4059,6 +4059,27 @@ html.dark .db-shell-lights--blur .db-shell-light {
   }
 }
 
+/* 请求日志保持单行；窗口不足以容纳指标时允许横向滚动。 */
+.db-logs-metrics--single-row {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 0;
+  overflow-x: auto;
+}
+
+.db-logs-metrics--single-row .db-logs-metric {
+  flex: 1 0 max-content;
+}
+
+.db-logs-metrics--single-row .db-logs-metric + .db-logs-metric {
+  border-left: 1px solid var(--db-card-border);
+}
+
+.db-logs-metric__detail {
+  font-size: 12px;
+  color: var(--db-text-dim);
+}
+
 .db-logs-metric__label {
   font-size: 12px;
   color: var(--db-text-dim);

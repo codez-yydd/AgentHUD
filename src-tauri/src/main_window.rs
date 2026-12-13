@@ -157,6 +157,10 @@ fn open_main_window_from_worker(app: &AppHandle, page: Option<&str>) -> Result<(
         .lock()
         .map_err(|e| format!("无法锁定主窗口打开流程: {e}"))?;
     set_pending_page(normalize_dashboard_page(page));
+    // 普通应用策略让主窗口进入 macOS 的 Command+Tab 和 Dock。
+    #[cfg(target_os = "macos")]
+    app.set_activation_policy(tauri::ActivationPolicy::Regular)
+        .map_err(|e| format!("切换应用激活策略失败: {e}"))?;
     if let Some(win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         // 秒开路径：显示 → 取消最小化 → 聚焦（顺序固定，最小化状态下
         // 直接 set_focus 在 Windows 上不会还原窗口）。预建的隐藏窗口与
@@ -175,6 +179,8 @@ fn open_main_window_from_worker(app: &AppHandle, page: Option<&str>) -> Result<(
     } else {
         // 建窗失败：清掉待补发页，避免残留值被下次打开的前端误消费
         let _ = take_pending_page();
+        #[cfg(target_os = "macos")]
+        let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
     }
     outcome
 }
@@ -229,6 +235,7 @@ fn ensure_main_window(app: &AppHandle, visible: bool) -> Result<(), String> {
     // Alt+Space 系统菜单不再可用——如需恢复需自定义 WM_NCHITTEST 返回
     // HTMINBUTTON/HTMAXBUTTON/HTCLOSE，暂不实现
     .decorations(false)
+    .skip_taskbar(false)
     .resizable(true)
     .center()
     .visible(visible);

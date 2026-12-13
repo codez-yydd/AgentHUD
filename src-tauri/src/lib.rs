@@ -3570,6 +3570,11 @@ pub fn run() {
                     }
                 }
                 WindowEvent::Destroyed => {
+                    #[cfg(target_os = "macos")]
+                    if window.label() == main_window::MAIN_WINDOW_LABEL {
+                        // 主窗口关闭后恢复菜单栏工具形态，避免 Dock 常驻。
+                        let _ = window.app_handle().set_activation_policy(tauri::ActivationPolicy::Accessory);
+                    }
                     if window.label() == pet::PET_WINDOW_LABEL {
                         pet::handle_pet_window_destroyed(window.app_handle());
                     } else if window.label() == session_hud::SESSION_HUD_WINDOW_LABEL {
@@ -4306,6 +4311,10 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
         .run(|_app, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = &event {
+                main_window::open_main_window_from_tray(_app, None);
+            }
             if let tauri::RunEvent::Exit = event {
                 // 退出时恢复恒等渐变，避免屏幕停留在暗的软件调光状态
                 crate::island::system::restore_gamma();

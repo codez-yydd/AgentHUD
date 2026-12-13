@@ -2233,6 +2233,8 @@ export const en: typeof zh = {
     "dashboard.logs.metricsOutputTokens": "Output",
     "dashboard.logs.metricsOutputTokensHint":
       "Output tokens (per source recording convention)",
+    "dashboard.logs.metricsOutputShare": "Output share",
+    "dashboard.logs.metricsOutputShareHint": "Output tokens ÷ total tokens (— when total is zero)",
     "dashboard.logs.tableTitle": "Request details",
     "dashboard.logs.localOnly": "This machine only",
     "dashboard.logs.colTime": "Time",

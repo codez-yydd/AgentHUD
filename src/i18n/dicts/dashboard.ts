@@ -883,6 +883,8 @@ export const dashboard = {
   "dashboard.logs.metricsOutputTokens": "输出",
   "dashboard.logs.metricsOutputTokensHint":
     "输出 token 合计（按各来源的记录口径）",
+  "dashboard.logs.metricsOutputShare": "输出占比",
+  "dashboard.logs.metricsOutputShareHint": "输出 token ÷ Token 总量（总量为 0 时显示为 —）",
   "dashboard.logs.tableTitle": "请求明细",
   // 卡片副标题的本机口径文案：「全部设备」时改用 dashboard.overview.scope.all
   //（数据范围分段与总览页共用同一套词条）
