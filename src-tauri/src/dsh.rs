@@ -371,6 +371,8 @@ pub(crate) struct StepRecord {
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub reasoning_tokens: i64,
     /// stream 首个带 time 的元素时刻（block-start）。
     pub first_chunk_at: Option<i64>,
     /// stream 末个带 time 的元素时刻。
@@ -488,7 +490,14 @@ pub(crate) fn parse_line(line: &str) -> Option<ParsedLine> {
             let ended_at = v.get("time").and_then(|t| t.as_i64())?;
             let turn = data.get("turn").and_then(|t| t.as_i64())?;
             let step = data.get("step").and_then(|t| t.as_i64())?;
-            let usage = data.get("usage")?;
+            // A completed message may only carry usage in its last usage chunk.
+            let usage = data.get("usage").filter(|v| v.is_object()).or_else(|| {
+                data.get("stream")?.as_array()?.iter().rev().find_map(|item| {
+                    let chunk = item.get("chunk")?;
+                    if chunk.get("type")?.as_str()? != "usage" { return None; }
+                    chunk.get("usage")
+                })
+            })?;
             let uncached = usage.get("inputTokens").and_then(|t| t.as_i64()).unwrap_or(0);
             let output = usage
                 .get("outputTokens")
@@ -502,8 +511,20 @@ pub(crate) fn parse_line(line: &str) -> Option<ParsedLine> {
                 .get("cacheWriteTokens")
                 .and_then(|t| t.as_i64())
                 .unwrap_or(0);
+            let reasoning = usage.get("reasoningTokens").and_then(|v| v.as_i64())
+                .filter(|n| *n >= 0 && *n <= output).unwrap_or(0);
+            // Missing cache buckets can leave a gap in provider-reported input.
+            // Preserve the exact prompt without attributing that gap to a cache.
+            let mut input = uncached + cache_read;
+            if usage.get("cacheReadTokens").and_then(|v| v.as_i64()).is_none()
+                || usage.get("cacheWriteTokens").and_then(|v| v.as_i64()).is_none()
+            {
+                if let Some(total) = usage.get("totalTokens").and_then(|v| v.as_i64()) {
+                    input = input.max(total.saturating_sub(output).saturating_sub(cache_write));
+                }
+            }
             // 全零的占位行跳过（与 claude 导入同款防御）
-            if uncached + output + cache_read + cache_write <= 0 {
+            if input + output + cache_write <= 0 {
                 return Some(ParsedLine::default());
             }
             // provider/model 在 message.source；缺失时留默认值，不阻断导入
@@ -527,9 +548,11 @@ pub(crate) fn parse_line(line: &str) -> Option<ParsedLine> {
                     provider,
                     model,
                     // 归一化：cost_for 口径要求 input 已含 cache_read
-                    input_tokens: uncached + cache_read,
+                    input_tokens: input,
                     output_tokens: output,
                     cache_read_tokens: cache_read,
+                    cache_write_tokens: cache_write,
+                    reasoning_tokens: reasoning,
                     first_chunk_at,
                     last_chunk_at,
                 }],
@@ -648,7 +671,7 @@ fn read_projection_at(path: &Path) -> Option<(Value, i64)> {
 
 /// 按会话 id 读投影快照。会话 id 只允许文件名安全字符集（字母数字 + `-` +
 /// `_`，实测形态即 `session-<uuid>` / `<uuid>`），避免拼出目录外路径。
-fn read_projection(session_id: &str) -> Option<(Value, i64)> {
+pub(crate) fn read_projection(session_id: &str) -> Option<(Value, i64)> {
     if session_id.is_empty()
         || !session_id
             .chars()
@@ -770,6 +793,16 @@ pub fn import_incremental_force() -> Result<(), String> {
     }
     let mut conn = open_dsh_db()?;
 
+    // Older imports discarded cacheWriteTokens. Replay existing logs once,
+    // keeping row IDs stable via the original (session, turn, step) keys.
+    if conn.query_row("PRAGMA user_version", [], |r| r.get::<_,i64>(0))
+        .map_err(|e| e.to_string())? < 2 {
+        let tx=conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute_batch("UPDATE file_progress SET offset=0; PRAGMA user_version=2;")
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+    }
+
     let mut progress: HashMap<String, u64> = HashMap::new();
     {
         let mut stmt = conn
@@ -889,7 +922,7 @@ fn import_one_file(
         let step_started = step_starts.get(&(r.turn, r.step)).copied();
         let (duration_ms, ttft_ms) =
             derive_timing(r.first_chunk_at, r.last_chunk_at, step_started, r.ended_at);
-        let computed_total = r.input_tokens + r.output_tokens;
+        let computed_total = r.input_tokens + r.output_tokens + r.cache_write_tokens;
         let dedupe_key = format!("{session_id}:{}:{}", r.turn, r.step);
         tx.execute(
             "INSERT INTO model_usage
@@ -898,7 +931,7 @@ fn import_one_file(
                  cache_creation_input_tokens, reasoning_tokens, computed_total_tokens,
                  duration_ms, time_to_first_token_ms, updated_at, cwd, project_key,
                  delegation_depth)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 0, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?16, ?17, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(dedupe_key) DO UPDATE SET
                 started_at = excluded.started_at,
                 model_id = excluded.model_id,
@@ -906,6 +939,8 @@ fn import_one_file(
                 input_tokens = excluded.input_tokens,
                 output_tokens = excluded.output_tokens,
                 cache_read_input_tokens = excluded.cache_read_input_tokens,
+                cache_creation_input_tokens = excluded.cache_creation_input_tokens,
+                reasoning_tokens = excluded.reasoning_tokens,
                 computed_total_tokens = excluded.computed_total_tokens,
                 duration_ms = excluded.duration_ms,
                 time_to_first_token_ms = excluded.time_to_first_token_ms,
@@ -926,6 +961,8 @@ fn import_one_file(
                 cwd,
                 project_key,
                 delegation_depth,
+                r.cache_write_tokens,
+                r.reasoning_tokens,
             ],
         )
         .map_err(|e| format!("写入 DSH 用量记录失败: {e}"))?;
@@ -2081,6 +2118,20 @@ refs: { OPENCODE_GO_API_KEY: oc_sk_decoy }
     }
 
     /// step/start 解析出 (turn, step, 起始时刻)，供 TTFT 计算。
+    #[test]
+    fn stream_usage_respects_total_and_reasoning_subset() {
+        let line = r#"{"type":"assistant/message","time":5,"data":{"turn":1,"step":1,"stream":[{"chunk":{"type":"usage","usage":{"inputTokens":10,"outputTokens":5,"totalTokens":55,"reasoningTokens":3}}}]}}"#;
+        let steps = parse_line(line).unwrap().steps;
+        assert_eq!((steps[0].input_tokens,steps[0].output_tokens,steps[0].reasoning_tokens),(50,5,3));
+    }
+
+    #[test]
+    fn retains_cache_write_tokens() {
+        let line = ASSISTANT_LINE.replace(r#""cacheWriteTokens":0"#,r#""cacheWriteTokens":512"#);
+        let parsed = parse_line(&line).unwrap();
+        assert_eq!(parsed.steps[0].cache_write_tokens,512);
+    }
+
     #[test]
     fn parses_step_start() {
         let line =

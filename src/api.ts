@@ -54,7 +54,6 @@ import type {
   RequestLogScope,
   RequestLogSource,
   RequestLogsPage,
-  SessionContext,
   SessionFeed,
   SessionsPage,
   PetConfig,
@@ -798,19 +797,6 @@ export async function getLiveSessions(
 ): Promise<SessionFeed> {
   return invoke<SessionFeed>("get_live_sessions", {
     windowHours: windowHours ?? null,
-  });
-}
-
-/** 单会话上下文水位序列（近 hours 小时，缺省 6；超长会话后端等距抽样）。 */
-export async function getSessionContext(
-  source: RequestLogSource,
-  sessionId: string,
-  hours?: number
-): Promise<SessionContext> {
-  return invoke<SessionContext>("get_session_context", {
-    source,
-    sessionId,
-    hours: hours ?? null,
   });
 }
 

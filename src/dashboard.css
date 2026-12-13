@@ -8078,20 +8078,10 @@ body.card-resizing * {
   gap: 10px;
 }
 
-/* ---- 实时会话表：fixed 布局显式列宽 ----
-   根因（沿革）：.db-sessions__state 是 inline-flex，CJK 文本 min-content
-   逐字断行，auto 布局据此把状态列压成一字一行；且 WebKit 的 auto 表格布局
-   不因 td overflow hidden 收缩列，九列内容总宽超出容器导致最后一列被截。
-   改 fixed 布局显式列宽（项目 / 会话列不设宽、吃剩余空间，单元格
-   ellipsis + title 收尾）；内边距 8px（与日志表同档）；1100 默认窗零横滚
-   （固定列合计 ≈ 675 + 项目列 ≈ 145 = 820），900 最小窗与特大字号档由
-   min-width 横向滚动兜底（fixed 布局首列不变形）。min-width 760 = 固定
-   列合计 682 + 项目列的最小内容宽（表头「项目 / 会话」单行 ≈ 78）——
-   fixed 布局里列的 min-content 不撑大表格，min-width 低于合计会把项目
-   列压成 0 宽、表头文字溢出到相邻列头上 */
+/* 会话标题占剩余空间，窄窗口横向滚动。 */
 .db-sessions-table {
   table-layout: fixed;
-  min-width: 760px;
+  min-width: 790px;
 }
 
 /* fixed 布局的列宽由 th 决定；单元格水平内边距 8px（首尾列贴卡内边距的
@@ -8114,11 +8104,11 @@ body.card-resizing * {
 }
 
 .db-sessions-table .db-sessions__col-state {
-  width: 68px;
+  width: 64px;
 }
 
 .db-sessions-table .db-sessions__col-source {
-  width: 81px;
+  width: 66px;
 }
 
 .db-sessions-table .db-sessions__col-model {
@@ -8126,23 +8116,19 @@ body.card-resizing * {
 }
 
 .db-sessions-table .db-sessions__col-requests {
-  width: 40px;
+  width: 46px;
 }
 
 .db-sessions-table .db-sessions__col-tokens {
+  width: 146px;
+}
+
+.db-sessions-table .db-sessions__col-context {
   width: 118px;
 }
 
-/* 上下文列 141：内容是水位图形（ContextMeter），比文字列更适合做预算的
-   缓冲；「最近活动」列 78 吸收英文表头（Last activity ≈ 76px）——fixed
-   布局下表头溢出内容会扩大滚动区，列宽必须盖住最宽表头，1100 默认窗
-   依然零横滚（两处调整合计不变，其余列宽不动） */
-.db-sessions-table .db-sessions__col-context {
-  width: 141px;
-}
-
 .db-sessions-table .db-sessions__col-cost {
-  width: 60px;
+  width: 70px;
 }
 
 .db-sessions-table .db-sessions__col-activity {
@@ -8210,11 +8196,17 @@ body.card-resizing * {
 
 .db-sessions__name {
   color: var(--db-text);
+  line-height: 1.5;
 }
 
 .db-sessions__model {
   font-size: 12px;
   color: var(--db-text-3);
+}
+
+.db-sessions__tokens.db-sessions__model {
+  font-size: 11px;
+  line-height: 1.5;
 }
 
 .db-sessions__tokens,
@@ -8466,7 +8458,7 @@ body.card-resizing * {
 
 .db-sessions__axis {
   fill: var(--db-text-dim);
-  font-size: 10px;
+  font-size: 13px;
 }
 
 .db-sessions__chart-legend {

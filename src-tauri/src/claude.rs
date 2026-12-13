@@ -178,6 +178,11 @@ const SCHEMA_SQL: &str = "PRAGMA journal_mode=WAL;
      CREATE INDEX IF NOT EXISTS idx_claude_model_usage_started ON model_usage(started_at);
      CREATE INDEX IF NOT EXISTS idx_claude_model_usage_updated ON model_usage(updated_at);
      CREATE INDEX IF NOT EXISTS idx_claude_mu_session ON model_usage(session_id);
+     CREATE TABLE IF NOT EXISTS session_titles (
+        session_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        custom INTEGER NOT NULL
+     );
      CREATE TABLE IF NOT EXISTS file_progress (
         path   TEXT    PRIMARY KEY,
         offset INTEGER NOT NULL,
@@ -282,6 +287,10 @@ where
 /// 供项目维度聚合使用；旧行/无 cwd 的行为 None。
 #[derive(Debug, Deserialize)]
 struct TranscriptLine {
+    #[serde(rename = "customTitle", default)]
+    custom_title: Option<String>,
+    #[serde(rename = "aiTitle", default)]
+    ai_title: Option<String>,
     #[serde(default)]
     timestamp: Option<String>,
     #[serde(rename = "type", default)]
@@ -473,7 +482,8 @@ const API_REQUEST_KEEP: usize = 256;
 /// 父链向上查找的最大跳数（防御数据里的 uuid 环）
 const PARENT_CHAIN_MAX_HOPS: usize = 64;
 /// 计时回填的 PRAGMA user_version 标记值（1 留给历史迁移语义，本轮写 2）
-const TIMING_BACKFILL_VERSION: i64 = 2;
+// v3 also indexes explicit titles from recent transcripts.
+const TIMING_BACKFILL_VERSION: i64 = 3;
 /// 计时回填只重放最近修改过的文件（90 天；更早的保持现状）
 const TIMING_BACKFILL_WINDOW_MS: i64 = 90 * 24 * 3_600_000;
 
@@ -1649,6 +1659,20 @@ fn import_one_file(
         let Ok(line) = serde_json::from_slice::<TranscriptLine>(&buf) else {
             continue;
         };
+        let title = match line.line_type.as_deref() {
+            Some("custom-title") => line.custom_title.as_deref(),
+            Some("ai-title") => line.ai_title.as_deref(),
+            _ => None,
+        };
+        if let Some(title) = title.map(str::trim).filter(|t| !t.is_empty()) {
+            tx.execute(
+                "INSERT INTO session_titles(session_id,title,custom) VALUES(?1,?2,?3)
+                 ON CONFLICT(session_id) DO UPDATE SET title=excluded.title,custom=excluded.custom
+                 WHERE excluded.custom > session_titles.custom OR
+                    (excluded.custom = session_titles.custom AND excluded.title != session_titles.title)",
+                rusqlite::params![session_id, title, line.custom_title.is_some()],
+            ).map_err(|e| format!("写入 Claude 会话标题失败: {e}"))?;
+        }
         // 回复级处理：本行结束当前回复时立即落库（记录里的 cwd / 重试等
         // 快照都取自本行之前的状态）
         if let Some(record) = scanner.feed(&line, true) {
@@ -3978,6 +4002,19 @@ mod tests {
         let tx = conn.transaction().expect("开启导入事务失败");
         import_one_file(&tx, file, None).expect("导入失败");
         tx.commit().expect("提交导入事务失败");
+    }
+
+    #[test]
+    fn session_inspect_custom_title_wins() {
+        let (tmp, mut conn) = setup_temp_db("titles");
+        let file = write_session_lines(&tmp,"sample.jsonl",concat!(
+            r#"{"type":"custom-title","customTitle":"My session"}"#,"\n",
+            r#"{"type":"ai-title","aiTitle":"Other"}"#,"\n"));
+        run_import(&mut conn,&file);
+        let title: String = conn.query_row("SELECT title FROM session_titles WHERE session_id='sample'",[],|r|r.get(0)).unwrap();
+        assert_eq!(title,"My session");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     /// 查一条回复的取证列（列序对齐 StoredReply）

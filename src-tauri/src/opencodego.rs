@@ -148,17 +148,6 @@ fn open_readonly(path: &Path) -> Result<Connection, String> {
     Ok(conn)
 }
 
-/// 表是否存在（v2/v1 形态探测与测试共用；table 名是代码内常量，无注入风险）。
-fn has_table(conn: &Connection, name: &str) -> bool {
-    conn.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
-        [name],
-        |row| row.get::<_, i64>(0),
-    )
-    .map(|count| count > 0)
-    .unwrap_or(false)
-}
-
 /// 读取 opencode-go 的 (created_ms, cost_usd) 序列。
 ///
 /// **v2 / v1 自适应**：v2 把 v1 的 `message` 表改名成 `session_message`
@@ -174,19 +163,17 @@ fn has_table(conn: &Connection, name: &str) -> bool {
 /// 返回空（未知 schema 要暴露出来，不能假装「用量为 0」）。
 fn query_records(conn: &Connection) -> Result<Vec<(i64, f64)>, String> {
     // 角色过滤片段：v2 用列、v1 用 data JSON
-    let (table, role_filter) = if has_table(conn, "session_message") {
-        ("session_message", "type = 'assistant'")
-    } else if has_table(conn, "message") {
-        ("message", "json_extract(data,'$.role') = 'assistant'")
-    } else {
-        return Err("OpenCode 本地库缺少消息表（既非 v2 的 session_message 也非 v1 的 message）".to_string());
+    let (table, role_filter) = match crate::opencode::detect_shape(conn) {
+        Some(crate::opencode::SourceShape::V2) => ("session_message", "type = 'assistant'"),
+        Some(crate::opencode::SourceShape::V1) => ("message", "json_extract(data,'$.role') = 'assistant'"),
+        None => return Err("OpenCode 本地库缺少消息表（既非 v2 的 session_message 也非 v1 的 message）".to_string()),
     };
     let mut stmt = conn
         .prepare(&format!(
             "SELECT COALESCE(json_extract(data,'$.time.created'), time_created), \
                     json_extract(data,'$.cost') \
              FROM {table} \
-             WHERE COALESCE(NULLIF(json_extract(data,'$.providerID'), ''), \
+             WHERE json_valid(data) AND COALESCE(NULLIF(json_extract(data,'$.providerID'), ''), \
                             json_extract(data,'$.model.providerID')) = 'opencode-go' \
                AND {role_filter} \
                AND json_type(data,'$.cost') IN ('integer','real')"

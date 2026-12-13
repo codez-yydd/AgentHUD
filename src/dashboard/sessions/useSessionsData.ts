@@ -1,18 +1,8 @@
-/**
- * 「会话」页取数：实时会话账本 + 单会话上下文水位。
- *
- * 账本 15 秒自动刷新，但**只在窗口可见时**跑（后台挂着不重复扫 7 个来源库；
- * 与请求日志页同款取数成本）。上下文是离散的"点开才查"，切会话 / 换窗口
- * 才重新取，不参与轮询。
- *
- * 两个 hook 都用「请求序号」丢弃过期响应：连点刷新、快速切窗口时，先发后至
- * 的旧响应不会覆盖新数据（与 useLogsData 的做法一致）。
- */
+/** 列表与曲线共享同一份快照，窗口可见时每 15 秒刷新。 */
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getLiveSessions, getSessionContext } from "../../api";
+import { getLiveSessions } from "../../api";
 import type {
   RequestLogSource,
-  SessionContext,
   SessionFeed,
 } from "../../types";
 
@@ -79,55 +69,13 @@ export function useSessionsFeed(windowHours: number): SessionsFeedState {
     return () => window.clearInterval(timer);
   }, [reload]);
 
-  return { feed, loading, refreshing, error, lastUpdatedAt, reload };
-}
-
-export interface SessionContextState {
-  context: SessionContext | null;
-  loading: boolean;
-  error: string | null;
-}
-
-export function useSessionContext(
-  target: SessionTarget | null,
-  windowHours: number
-): SessionContextState {
-  const [context, setContext] = useState<SessionContext | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const requestId = useRef(0);
-  const source = target?.source;
-  const sessionId = target?.sessionId;
-
-  useEffect(() => {
-    const id = ++requestId.current;
-    if (!source || sessionId == null) {
-      setContext(null);
-      setLoading(false);
-      setError(null);
-      return;
-    }
-    let cancelled = false;
-    setLoading(true);
-    setError(null);
-    getSessionContext(source, sessionId, windowHours)
-      .then((next) => {
-        if (cancelled || id !== requestId.current) return;
-        setContext(next);
-      })
-      .catch((err: unknown) => {
-        if (cancelled || id !== requestId.current) return;
-        setContext(null);
-        setError(String(err));
-      })
-      .finally(() => {
-        if (cancelled || id !== requestId.current) return;
-        setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [source, sessionId, windowHours]);
-
-  return { context, loading, error };
+  const current = feed?.window_hours === windowHours ? feed : null;
+  return {
+    feed: current,
+    loading: loading || (!current && !error),
+    refreshing,
+    error,
+    lastUpdatedAt: current ? lastUpdatedAt : null,
+    reload,
+  };
 }

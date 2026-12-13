@@ -1549,6 +1549,8 @@ export interface RequestLogModelCount {
 /** 一个会话的账本行：同来源同 session_id 的全部请求聚合（窗口内）。
  *  单个会话的累计值覆盖整个查询窗口，不是只算"活跃那几分钟"。 */
 export interface LiveSession {
+  title: string | null;
+  points: ContextPoint[];
   source: RequestLogSource;
   /** 会话 id；来源库没有该列（老库 / 部分 CLI）时为空串，界面显示「未标注会话」 */
   session_id: string;
@@ -1627,19 +1629,4 @@ export interface ReferenceTable {
   models: ReferenceModel[];
   /** models.dev 在线表最近抓取时间（ms）；null = 从未同步成功，当前只有内置快照 */
   fetched_at: number | null;
-}
-
-/** 单会话上下文健康视图 */
-export interface SessionContext {
-  source: RequestLogSource;
-  session_id: string;
-  project: string | null;
-  model_id: string;
-  points: ContextPoint[];
-  peak: number;
-  last: number;
-  compactions: number;
-  /** 模型窗口上限（未知为 null） */
-  context_limit: number | null;
-  window_hours: number;
 }

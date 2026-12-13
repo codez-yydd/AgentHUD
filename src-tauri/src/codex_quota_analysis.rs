@@ -46,6 +46,9 @@ pub(crate) struct QuotaContext {
     account: Option<String>,
     forked_at: Option<i64>,
     pub index_version: u8,
+    pub context_window: Option<i64>,
+    pub last_usage: Option<(i64, i64)>,
+    pub repeated_usage: Vec<i64>,
     thread_id: Option<String>,
     setting: Option<String>,
     turn_id: Option<String>,
@@ -55,7 +58,21 @@ pub(crate) struct QuotaContext {
 }
 
 impl QuotaContext {
-    pub const INDEX_VERSION: u8 = 4;
+    pub const INDEX_VERSION: u8 = 5;
+
+    // Some token_count events repeat the previous settlement on a quota update.
+    // Persist the fingerprint across incremental reads. Equal request sizes alone
+    // are insufficient evidence of a replay.
+    pub fn record_usage(&mut self, info: &Value, at: i64) {
+        self.context_window = info["model_context_window"].as_i64().filter(|n| *n > 0);
+        let fingerprint = info["total_token_usage"]["total_tokens"].as_i64()
+            .zip(info["last_token_usage"]["total_tokens"].as_i64())
+            .filter(|(total, last)| *total > 0 && *last > 0);
+        if fingerprint.is_some() && fingerprint == self.last_usage {
+            self.repeated_usage.push(at);
+        }
+        self.last_usage = fingerprint;
+    }
 
     pub fn request_tier(&self) -> Option<&str> {
         self.turn_tier.as_deref()

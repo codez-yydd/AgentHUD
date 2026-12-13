@@ -34,7 +34,7 @@ use crate::pricing::config_dir;
 
 /// Codex sessions 目录路径（不做存在性检查，供诊断展示）。
 /// 日志与认证必须解析到同一个 Codex Home。
-fn codex_home() -> PathBuf {
+pub(crate) fn codex_home() -> PathBuf {
     ["ZBAR_CODEX_HOME", "CODEX_HOME"]
         .into_iter()
         .filter_map(|key| std::env::var(key).ok())
@@ -543,7 +543,7 @@ fn parse_ts_ms(ts: &str) -> Option<i64> {
 /// 从文件名提取会话 uuid（rollout-<时间>-<uuid>.jsonl → <uuid>）。
 /// 固定取文件主干末 36 个字符（8-4-4-4-12 标准长度），兼容任何前缀；
 /// 不依赖 session_meta 事件——续读偏移后首行可能已越过它，文件名始终稳定。
-fn session_id_from_filename(path: &Path) -> String {
+pub(crate) fn session_id_from_filename(path: &Path) -> String {
     let stem = path
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
@@ -1670,6 +1670,9 @@ fn import_one_file(
             match outcome {
                 TimerOutcome::Usage(settled) => {
                     seq += 1;
+                    if let Some(info) = line.payload.as_ref().and_then(|p| p.get("info")) {
+                        quota.record_usage(info, settled.started_at);
+                    }
                     let pool = if quota.inherited_at(settled.started_at) {
                         None
                     } else {
@@ -4006,6 +4009,38 @@ mod tests {
         assert_eq!(mode_buckets[0].modes["fast"].requests, 2);
         assert_eq!(mode_buckets[0].modes.len(), 2);
         assert!(no_modes.is_empty());
+    }
+
+    #[test]
+    fn session_inspect_usage_replay_across_imports() {
+        let (tmp, mut conn, file) = setup_codex_case("session-replay");
+        let event = |ts: &str, total: i64| ev(ts, &serde_json::json!({
+            "type": "token_count",
+            "info": {
+                "model_context_window": 380000,
+                "total_token_usage": {"total_tokens": total},
+                "last_token_usage": {"input_tokens": 100, "output_tokens": 5, "total_tokens": 105}
+            }
+        }).to_string());
+        let mut lines = vec![event("2026-08-16T10:00:01.000Z", 105)];
+        write_session(&file, &lines);
+        run_import(&mut conn, &file, None);
+        let known = conn.query_row("SELECT offset, size FROM file_progress", [], |row| {
+            Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?))
+        }).unwrap();
+        let replay = "2026-08-16T10:00:02.000Z";
+        lines.push(event(replay, 105));
+        lines.push(event("2026-08-16T10:00:03.000Z", 210));
+        write_session(&file, &lines);
+        for progress in [Some(known), None] {
+            run_import(&mut conn, &file, progress);
+            let json: String = conn.query_row("SELECT quota_context FROM file_progress", [], |r| r.get(0)).unwrap();
+            let (_, meta): (u64, QuotaContext) = serde_json::from_str(&json).unwrap();
+            assert_eq!(meta.repeated_usage, vec![parse_ts_ms(replay).unwrap()]);
+            assert_eq!(meta.context_window, Some(380000));
+        }
+        drop(conn);
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[test]

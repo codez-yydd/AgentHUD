@@ -337,7 +337,7 @@ fn select_sources(agent: Option<&str>) -> Result<Vec<&'static str>, String> {
 /// 才能带出刚结束的请求。zcode 直接读主库、无独立导入路（返回 None）；
 /// 其余 6 个来源各返回自己的 `import_incremental`（5 秒节流在各实现内部，
 /// 失败由调用方记日志忽略，不影响查询）。
-fn import_fn_for_source(source: &str) -> Option<fn() -> Result<(), String>> {
+pub(crate) fn import_fn_for_source(source: &str) -> Option<fn() -> Result<(), String>> {
     match source {
         "claude" => Some(crate::claude::import_incremental),
         "codex" => Some(crate::codex::import_incremental),

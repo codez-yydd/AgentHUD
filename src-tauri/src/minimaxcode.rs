@@ -75,13 +75,7 @@
 //!   `cache_creation_input_tokens = raw.cache_write_tokens`（原样，各按自己的价计费）
 //! - `reasoning_tokens = raw.reasoning_tokens`（**对本来源它是 output_tokens 的
 //!   子集**，不是并列项；后来者勿把两者相加当总量）
-//! - `computed_total_tokens = input_tokens + output_tokens`（reasoning 只计一次）
-//!
-//! **已知缺口（不修，只记录）**：本项目 `cost_for` **从不给
-//! `cache_creation_input_tokens` 计价**，故源库 `cache_write_tokens` 非零时
-//! 「按本项目价格表重算」的花费会偏小。app 自己那笔成本不受影响——它按
-//! `price.cacheWrite` 计过，原样存在 `reported_cost_usd` 列里（见下），
-//! 需要官方口径时以上层切到该列。真实数据里 cache write 恒 0，缺口当前不体现。
+//! - `computed_total_tokens = input_tokens + output_tokens + cache_creation_input_tokens`（reasoning 只计一次）
 //!
 //! **app 自算成本另存一列**：`reported_cost_usd` 原样保存源库 `cost_usd`
 //! （USD 数值，app 自己按 models.dev 价格算好），供上层决定用官方口径还是按本项目
@@ -393,6 +387,7 @@ fn open_minimaxcode_db_at(path: &Path) -> Result<Connection, String> {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         conn.execute_batch(DERIVED_SCHEMA)
             .map_err(|e| format!("初始化 MiniMax Code 导入库失败: {e}"))?;
+        crate::db::backfill_cache_writes(&conn)?;
     }
     Ok(conn)
 }
@@ -991,7 +986,7 @@ pub(crate) fn build_scan(
             cache_write,
             reasoning,
             // 只算一次：reasoning 是 output 的子集（见模块头证据 2）
-            computed_total: input_tokens + output_tokens,
+            computed_total: input_tokens + output_tokens + cache_write,
             duration_ms,
             reported_cost_usd: accept_reported_cost(row.cost_usd),
             cwd: project,
@@ -2742,7 +2737,7 @@ mod tests {
         assert_eq!(row_a2.duration_ms, None, "不配对就没有耗时");
         assert_eq!(
             (row_a2.input, row_a2.output, row_a2.reasoning, row_a2.total),
-            (1050, 20, 10, 1070)
+            (1050, 20, 10, 1075)
         );
         let row_a3 = rows
             .iter()
@@ -3044,8 +3039,8 @@ mod tests {
         assert_eq!(stats.overall.total_tokens, model_total);
         assert_eq!(
             stats.overall.total_tokens,
-            25043 + 1_150,
-            "ses_b 行：input 1000 + 缓存读 50、output 100"
+            25043 + 1_160,
+            "ses_b 行：input 1000 + 缓存读 50 + 缓存写 10 + output 100"
         );
         assert!(stats.overall.input_tokens >= stats.overall.cache_read_tokens);
         assert_eq!(stats.overall.reasoning_tokens, 20, "reasoning 原样落库");
@@ -3462,7 +3457,7 @@ mod tests {
         for row in &after {
             assert_eq!(
                 row.computed_total_tokens,
-                row.input_tokens + row.output_tokens,
+                row.input_tokens + row.output_tokens + row.cache_creation_input_tokens,
                 "计算总量口径被破坏（reasoning 不该再相加）: {:?}",
                 row.session_id
             );

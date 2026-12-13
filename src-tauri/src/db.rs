@@ -158,6 +158,23 @@ pub(crate) fn open_db() -> Result<Connection, String> {
     Ok(conn)
 }
 
+/// One-time repair for OpenCode and MiniMax derived databases only.
+/// Both store cache reads in input and cache writes in a separate column.
+pub(crate) fn backfill_cache_writes(conn: &Connection) -> Result<(), String> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if version != 0 { return Ok(()); }
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE model_usage SET computed_total_tokens = input_tokens + output_tokens + cache_creation_input_tokens,
+             updated_at = MAX(updated_at + 1, ?1)
+         WHERE cache_creation_input_tokens > 0 AND computed_total_tokens = input_tokens + output_tokens",
+        [crate::provider_quota::now_ms()],
+    ).map_err(|e| e.to_string())?;
+    tx.execute_batch("PRAGMA user_version = 1").map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
 /// 探测表列是否存在（速度聚合按列有无动态降级；table 为代码内常量，无注入风险）。
 pub(crate) fn has_column(conn: &Connection, table: &str, column: &str) -> bool {
     let sql = format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?1");
@@ -1001,6 +1018,18 @@ pub fn query_period_buckets(periods: &[(i64, i64)]) -> Result<Vec<PeriodBucket>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_inspect_backfills_writes_once() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE model_usage(input_tokens, output_tokens, cache_creation_input_tokens, computed_total_tokens, updated_at);
+            INSERT INTO model_usage VALUES(100,20,5,120,1),(100,20,5,125,1);").unwrap();
+        for _ in 0..2 {
+            backfill_cache_writes(&conn).unwrap();
+            let sum: i64 = conn.query_row("SELECT SUM(computed_total_tokens) FROM model_usage", [], |r| r.get(0)).unwrap();
+            assert_eq!(sum,250);
+        }
+    }
 
     /// 建一个模拟 zcode model_usage 的内存表（带 duration/TTFT 列）并返回连接
     fn zcode_like_db() -> Connection {

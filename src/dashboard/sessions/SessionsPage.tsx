@@ -1,16 +1,4 @@
-/**
- * 「会话」页（主窗口）：实时会话账本 + 上下文健康。
- *
- * 两个 tab 共用一次账本取数（15 秒轮询，窗口不可见时暂停）：
- *  - 实时会话：按「来源 + 会话」一行，回答"现在有哪些会话在跑、各花了多少"；
- *  - 上下文健康：左侧会话列表 + 右侧水位曲线，回答"这个会话的上下文涨到哪了、
- *    被压缩过几次"。上下文是点开才查（`get_session_context`），不参与轮询。
- *
- * 口径与请求日志页同源同算法（Rust `session_inspect` 直接复用 `request_logs`
- * 的来源查询），所以同一时刻两页的 token / 花费数字对得上。上下文水位是
- * prompt 侧 token 的估算，压缩次数由水位骤降推断——界面按估算措辞呈现，
- * 不宣称精确（详见 Rust 模块注释）。
- */
+/** 会话列表与上下文趋势共用一份窗口统计。 */
 import { useMemo, useState } from "react";
 import type { TFn } from "../../i18n";
 import { useI18n } from "../../i18n";
@@ -26,10 +14,8 @@ import type {
   Currency,
   LiveSession,
   RequestLogSource,
-  SessionContext,
 } from "../../types";
 import {
-  useSessionContext,
   useSessionsFeed,
   type SessionTarget,
 } from "./useSessionsData";
@@ -65,11 +51,26 @@ function relativeText(t: TFn, ms: number, now: number): string {
   return t("dashboard.sessions.relDays", { n: Math.floor(diff / 86_400_000) });
 }
 
-/** 会话的展示名：项目优先，缺项目时用会话 id 前缀 */
-function targetName(session: LiveSession): string {
-  const project = session.project?.trim();
-  if (project) return project;
-  return session.session_id ? session.session_id.slice(0, 12) : "";
+function projectName(session: LiveSession) {
+  return session.project?.split(/[\\/]/).filter(Boolean).pop() ?? "";
+}
+
+function targetName(session: LiveSession) {
+  return session.title || [projectName(session), session.session_id.slice(-8)].filter(Boolean).join(" · ");
+}
+
+function usageBreakdown(t: TFn, session: LiveSession) {
+  if (!session.total_tokens) return t("dashboard.sessions.context.empty");
+  return t("dashboard.sessions.breakdown", {
+    total: session.total_tokens.toLocaleString(),
+    input: session.input_tokens.toLocaleString(),
+    cached: session.cache_read_tokens.toLocaleString(),
+    output: session.output_tokens.toLocaleString(),
+  });
+}
+
+function sessionHint(session: LiveSession) {
+  return [session.title, session.project, session.session_id].filter(Boolean).join("\n");
 }
 
 /** 指标卡（复用总览页 db-metric 形态，本页只用最简版本） */
@@ -114,6 +115,7 @@ function ContextMeter({
   locale: NumLocale;
 }) {
   const { t } = useI18n();
+  if (!session.context_last) return <span title={t("dashboard.sessions.context.empty")}>—</span>;
   const limit = session.context_limit;
   const ratio =
     limit != null && limit > 0
@@ -137,14 +139,6 @@ function ContextMeter({
             }`}
             style={{ width: `${Math.round(ratio * 100)}%` }}
           />
-        </span>
-      )}
-      {session.compactions > 0 && (
-        <span
-          className="db-sessions__compact-chip"
-          title={`${t("dashboard.sessions.context.compactions")} ${session.compactions}`}
-        >
-          ↺{session.compactions}
         </span>
       )}
     </div>
@@ -232,8 +226,9 @@ function LiveTable({
                 </td>
                 <td className="db-sessions__col-target">
                   {name ? (
-                    <span className="db-sessions__name" title={session.session_id}>
+                    <span className="db-sessions__name" title={sessionHint(session)}>
                       {name}
+                      {session.title && <small className="db-sessions__model">{projectName(session)}</small>}
                     </span>
                   ) : (
                     <span className="db-table__dash">
@@ -250,11 +245,18 @@ function LiveTable({
                   {session.requests}
                 </td>
                 <td className="db-table__num db-sessions__col-tokens num">
-                  <span className="db-sessions__tokens">
-                    {formatTokensLocale(session.input_tokens, locale)}
-                    <span className="db-sessions__slash"> / </span>
-                    {formatTokensLocale(session.output_tokens, locale)}
-                  </span>
+                  <div title={usageBreakdown(t, session)}>
+                    <strong>
+                      {session.total_tokens ? formatTokensLocale(session.total_tokens, locale) : "—"}
+                    </strong>
+                    {session.total_tokens > 0 && (
+                      <span className="db-sessions__tokens db-sessions__model">
+                        {formatTokensLocale(session.input_tokens, locale)}
+                        <span className="db-sessions__slash"> / </span>
+                        {formatTokensLocale(session.output_tokens, locale)}
+                      </span>
+                    )}
+                  </div>
                 </td>
                 <td className="db-table__num db-sessions__col-context">
                   <ContextMeter session={session} locale={locale} />
@@ -283,7 +285,7 @@ function ContextChart({
   context,
   locale,
 }: {
-  context: SessionContext;
+  context: LiveSession;
   locale: NumLocale;
 }) {
   const { t } = useI18n();
@@ -291,7 +293,7 @@ function ContextChart({
   const width = 720;
   const height = 210;
   const stripHeight = 54;
-  const padX = 46;
+  const padX = 68;
   const padY = 16;
 
   const geometry = useMemo(() => {
@@ -299,7 +301,7 @@ function ContextChart({
     const t0 = points[0].ts;
     const t1 = points[points.length - 1].ts;
     const span = Math.max(1, t1 - t0);
-    const ceiling = Math.max(context.peak, context.context_limit ?? 0) * 1.08;
+    const ceiling = Math.max(context.context_peak, context.context_limit ?? 0);
     const ymax = ceiling > 0 ? ceiling : 1;
     const xOf = (ts: number) =>
       padX + ((ts - t0) / span) * (width - padX * 2);
@@ -320,16 +322,6 @@ function ContextChart({
     ).toFixed(1)},${baseline} Z`;
 
     // 压缩：水位较上一轮骤降（与后端同一口径，这里重算只为拿到横坐标）
-    const compactions: { ts: number; prompt: number }[] = [];
-    for (let index = 1; index < points.length; index += 1) {
-      const previous = points[index - 1].prompt_tokens;
-      const current = points[index].prompt_tokens;
-      if (previous >= 10_000 && current < previous * 0.55) {
-        compactions.push({ ts: points[index].ts, prompt: current });
-      }
-    }
-
-    // 缓存占比条：只画有分母的点，缺失处断开；纵向铺满独立的小条带
     const cacheY = (ratio: number) =>
       4 + (1 - Math.min(1, Math.max(0, ratio))) * (stripHeight - 10);
     const cacheSegments: string[] = [];
@@ -359,13 +351,12 @@ function ContextChart({
       ymax,
       line,
       area,
-      compactions,
       cacheSegments,
       cacheAreas,
       xOf,
       yOf,
     };
-  }, [points, context.peak, context.context_limit]);
+  }, [points, context.context_peak, context.context_limit]);
 
   if (!geometry) {
     return <p className="db-sessions__chart-empty">{t("dashboard.sessions.context.empty")}</p>;
@@ -414,35 +405,24 @@ function ContextChart({
               textAnchor="end"
               className="db-sessions__limit-label"
             >
-              {formatTokensLocale(context.context_limit!, locale)}
+              {t("dashboard.sessions.context.limit")} · {formatTokensLocale(context.context_limit!, locale)}
             </text>
           </>
         )}
         <path d={geometry.area} className="db-sessions__area" />
         <path d={geometry.line} className="db-sessions__line" />
-        {/* 压缩标记：竖虚线 + 落点圆点 */}
-        {geometry.compactions.map((mark) => {
-          const x = geometry.xOf(mark.ts);
-          return (
-            <g key={`c-${mark.ts}`}>
-              <line
-                x1={x}
-                y1={padY}
-                x2={x}
-                y2={height - padY}
-                className="db-sessions__compact-line"
-              />
-              <circle
-                cx={x}
-                cy={geometry.yOf(mark.prompt)}
-                r={3.4}
-                className="db-sessions__compact-dot"
-              >
-                <title>{t("dashboard.sessions.context.compactionMark")}</title>
-              </circle>
-            </g>
-          );
-        })}
+        {[0, 0.5, 1].map((fraction) => (
+          <text key={fraction} x={padX - 6} y={geometry.yOf(geometry.ymax * fraction) + 4}
+            textAnchor="end" className="db-sessions__axis">
+            {formatTokensLocale(Math.round(geometry.ymax * fraction), locale)}
+          </text>
+        ))}
+        {points.map((point, i) => (
+          <circle key={i} cx={geometry.xOf(point.ts)} cy={geometry.yOf(point.prompt_tokens)}
+            r={4} fill={points.length === 1 ? "currentColor" : "transparent"}>
+            <title>{timeText(point.ts)} · {point.prompt_tokens.toLocaleString()} tokens</title>
+          </circle>
+        ))}
         {/* 横轴：首尾时刻 */}
         <text x={padX} y={height - 2} className="db-sessions__axis">
           {timeText(geometry.t0)}
@@ -470,6 +450,11 @@ function ContextChart({
           y2={stripHeight - 1}
           className="db-sessions__grid"
         />
+        <text x={padX - 6} y={12} textAnchor="end" className="db-sessions__axis">100%</text>
+        <text x={padX - 6} y={stripHeight - 2} textAnchor="end" className="db-sessions__axis">0%</text>
+        {points.length === 1 && points[0].cache_ratio != null && (
+          <circle cx={padX} cy={4 + (1 - points[0].cache_ratio) * (stripHeight - 10)} r={3} fill="var(--db-accent-emerald)" />
+        )}
         {geometry.cacheAreas.map((areaPath, index) => (
           <path key={`a-${index}`} d={areaPath} className="db-sessions__cache-area" />
         ))}
@@ -497,19 +482,16 @@ function ContextPanel({
   target,
   onPick,
   now,
-  windowHours,
 }: {
   sessions: LiveSession[];
   target: SessionTarget | null;
   onPick: (session: LiveSession) => void;
   now: number;
-  windowHours: number;
 }) {
   const { locale, t } = useI18n();
   const { currency } = useCurrencyPref();
-  const { context, loading, error } = useSessionContext(target, windowHours);
 
-  const selected = useMemo(
+  const context = useMemo(
     () =>
       sessions.find(
         (session) =>
@@ -543,13 +525,12 @@ function ContextPanel({
                   {relativeText(t, session.last_at, now)}
                 </span>
               </span>
-              <span className="db-sessions__pick-name" title={session.session_id}>
+              <span className="db-sessions__pick-name" title={sessionHint(session)}>
                 {name || t("dashboard.sessions.unlabeled")}
               </span>
               <span className="db-sessions__pick-meta num">
-                {formatTokensLocale(session.context_last, locale)} ctx ·{" "}
-                {session.requests} req
-                {session.compactions > 0 ? ` · ↺${session.compactions}` : ""}
+                {session.total_tokens ? formatTokensLocale(session.total_tokens, locale) + " tokens" : "—"} ·{" "}
+                {session.requests} {t("dashboard.sessions.context.requests")}
               </span>
             </button>
           );
@@ -557,41 +538,29 @@ function ContextPanel({
       </aside>
 
       <div className="db-sessions__detail">
-        {target == null ? (
+        {context == null ? (
           <EmptyState
             title={t("dashboard.sessions.context.pick")}
             hint={t("dashboard.sessions.context.pickHint")}
           />
-        ) : error ? (
-          <AlertBanner type="error">
-            {t("dashboard.sessions.context.error", { error })}
-          </AlertBanner>
-        ) : loading ? (
-          <div className="db-sessions__chart-skeleton">
-            <Skeleton className="h-[210px] w-full" />
-          </div>
-        ) : context == null ? (
-          <EmptyState title={t("dashboard.sessions.context.pick")} hint={t("dashboard.sessions.context.pickHint")} />
         ) : (
           <>
             <header className="db-sessions__detail-head">
               <div>
                 <h3 className="db-sessions__detail-title">
-                  {context.project?.trim() || selected?.project?.trim() || target.sessionId.slice(0, 12) || t("dashboard.sessions.unlabeled")}
+                  {targetName(context) || t("dashboard.sessions.unlabeled")}
                 </h3>
                 <p className="db-sessions__detail-sub">
                   {sourceLabel(context.source)} · {context.model_id || "—"} ·{" "}
-                  {context.points.length} {t("dashboard.sessions.context.requests")}
+                  {context.requests} {t("dashboard.sessions.context.requests")} · {projectName(context)}
+                </p>
+                <p className="db-sessions__detail-sub num">
+                  {context.total_tokens > 0 && usageBreakdown(t, context)}
                 </p>
               </div>
-              {selected && (
-                <span className="db-sessions__detail-cost num">
-                  {formatCost(
-                    costOf(selected.cost_usd, selected.cost_cny, currency),
-                    currency
-                  )}
-                </span>
-              )}
+              <span className="db-sessions__detail-cost num">
+                {formatCost(costOf(context.cost_usd, context.cost_cny, currency), currency)}
+              </span>
             </header>
 
             <div className="db-sessions__kv">
@@ -600,7 +569,7 @@ function ContextPanel({
                   {t("dashboard.sessions.context.current")}
                 </span>
                 <strong className="num">
-                  {formatTokensLocale(context.last, locale)}
+                  {context.context_last ? formatTokensLocale(context.context_last, locale) : "—"}
                 </strong>
               </div>
               <div>
@@ -608,7 +577,7 @@ function ContextPanel({
                   {t("dashboard.sessions.context.peak")}
                 </span>
                 <strong className="num">
-                  {formatTokensLocale(context.peak, locale)}
+                  {context.context_peak ? formatTokensLocale(context.context_peak, locale) : "—"}
                 </strong>
               </div>
               <div>
@@ -625,13 +594,21 @@ function ContextPanel({
                 <span className="db-sessions__kv-label">
                   {t("dashboard.sessions.context.compactions")}
                 </span>
-                <strong className="num">{context.compactions}</strong>
+                <strong className="num">{context.context_last ? context.compactions : "—"}</strong>
               </div>
             </div>
 
+            {context.context_last > 0 && context.context_limit != null && (
+              <p className="db-sessions__detail-sub">
+                {t("dashboard.sessions.remaining", {
+                  percent: (100 * context.context_last / context.context_limit).toFixed(1),
+                  left: Math.max(0, context.context_limit - context.context_last).toLocaleString(),
+                })}
+              </p>
+            )}
             <ContextChart context={context} locale={locale} />
             <p className="db-sessions__note">
-              {t("dashboard.sessions.context.note")}
+              {context.context_last > 0 && t("dashboard.sessions.context.note")}
             </p>
           </>
         )}
@@ -641,7 +618,7 @@ function ContextPanel({
 }
 
 export function SessionsPage() {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [tab, setTab] = useState<"live" | "context">("live");
   const [windowHours, setWindowHours] = useState(6);
   const [stateFilter, setStateFilter] = useState<StateFilter>("all");
@@ -681,6 +658,7 @@ export function SessionsPage() {
     () => new Set(sessions.map((session) => session.source)).size,
     [sessions]
   );
+  const totalTokens = sessions.reduce((sum, item) => sum + item.total_tokens, 0);
   const totalRequests = sessions.reduce(
     (sum, session) => sum + session.requests,
     0
@@ -799,8 +777,9 @@ export function SessionsPage() {
           sub={t("dashboard.sessions.metricRunningHint")}
         />
         <Metric
-          label={t("dashboard.sessions.metricSources")}
-          value={String(activeSources)}
+          label={t("dashboard.sessions.metricTokens")}
+          value={formatTokensLocale(totalTokens, locale)}
+          title={totalTokens.toLocaleString()}
           sub={t("dashboard.sessions.windowOption", { hours: windowHours })}
         />
         <Metric
@@ -811,7 +790,7 @@ export function SessionsPage() {
         <Metric
           label={t("dashboard.sessions.metricCost")}
           value={formatCost(totalCost, currency)}
-          sub={currency.toUpperCase()}
+          sub={currency.toUpperCase() + " · " + t("dashboard.sessions.metricSources") + " " + activeSources}
         />
       </div>
 
@@ -836,7 +815,7 @@ export function SessionsPage() {
       ) : tab === "live" ? (
         <Card
           title={t("dashboard.sessions.tabLive")}
-          sub={t("dashboard.sessions.windowOption", { hours: windowHours })}
+          sub={t("dashboard.sessions.usageHint")}
           action={
             <div className="db-sessions__filters">
               <DropdownMenu
@@ -884,7 +863,6 @@ export function SessionsPage() {
             target={effectiveTarget}
             onPick={openContext}
             now={now}
-            windowHours={windowHours}
           />
         </Card>
       )}

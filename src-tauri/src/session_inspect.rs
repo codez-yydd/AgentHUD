@@ -1,7 +1,7 @@
 //! 会话维度取数（主窗口「会话」页）。
 //!
 //! 数据源与请求日志页完全一致（`request_logs` 的 7 个本地来源，只读打开、
-//! 不建表不迁移），区别只是**把行按「来源 + 会话 id」重新分组**，回答两个
+//! 查询前触发节流增量导入），区别只是**把行按「来源 + 会话 id」重新分组**，回答两个
 //! 问题：
 //!
 //! - 现在有哪些会话在跑、每个会话累计花了多少（实时会话账本）；
@@ -17,30 +17,21 @@
 //! 压缩（compaction）没有跨来源统一的事件字段，这里用**水位骤降**做推断：
 //! 按时间正序走一遍，若本轮 prompt 比上一轮低 45% 以上、且上一轮已经不小
 //! （≥ 10k），记一次。这个口径对"自动压缩 / 清空会话 / 换分支重开"都成立，
-//! 属于估算，界面按「压缩」标注而不宣称精确。
+//! 界面只报告大幅下降次数。
 //!
-//! # 为什么不给百分比水位
-//!
-//! 模型上下文窗口各家并不公开统一字段，这里**只收录明确已知的窗口**，
-//! 未收录模型的 `limit` 一律 `None`——前端只画相对本会话峰值的绝对水位，
-//! 不臆造"已用 73%"这种数字。
-
+mod metadata;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 
 use crate::pricing::ModelPrice;
 use crate::request_logs::{query_source, RequestLogRow, SOURCES};
 
-/// 单源一次最多取多少行（与请求日志深页保护同量级：实时页只关心最近窗口）
-const MAX_ROWS: i64 = 5_000;
 /// 判定「运行中」的活跃窗口：最近一次请求距现在不超过这个值
 const ACTIVE_WINDOW_MS: i64 = 3 * 60 * 1000;
 /// 会话查询窗口（小时）的夹取范围与缺省
 const MIN_WINDOW_HOURS: i64 = 1;
 const MAX_WINDOW_HOURS: i64 = 72;
 const DEFAULT_WINDOW_HOURS: i64 = 6;
-/// 会话账本最多返回多少条（按最近活动倒序截断，避免一次渲染上千行）
-const MAX_SESSIONS: usize = 200;
 /// 单会话上下文曲线的最大点数（超出按等距抽样，保首尾）
 const MAX_CONTEXT_POINTS: usize = 600;
 /// 压缩判定阈值：水位相对上一轮下降比例 + 上一轮的最小规模
@@ -54,6 +45,8 @@ pub struct LiveSession {
     pub source: String,
     /// 会话 id；来源库没有该列（老库 / 部分 CLI）时为空串，前端归并成「未标注会话」
     pub session_id: String,
+    pub title: Option<String>,
+    pub points: Vec<ContextPoint>,
     /// 项目（能低成本拿到的来源才给）
     pub project: Option<String>,
     /// 最近一次请求的模型
@@ -83,7 +76,7 @@ pub struct LiveSession {
     pub avg_ttft_ms: Option<f64>,
     /// "running"（最近 3 分钟内有请求）| "idle"
     pub state: String,
-    /// 模型上下文窗口（仅内置表明确收录时给，否则 None）
+    /// 模型上下文窗口（仅日志明确记录时给，否则 None）
     pub context_limit: Option<i64>,
 }
 
@@ -109,25 +102,6 @@ pub struct ContextPoint {
     /// 这一轮的缓存读占比（0~1；分母同上，无有效分母 → None）
     pub cache_ratio: Option<f64>,
     pub model_id: String,
-}
-
-/// 单会话上下文健康视图
-#[derive(Debug, Clone, Serialize)]
-pub struct SessionContext {
-    pub source: String,
-    pub session_id: String,
-    pub project: Option<String>,
-    /// 最近一次请求的模型（limit 按它查）
-    pub model_id: String,
-    pub points: Vec<ContextPoint>,
-    /// 水位峰值 / 当前值
-    pub peak: i64,
-    pub last: i64,
-    /// 骤降（压缩）次数
-    pub compactions: i64,
-    /// 模型窗口上限（未知 → None，前端不画百分比）
-    pub context_limit: Option<i64>,
-    pub window_hours: i64,
 }
 
 /// 当前时刻（毫秒）
@@ -182,45 +156,16 @@ pub(crate) fn prompt_tokens(row: &RequestLogRow) -> i64 {
 }
 
 /// 压缩判定：比上一轮低 45% 以上，且上一轮已经不小（≥ 10k）。
-/// 会话聚合与单会话曲线共用这一条规则（前端画标记时会重算同样的阈值，
-/// 只用于定位横坐标；口径改动需同步两处）。
+/// 只对完整序列计算，抽样用于绘图。
 fn is_compaction(previous: i64, current: i64) -> bool {
-    previous >= COMPACT_MIN_TOKENS && (current as f64) < previous as f64 * (1.0 - COMPACT_DROP_RATIO)
+    previous >= COMPACT_MIN_TOKENS
+        && (current as f64) < previous as f64 * (1.0 - COMPACT_DROP_RATIO)
 }
 
 /// 单行的缓存读占比（分母按来源口径；分母为 0 → None）
 fn cache_ratio_of(row: &RequestLogRow) -> Option<f64> {
-    let denominator = if is_separate(&row.source) {
-        row.input_tokens
-            .max(0)
-            .saturating_add(row.cache_read_tokens.max(0))
-            .saturating_add(row.cache_write_tokens.max(0))
-    } else {
-        row.input_tokens.max(0)
-    };
+    let denominator = prompt_tokens(row);
     (denominator > 0).then(|| row.cache_read_tokens.max(0) as f64 / denominator as f64)
-}
-
-/// 模型上下文窗口：只收录明确已知的档位，未收录返回 None。
-///
-/// **按模型家族匹配，不追具体版本号**（"claude-*" 全族、glm 全族……）：
-/// 窗口是厂家规格而不是价格，同一家族内基本一致；追版本号既写不完也很快过时。
-/// 宁可认不出（None，界面不画百分比）也不猜一个错的。
-fn context_limit_of(model: &str) -> Option<i64> {
-    let model = model.to_lowercase();
-    const TABLE: [(&str, i64); 7] = [
-        ("claude", 200_000),
-        ("gpt-5", 272_000),
-        ("codex", 272_000),
-        ("gemini", 1_000_000),
-        ("glm", 200_000),
-        ("kimi", 256_000),
-        ("deepseek", 128_000),
-    ];
-    TABLE
-        .iter()
-        .find(|(needle, _)| model.contains(needle))
-        .map(|(_, limit)| *limit)
 }
 
 /// 会话聚合的中间态
@@ -254,22 +199,34 @@ fn aggregate(
     pricing: &BTreeMap<String, ModelPrice>,
     fx: f64,
     now: i64,
+    background: &std::collections::HashSet<String>,
 ) -> LiveSession {
     let mut agg = Agg {
         started_at: rows.first().map(|row| row.started_at).unwrap_or(now),
         ..Agg::default()
     };
+    let mut points = Vec::new();
     let mut previous_prompt: Option<i64> = None;
     for row in rows {
         let prompt = prompt_tokens(row);
         agg.requests += 1;
-        agg.input_tokens += row.input_tokens.max(0);
+        agg.input_tokens += prompt;
         agg.output_tokens += row.output_tokens.max(0);
         agg.cache_read_tokens += row.cache_read_tokens.max(0);
         agg.cache_write_tokens += row.cache_write_tokens.max(0);
-        agg.total_tokens += row.total_tokens.max(0);
+        // Legacy OpenCode and MiniMax import rows omit cache writes from total.
+        agg.total_tokens += if row.total_tokens > 0 && !matches!(source, "opencode" | "minimaxcode")
+        {
+            row.total_tokens
+        } else {
+            prompt.saturating_add(row.output_tokens.max(0))
+        };
         agg.cost_usd += crate::cost_for_source(row, pricing, &row.source);
         agg.last_at = agg.last_at.max(row.started_at);
+        // Background title generation counts towards cost, never context.
+        if background.contains(&row.row_key) {
+            continue;
+        }
         if !row.model_id.is_empty() {
             agg.model_id.clone_from(&row.model_id);
         }
@@ -281,6 +238,13 @@ fn aggregate(
         // 判定——否则一次失败会被误读成"水位骤降 = 一次压缩"；请求数与
         // token 累计不受影响
         if prompt > 0 {
+            points.push(ContextPoint {
+                ts: row.started_at,
+                prompt_tokens: prompt,
+                output_tokens: row.output_tokens.max(0),
+                cache_ratio: cache_ratio_of(row),
+                model_id: row.model_id.clone(),
+            });
             agg.context_last = prompt;
             agg.context_peak = agg.context_peak.max(prompt);
             if let Some(previous) = previous_prompt {
@@ -303,18 +267,14 @@ fn aggregate(
             agg.ttft_count += 1;
         }
     }
-    let hit_denominator = if is_separate(source) {
-        agg.input_tokens
-            .saturating_add(agg.cache_read_tokens)
-            .saturating_add(agg.cache_write_tokens)
-    } else {
-        agg.input_tokens
-    };
+    let hit_denominator = agg.input_tokens;
     LiveSession {
         source: source.to_string(),
         session_id: session_id.to_string(),
         project: agg.project,
-        context_limit: context_limit_of(&agg.model_id),
+        title: None,
+        points: downsample(points, MAX_CONTEXT_POINTS),
+        context_limit: None,
         model_id: agg.model_id,
         started_at: agg.started_at,
         last_at: agg.last_at,
@@ -341,6 +301,50 @@ fn aggregate(
     }
 }
 
+// Read only display names, never use the conversation body as a title.
+fn codex_titles() -> HashMap<String, String> {
+    use std::io::{BufRead, BufReader};
+    let mut titles = HashMap::new();
+    if let Ok(file) = std::fs::File::open(crate::codex::codex_home().join("session_index.jsonl")) {
+        for line in BufReader::new(file).lines().map_while(Result::ok) {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            if let (Some(id), Some(name)) = (v["id"].as_str(), v["thread_name"].as_str()) {
+                if !name.trim().is_empty() {
+                    titles.insert(id.to_owned(), name.trim().to_owned());
+                }
+            }
+        }
+    }
+    titles
+}
+
+fn codex_metadata() -> Result<HashMap<String, crate::codex_quota_analysis::QuotaContext>, String> {
+    let Some(conn) = crate::request_logs::open_source("codex")? else {
+        return Ok(HashMap::new());
+    };
+    let mut stmt = conn
+        .prepare("SELECT path, quota_context FROM file_progress WHERE quota_context IS NOT NULL")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| e.to_string())?;
+    let mut metadata = HashMap::new();
+    for row in rows {
+        let (path, json) = row.map_err(|e| e.to_string())?;
+        if let Ok((_, context)) =
+            serde_json::from_str::<(u64, crate::codex_quota_analysis::QuotaContext)>(&json)
+        {
+            metadata.insert(
+                crate::codex::session_id_from_filename(std::path::Path::new(&path)),
+                context,
+            );
+        }
+    }
+    Ok(metadata)
+}
+
 /// 实时会话账本的同步实现：近 window 小时内出现过的会话，按最近活动倒序。
 ///
 /// 单个会话的累计值覆盖**整个查询窗口**（不是只算活跃那几分钟），否则一个
@@ -354,16 +358,38 @@ pub fn collect_live_sessions(window_hours: Option<i64>) -> Result<SessionFeed, S
 
     let mut groups: HashMap<(String, String), Vec<RequestLogRow>> = HashMap::new();
     let mut failed_sources: Vec<String> = Vec::new();
+    let mut details = HashMap::new();
     for source in SOURCES {
-        match query_source(source, from, now, None, MAX_ROWS) {
+        if let Some(import) = crate::request_logs::import_fn_for_source(source) {
+            if let Err(error) = import() {
+                eprintln!("[agenthud-session-inspect] {source}: {error}");
+            }
+        }
+        match query_source(source, from, now, None, -1) {
             Ok((_totals, rows)) => {
+                if rows.is_empty() {
+                    continue;
+                }
+                let mut meta = metadata::Metadata::load(source, from, now);
+                let mut aliases = HashMap::new();
                 for row in rows {
-                    let session_id = row.session_id.clone().unwrap_or_default();
+                    let mut session_id = row.session_id.clone().unwrap_or_default();
+                    if source == "kimi" {
+                        session_id = aliases
+                            .entry(session_id.clone())
+                            .or_insert_with(|| {
+                                let (id, info) = metadata::kimi_info(&session_id);
+                                meta.kimi.insert(id.clone(), info);
+                                id
+                            })
+                            .clone();
+                    }
                     groups
                         .entry((row.source.clone(), session_id))
                         .or_default()
                         .push(row);
                 }
+                details.insert(source, meta);
             }
             Err(error) => {
                 eprintln!("[agenthud-session-inspect] 来源 {source} 会话查询失败，已跳过: {error}");
@@ -372,11 +398,56 @@ pub fn collect_live_sessions(window_hours: Option<i64>) -> Result<SessionFeed, S
         }
     }
 
+    let titles = codex_titles();
+    let mut metadata = codex_metadata().unwrap_or_else(|_| {
+        if !failed_sources.iter().any(|s| s == "codex") {
+            failed_sources.push("codex".to_owned());
+        }
+        HashMap::new()
+    });
     let mut sessions: Vec<LiveSession> = groups
         .into_iter()
-        .map(|((source, session_id), mut rows)| {
+        .filter_map(|((source, session_id), mut rows)| {
             rows.sort_by_key(|row| row.started_at);
-            aggregate(&source, &session_id, &rows, &pricing.usd, fx, now)
+            let mut limit = None;
+            let mut title = None;
+            if source == "codex" {
+                title = titles.get(&session_id).cloned();
+                if let Some(meta) = metadata.remove(&session_id) {
+                    limit = meta.context_window;
+                    let mut repeats = meta.repeated_usage.clone();
+                    rows.retain(|row| {
+                        if meta.inherited_at(row.started_at) {
+                            return false;
+                        }
+                        if row.total_tokens > 0 {
+                            if let Some(i) = repeats.iter().position(|ts| *ts == row.started_at) {
+                                repeats.swap_remove(i);
+                                return false;
+                            }
+                        }
+                        true
+                    });
+                }
+            }
+            if rows.is_empty() {
+                return None;
+            }
+            let meta = details.get_mut(source.as_str())?;
+            let mut session = aggregate(
+                &source,
+                &session_id,
+                &rows,
+                &pricing.usd,
+                fx,
+                now,
+                &meta.background,
+            );
+            let info = meta.info(&source, &session_id, &session.model_id);
+            session.title = title.or(info.title);
+            session.project = session.project.or(info.project);
+            session.context_limit = limit.or(info.limit);
+            Some(session)
         })
         .collect();
     // 最近活动在前；同毫秒按来源 / 会话 id 稳定排序，避免每拍顺序抖动
@@ -386,95 +457,12 @@ pub fn collect_live_sessions(window_hours: Option<i64>) -> Result<SessionFeed, S
             .then_with(|| a.source.cmp(&b.source))
             .then_with(|| a.session_id.cmp(&b.session_id))
     });
-    sessions.truncate(MAX_SESSIONS);
 
     Ok(SessionFeed {
         sessions,
         failed_sources,
         generated_at: now,
         window_hours: hours,
-    })
-}
-
-/// 会话行 → 上下文曲线点。prompt 侧为 0 的失败 / 中断行不产出点（水位没有
-/// 意义，还会让峰值被拉平、骤降被误判成压缩），请求数口径不受影响。
-fn context_points_from(rows: &[RequestLogRow]) -> Vec<ContextPoint> {
-    rows.iter()
-        .filter(|row| prompt_tokens(row) > 0)
-        .map(|row| ContextPoint {
-            ts: row.started_at,
-            prompt_tokens: prompt_tokens(row),
-            output_tokens: row.output_tokens.max(0),
-            cache_ratio: cache_ratio_of(row),
-            model_id: row.model_id.clone(),
-        })
-        .collect()
-}
-
-/// 单会话上下文健康：近 hours 小时内该会话每一次请求的水位序列。
-pub fn collect_session_context(
-    source: &str,
-    session_id: &str,
-    hours: Option<i64>,
-) -> Result<SessionContext, String> {
-    if !SOURCES.contains(&source) {
-        return Err(format!("未知的会话来源: {source}"));
-    }
-    let now = now_ms();
-    let window = clamp_window(hours);
-    let from = now.saturating_sub(window * 3_600_000);
-    let (_totals, rows) = query_source(source, from, now, None, MAX_ROWS)?;
-
-    let mut matched: Vec<RequestLogRow> = rows
-        .into_iter()
-        .filter(|row| row.session_id.as_deref().unwrap_or("") == session_id)
-        .collect();
-    matched.sort_by_key(|row| row.started_at);
-
-    let project = matched
-        .iter()
-        .rev()
-        .find_map(|row| row.project.as_deref().filter(|p| !p.is_empty()))
-        .map(str::to_string);
-    let model_id = matched
-        .iter()
-        .rev()
-        .map(|row| row.model_id.clone())
-        .find(|model| !model.is_empty())
-        .unwrap_or_default();
-
-    let mut points: Vec<ContextPoint> = context_points_from(&matched);
-    // 超长会话等距抽样（保首尾），避免一次把上万点丢给前端
-    if points.len() > MAX_CONTEXT_POINTS {
-        points = downsample(points, MAX_CONTEXT_POINTS);
-    }
-
-    let mut peak = 0i64;
-    let mut compactions = 0i64;
-    let mut previous: Option<i64> = None;
-    for point in &points {
-        peak = peak.max(point.prompt_tokens);
-        if let Some(previous_prompt) = previous {
-            if previous_prompt >= COMPACT_MIN_TOKENS
-                && (point.prompt_tokens as f64) < previous_prompt as f64 * (1.0 - COMPACT_DROP_RATIO)
-            {
-                compactions += 1;
-            }
-        }
-        previous = Some(point.prompt_tokens);
-    }
-
-    Ok(SessionContext {
-        source: source.to_string(),
-        session_id: session_id.to_string(),
-        project,
-        context_limit: context_limit_of(&model_id),
-        model_id,
-        peak,
-        last: points.last().map(|point| point.prompt_tokens).unwrap_or(0),
-        compactions,
-        points,
-        window_hours: window,
     })
 }
 
@@ -504,20 +492,6 @@ pub async fn get_live_sessions(window_hours: Option<i64>) -> Result<SessionFeed,
     tauri::async_runtime::spawn_blocking(move || collect_live_sessions(window_hours))
         .await
         .map_err(|e| format!("实时会话任务失败: {e}"))?
-}
-
-/// 单会话上下文水位序列
-#[tauri::command]
-pub async fn get_session_context(
-    source: String,
-    session_id: String,
-    hours: Option<i64>,
-) -> Result<SessionContext, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        collect_session_context(&source, &session_id, hours)
-    })
-    .await
-    .map_err(|e| format!("会话上下文任务失败: {e}"))?
 }
 
 #[cfg(test)]
@@ -555,15 +529,6 @@ mod tests {
         // 上一轮太小：换会话 / 首轮都会掉，不当作压缩
         assert!(!is_compaction(9_999, 100));
         assert!(!is_compaction(0, 0));
-    }
-
-    /// 模型窗口只认内置表里的已知档位，未知模型不臆造上限
-    #[test]
-    fn context_limit_table() {
-        assert_eq!(context_limit_of("claude-sonnet-4-5-20250929"), Some(200_000));
-        assert_eq!(context_limit_of("gpt-5.1-codex"), Some(272_000));
-        assert_eq!(context_limit_of("glm-4.6"), Some(200_000));
-        assert_eq!(context_limit_of("some-new-model"), None);
     }
 
     /// 超长会话等距抽样：保首尾、按目标条数收敛
@@ -625,7 +590,66 @@ mod tests {
 
     fn aggregate_rows(source: &str, rows: Vec<RequestLogRow>) -> LiveSession {
         let pricing = BTreeMap::new();
-        aggregate(source, "s-1", &rows, &pricing, 7.0, 10_000)
+        aggregate(
+            source,
+            "s-1",
+            &rows,
+            &pricing,
+            7.0,
+            10_000,
+            &Default::default(),
+        )
+    }
+
+    #[test]
+    fn cache_writes_and_reasoning_count_once() {
+        for source in ["opencode", "minimaxcode"] {
+            let mut row = make_session_row(source, 1, 100, 80, 15, 20);
+            row.reasoning_tokens = 5;
+            let s = aggregate_rows(source, vec![row]);
+            assert_eq!(
+                (s.input_tokens, s.output_tokens, s.total_tokens),
+                (115, 20, 135)
+            );
+        }
+    }
+
+    #[test]
+    fn title_requests_cost_tokens_without_changing_context() {
+        let rows = vec![
+            make_session_row("zcode", 1, 50000, 0, 0, 10),
+            make_session_row("zcode", 2, 100, 0, 0, 5),
+        ];
+        let s = aggregate(
+            "zcode",
+            "s",
+            &rows,
+            &Default::default(),
+            1.0,
+            3,
+            &[rows[1].row_key.clone()].into(),
+        );
+        assert_eq!(
+            (s.requests, s.total_tokens, s.context_last, s.compactions),
+            (2, 50115, 50000, 0)
+        );
+        assert_eq!(s.points.len(), 1);
+    }
+
+    #[test]
+    fn session_totals_and_peak_precede_chart_sampling() {
+        let mut rows: Vec<_> = (0..1202)
+            .map(|i| make_session_row("codex", i, 100, 80, 0, 5))
+            .collect();
+        rows[1].input_tokens = 20_000;
+        rows[1].total_tokens = 0;
+        let session = aggregate_rows("codex", rows);
+        assert_eq!(session.requests, 1202);
+        assert_eq!(session.points.len(), MAX_CONTEXT_POINTS);
+        assert_eq!(session.context_peak, 20_000);
+        assert_eq!(session.compactions, 1);
+        assert_eq!(session.total_tokens, 1201 * 105 + 20_005);
+        assert_eq!(session.input_tokens, 1201 * 100 + 20_000);
     }
 
     /// 0 token 失败行不进上下文水位：夹在两次正常请求之间的一次失败（prompt
@@ -643,7 +667,10 @@ mod tests {
         assert_eq!(session.context_peak, 120_000, "峰值只来自正常行");
         assert_eq!(session.context_last, 110_000, "当前水位取最后一个正常行");
         assert_eq!(session.compactions, 0, "失败行不误判成一次压缩");
-        assert_eq!(session.total_tokens, 231_000, "token 累计包含失败行（全 0）");
+        assert_eq!(
+            session.total_tokens, 231_000,
+            "token 累计包含失败行（全 0）"
+        );
 
         // 对照：去掉失败行的正常序列，水位完全一致
         let clean = vec![
@@ -683,7 +710,7 @@ mod tests {
             make_session_row("zcode", 3000, 95_000, 0, 5_000, 500),
         ];
         // 曲线点：失败行不产出点
-        let points = context_points_from(&rows);
+        let points = aggregate_rows("zcode", rows.clone()).points;
         let session = aggregate_rows("zcode", rows);
         assert_eq!(session.requests, 3);
         assert_eq!(session.context_peak, 210_000);

@@ -38,7 +38,7 @@
 //!   = tokens.cache.write`（原样，各按自己的价计费）
 //! - `reasoning_tokens = tokens.reasoning`（**对本来源它是 output_tokens 的子集**，
 //!   不是并列项；后来者勿把两者相加当总量）
-//! - `computed_total_tokens = input_tokens + output_tokens`（reasoning 只计一次）
+//! - `computed_total_tokens = input_tokens + output_tokens + cache_creation_input_tokens`（reasoning 只计一次）
 //!
 //! 归一集中在一处：`normalize_tokens`（全模块唯一的计费口径校准点）。
 //!
@@ -221,6 +221,7 @@ fn open_opencode_db_at(path: &Path) -> Result<Connection, String> {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         conn.execute_batch(DERIVED_SCHEMA)
             .map_err(|e| format!("初始化 OpenCode 导入库失败: {e}"))?;
+        crate::db::backfill_cache_writes(&conn)?;
     }
     Ok(conn)
 }
@@ -246,7 +247,7 @@ impl SourceShape {
     }
 
     /// 会话表名（仅用于取目录/项目映射，缺表不影响用量导入）。
-    fn session_table(self) -> &'static str {
+    pub(crate) fn session_table(self) -> &'static str {
         match self {
             SourceShape::V2 => "session_v2",
             SourceShape::V1 => "session",
@@ -259,7 +260,7 @@ impl SourceShape {
     fn assistant_filter(self) -> &'static str {
         match self {
             SourceShape::V2 => "type = 'assistant'",
-            SourceShape::V1 => "json_extract(data,'$.role') = 'assistant'",
+            SourceShape::V1 => "CASE WHEN json_valid(data) THEN json_extract(data,'$.role') END = 'assistant'",
         }
     }
 
@@ -286,7 +287,10 @@ fn table_exists(conn: &Connection, name: &str) -> bool {
 /// 探测源库形态：v2 优先（`session_message`），否则回退 v1（`message`）；
 /// 两者都没有 → None（未装 OpenCode、空库或未来新版改名）。
 pub(crate) fn detect_shape(conn: &Connection) -> Option<SourceShape> {
-    if table_exists(conn, "session_message") {
+    // Some versions create an empty v2 table while still writing v1.
+    if table_exists(conn, "session_message") && (!table_exists(conn, "message")
+        || conn.query_row("SELECT EXISTS(SELECT 1 FROM session_message WHERE type='assistant')",
+            [], |r| r.get::<_, bool>(0)).unwrap_or(false)) {
         Some(SourceShape::V2)
     } else if table_exists(conn, "message") {
         Some(SourceShape::V1)
@@ -311,7 +315,9 @@ fn open_source_readonly(path: &Path) -> Result<Connection, String> {
 /// v1 的会话 id 表达式：优先列 `sessionID`（早期 v1 列名），缺列时取 data JSON
 /// 的 `$.sessionID`（v1 数据里恒有；v2 已把它提升为 `session_id` 列）。
 fn v1_session_id_expr(conn: &Connection) -> String {
-    if db::has_column(conn, "message", "sessionID") {
+    if db::has_column(conn, "message", "session_id") {
+        "COALESCE(NULLIF(session_id, ''), json_extract(data,'$.sessionID'), '')".to_string()
+    } else if db::has_column(conn, "message", "sessionID") {
         "COALESCE(NULLIF(sessionID, ''), json_extract(data,'$.sessionID'), '')".to_string()
     } else {
         "COALESCE(json_extract(data,'$.sessionID'), '')".to_string()
@@ -579,7 +585,9 @@ fn load_session_meta_v1(conn: &Connection) -> Result<HashMap<String, SessionMeta
     if !table_exists(conn, "session") {
         return Ok(HashMap::new());
     }
-    let project_expr = if db::has_column(conn, "session", "projectID") {
+    let project_expr = if db::has_column(conn, "session", "project_id") {
+        "COALESCE(project_id, '')"
+    } else if db::has_column(conn, "session", "projectID") {
         "COALESCE(projectID, '')"
     } else {
         "''"
@@ -589,7 +597,9 @@ fn load_session_meta_v1(conn: &Connection) -> Result<HashMap<String, SessionMeta
     } else {
         "NULL"
     };
-    let parent_expr = if db::has_column(conn, "session", "parentID") {
+    let parent_expr = if db::has_column(conn, "session", "parent_id") {
+        "COALESCE(parent_id, '')"
+    } else if db::has_column(conn, "session", "parentID") {
         "COALESCE(parentID, '')"
     } else {
         "''"
@@ -746,7 +756,7 @@ pub(crate) fn build_session_import(
             cache_write,
             reasoning,
             // 只算一次：reasoning 是 output 的子集（见模块头）
-            computed_total: input_tokens + output_tokens,
+            computed_total: input_tokens + output_tokens + cache_write,
             duration_ms,
             reported_cost_usd: extract_reported_cost(&data),
         });
@@ -2010,6 +2020,23 @@ mod tests {
         .expect("建 v1 源库失败");
     }
 
+    #[test]
+    fn empty_v2_does_not_hide_snake_case_v1_sessions() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(r#"
+            CREATE TABLE session_message(type TEXT);
+            CREATE TABLE message(id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+            INSERT INTO message VALUES('m','s',1,2,'{"role":"assistant","tokens":{"input":123}}');
+            INSERT INTO message VALUES('bad','s',1,2,'{');
+        "#).unwrap();
+        let shape = detect_shape(&conn).unwrap();
+        assert_eq!(shape, SourceShape::V1);
+        let fingerprints = collect_session_fingerprints(&conn, shape).unwrap();
+        assert_eq!(fingerprints.len(), 1);
+        assert_eq!(fingerprints[0].session_id, "s");
+        assert_eq!(fetch_session_rows(&conn, shape, "s").unwrap().len(), 1);
+    }
+
     fn insert_v2_message(
         conn: &Connection,
         id: &str,
@@ -2616,7 +2643,7 @@ mod tests {
         // input=1000+300、output=200+50、cache_read=300、cache_write=100、reasoning=50
         assert_eq!(
             (row.input, row.output, row.cache_read, row.cache_write, row.reasoning, row.total),
-            (1300, 250, 300, 100, 50, 1550)
+            (1300, 250, 300, 100, 50, 1650)
         );
         assert_eq!(row.duration_ms, Some(5000.0));
         assert_eq!(row.reported_cost, Some(0.0123));
