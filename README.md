@@ -59,6 +59,8 @@ Filter **Overview** by date and agent. Switch between tokens, requests and estim
 
 Open **Sessions → Task timeline** to see local Codex and Claude Code sessions alongside their subagents. Sessions are grouped only when the logs establish a link. Each task spans its first and last recorded requests, including pauses and counting overlapping time once. Select a row to inspect the session’s latest 100 requests by model, input, output and status, or jump to its context chart.
 
+Choose **Tool calls** to see up to 100 recent calls in the selected session. Bars show the interval between logged calls and results. Missing endpoints have no estimated duration. A returned result alone does not confirm success. The view reads up to the last 8 MiB of the local log plus Codex session metadata. It displays built-in tool names, groups custom tools under MCP or Other, and omits arguments and result text.
+
 | Live sessions and request counts | Input tokens and cache reads for one session |
 | --- | --- |
 | ![Live session totals](doc/img/en/dashboard-sessions.png) | ![Context usage over time](doc/img/en/dashboard-context.png) |

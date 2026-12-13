@@ -1,4 +1,4 @@
-import type { LiveSession } from "../../types";
+import type { LiveSession, SessionToolCall } from "../../types";
 
 export function projectName(session: LiveSession) {
   return session.project?.split(/[\\/]/).filter(Boolean).pop() ?? "";
@@ -80,4 +80,24 @@ export function trackPosition(group: TaskGroup, session: LiveSession) {
     left: (session.started_at - group.start) * scale,
     width: (session.last_at - session.started_at) * scale,
   };
+}
+
+/** One shared time scale for the selected session. Unknown endpoints render
+ * as individual points, never as running timers or zero-length estimates. */
+export function toolTracks(calls: SessionToolCall[]) {
+  const times = calls.flatMap(call => [call.started_at, call.ended_at])
+    .filter((time): time is number => time != null);
+  if (!times.length) return [];
+  const start = Math.min(...times);
+  const scale = 100 / Math.max(1, Math.max(...times) - start);
+  return calls.map(call => {
+    const duration = call.started_at != null && call.ended_at != null
+      ? call.ended_at - call.started_at : null;
+    return {
+      call,
+      left: ((call.started_at ?? call.ended_at ?? start) - start) * scale,
+      width: (duration ?? 0) * scale,
+      duration,
+    };
+  });
 }

@@ -1556,6 +1556,19 @@ export interface RequestLogModelCount {
 
 // ===== 会话页（实时会话账本 + 上下文健康）=====
 
+/** Local tool events. A missing endpoint must not be read as zero duration. */
+export interface SessionToolCall {
+  name: string | null;
+  started_at: number | null;
+  ended_at: number | null;
+  failed: boolean;
+}
+
+export interface SessionToolFeed {
+  calls: SessionToolCall[];
+  partial: boolean;
+}
+
 /** 一个会话的账本行：同来源同 session_id 的全部请求聚合（窗口内）。
  *  单个会话的累计值覆盖整个查询窗口，不是只算"活跃那几分钟"。 */
 export interface LiveSession {

@@ -4065,6 +4065,7 @@ pub fn run() {
             session_hud::session_hud_resize_end,
             // 主窗口「会话」页：近 N 小时实时会话账本 + 单会话上下文水位序列
             session_inspect::get_live_sessions,
+            session_inspect::tools::get_session_tools,
             // HUD 详情卡（独立窗口）：开卡登记锚点 → 卡片页量尺寸后摆窗口
             // 并 show（此时内容仍是隐藏态，不会被看见）→ 播完退出动画再真
             // 隐藏。条窗口全程不动，hover 期间没有任何窗口几何变化

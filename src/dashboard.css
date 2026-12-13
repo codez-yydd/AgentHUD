@@ -10347,3 +10347,22 @@ body.card-resizing * {
   position: sticky;
   top: 0;
 }
+
+.db-task__switch { justify-self: start; }
+
+.db-task__tools .db-task__meter {
+  display: block;
+  height: 5px;
+  margin-top: 5px;
+}
+
+.db-task__tools .db-task__point {
+  top: -1px;
+  height: 7px;
+}
+
+.db-task__tools th { z-index: 1; }
+.db-task__tools td:nth-child(2) { width: 45%; }
+.db-task__times { display: block; min-width: 128px; }
+.db-task__partial { font-size: 11px; color: var(--db-quota-warn); }
+.db-task__failure { color: var(--db-quota-danger); margin-right: 4px; }

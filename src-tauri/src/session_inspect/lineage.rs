@@ -36,11 +36,8 @@ fn valid_id(id: &str) -> bool {
     id.len() == 36 && uuid::Uuid::parse_str(id).is_ok_and(|v| !v.is_nil())
 }
 
-// The rollout file name is the importer key. Only payload.id identifies
-// the actual thread when it differs from that key.
-fn codex_header(path: &Path, file_id: &str) -> Option<(String, Option<String>)> {
+pub(super) fn read_meta(file: &std::fs::File) -> Option<serde_json::Value> {
     const LIMIT: u64 = 512 * 1024;
-    let file = std::fs::File::open(path).ok()?;
     let mut first = Vec::new();
     let n = BufReader::new(file.take(LIMIT))
         .read_until(b'\n', &mut first)
@@ -52,6 +49,13 @@ fn codex_header(path: &Path, file_id: &str) -> Option<(String, Option<String>)> 
     if meta["type"] != "session_meta" {
         return None;
     }
+    Some(meta)
+}
+
+// The rollout file name is the importer key. Only payload.id identifies
+// the actual thread when it differs from that key.
+fn codex_header(path: &Path, file_id: &str) -> Option<(String, Option<String>)> {
+    let meta = read_meta(&std::fs::File::open(path).ok()?)?;
     let payload = meta["payload"].as_object()?;
     let thread = match payload.get("id") {
         None => file_id,
@@ -82,7 +86,7 @@ fn codex_header(path: &Path, file_id: &str) -> Option<(String, Option<String>)> 
 
 // An agent file belongs to the owning Claude session. This directory
 // does not say which nested subagent made the immediate call.
-fn claude_owner(relative: &Path) -> Option<(&std::ffi::OsStr, &str)> {
+pub(super) fn claude_owner(relative: &Path) -> Option<(&std::ffi::OsStr, &str)> {
     let parts: Vec<_> = relative.components().collect();
     let [Component::Normal(project), Component::Normal(owner), Component::Normal(dir), Component::Normal(name)] =
         parts.as_slice()
@@ -108,12 +112,13 @@ enum Link {
     Missing,
 }
 
-fn resolve(
+// Do not accept a path from the webview. Both views must resolve the same
+// unique importer key, even if the corresponding transcript was moved.
+pub(super) fn indexed_paths(
     conn: &rusqlite::Connection,
-    root: &Path,
     source: &str,
     active: &HashSet<&str>,
-) -> rusqlite::Result<HashMap<String, Link>> {
+) -> rusqlite::Result<HashMap<String, Option<PathBuf>>> {
     let mut paths: HashMap<String, Option<PathBuf>> = HashMap::new();
     let mut stmt = conn.prepare("SELECT path FROM file_progress")?;
     for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
@@ -137,6 +142,28 @@ fn resolve(
                 .or_insert(Some(path));
         }
     }
+    Ok(paths)
+}
+
+pub(super) fn checked_relative<'a>(root: &Path, path: &'a Path) -> Option<&'a Path> {
+    let relative = path.strip_prefix(root).ok()?;
+    relative
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)))
+        .then_some(relative)
+}
+
+pub(super) fn readable_log(real_root: &Path, relative: &Path, path: &Path) -> bool {
+    path.canonicalize().ok().as_ref() == Some(&real_root.join(relative)) && path.is_file()
+}
+
+fn resolve(
+    conn: &rusqlite::Connection,
+    root: &Path,
+    source: &str,
+    active: &HashSet<&str>,
+) -> rusqlite::Result<HashMap<String, Link>> {
+    let paths = indexed_paths(conn, source, active)?;
     let mut links = HashMap::new();
     let Ok(real_root) = root.canonicalize() else {
         return Ok(links);
@@ -145,15 +172,9 @@ fn resolve(
     let mut parents = Vec::new();
     for (id, path) in &paths {
         let Some(path) = path else { continue };
-        let Ok(relative) = path.strip_prefix(root) else {
+        let Some(relative) = checked_relative(root, path) else {
             continue;
         };
-        if !relative
-            .components()
-            .all(|p| matches!(p, Component::Normal(_)))
-        {
-            continue;
-        }
         if source == "claude" {
             if let Some((project, owner)) = claude_owner(relative) {
                 let main = root.join(project).join(format!("{owner}.jsonl"));
@@ -168,8 +189,7 @@ fn resolve(
             if !path
                 .file_name()
                 .is_some_and(|n| n.to_string_lossy().starts_with("rollout-"))
-                || path.canonicalize().ok().as_ref() != Some(&real_root.join(relative))
-                || !path.is_file()
+                || !readable_log(&real_root, relative, path)
             {
                 continue;
             }
@@ -234,30 +254,8 @@ mod tests {
     const CHILD: &str = "00000000-0000-4000-8000-000000000002";
     const OTHER: &str = "00000000-0000-4000-8000-000000000003";
 
-    struct Fixture {
-        dir: PathBuf,
-        db: rusqlite::Connection,
-    }
+    use super::super::fixture::Fixture;
     impl Fixture {
-        fn new() -> Self {
-            let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-            std::fs::create_dir(&dir).unwrap();
-            let db = rusqlite::Connection::open_in_memory().unwrap();
-            db.execute_batch("CREATE TABLE file_progress(path TEXT PRIMARY KEY)")
-                .unwrap();
-            Self { dir, db }
-        }
-        fn index(&self, path: &str, header: &str) {
-            let file = self.dir.join(path);
-            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            std::fs::write(&file, header).unwrap();
-            self.db
-                .execute(
-                    "INSERT OR IGNORE INTO file_progress VALUES (?)",
-                    [file.to_str().unwrap()],
-                )
-                .unwrap();
-        }
         fn links(&self, source: &str, ids: &[&str]) -> HashMap<String, Link> {
             resolve(&self.db, &self.dir, source, &ids.iter().copied().collect()).unwrap()
         }
@@ -271,12 +269,6 @@ mod tests {
             );
         }
     }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
-
     #[test]
     fn codex_links_direct_and_nested_metadata_only_with_unique_identity() {
         let f = Fixture::new();

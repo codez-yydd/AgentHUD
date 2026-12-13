@@ -8,7 +8,7 @@ const server = await createServer({
   optimizeDeps: { noDiscovery: true },
 });
 try {
-  const { groupTasks, trackPosition, targetName } = await server.ssrLoadModule(
+  const { groupTasks, trackPosition, targetName, toolTracks } = await server.ssrLoadModule(
     "/src/dashboard/sessions/taskTimeline.ts"
   );
   const row = (id, parent, start, end, source = "codex") => ({
@@ -45,7 +45,17 @@ try {
   const cycle = groupTasks([row("a", "b", 1, 2), first, nested, row("x", "x", 1, 2)]);
   assert.equal(cycle.length, 4);
   assert.ok(cycle.every(g => g.missing && g.members.length === 1));
-  console.log("Task timeline grouping, parallel spans, totals and missing links passed.");
+  const tools = toolTracks([
+    { started_at: 100, ended_at: 300 },
+    { started_at: 150, ended_at: 200 },
+    { started_at: null, ended_at: 300 },
+    { started_at: 140, ended_at: null },
+  ]);
+  assert.deepEqual(tools.map(t => [t.left, t.width, t.duration]),
+    [[0, 100, 200], [25, 25, 50], [100, 0, null], [20, 0, null]]);
+  assert.equal(toolTracks([{ started_at: 0, ended_at: 0 }])[0].duration, 0);
+  assert.deepEqual(toolTracks([]), []);
+  console.log("Task grouping, parallel spans, totals, missing links and tool intervals passed.");
 } finally {
   await server.close();
 }

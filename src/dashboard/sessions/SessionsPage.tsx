@@ -851,6 +851,8 @@ export function SessionsPage() {
       ) : tab === "tasks" ? (
         <Card title={t("dashboard.sessions.tabTasks")} sub={t("dashboard.sessions.tasks.desc")}>
           <TaskTimeline
+            generatedAt={now}
+            windowHours={windowHours}
             sessions={sessions}
             currency={currency}
             onOpen={(session) => {

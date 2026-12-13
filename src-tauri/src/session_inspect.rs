@@ -19,8 +19,11 @@
 //! （≥ 10k），记一次。这个口径对"自动压缩 / 清空会话 / 换分支重开"都成立，
 //! 界面只报告大幅下降次数。
 //!
+#[cfg(test)]
+mod fixture;
 mod lineage;
 mod metadata;
+pub(crate) mod tools;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 

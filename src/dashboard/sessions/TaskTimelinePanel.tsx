@@ -5,6 +5,7 @@ import { EmptyState } from "../../layout";
 import type { Currency, LiveSession } from "../../types";
 import { sourceLabel } from "../logs/model";
 import { costOf } from "../overview/derive";
+import { ToolActivity } from "./ToolActivity";
 import { groupTasks, targetName, trackPosition } from "./taskTimeline";
 
 const stamp = (ts: number) => {
@@ -20,14 +21,17 @@ function elapsed(ms: number) {
 }
 
 export function TaskTimeline({
-  sessions, currency, onOpen,
+  sessions, currency, onOpen, generatedAt, windowHours,
 }: {
   sessions: LiveSession[];
+  generatedAt: number;
+  windowHours: number;
   currency: Currency;
   onOpen: (session: LiveSession) => void;
 }) {
   const { t, locale } = useI18n();
   const groups = useMemo(() => groupTasks(sessions), [sessions]);
+  const [showTools, setToolsOpen] = useState(false);
   const [selection, setSelection] = useState<{ key: string; id: string }>();
   const task = groups.find(group => group.key === selection?.key) ?? groups[0];
   if (!task) {
@@ -36,6 +40,8 @@ export function TaskTimeline({
   const chosen = task.key === selection?.key
     ? task.members.find(m => m.session.session_id === selection.id)?.session ?? task.root
     : task.root;
+  // If the selected row ages out, do not scan the automatic fallback's log.
+  const toolsOpen = showTools && selection?.key === task.key && chosen.session_id === selection.id;
   const requests = chosen.recent_requests ?? [];
   return (
     <div className="db-sessions__split">
@@ -107,38 +113,62 @@ export function TaskTimeline({
           <div>
             <h4 className="db-sessions__detail-title">{targetName(chosen)}</h4>
             <p className="db-sessions__detail-sub num">
-              {t("dashboard.sessions.tasks.recent", { shown: requests.length, total: chosen.requests })}
-              {" · "}{stamp(chosen.started_at)} – {stamp(chosen.last_at)}
+              {toolsOpen ? t("dashboard.sessions.tools.period", { hours: windowHours }) : (
+                <>{t("dashboard.sessions.tasks.recent", { shown: requests.length, total: chosen.requests })}
+                  {" · "}{stamp(chosen.started_at)} – {stamp(chosen.last_at)}</>
+              )}
             </p>
           </div>
           <button type="button" className="db-btn" onClick={() => onOpen(chosen)}>
             {t("dashboard.sessions.openContext")}
           </button>
         </header>
-        <div className="db-task__requests" key={`${task.key}/${chosen.session_id}`}>
-          <table className="db-table">
-            <thead><tr>
-              <th>{t("dashboard.logs.colTime")}</th>
-              <th>{t("dashboard.sessions.colModel")}</th>
-              <th className="db-table__num">{t("dashboard.logs.colInput")}</th>
-              <th className="db-table__num">{t("dashboard.logs.colOutput")}</th>
-              <th>{t("dashboard.logs.colStatus")}</th>
-            </tr></thead>
-            <tbody>
-              {requests.map(row => (
-                <tr key={row.row_key}>
-                  <td className="num">{stamp(row.ts)}</td>
-                  <td>{row.model_id || "—"}</td>
-                  <td className="db-table__num num">{row.input.toLocaleString()}</td>
-                  <td className="db-table__num num">{row.output.toLocaleString()}</td>
-                  <td>{row.status === "completed" ? t("dashboard.logs.statusOk") :
-                    row.status === "error" ? t("dashboard.logs.statusFailed") :
-                    row.status === "cancelled" ? t("dashboard.logs.statusCancelled") : "—"}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+        <div className="db-seg db-seg--sm db-task__switch">
+          <button type="button" aria-pressed={!toolsOpen}
+            className={`db-seg__btn${toolsOpen ? "" : " db-seg__btn--active"}`}
+            onClick={() => setToolsOpen(false)}>
+            {t("dashboard.sessions.tools.requests")}
+          </button>
+          <button type="button" aria-pressed={toolsOpen}
+            className={`db-seg__btn${toolsOpen ? " db-seg__btn--active" : ""}`}
+            onClick={() => {
+              setSelection({ key: task.key, id: chosen.session_id });
+              setToolsOpen(true);
+            }}>
+            {t("dashboard.sessions.tools.calls")}
+          </button>
         </div>
+        {toolsOpen ? (
+          <ToolActivity
+            key={`${chosen.source}/${chosen.session_id}/${windowHours}`}
+            session={chosen} generatedAt={generatedAt} windowHours={windowHours}
+          />
+        ) : (
+          <div className="db-task__requests" key={`${task.key}/${chosen.session_id}`}>
+            <table className="db-table">
+              <thead><tr>
+                <th>{t("dashboard.logs.colTime")}</th>
+                <th>{t("dashboard.sessions.colModel")}</th>
+                <th className="db-table__num">{t("dashboard.logs.colInput")}</th>
+                <th className="db-table__num">{t("dashboard.logs.colOutput")}</th>
+                <th>{t("dashboard.logs.colStatus")}</th>
+              </tr></thead>
+              <tbody>
+                {requests.map(row => (
+                  <tr key={row.row_key}>
+                    <td className="num">{stamp(row.ts)}</td>
+                    <td>{row.model_id || "—"}</td>
+                    <td className="db-table__num num">{row.input.toLocaleString()}</td>
+                    <td className="db-table__num num">{row.output.toLocaleString()}</td>
+                    <td>{row.status === "completed" ? t("dashboard.logs.statusOk") :
+                      row.status === "error" ? t("dashboard.logs.statusFailed") :
+                      row.status === "cancelled" ? t("dashboard.logs.statusCancelled") : "—"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
     </div>
   );

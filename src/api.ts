@@ -56,6 +56,7 @@ import type {
   RequestLogSource,
   RequestLogsPage,
   SessionFeed,
+  SessionToolFeed,
   SessionsPage,
   PetConfig,
   CustomPetEntry,
@@ -824,6 +825,12 @@ export async function getLiveSessions(
     includeTasks,
     windowHours: windowHours ?? null,
   });
+}
+
+export function getSessionTools(
+  source: string, sessionId: string, windowHours: number, generatedAt: number
+): Promise<SessionToolFeed> {
+  return invoke<SessionToolFeed>("get_session_tools", { source, sessionId, windowHours, generatedAt });
 }
 
 // ===== 多智谱账号切换 =====
