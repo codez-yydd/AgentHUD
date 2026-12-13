@@ -130,7 +130,11 @@ export function ComparePage() {
     const timelineTo = customRange ? customRange.toMs : nowMs;
     return data.timelines.map((timeline, index) => ({
       id: timeline.series.id,
-      label: timeline.series.label,
+      label: timeline.windowKey === "codex_30d"
+        ? `${timeline.series.label} · ${t("stats.codex30d")}`
+        : timeline.windowKey === "cursor_total"
+          ? `${timeline.series.label} · ${t("cursor.planTotal")}`
+          : timeline.series.label,
       color:
         index < 6
           ? `var(--db-series-${index})`
@@ -139,7 +143,7 @@ export function ComparePage() {
         (sample) => sample.ts >= fromMs && sample.ts <= timelineTo
       ),
     }));
-  }, [data, customRange, fromMs]);
+  }, [data, customRange, fromMs, t]);
 
   // 时间范围展示名（三张卡副标题共用）：自定义时显示区间摘要
   const rangeLabel = customRange

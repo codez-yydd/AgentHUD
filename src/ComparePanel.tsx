@@ -1,3 +1,4 @@
+import { currentQuotaKey } from "./agentQuota";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   AccountMeta,
@@ -868,12 +869,15 @@ function buildQuotaSeries(
   }
 
   for (const agent of COMPARE_AGENTS) {
-    const windowKey = AGENT_WINDOW_KEY[agent];
-    if (!windowKey || !enabledAgents.includes(agent)) continue;
+    const fallback = AGENT_WINDOW_KEY[agent];
+    if (!fallback || !enabledAgents.includes(agent)) continue;
     const snapshots = agentSnapshots.filter(
       (snapshot) => snapshot.source === agent
     );
+    const windowKey = currentQuotaKey(snapshots, fallback);
     if (snapshots.length === 0) continue; // 无采样的 Agent 不建空系列
+    // This chart reports weekly peaks. Fixed 30-day quotas have their own history.
+    if (windowKey === "codex_30d") continue;
     initSeries({ id: agent, agent, account: null, label: AGENT_META[agent].label });
     for (const snapshot of snapshots) {
       const window = snapshot.windows.find((item) => item.key === windowKey);

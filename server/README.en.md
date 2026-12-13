@@ -274,3 +274,9 @@ Backup: just copy the `zbar-data/` directory.
 - **HTTP warning**: when using HTTP or bare IP, tokens and usage data travel in plaintext over the network. Recommended for intranet use, or set up HTTPS via an Nginx reverse proxy.
 - **Auth**: Master Token for registration admission, Device Token for daily auth (server stores only hashes).
 - **Privacy**: synced data contains only model names, token counts, and timestamps — **no code or conversation content**.
+
+## Protocol 12 quota windows
+
+Update both `app.py` and `db.py` and restart the server. The existing snapshot table accepts `codex_30d` for fixed 30-day Codex quotas and `cursor_total` for total-only Cursor plans. Older servers continue to receive existing windows. After an upgrade the next successful sync uploads retained samples for the new windows. Historical weekly records keep their original labels.
+
+From the server directory, install the dependencies and run `python -m unittest discover -s tests -v` to test upgrades and retries with a temporary database.

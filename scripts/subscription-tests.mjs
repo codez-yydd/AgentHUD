@@ -19,6 +19,46 @@ try {
     )
   );
   const { cursorTotalOnly, claudeModelWindows } = await server.ssrLoadModule("/src/agentQuota.ts");
+  const { mergeAgentQuotaSnapshots, calculateAgentQuotaDeltas } = await server.ssrLoadModule("/src/agentQuota.ts");
+  const { agentQuotasFrom } = await server.ssrLoadModule("/src/dashboard/overview/useOverviewData.ts");
+  const { windowLabel } = await server.ssrLoadModule("/src/dashboard/quota/format.ts");
+  const snapshot = (source, ts, key, used_pct) => ({
+    source, ts, plan_type: null, windows: [{ key, used_pct, reset_at: 90000 }],
+  });
+  const mixed = mergeAgentQuotaSnapshots([
+    snapshot("codex", 1000, "weekly", 98),
+    snapshot("codex", 2000, "codex_30d", 0),
+    snapshot("codex", 3000, "codex_30d", 10),
+    snapshot("cursor", 1000, "cursor_auto", 99),
+    snapshot("cursor", 2000, "cursor_total", 20),
+    snapshot("cursor", 3000, "cursor_total", 25),
+  ], [
+    snapshot("codex", 3100, "codex_30d", 15),
+    snapshot("cursor", 3100, "cursor_total", 10),
+    snapshot("claude", 4000, "codex_30d", 75),
+    snapshot("codex", 4000, "cursor_total", 60),
+  ]);
+  assert.equal(mixed.length, 6);
+  const delta = calculateAgentQuotaDeltas(mixed, 0, 5000);
+  assert.equal(delta.codex.codex_30d.pct, 15);
+  assert.equal(delta.cursor.cursor_total.pct, 5);
+  const overviewQuotas = agentQuotasFrom(mixed);
+  assert.equal(overviewQuotas.get("codex").remainingPct, 85);
+  assert.equal(overviewQuotas.get("codex").window, "codex_30d");
+  assert.equal(overviewQuotas.get("cursor").remainingPct, 75);
+  const both = snapshot("codex", 5000, "weekly", 20);
+  both.windows.push({ key: "codex_30d", used_pct: 70, reset_at: null });
+  assert.equal(agentQuotasFrom([both]).get("codex").fixed30.remainingPct, 30);
+  const cockpit = model.buildCockpitSeries({ agent: mixed, zai: [], provider: [], accounts: null });
+  assert.deepEqual(cockpit.map((s) => s.windows.map((w) => w.key)), [["codex_30d"], ["cursor_total"]]);
+  const timelines = compare.buildQuotaTimelines([], mixed, ["codex", "cursor"], null);
+  assert.deepEqual(timelines.map((s) => s.samples.map((v) => v.usedPct)), [[0, 15], [20, 25]]);
+  const matrix = compare.buildQuotaMatrix(timelines);
+  assert.deepEqual(matrix.map((r) => r.cells[0].windowKind), ["codex_30d", "billing"]);
+  for (const lang of [zh, en]) {
+    assert(windowLabel((key) => lang[key], "codex_30d").includes("30"));
+    assert.equal(windowLabel((key) => lang[key], "cursor_total"), lang["cursor.planTotal"]);
+  }
   assert.equal(cursorTotalOnly({ total_pct: 0 }), 0);
   assert.equal(cursorTotalOnly({ total_pct: 12.5 }), 12.5);
   assert.equal(cursorTotalOnly({ auto_pct: 0, total_pct: 80 }), null);

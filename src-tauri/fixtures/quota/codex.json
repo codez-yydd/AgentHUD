@@ -1,5 +1,17 @@
 [
   {
+    "input": { "primary": { "used_percent": 0, "window_minutes": 43200, "resets_at": 1893456000 } },
+    "usedPercent": { "codex_30d": 0 },
+    "resetMs": { "codex_30d": 1893456000000 }
+  },
+  {
+    "input": {
+      "primary": { "used_percent": 40, "window_minutes": 300 },
+      "secondary": { "used_percent": 80, "window_minutes": 43200 }
+    },
+    "usedPercent": { "hour5": 40, "codex_30d": 80 }
+  },
+  {
     "input": { "primary": { "used_percent": 25, "window_minutes": 10080, "resets_at": 1893456000 } },
     "usedPercent": { "weekly": 25 },
     "resetMs": { "weekly": 1893456000000 }

@@ -122,6 +122,8 @@ const WINDOW_ORDER: readonly string[] = [
   "weekly",
   "hour5",
   "monthly",
+  "codex_30d",
+  "cursor_total",
   "cursor_auto",
   "cursor_api",
   "mcp",
@@ -137,6 +139,8 @@ export function windowOrderOf(key: string): number {
 const PRIMARY_WINDOW_PREFERENCE: readonly string[] = [
   "weekly",
   "monthly",
+  "codex_30d",
+  "cursor_total",
   "cursor_auto",
   "hour5",
   "cursor_api",
@@ -274,7 +278,14 @@ export function buildCockpitSeries(input: CockpitBuildInput): CockpitSeries[] {
   for (const source of CLI_SOURCES) {
     const snaps = input.agent.filter((s) => s.source === source);
     if (snaps.length === 0) continue;
-    const seriesWindows = windowsFromAgentSnaps(snaps);
+    let seriesWindows = windowsFromAgentSnaps(snaps);
+    if (source === "cursor" || source === "codex") {
+      // A previous plan's counters must not determine today's remaining quota.
+      const latest = snaps.reduce((a, b) => a.ts > b.ts ? a : b);
+      const active = new Set<string>(latest.windows.map((w) => w.key));
+      if (active.has("cursor_auto") || active.has("cursor_api")) active.delete("cursor_total");
+      seriesWindows = seriesWindows.filter((w) => active.has(w.key));
+    }
     if (seriesWindows.length === 0) continue;
     series.push({
       id: source,

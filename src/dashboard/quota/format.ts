@@ -22,6 +22,10 @@ export function windowLabel(t: TFn, key: string): string {
       return t("dashboard.quota.win.weekly");
     case "monthly":
       return t("dashboard.quota.win.monthly");
+    case "codex_30d":
+      return t("stats.codex30d");
+    case "cursor_total":
+      return t("cursor.planTotal");
     case "cursor_auto":
       return t("dashboard.quota.win.cursor_auto");
     case "cursor_api":

@@ -10,6 +10,8 @@
 
 ## Quick start
 
+[Illustrated setup guide · From download to your first request](doc/first-run.md)
+
 1. Download a Windows x64 or macOS installer from [GitHub](https://github.com/codez-yydd/AgentHUD/releases) or [Gitee](https://gitee.com/codezwx/AgentHUD/releases). On macOS, choose Apple Silicon or Intel. On Linux, [build from source](#build-from-source).
 2. Run a request in your usual coding agent. Click the tray icon (menu bar on macOS) or press <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>Z</kbd> to open the panel. On macOS use <kbd>Option</kbd> for <kbd>Alt</kbd>.
 3. Right-click the tray icon to enable the island or open the main window. AgentHUD reads local usage records. For subscription limits, sign in to the provider or add an account under **Credentials**.
@@ -63,7 +65,7 @@ Filter **Overview** by date and agent. Switch between tokens, requests and estim
 
 | Source | Available data |
 | --- | --- |
-| Codex, Claude Code | Local sessions and model usage, five-hour and weekly subscription limits. Claude can also report model-specific limits and extra usage |
+| Codex, Claude Code | Local sessions and model usage, five-hour and weekly subscription limits. Codex also shows explicitly reported fixed 30-day limits. Claude can also report model-specific limits and extra usage |
 | ZCode / Z.ai, Kimi Code | Local usage, speed, plan limits and resets. GLM Coding Plan includes monthly MCP usage, and Kimi supports booster balances |
 | Cursor | Plan usage, model breakdown and cost. The tray shows separate Auto and API pools when available, or the paid plan total when that is the only percentage returned |
 | OpenCode, MiniMax Code, DeepSeek Harness | Local requests and tokens, plus OpenCode Go or MiniMax plan usage and DeepSeek platform balances |

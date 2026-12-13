@@ -143,6 +143,12 @@ const SCHEMA_SQL: &str = "PRAGMA journal_mode=WAL;
         secondary_pct REAL,
         secondary_reset_at INTEGER
      );
+     CREATE TABLE IF NOT EXISTS codex_scoped_30d (
+        account_scope TEXT PRIMARY KEY,
+        observed_at INTEGER NOT NULL,
+        used_pct REAL NOT NULL,
+        reset_at INTEGER
+     );
      CREATE TABLE IF NOT EXISTS codex_quota_observations (
         account_scope TEXT NOT NULL,
         window_minutes INTEGER NOT NULL,
@@ -471,66 +477,92 @@ pub struct CodexRateLimits {
     pub secondary_pct: Option<f64>,
     /// 周窗口重置时间（毫秒时间戳）
     pub secondary_reset_at: Option<i64>,
+    /// Fixed 30 days, independent of the weekly allowance.
+    pub thirty_day_pct: Option<f64>,
+    pub thirty_day_reset_at: Option<i64>,
 }
 
-/// 事件内 rate_limits → 查询结构（resets_at 秒 → 毫秒）
-fn to_rate_limits(r: &RateLimitsPayload) -> CodexRateLimits {
-    let mut hour5 = (None, None);
-    let mut weekly = (None, None);
-    for (fallback_key, window) in [("hour5", &r.primary), ("weekly", &r.secondary)] {
-        let Some(window) = window.as_ref() else {
-            continue;
+impl CodexRateLimits {
+    // CLI logs use minutes. Live responses use seconds. Convert to seconds
+    // before classification so only an explicit 30-day window gets that label.
+    fn set_window(
+        &mut self,
+        primary: bool,
+        seconds: Option<i64>,
+        used: Option<f64>,
+        reset: Option<i64>,
+    ) {
+        let Some(pct) = used.filter(|p| (0.0..=100.0).contains(p)) else {
+            return;
         };
-        let key = classify_rate_window(window, fallback_key);
-        let value = (window.used_percent, window.resets_at.map(|s| s * 1000));
-        if key == "weekly" {
-            weekly = value;
-        } else {
-            hour5 = value;
+        let reset_ms = reset.filter(|s| *s > 0).and_then(|s| s.checked_mul(1000));
+        match seconds {
+            Some(2_592_000) => {
+                self.thirty_day_pct = Some(pct);
+                self.thirty_day_reset_at = reset_ms;
+            }
+            Some(604_800) => {
+                self.secondary_pct = Some(pct);
+                self.secondary_reset_at = reset_ms;
+            }
+            Some(18_000) => {
+                self.primary_pct = Some(pct);
+                self.primary_reset_at = reset_ms;
+            }
+            // Older payloads omit durations. Never overwrite an explicit
+            // reading or relabel an unknown duration as a weekly allowance.
+            None if primary && self.primary_pct.is_none() => {
+                self.primary_pct = Some(pct);
+                self.primary_reset_at = reset_ms;
+            }
+            None if !primary && self.secondary_pct.is_none() => {
+                self.secondary_pct = Some(pct);
+                self.secondary_reset_at = reset_ms;
+            }
+            _ => {}
         }
     }
-    CodexRateLimits {
-        plan_type: r.plan_type.clone(),
-        primary_pct: hour5.0,
-        primary_reset_at: hour5.1,
-        secondary_pct: weekly.0,
-        secondary_reset_at: weekly.1,
+
+    pub(crate) fn windows(&self) -> Vec<agent_quota_history::AgentQuotaWindow> {
+        [
+            ("hour5", self.primary_pct, self.primary_reset_at),
+            ("weekly", self.secondary_pct, self.secondary_reset_at),
+            ("codex_30d", self.thirty_day_pct, self.thirty_day_reset_at),
+        ]
+        .into_iter()
+        .filter_map(|(key, pct, reset_at)| {
+            Some(agent_quota_history::AgentQuotaWindow {
+                key: key.into(),
+                used_pct: pct?,
+                reset_at,
+            })
+        })
+        .collect()
     }
 }
 
-/// 把 Codex CLI 的额度窗口归一到前端的 5h / 周两个稳定窗口键。
-/// `primary` 并不总是 5h，Plus 账号实测可能只有一个周窗口。
-fn classify_rate_window(window: &RateWindowPayload, fallback_key: &str) -> &'static str {
-    if window.window_minutes.unwrap_or(0) >= 2 * 24 * 60 {
-        "weekly"
-    } else if window.window_minutes.is_some() {
-        "hour5"
-    } else if fallback_key == "weekly" {
-        "weekly"
-    } else {
-        "hour5"
+fn to_rate_limits(r: &RateLimitsPayload) -> CodexRateLimits {
+    let mut result = CodexRateLimits {
+        plan_type: r.plan_type.clone(),
+        ..Default::default()
+    };
+    for (primary, window) in [(true, &r.primary), (false, &r.secondary)] {
+        if let Some(w) = window {
+            result.set_window(
+                primary,
+                w.window_minutes.map(|m| m.saturating_mul(60)),
+                w.used_percent,
+                w.resets_at,
+            );
+        }
     }
+    result
 }
 
 fn agent_windows_from_rate_limits(
-    limits: &RateLimitsPayload,
+    r: &RateLimitsPayload,
 ) -> Vec<agent_quota_history::AgentQuotaWindow> {
-    let mut windows = Vec::new();
-    for (fallback_key, window) in [("hour5", &limits.primary), ("weekly", &limits.secondary)] {
-        let Some(window) = window.as_ref() else {
-            continue;
-        };
-        let Some(used_pct) = window.used_percent else {
-            continue;
-        };
-        let key = classify_rate_window(window, fallback_key);
-        windows.push(agent_quota_history::AgentQuotaWindow {
-            key: key.to_string(),
-            used_pct,
-            reset_at: window.resets_at.map(|s| s * 1000),
-        });
-    }
-    windows
+    to_rate_limits(r).windows()
 }
 
 /// ISO8601 时间戳（如 2026-06-22T12:41:14.214Z）→ 毫秒时间戳
@@ -1896,7 +1928,19 @@ fn import_one_file(
         }
     }
     if let Some((snap, observed_at, account)) = latest_scoped_limits {
-        tx.execute(
+        save_scoped_limits(tx, &account, observed_at, &snap)?;
+    }
+    Ok(())
+}
+
+// Keep the original seven-column table readable and writable by older clients.
+fn save_scoped_limits(
+    tx: &Connection,
+    account: &str,
+    observed_at: i64,
+    snap: &CodexRateLimits,
+) -> Result<(), String> {
+    let changed = tx.execute(
             "INSERT INTO codex_scoped_rollout_limits VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(account_scope) DO UPDATE SET observed_at = excluded.observed_at,
                 plan_type = excluded.plan_type, primary_pct = excluded.primary_pct,
@@ -1907,8 +1951,21 @@ fn import_one_file(
                 snap.primary_reset_at, snap.secondary_pct, snap.secondary_reset_at],
         )
         .map_err(|e| format!("写入账号额度快照失败: {e}"))?;
+    if changed > 0 {
+        tx.execute(
+            "DELETE FROM codex_scoped_30d WHERE account_scope=?1",
+            [account],
+        )
+        .map_err(|e| e.to_string())?;
+        if let Some(pct) = snap.thirty_day_pct {
+            tx.execute(
+                "INSERT INTO codex_scoped_30d (account_scope, observed_at, used_pct, reset_at)
+                        VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![account, observed_at, pct, snap.thirty_day_reset_at],
+            )
+            .map_err(|e| e.to_string())?;
+        }
     }
-
     Ok(())
 }
 
@@ -2612,19 +2669,32 @@ pub fn list_models() -> Result<Vec<db::ModelInfo>, String> {
 }
 
 /// 当前账号从明确归属的 rollout 提取的最近额度快照。
-/// 快照有天然时效：5 小时/周窗口的百分比只在对应 resets_at 之前有意义，
+/// 快照有天然时效：各窗口的百分比只在对应 resets_at 之前有意义，
 /// 过期窗口（重置时间已过）直接剔除——否则两个月前切到 API 中转模式的
-/// 用户会看到早已失效的订阅额度，误以为数据错误。两窗口都过期返回 None。
+/// 用户会看到早已失效的订阅额度，误以为数据错误。所有窗口都过期返回 None。
 pub fn latest_rate_limits() -> Result<Option<CodexRateLimits>, String> {
-    let Some(account) = current_quota_account() else { return Ok(None) };
+    let Some(account) = current_quota_account() else {
+        return Ok(None);
+    };
     import_incremental()?;
     let conn = open_codex_db()?;
+    let snap = scoped_limits_at(&conn, &account, now_ms_epoch())?;
+    Ok(snap.filter(|_| current_quota_account().as_deref() == Some(account.as_str())))
+}
+
+fn scoped_limits_at(
+    conn: &Connection,
+    account: &str,
+    now: i64,
+) -> Result<Option<CodexRateLimits>, String> {
     let row = conn
         .query_row(
-            "SELECT plan_type, primary_pct, primary_reset_at,
-                    secondary_pct, secondary_reset_at
-             FROM codex_scoped_rollout_limits WHERE account_scope = ?1",
-            [account.as_str()],
+            "SELECT s.plan_type, s.primary_pct, s.primary_reset_at, s.secondary_pct,
+                s.secondary_reset_at, d.used_pct, d.reset_at
+         FROM codex_scoped_rollout_limits s LEFT JOIN codex_scoped_30d d
+           ON s.account_scope=d.account_scope AND s.observed_at=d.observed_at
+         WHERE s.account_scope=?1",
+            [account],
             |row| {
                 Ok(CodexRateLimits {
                     plan_type: row.get(0)?,
@@ -2632,35 +2702,25 @@ pub fn latest_rate_limits() -> Result<Option<CodexRateLimits>, String> {
                     primary_reset_at: row.get(2)?,
                     secondary_pct: row.get(3)?,
                     secondary_reset_at: row.get(4)?,
+                    thirty_day_pct: row.get(5)?,
+                    thirty_day_reset_at: row.get(6)?,
                 })
             },
         )
         .optional()
         .map_err(|e| format!("查询 Codex 额度快照失败: {e}"))?;
-
-    let Some(mut snap) = row else {
-        return Ok(None);
-    };
-    let now_ms = chrono::Local::now().timestamp_millis();
-    // 重置时间已过的窗口不再展示（快照观察值早已失效）
-    let primary_valid =
-        snap.primary_reset_at.map(|t| t > now_ms).unwrap_or(false);
-    let secondary_valid =
-        snap.secondary_reset_at.map(|t| t > now_ms).unwrap_or(false);
-    if !primary_valid {
-        snap.primary_pct = None;
-        snap.primary_reset_at = None;
+    let Some(mut snap) = row else { return Ok(None) };
+    for (pct, reset) in [
+        (&mut snap.primary_pct, &mut snap.primary_reset_at),
+        (&mut snap.secondary_pct, &mut snap.secondary_reset_at),
+        (&mut snap.thirty_day_pct, &mut snap.thirty_day_reset_at),
+    ] {
+        if !reset.is_some_and(|t| t > now) {
+            *pct = None;
+            *reset = None;
+        }
     }
-    if !secondary_valid {
-        snap.secondary_pct = None;
-        snap.secondary_reset_at = None;
-    }
-    if (!primary_valid && !secondary_valid)
-        || current_quota_account().as_deref() != Some(account.as_str())
-    {
-        return Ok(None);
-    }
-    Ok(Some(snap))
+    Ok((!snap.windows().is_empty()).then_some(snap))
 }
 
 /// 按指定周期聚合 Codex Token。
@@ -2932,7 +2992,7 @@ fn load_codex_auth() -> Result<CodexAuth, String> {
 /// wham/usage 响应结构（字段名与 jsonl 里的 rate_limits 不同：
 /// 这里是 primary_window/secondary_window + reset_at 秒）。
 /// 注意窗口组合不固定（Plus 账号实测 primary 就是周窗口、secondary 为 null），
-/// 展示前需按 limit_window_seconds 归类，不能假定 primary=5h。
+/// 按 limit_window_seconds 区分 5 小时、周和固定 30 天。
 #[derive(Debug, Deserialize)]
 struct WhamUsageResponse {
     #[serde(default)]
@@ -2955,7 +3015,7 @@ struct WhamWindow {
     used_percent: Option<f64>,
     #[serde(default)]
     reset_at: Option<i64>,
-    /// 窗口时长（秒）：18000=5小时，604800=周
+    /// 窗口时长（秒）：18000=5小时，604800=周，2592000=固定30天
     #[serde(default)]
     limit_window_seconds: Option<i64>,
 }
@@ -3290,47 +3350,49 @@ fn fetch_live_rate_limits_uncached(auth: &CodexAuth) -> Result<Option<CodexRateL
         .map_err(|e| format!("解析实时额度失败: {e}"))?;
     let observed_at = now_ms_epoch();
 
-    // 窗口按时长归类到 5h/周两个展示槽（≤1 天视为 5h 窗口，≥2 天视为周窗口），
-    // 同槽后出现的覆盖先出现的（secondary 通常更长期）
-    let mut hour5: Option<(Option<f64>, Option<i64>)> = None;
-    let mut weekly: Option<(Option<f64>, Option<i64>)> = None;
-    let mut observations = Vec::new();
-    for win in [resp.rate_limit.as_ref().and_then(|r| r.primary_window.as_ref()),
-                resp.rate_limit.as_ref().and_then(|r| r.secondary_window.as_ref())]
-        .into_iter()
-        .flatten()
-    {
-        let slot = (win.used_percent, win.reset_at.map(|s| s * 1000));
-        let secs = win.limit_window_seconds.unwrap_or(0);
-        if matches!(secs, 18_000 | 604_800) {
-            if let (Some(used_pct), Some(reset_at)) = slot {
-                observations.push(crate::codex_quota_analysis::Observation {
-                    window_minutes: secs / 60, observed_at, reset_at, used_pct,
-                });
-            }
-        }
-        if secs >= 2 * 86_400 {
-            weekly = Some(slot);
-        } else {
-            hour5 = Some(slot);
-        }
-    }
-    if let (Some(account), Some(plan)) = (&auth.account_id, &resp.plan_type) {
-        if let Err(error) = crate::codex_quota_analysis::record_live(&account_scope(account), plan, &observations) {
+    let (limits, observations) = parse_live_limits(resp, observed_at);
+    if let (Some(account), Some(plan)) = (&auth.account_id, &limits.plan_type) {
+        if let Err(error) =
+            crate::codex_quota_analysis::record_live(&account_scope(account), plan, &observations)
+        {
             eprintln!("[agenthud-codex] 无法保存额度分析观测: {error}");
         }
     }
-    Ok(if hour5.is_some() || weekly.is_some() {
-        Some(CodexRateLimits {
-            plan_type: resp.plan_type,
-            primary_pct: hour5.as_ref().and_then(|s| s.0),
-            primary_reset_at: hour5.as_ref().and_then(|s| s.1),
-            secondary_pct: weekly.as_ref().and_then(|s| s.0),
-            secondary_reset_at: weekly.as_ref().and_then(|s| s.1),
-        })
-    } else {
-        None
-    })
+    Ok((!limits.windows().is_empty()).then_some(limits))
+}
+
+fn parse_live_limits(
+    resp: WhamUsageResponse,
+    observed_at: i64,
+) -> (
+    CodexRateLimits,
+    Vec<crate::codex_quota_analysis::Observation>,
+) {
+    let mut limits = CodexRateLimits {
+        plan_type: resp.plan_type,
+        ..Default::default()
+    };
+    let mut observations = Vec::new();
+    if let Some(rate) = resp.rate_limit {
+        for (primary, window) in [(true, rate.primary_window), (false, rate.secondary_window)] {
+            let Some(w) = window else { continue };
+            limits.set_window(primary, w.limit_window_seconds, w.used_percent, w.reset_at);
+            // The burn-rate estimator is calibrated for 5h and weekly samples only.
+            if let (Some(secs @ (18_000 | 604_800)), Some(used_pct), Some(reset_at)) = (
+                w.limit_window_seconds,
+                w.used_percent,
+                w.reset_at.and_then(|s| s.checked_mul(1000)),
+            ) {
+                observations.push(crate::codex_quota_analysis::Observation {
+                    window_minutes: secs / 60,
+                    observed_at,
+                    reset_at,
+                    used_pct,
+                });
+            }
+        }
+    }
+    (limits, observations)
 }
 
 // ===== 诊断 =====
@@ -3395,11 +3457,56 @@ mod tests {
             let slots = [
                 ("hour5", limits.primary_pct, limits.primary_reset_at),
                 ("weekly", limits.secondary_pct, limits.secondary_reset_at),
+                (
+                    "codex_30d",
+                    limits.thirty_day_pct,
+                    limits.thirty_day_reset_at,
+                ),
             ];
-            case.check_values(slots.into_iter().filter_map(|(k, p, t)| Some((k, p?, t))), None);
+            case.check_values(
+                slots.into_iter().filter_map(|(k, p, t)| Some((k, p?, t))),
+                None,
+            );
             let history = agent_windows_from_rate_limits(&payload);
-            case.check_values(history.iter().map(|w| (w.key.as_str(), w.used_pct, w.reset_at)), None);
+            case.check_values(
+                history
+                    .iter()
+                    .map(|w| (w.key.as_str(), w.used_pct, w.reset_at)),
+                None,
+            );
         }
+    }
+
+    #[test]
+    fn fixed_30d_live_and_scoped_cache() {
+        let raw = serde_json::json!({"rate_limit":{
+            "primary_window":{"limit_window_seconds":2592000,"used_percent":0,"reset_at":3000},
+            "secondary_window":{"limit_window_seconds":604800,"used_percent":80,"reset_at":2000}
+        }});
+        let (limits, observations) = parse_live_limits(serde_json::from_value(raw).unwrap(), 1);
+        assert_eq!(limits.thirty_day_pct, Some(0.0));
+        assert_eq!(limits.secondary_pct, Some(80.0));
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].window_minutes, 10080);
+        let explicit = serde_json::json!({"rate_limit":{
+            "primary_window":{"limit_window_seconds":18000,"used_percent":8},
+            "secondary_window":{"limit_window_seconds":2592000,"used_percent":100}
+        }});
+        let (pair, _) = parse_live_limits(serde_json::from_value(explicit).unwrap(), 1);
+        assert_eq!(pair.primary_pct, Some(8.0));
+        assert_eq!(pair.thirty_day_pct, Some(100.0));
+        assert_eq!(pair.secondary_pct, None);
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_SQL).unwrap();
+        save_scoped_limits(&conn, "a", 50, &limits).unwrap();
+        save_scoped_limits(&conn, "a", 45, &CodexRateLimits::default()).unwrap();
+        assert!(scoped_limits_at(&conn, "b", 0).unwrap().is_none());
+        let cached = scoped_limits_at(&conn, "a", 2_000_000).unwrap().unwrap();
+        assert_eq!(cached.secondary_pct, None);
+        assert_eq!(cached.thirty_day_reset_at, Some(3_000_000));
+        assert!(scoped_limits_at(&conn, "a", 3_000_000).unwrap().is_none());
+        save_scoped_limits(&conn, "a", 51, &CodexRateLimits::default()).unwrap();
+        assert!(scoped_limits_at(&conn, "a", 52).unwrap().is_none());
     }
 
     #[test]
@@ -3427,6 +3534,7 @@ mod tests {
     /// 重复运行第二次还会验证幂等性：记录数不因重复导入而变化
     /// （用不节流的 force 版本，绕开 5 秒节流对二次导入的跳过）。
     #[test]
+    #[ignore = "uses local Codex sessions and the signed-in account for a live quota query"]
     fn import_and_query_smoke() {
         if sessions_dir().is_err() {
             eprintln!("[test] 本机无 Codex sessions 目录，跳过");

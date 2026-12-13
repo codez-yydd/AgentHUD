@@ -507,7 +507,7 @@ private struct SmallHomeView: View {
                             let slots = hero.availableSlots
                             ForEach(slots) { slot in
                                 let w = hero.window(for: slot)
-                                windowCell(title: slot.title,
+                                windowCell(title: hero.slotTitle(slot),
                                            pct: w?.pct,
                                            amount: nil,
                                            color: (w?.pct).map(widgetQuotaColor) ?? WidgetTheme.tertiary,
@@ -578,6 +578,14 @@ private enum QuotaSlot: Int, CaseIterable, Identifiable {
 }
 
 private extension WidgetQuotaItem {
+    func slotTitle(_ slot: QuotaSlot) -> String {
+        switch window(for: slot)?.key {
+        case "codex_30d": return "30天"
+        case "cursor_total": return "总额"
+        default: return slot.title
+        }
+    }
+
     func window(for slot: QuotaSlot) -> WidgetQuotaWindow? {
         switch slot {
         case .hour5:
@@ -586,10 +594,9 @@ private extension WidgetQuotaItem {
         case .weekly:
             return windows.first { $0.key == "weekly" }
         case .monthly:
-            // Cursor 的 Auto/API 是账单周期额度，可以放在月档；其余只认
-            // 明确的 monthly 键。MCP / 积分 / Token 配额一律不冒充月。
+            // 固定 30 天和账单周期借用第三格，标签按实际窗口单独显示。
             return windows.first {
-                ["monthly", "cursor_auto", "cursor_api"].contains($0.key)
+                ["monthly", "cursor_auto", "cursor_api", "codex_30d", "cursor_total"].contains($0.key)
             }
         }
     }
@@ -744,7 +751,7 @@ private struct MediumAccountColumn: View {
 
     private var gaugeCaption: String {
         if item.isError && item.windows.isEmpty { return "失败" }
-        return gaugeSlot?.title ?? gaugeWindow?.title ?? "额度"
+        return gaugeSlot.map { item.slotTitle($0) } ?? gaugeWindow?.title ?? "额度"
     }
 
     private var restSlots: [QuotaSlot] {
@@ -819,7 +826,7 @@ private struct MediumAccountColumn: View {
                 ForEach(restSlots) { slot in
                     let w = item.window(for: slot)
                     HStack(spacing: 2) {
-                        Text(slot.title)
+                        Text(item.slotTitle(slot))
                             .font(.system(size: 8, weight: .medium))
                             .foregroundStyle(WidgetTheme.tertiary)
                         Text(w?.pct.map { "\($0)%" } ?? "—")
@@ -952,7 +959,7 @@ private struct LargeQuotaRow: View {
     private var ringPct: Int? { primary?.pct }
 
     private var ringSlotTitle: String {
-        item.ringSlot?.title ?? primary?.title ?? ""
+        item.ringSlot.map { item.slotTitle($0) } ?? primary?.title ?? ""
     }
 
     /// 明细行只列「环里没画」的其余窗口，避免同一个数字出现两次。
@@ -1103,7 +1110,7 @@ private struct LargeQuotaRow: View {
                 ForEach(restSlots) { slot in
                     let w = item.window(for: slot)
                     HStack(spacing: 4) {
-                        Text(slot.title)
+                        Text(item.slotTitle(slot))
                             .font(.system(size: 9.5, weight: .medium))
                             .foregroundStyle(WidgetTheme.tertiary)
                         Text(w?.pct.map { "\($0)%" } ?? "—")
@@ -1139,6 +1146,13 @@ private struct LargeHomeView: View {
 
     /// 所有账号里出现过的槽位；一个都没有的槽位（例如这批账号都没有
     /// 月度订阅额度）不显示，避免每行都挂一个「月 —」。
+    private var slotSummary: String {
+        presentSlots.map { slot in
+            let titles = Set(items.filter { $0.window(for: slot)?.pct != nil }.map { $0.slotTitle(slot) })
+            return titles.count == 1 ? (titles.first ?? slot.title) : "周期"
+        }.joined(separator: " / ")
+    }
+
     private var presentSlots: [QuotaSlot] {
         let filled = QuotaSlot.allCases.filter { slot in
             items.contains { $0.window(for: slot)?.pct != nil }
@@ -1200,7 +1214,7 @@ private struct LargeHomeView: View {
                 HStack(spacing: 4) {
                     Text(items.count > layout.shown.count
                          ? "显示 \(layout.shown.count)/\(items.count) 个账号 · 其余请在 App 查看"
-                         : "共 \(items.count) 个账号 · \(presentSlots.map(\.title).joined(separator: " / ")) 窗口")
+                         : "共 \(items.count) 个账号 · \(slotSummary) 窗口")
                         .font(.system(size: 9, weight: .medium))
                         .foregroundStyle(WidgetTheme.tertiary)
                         .lineLimit(1)

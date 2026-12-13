@@ -111,6 +111,7 @@ export const stats = {
     "请安装并使用 Kimi Code CLI 产生本地会话记录\n（~/.kimi-code/sessions）后再查看",
   "stats.boosterBalance": "加油包余额",
   "stats.boosterMonthlyUsed": "本月已用 ¥{amount}",
+  "stats.codex30d": "30 天",
   "stats.kimiMonthlyQuota": "月总额度",
 
   // ===== Cursor 面板 =====

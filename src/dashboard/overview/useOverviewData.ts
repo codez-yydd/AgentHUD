@@ -45,6 +45,7 @@
  *    一并取回，切范围不重新取数、不进入加载态（loading 只在首载与手动刷新
  *    出现）。
  */
+import { currentQuotaKey } from "../../agentQuota";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import type {
@@ -213,10 +214,11 @@ export interface QuotaInfo {
   /** 下次重置时间（毫秒，可能为 null） */
   resetAt: number | null;
   /** 窗口语义：weekly = 周额度；billing = 账单周期（Cursor） */
-  window: "weekly" | "billing";
+  window: "weekly" | "billing" | "codex_30d";
   /** 5 小时窗口剩余（快照 / provider quota 有该窗口时给出，否则 null） */
   hour5?: Hour5Info | null;
-  /** 月额度窗口剩余（仅 provider quota 通道的 monthly 窗口，否则 null） */
+  /** Additional allowance shown beneath the primary quota. */
+  fixed30?: Hour5Info | null;
   monthly: MonthlyInfo | null;
 }
 
@@ -513,7 +515,7 @@ function hour5From(snapshot: AgentQuotaSnapshot): Hour5Info | null {
 }
 
 /** Codex / Claude / Cursor / Kimi 额度快照 → 各来源最新一条有效窗口 */
-function agentQuotasFrom(
+export function agentQuotasFrom(
   snapshots: AgentQuotaSnapshot[]
 ): Map<UsageAgentId, QuotaInfo> {
   const latestBySource = new Map<AgentQuotaSource, AgentQuotaSnapshot>();
@@ -523,13 +525,17 @@ function agentQuotasFrom(
   }
   const out = new Map<UsageAgentId, QuotaInfo>();
   for (const [source, snapshot] of latestBySource) {
-    const windowKey = AGENT_QUOTA_WINDOW[source];
+    const windowKey = currentQuotaKey([snapshot], AGENT_QUOTA_WINDOW[source]);
     const window = snapshot.windows.find((w) => w.key === windowKey);
     if (!window || !Number.isFinite(window.used_pct)) continue;
+    const extra = source === "codex" && windowKey === "weekly"
+      ? snapshot.windows.find((w) => w.key === "codex_30d")
+      : undefined;
     out.set(source, {
       remainingPct: clampPct(100 - window.used_pct),
       resetAt: window.reset_at ?? null,
-      window: source === "cursor" ? "billing" : "weekly",
+      window: source === "cursor" ? "billing" : windowKey === "codex_30d" ? "codex_30d" : "weekly",
+      fixed30: extra ? { remainingPct: clampPct(100 - extra.used_pct), resetAt: extra.reset_at } : null,
       hour5: hour5From(snapshot),
       // 快照体系没有月窗口
       monthly: null,

@@ -1,3 +1,4 @@
+import { currentQuotaKey } from "../../agentQuota";
 /**
  * 周额度对比页（主窗口大窗版）的纯数据模型与聚合工具：无 React、无 IPC。
  *
@@ -263,6 +264,7 @@ export interface QuotaSample {
 }
 
 export interface QuotaTimeline {
+  windowKey?: AgentQuotaWindowKey;
   series: QuotaSeries;
   /** 升序采样点（仅保留百分比有效的样本） */
   samples: QuotaSample[];
@@ -395,13 +397,15 @@ export function buildQuotaTimelines(
   }
 
   for (const agent of COMPARE_AGENTS) {
-    const windowKey = AGENT_WINDOW_KEY[agent];
-    if (!windowKey || !enabledAgents.includes(agent)) continue;
+    const fallback = AGENT_WINDOW_KEY[agent];
+    if (!fallback || !enabledAgents.includes(agent)) continue;
     const snapshots = agentSnapshots.filter(
       (snapshot) => snapshot.source === agent
     );
+    const windowKey = currentQuotaKey(snapshots, fallback);
     if (snapshots.length === 0) continue; // 无采样的 Agent 不建空系列
     const timeline: QuotaTimeline = {
+      windowKey,
       series: { id: agent, agent, account: null, label: AGENT_META[agent].label },
       samples: [],
     };
@@ -442,7 +446,7 @@ export interface MatrixCell {
   /** 5 小时窗口剩余 %（无该窗口为 null） */
   hour5RemainingPct: number | null;
   /** 窗口语义：weekly = 周额度；billing = 账单周期（Cursor） */
-  windowKind: "weekly" | "billing";
+  windowKind: "weekly" | "billing" | "codex_30d";
   /** 最近一次采样时刻（毫秒） */
   sampledAt: number;
 }
@@ -482,7 +486,7 @@ export function buildQuotaMatrix(
         hour5RemainingPct:
           latest.hour5UsedPct == null ? null : 100 - latest.hour5UsedPct,
         // 与总览页额度列同口径：Cursor 的 cursor_auto 是账单周期，其余为周窗口
-        windowKind: agent === "cursor" ? "billing" : "weekly",
+        windowKind: agent === "cursor" ? "billing" : timeline.windowKey === "codex_30d" ? "codex_30d" : "weekly",
         sampledAt: latest.ts,
       });
     }

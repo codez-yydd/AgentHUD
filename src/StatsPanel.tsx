@@ -918,6 +918,7 @@ export function StatsPanel({
           trendBucket={trendBucket}
           pricing={pricing}
           agentQuotaDelta={agentQuotaDeltas.codex?.weekly}
+          thirtyDayDelta={agentQuotaDeltas.codex?.codex_30d}
         />
       ) : tab === "claude" ? (
         <ClaudePanel
@@ -939,6 +940,7 @@ export function StatsPanel({
           fxRate={fxRate}
           autoQuotaDelta={agentQuotaDeltas.cursor?.cursor_auto}
           apiQuotaDelta={agentQuotaDeltas.cursor?.cursor_api}
+          totalQuotaDelta={agentQuotaDeltas.cursor?.cursor_total}
         />
       ) : tab === "kimi" ? (
         <KimiPanel

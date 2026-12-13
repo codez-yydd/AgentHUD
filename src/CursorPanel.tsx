@@ -34,6 +34,7 @@ interface Props {
   fxRate: number;
   autoQuotaDelta?: AgentQuotaDelta;
   apiQuotaDelta?: AgentQuotaDelta;
+  totalQuotaDelta?: AgentQuotaDelta;
 }
 
 /** 美分 → 美元 */
@@ -145,6 +146,7 @@ function CursorPanelContent({
   fxRate,
   autoQuotaDelta,
   apiQuotaDelta,
+  totalQuotaDelta,
 }: Props) {
   const { t } = useI18n();
   const [trendMetric, setTrendMetric] = useState<"cost" | "token">("cost");
@@ -230,6 +232,7 @@ function CursorPanelContent({
       key: "cursor_total",
       label: t("cursor.planTotal"),
       remaining: 100 - totalOnly,
+      delta: totalQuotaDelta,
     });
   }
   const odRow = onDemandRow(onDemand, currency, fxRate, t);

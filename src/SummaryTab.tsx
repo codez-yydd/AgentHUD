@@ -823,7 +823,7 @@ export function SummaryTab({
   const cursorTotal = cursorTotalOnly(plan);
   const cursorMetrics = [
     ...(cursorTotal != null
-      ? [{ label: t("cursor.planTotal"), usedPct: cursorTotal }]
+      ? [{ label: t("cursor.planTotal"), usedPct: cursorTotal, delta: agentQuotaDeltas.cursor?.cursor_total }]
       : []),
     ...(plan?.auto_pct != null
       ? [{ label: "Auto", usedPct: plan.auto_pct, delta: agentQuotaDeltas.cursor?.cursor_auto }]
@@ -835,8 +835,7 @@ export function SummaryTab({
 
   // Codex 额度：本机会话解析（API 中转模式无 rate_limits → 空 metrics 走文案）
   const codexMetrics =
-    codexRate &&
-    (codexRate.primary_pct != null || codexRate.secondary_pct != null)
+    codexRate
       ? [
           ...(codexRate.primary_pct != null
             ? [
@@ -846,6 +845,14 @@ export function SummaryTab({
                   resetAt: codexRate.primary_reset_at,
                 },
               ]
+            : []),
+          ...(codexRate.thirty_day_pct != null
+            ? [{
+                label: t("stats.codex30d"),
+                usedPct: codexRate.thirty_day_pct,
+                resetAt: codexRate.thirty_day_reset_at,
+                delta: agentQuotaDeltas.codex?.codex_30d,
+              }]
             : []),
           ...(codexRate.secondary_pct != null
             ? [

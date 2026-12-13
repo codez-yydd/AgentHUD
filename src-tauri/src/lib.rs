@@ -1145,6 +1145,13 @@ async fn get_cursor_usage(req: CursorUsageRequest) -> Result<cursor::CursorSnaps
             } else {
                 let mut windows = Vec::new();
                 if let Some(plan) = &snapshot.plan {
+                    if let Some(used_pct) = plan.total_only_pct() {
+                        windows.push(agent_quota_history::AgentQuotaWindow {
+                            key: "cursor_total".into(),
+                            used_pct,
+                            reset_at: snapshot.billing_cycle_end.as_deref().and_then(parse_iso_ts_ms),
+                        });
+                    }
                     if let Some(used_pct) = plan.auto_pct {
                         windows.push(agent_quota_history::AgentQuotaWindow {
                             key: "cursor_auto".into(),
@@ -1306,22 +1313,7 @@ async fn get_codex_usage(req: CodexUsageRequest) -> Result<CodexSnapshot, String
         // 只有实时接口成功返回的值才写入历史；本地 rate_limits_state 是旧快照，
         // 网络失败时不能重复采样，避免把陈旧数据伪装成今日用量。
         if let Ok((Some(live), true)) = live_rate_limits {
-            let mut windows = Vec::new();
-            if let Some(used_pct) = live.primary_pct {
-                windows.push(agent_quota_history::AgentQuotaWindow {
-                    key: "hour5".into(),
-                    used_pct,
-                    reset_at: live.primary_reset_at,
-                });
-            }
-            if let Some(used_pct) = live.secondary_pct {
-                windows.push(agent_quota_history::AgentQuotaWindow {
-                    key: "weekly".into(),
-                    used_pct,
-                    reset_at: live.secondary_reset_at,
-                });
-            }
-            append_agent_quota_snapshot("codex", live.plan_type.clone(), windows);
+            append_agent_quota_snapshot("codex", live.plan_type.clone(), live.windows());
         }
 
         // 花费计算与 get_trend 完全同款：桶内按模型聚合后用 cost_for 求和。

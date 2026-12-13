@@ -166,14 +166,12 @@ function QuotaCellView({
         <span className="db-qcell__label" title={cell.label}>
           {cell.label}
         </span>
-        {/* 周窗口不再渲染「周剩」小字（卡片标题已表意）；出现小字即非周
-            窗口（Cursor 账单周期读作「账单周期」，与总览页词条对齐） */}
         <span className="db-qcell__value">
-          {cell.windowKind === "billing" && (
-            <span className="db-qcell__kind">
-              {t("dashboard.overview.billingCycle")}
-            </span>
-          )}
+          <span className="db-qcell__kind">
+            {cell.windowKind === "codex_30d" ? t("stats.codex30d")
+              : cell.windowKind === "billing" ? t("dashboard.overview.billingCycle")
+              : t("dashboard.overview.weekShort")}
+          </span>
           <span
             className="db-qcell__pct num"
             style={{ color: quotaTone(remaining) }}

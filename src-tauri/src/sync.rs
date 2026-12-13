@@ -146,6 +146,10 @@ pub struct SyncConfig {
     /// 已上传到的 Agent 额度快照 ts 游标。
     #[serde(default)]
     pub last_uploaded_agent_quota_snapshot_ts: i64,
+    /// Protocol 12 windows have their own checkpoint so older servers can
+    /// continue receiving the other windows from the same snapshot.
+    #[serde(default)]
+    pub last_uploaded_extended_quota_ts: i64,
     /// 已上传到的 provider 额度快照 ts 游标（方案 B：deepseek 等 11 个
     /// 凭证型 provider 的快照与 Agent 快照同通道混传，但游标独立——
     /// 仅在服务端 proto >= 7 时推进，旧服务端丢弃新 source 后不会丢数据）。
@@ -189,6 +193,7 @@ impl Default for SyncConfig {
             last_uploaded_minimaxcode_rev_ts: 0,
             last_uploaded_snapshot_ts: 0,
             last_uploaded_agent_quota_snapshot_ts: 0,
+            last_uploaded_extended_quota_ts: 0,
             last_uploaded_provider_quota_ts: 0,
             last_sync_at: 0,
         }
@@ -573,6 +578,56 @@ fn provider_quota_cursor_after(
     }
 }
 
+const EXTENDED_QUOTA_PROTO: u32 = 12;
+
+#[derive(Default)]
+struct QuotaBatch {
+    pending: Vec<AgentQuotaSnapshot>,
+    legacy_max: Option<i64>,
+    extended_max: Option<i64>,
+}
+
+impl QuotaBatch {
+    fn include(&mut self, mut snapshot: AgentQuotaSnapshot, cfg: &SyncConfig, proto: u32) {
+        let ts = snapshot.ts;
+        snapshot.windows.retain(|w| {
+            let max = if matches!(w.key.as_str(), "codex_30d" | "cursor_total") {
+                if proto < EXTENDED_QUOTA_PROTO || ts <= cfg.last_uploaded_extended_quota_ts {
+                    return false;
+                }
+                &mut self.extended_max
+            } else {
+                if ts <= cfg.last_uploaded_agent_quota_snapshot_ts {
+                    return false;
+                }
+                &mut self.legacy_max
+            };
+            *max = (*max).max(Some(ts));
+            true
+        });
+        if !snapshot.windows.is_empty() {
+            self.pending.push(snapshot);
+        }
+    }
+
+    fn load(cfg: &SyncConfig, proto: u32) -> Result<Self, String> {
+        let mut batch = Self::default();
+        agent_quota_history::visit_history(&agent_quota_history::history_path()?, |snapshot| {
+            batch.include(snapshot, cfg, proto);
+        })?;
+        batch.pending.sort_by_key(|s| s.ts);
+        Ok(batch)
+    }
+
+    fn confirm_extended(&self, cfg: &mut SyncConfig, response_proto: u32) {
+        if response_proto >= EXTENDED_QUOTA_PROTO {
+            if let Some(ts) = self.extended_max {
+                cfg.last_uploaded_extended_quota_ts = ts;
+            }
+        }
+    }
+}
+
 /// 执行一次增量上传（分阶段）：先 zcode 明细（含额度快照），再 codex / claude /
 /// dsh / opencode / kimi 各派生库的明细。各来源游标相互独立：
 /// - 未找到 ZCode 数据库时，只跳过 ZCode 明细，快照和其他来源照常上传；
@@ -602,13 +657,9 @@ pub fn upload_incremental() -> Result<SyncOutcome, String> {
         .collect::<Vec<_>>();
     let snap_max_ts = pending_snaps.iter().map(|s| s.ts).max();
     let mut snapshot_cursor_advanced = false;
-    let mut pending_agent_quota_snapshots =
-        agent_quota_history::load_after(cfg.last_uploaded_agent_quota_snapshot_ts)
-            .unwrap_or_default();
-    let agent_quota_snapshot_max_ts = pending_agent_quota_snapshots
-        .iter()
-        .map(|snapshot| snapshot.ts)
-        .max();
+    let zcode_proto = zcode_protocol(&base, &token);
+    let mut agent_batch = QuotaBatch::load(&cfg, zcode_proto).unwrap_or_default();
+    let agent_quota_snapshot_max_ts = agent_batch.legacy_max;
     let mut agent_quota_snapshot_cursor_advanced = false;
 
     // provider 额度快照（方案 B）：与 Agent 快照同请求字段混传（source 区分），
@@ -638,7 +689,6 @@ pub fn upload_incremental() -> Result<SyncOutcome, String> {
     let mut first_batch = true;
     // M5：派生库有映射且服务端 proto >= 5 时，zcode 明细附带会话/项目维度
     // （session_id / project_key / project_display）；否则按旧契约上传。
-    let zcode_proto = zcode_protocol(&base, &token);
     let zcode_with_projects = zcode_proto >= 5 && crate::zcode_sessions::has_project_mapping();
     if has_zcode_db && prepare_speed_backfill(&mut cfg, zcode_proto) {
         since = cfg.last_uploaded_rowid;
@@ -667,7 +717,7 @@ pub fn upload_incremental() -> Result<SyncOutcome, String> {
         let records_empty = records.is_empty();
         if records_empty
             && pending_snaps.is_empty()
-            && pending_agent_quota_snapshots.is_empty()
+            && agent_batch.pending.is_empty()
             && pending_provider_quota_snapshots.is_empty()
         {
             break;
@@ -690,7 +740,7 @@ pub fn upload_incremental() -> Result<SyncOutcome, String> {
         };
         let last_snapshot_ts = if first_batch { snap_max_ts } else { None };
         let agent_quota_snapshots_to_send = if first_batch {
-            let mut snapshots = std::mem::take(&mut pending_agent_quota_snapshots);
+            let mut snapshots = std::mem::take(&mut agent_batch.pending);
             snapshots.append(&mut pending_provider_quota_snapshots);
             snapshots
         } else {
@@ -726,6 +776,9 @@ pub fn upload_incremental() -> Result<SyncOutcome, String> {
                 cfg.last_uploaded_snapshot_ts = ts;
             }
             snapshot_cursor_advanced = true;
+        }
+        if first_batch {
+            agent_batch.confirm_extended(&mut cfg, resp.proto);
         }
         // Agent 额度快照只有 proto >= 3 的服务端真正接收；旧服务端会忽略
         // 新字段，此时保留本地游标，升级服务端后自动补传。
@@ -876,6 +929,7 @@ fn merge_config_for_save(
     merged.last_uploaded_snapshot_ts = ran.last_uploaded_snapshot_ts;
     merged.last_uploaded_agent_quota_snapshot_ts = ran.last_uploaded_agent_quota_snapshot_ts;
     merged.last_uploaded_provider_quota_ts = ran.last_uploaded_provider_quota_ts;
+    merged.last_uploaded_extended_quota_ts = ran.last_uploaded_extended_quota_ts;
     merged.last_sync_at = latest.last_sync_at.max(ran.last_sync_at);
     Some(merged)
 }
@@ -2948,6 +3002,7 @@ mod tests {
         ran.last_uploaded_snapshot_ts = 14;
         ran.last_uploaded_agent_quota_snapshot_ts = 15;
         ran.last_uploaded_provider_quota_ts = 16;
+        ran.last_uploaded_extended_quota_ts = 17;
         ran.last_sync_at = 123_456;
         ran.speed_evidence_version = 1;
         ran.timing_fields_version = 1;
@@ -2986,6 +3041,7 @@ mod tests {
         assert_eq!(merged.last_uploaded_snapshot_ts, 14);
         assert_eq!(merged.last_uploaded_agent_quota_snapshot_ts, 15);
         assert_eq!(merged.last_uploaded_provider_quota_ts, 16);
+        assert_eq!(merged.last_uploaded_extended_quota_ts, 17);
         assert_eq!(merged.last_sync_at, 123_456);
         // 本轮运行结果携带的能力标记也取本轮值（盘上旧值 0 不覆盖）
         assert_eq!(merged.speed_evidence_version, 1);
@@ -3024,10 +3080,11 @@ mod tests {
             "timing_fields_version 应随断开归零（重连旧服务端升级后仍能触发一次）"
         );
         // 额度快照通道的游标不属于「来源明细」，reset_source_cursors 刻意不动
-        const SNAPSHOT_CURSORS: [&str; 3] = [
+        const SNAPSHOT_CURSORS: [&str; 4] = [
             "last_uploaded_snapshot_ts",
             "last_uploaded_agent_quota_snapshot_ts",
             "last_uploaded_provider_quota_ts",
+            "last_uploaded_extended_quota_ts",
         ];
         let mut checked = 0usize;
         for (key, value) in after.iter() {
@@ -3055,6 +3112,55 @@ mod tests {
             Some(&serde_json::json!(1_234)),
             "快照游标保持既有语义（不重置）"
         );
+    }
+
+    #[test]
+    fn extended_quota_replays_only_unconfirmed_windows() {
+        let sample = |source: &str, keys: &[&str], ts: i64| AgentQuotaSnapshot {
+            source: source.into(),
+            ts,
+            plan_type: None,
+            label: None,
+            plan_name: None,
+            balance: None,
+            message: None,
+            windows: keys
+                .iter()
+                .map(|key| agent_quota_history::AgentQuotaWindow {
+                    key: key.to_string(),
+                    used_pct: 0.0,
+                    reset_at: None,
+                })
+                .collect(),
+        };
+        let mut cfg = SyncConfig::default();
+        let codex = sample("codex", &["hour5", "codex_30d"], 10);
+        let cursor = sample("cursor", &["cursor_total"], 20);
+        let mut old = QuotaBatch::default();
+        old.include(codex.clone(), &cfg, 11);
+        old.include(cursor.clone(), &cfg, 11);
+        assert_eq!(old.pending.len(), 1);
+        assert_eq!(old.pending[0].windows.len(), 1);
+        assert_eq!(old.pending[0].windows[0].key, "hour5");
+        assert_eq!(old.extended_max, None);
+        cfg.last_uploaded_agent_quota_snapshot_ts = old.legacy_max.unwrap();
+        let mut upgraded = QuotaBatch::default();
+        upgraded.include(cursor.clone(), &cfg, 12);
+        upgraded.include(codex.clone(), &cfg, 12);
+        assert_eq!(upgraded.pending.len(), 2);
+        assert_eq!(upgraded.pending[1].windows.len(), 1);
+        assert_eq!(upgraded.pending[1].windows[0].key, "codex_30d");
+        assert_eq!(upgraded.legacy_max, None);
+        upgraded.confirm_extended(&mut cfg, 11);
+        assert_eq!(cfg.last_uploaded_extended_quota_ts, 0);
+        upgraded.confirm_extended(&mut cfg, 12);
+        assert_eq!(cfg.last_uploaded_extended_quota_ts, 20);
+        let mut next = QuotaBatch::default();
+        next.include(codex, &cfg, 12);
+        next.include(cursor, &cfg, 12);
+        assert!(next.pending.is_empty());
+        next.include(sample("claude", &["weekly"], 15), &cfg, 12);
+        assert_eq!(next.legacy_max, Some(15));
     }
 
     // ===== provider 快照游标门控（proto 7）=====

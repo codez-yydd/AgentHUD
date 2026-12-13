@@ -228,6 +228,7 @@ export interface SyncConfig {
   last_uploaded_snapshot_ts: number;
   /** Agent 额度快照已上传到的时间戳游标 */
   last_uploaded_agent_quota_snapshot_ts: number;
+  last_uploaded_extended_quota_ts?: number;
   last_sync_at: number;
 }
 
@@ -390,7 +391,9 @@ export type AgentQuotaWindowKey =
   | "hour5"
   | "weekly"
   | "cursor_auto"
-  | "cursor_api";
+  | "cursor_api"
+  | "cursor_total"
+  | "codex_30d";
 
 export interface AgentQuotaWindow {
   key: AgentQuotaWindowKey;
@@ -901,6 +904,8 @@ export interface CodexRateLimits {
   secondary_pct: number | null;
   /** 周窗口重置时间（毫秒时间戳） */
   secondary_reset_at: number | null;
+  thirty_day_pct?: number | null;
+  thirty_day_reset_at?: number | null;
 }
 
 /** Codex 用量快照（get_codex_usage 返回）。

@@ -46,6 +46,13 @@ MAX_PRICE_VALUE = 1_000_000.0
 MAX_FX_RATE = 1000.0
 
 
+def _extended_quota_available():
+    windows = getattr(db, "AGENT_QUOTA_WINDOWS", {})
+    return (_agent_quota_storage_available()
+            and "codex_30d" in windows.get("codex", ())
+            and "cursor_total" in windows.get("cursor", ()))
+
+
 def _agent_quota_storage_available():
     """判断当前加载的 db.py 是否完整支持 Agent 额度快照。
 
@@ -304,7 +311,8 @@ def sync():
         "max_snapshot_ts": max_snapshot_ts,
         "accepted_agent_quota_snapshots": accepted_agent_quota_snapshots,
         "max_agent_quota_snapshot_ts": max_agent_quota_snapshot_ts,
-        # 服务端协议版本：10 = 明细带请求状态字段（status / error_code /
+        # 12 adds Codex fixed 30-day and Cursor total quota windows.
+        # 11 adds service tiers. 10 = 明细带请求状态字段（status / error_code /
         # retry_count / timing_estimated，服务端逐字段清洗后落库并随
         # GET /usage_records 回传；旧客户端不传落 NULL / 0）；9 = 明细带
         # speed_evidence（来源验证的流式速度证据）；8 = 明细带耗时/首字
@@ -323,7 +331,8 @@ def sync():
         # (device_id, local_rowid) 撞键静默丢弃，客户端发现 proto < 2 时
         # 不会推进 codex 游标，升级服务端后自动恢复，数据不丢。
         "proto": (
-            (11 if callable(getattr(db, "_migrate_usage_records_service_tier", None))
+            ((12 if _extended_quota_available() else 11)
+             if callable(getattr(db, "_migrate_usage_records_service_tier", None))
              else (10 if _timing_fields_available() else (9 if hasattr(db, "_speed_evidence") else 8)))
             if _speed_fields_available()
             else (

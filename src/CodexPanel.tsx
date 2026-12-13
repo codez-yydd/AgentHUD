@@ -20,6 +20,7 @@ interface Props {
   /** 按模型折算花费用（与 Z.ai 页同款前端自算） */
   pricing: PricingConfig;
   agentQuotaDelta?: AgentQuotaDelta;
+  thirtyDayDelta?: AgentQuotaDelta;
 }
 
 /** Codex 用量面板：通用 AgentUsagePanel 的详情页（无额外区块，也不传

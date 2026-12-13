@@ -38,11 +38,22 @@ export function todayStartMs(nowMs = Date.now()): number {
 export const ANCHOR_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 const AGENT_QUOTA_WINDOWS: Record<AgentQuotaSource, ReadonlySet<AgentQuotaWindowKey>> = {
-  codex: new Set(["hour5", "weekly"]),
+  codex: new Set(["hour5", "weekly", "codex_30d"]),
   claude: new Set(["hour5", "weekly"]),
-  cursor: new Set(["cursor_auto", "cursor_api"]),
+  cursor: new Set(["cursor_auto", "cursor_api", "cursor_total"]),
   kimi: new Set(["hour5", "weekly"]),
 };
+
+/** Pick one series for the selected period. Never splice a previous
+ *  plan's Auto or weekly history onto a total or fixed 30-day series. */
+export function currentQuotaKey(snapshots: AgentQuotaSnapshot[], fallback: AgentQuotaWindowKey) {
+  if (snapshots.length === 0) return fallback;
+  const latest = snapshots.reduce((a, b) => a.ts > b.ts ? a : b);
+  const has = (key: AgentQuotaWindowKey) => latest.windows.some((w) => w.key === key);
+  if (latest.source === "cursor" && has("cursor_total") && !has("cursor_auto") && !has("cursor_api")) return "cursor_total";
+  if (latest.source === "codex" && has("codex_30d") && !has("weekly")) return "codex_30d";
+  return fallback;
+}
 
 function isAgentQuotaSource(value: string): value is AgentQuotaSource {
   return (

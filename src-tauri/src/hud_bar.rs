@@ -895,6 +895,7 @@ fn quota_label(key: &str) -> Option<(&'static str, &'static str)> {
         "hour5" | "interval" => Some(("5h", "5h")),
         "weekly" => Some(("每周", "wk")),
         "monthly" => Some(("每月", "mo")),
+        "codex_30d" => Some(("30天", "30d")),
         "cursor_auto" => Some(("Auto", "Auto")),
         "cursor_api" => Some(("API", "API")),
         "cursor_total" => Some(("总额", "Plan")),
@@ -1023,13 +1024,9 @@ fn build_usage(
             &mut agents,
             "codex",
             codex_plan_of(limits.plan_type.as_deref()),
-            rate_limit_windows(
-                limits.primary_pct,
-                limits.primary_reset_at,
-                limits.secondary_pct,
-                limits.secondary_reset_at,
-                None,
-            ),
+            limits.windows().into_iter()
+                .filter_map(|w| quota_window(&w.key, Some(w.used_pct), w.reset_at))
+                .collect(),
         );
     }
     if let Some(limits) = claude {

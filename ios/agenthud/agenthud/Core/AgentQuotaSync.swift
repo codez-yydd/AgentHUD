@@ -84,7 +84,7 @@ public enum AgentQuotaSync {
     /// 各 source 允许的窗口 key（对齐桌面 AGENT_QUOTA_WINDOWS + 各 provider
     /// 归一后的稳定键；服务端已按白名单过滤，这里做展示前的第二道防线）。
     private static let validKeys: Set<String> = [
-        "hour5", "weekly", "monthly", "interval", "cursor_auto", "cursor_api",
+        "hour5", "weekly", "monthly", "interval", "cursor_auto", "cursor_api", "cursor_total", "codex_30d",
         "credits", "quota", "fuel", "sub_credits", "topup_credits",
     ]
 
@@ -131,7 +131,14 @@ public enum AgentQuotaSync {
             let balance = snap.balance?.toLocal()
             let message = normalized(snap.message)
             let windows = snap.windows
-                .filter { validKeys.contains($0.key) && isValidPct($0.used_pct) }
+                .filter { window in
+                    guard validKeys.contains(window.key), isValidPct(window.used_pct) else { return false }
+                    switch window.key {
+                    case "codex_30d": return snap.source == "codex"
+                    case "cursor_total": return snap.source == "cursor"
+                    default: return true
+                    }
+                }
                 .map { w in
                     QuotaWindow(key: w.key,
                                 title: title(for: w.key),
@@ -240,6 +247,8 @@ public enum AgentQuotaSync {
         case "interval": return "当前窗口"
         case "cursor_auto": return "Auto 用量"
         case "cursor_api": return "API 用量"
+        case "cursor_total": return "套餐总额度"
+        case "codex_30d": return "30 天"
         case "credits": return "积分"
         case "quota": return "Token 配额"
         case "fuel": return "加油包"

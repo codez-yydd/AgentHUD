@@ -221,6 +221,7 @@ export const en: typeof zh = {
       "Install and run Kimi Code CLI to create local sessions\n(~/.kimi-code/sessions), then check back",
     "stats.boosterBalance": "Booster balance",
     "stats.boosterMonthlyUsed": "Monthly used ¥{amount}",
+    "stats.codex30d": "30 days",
     "stats.kimiMonthlyQuota": "Monthly quota",
 
     // Cursor 面板
@@ -475,7 +476,7 @@ export const en: typeof zh = {
     "compare.remoteHistoryFailed": "Failed to load remote quota history: {msg}",
     "compare.emptyTitle": "No weekly quota data yet",
     "compare.emptyHint":
-      "Weekly quotas are sampled automatically while the app runs.\nKeep it running to accumulate data.",
+      "AgentHUD samples plan quotas while it runs.\nKeep it running to accumulate data.",
     "compare.chartTitle": "Weekly quota used by subscription",
     "compare.chartHint":
       "Bar height = peak used % of each subscription's weekly quota within a calendar week.",
@@ -1356,7 +1357,7 @@ export const en: typeof zh = {
     "dashboard.overview": "Overview",
     "dashboard.logs": "Request logs",
     "dashboard.speed": "Model speed",
-    "dashboard.compare": "Weekly compare",
+    "dashboard.compare": "Quota comparison",
     "dashboard.quota": "Quota cockpit",
     "dashboard.logs.tier.standard": "Standard",
     "dashboard.logs.tier.fast": "Fast",
@@ -1553,7 +1554,7 @@ export const en: typeof zh = {
     "dashboard.overview.colToday": "Tokens today",
     "dashboard.overview.colRange": "Tokens in range",
     "dashboard.overview.colCost": "Cost in range",
-    "dashboard.overview.colQuota": "Weekly quota left",
+    "dashboard.overview.colQuota": "Plan quota left",
     // 5-hour window left (Z.ai / Codex / Claude / Kimi snapshots and the
     // same-named provider-quota window; agents without it show "--")
     "dashboard.overview.colHour5": "5h",
@@ -1614,11 +1615,11 @@ export const en: typeof zh = {
     // Summary mode fell back to local-only because remote history failed
     "dashboard.compare.remoteDegraded":
       "Other-device data was unavailable this time; local figures only",
-    "dashboard.compare.emptyTitle": "No weekly quota data yet",
+    "dashboard.compare.emptyTitle": "No quota data yet",
     "dashboard.compare.emptyHint":
-      "Weekly quotas are sampled automatically while the app runs.\nKeep it running to collect data, or open the matching agent's stats once before refreshing.",
+      "AgentHUD samples plan quotas while it runs.\nKeep it running to collect data, or open the matching agent's stats once before refreshing.",
     "dashboard.compare.retry": "Reload",
-    "dashboard.compare.matrixTitle": "Weekly quota left by agent",
+    "dashboard.compare.matrixTitle": "Plan quota left by agent",
     "dashboard.compare.matrixSub":
       "Latest sample per series (local + other devices, deduplicated)",
     // The card subtitle states the most recent sampling time directly
@@ -1628,14 +1629,14 @@ export const en: typeof zh = {
     "dashboard.compare.matrixNextReset": "Next reset",
     "dashboard.compare.matrixEmpty": "No quota series to show",
     "dashboard.compare.matrixNoData": "No data",
-    "dashboard.compare.trendTitle": "Weekly quota trend",
+    "dashboard.compare.trendTitle": "Quota trend",
     "dashboard.compare.trendSub": "{range} · used ratio over time",
     "dashboard.compare.trendEmpty": "No quota samples in this range",
     "dashboard.compare.trendLegendHint":
       "Click a legend item to show / hide a series",
     "dashboard.compare.trendShowAll": "Show all",
     "dashboard.compare.trendFootnote":
-      "Lines show each series' weekly quota used % (= 100 − remaining), connected by sample time; periods without samples are not connected.",
+      "Lines show the percentage used for each plan. Reset periods can differ.",
     "dashboard.compare.trendSnapshotNote":
       "Quota snapshots only cover the last {days} days; earlier dates cannot be selected.",
     "dashboard.compare.tokensTitle": "Agent token comparison",
@@ -1647,7 +1648,7 @@ export const en: typeof zh = {
     "dashboard.compare.tokensFootnote":
       "Tokens = actual usage per agent in the selected range: local aggregation plus uploaded data from synced devices. Cursor details are not uploaded, so it is local-only.",
     "dashboard.compare.footnote":
-      "Quota % = used ratio of each subscription's weekly window (local and remote samples deduplicated by time + account, keeping the higher value); tokens = actual usage of enabled agents in the selected range. They are different metrics.",
+      "Quota follows the plan’s reset period. Duplicate samples use the higher percentage. Tokens reflect actual usage in the selected date range.",
 
     // ===== Quota cockpit page (wide window): current overview / history
     // trend / reset timeline =====

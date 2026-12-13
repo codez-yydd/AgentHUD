@@ -253,7 +253,8 @@ function QuotaCell({ row }: { row: AgentRow }) {
   if (!row.quota) {
     return <span className="db-table__dash num">--</span>;
   }
-  const { remainingPct, resetAt, window, monthly } = row.quota;
+  const { remainingPct, resetAt, window, fixed30 } = row.quota;
+  const monthly = fixed30 ?? row.quota.monthly;
   const showReset = resetAt != null && resetAt > Date.now();
   const monthlyResetAt = monthly?.resetAt ?? null;
   const showMonthlyReset = monthlyResetAt != null && monthlyResetAt > Date.now();
@@ -269,7 +270,7 @@ function QuotaCell({ row }: { row: AgentRow }) {
         <span className="db-quota__label">
           {window === "billing"
             ? t("dashboard.overview.billingCycle")
-            : t("dashboard.overview.weekShort")}
+            : window === "codex_30d" ? t("stats.codex30d") : t("dashboard.overview.weekShort")}
         </span>
         {showReset && resetAt != null && (
           <span className="db-quota__reset num">↻ {formatResetStamp(resetAt)}</span>
@@ -284,10 +285,7 @@ function QuotaCell({ row }: { row: AgentRow }) {
           }}
         />
       </div>
-      {/* 月额度第二组：仅 provider 通道带 key="monthly" 窗口的 Agent（如
-          OpenCode Go）渲染；快照体系 Agent 的 quota.monthly 恒为 null。
-          与主行同构的紧凑版——「百分数 + 月 + ↻ 时间」小字一行 + 更细的
-          进度条，置于主条下方，不干扰「百分数 + 色条」的主体结构 */}
+      {/* 月额度和固定 30 天额度共用第二行，标签按实际周期显示。 */}
       {monthly && (
         <div className="db-quota__monthly">
           <div className="db-quota__row db-quota__row--monthly">
@@ -298,7 +296,7 @@ function QuotaCell({ row }: { row: AgentRow }) {
               {Math.round(monthly.remainingPct)}%
             </span>
             <span className="db-quota__label">
-              {t("dashboard.overview.monthlyShort")}
+              {fixed30 ? t("stats.codex30d") : t("dashboard.overview.monthlyShort")}
             </span>
             {showMonthlyReset && monthlyResetAt != null && (
               <span className="db-quota__reset num">

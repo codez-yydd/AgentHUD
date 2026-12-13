@@ -28,6 +28,7 @@ jobs:
           workspaces: src-tauri
       - name: Test subscription adapters with offline samples
         env:
+          ZBAR_CODEX_HOME: ${{ runner.temp }}/agenthud-offline-codex
           ZBAR_GEMINI_HOME: ${{ runner.temp }}/agenthud-offline-gemini
           COPILOT_HOME: ${{ runner.temp }}/agenthud-offline-copilot
           ZBAR_CLAUDE_HOME: ${{ runner.temp }}/agenthud-offline-claude
@@ -35,7 +36,21 @@ jobs:
           cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- \
             copilot:: gemini_usage:: local_agents:: model_speed:: \
             request_logs::tests::pre_query_import request_logs::tests::only_registered_sync_sources \
+            fixed_30d_live_and_scoped_cache sync::tests::extended_quota_replays_only_unconfirmed_windows \
             community_quota_samples subscription_quota:: gemini:: claude::tests:: \
             provider_quota_history:: provider_quota:: credential_overview:: \
             provider_credentials:: cookie_util:: longcat:: qoder:: mimo:: stepfun:: \
             alibabatoken:: codex_quota_analysis:: agent_quota_history::
+
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r server/requirements.txt
+      - run: python -m unittest discover -s tests -v
+        working-directory: server

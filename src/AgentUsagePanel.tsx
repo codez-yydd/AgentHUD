@@ -52,6 +52,8 @@ export interface AgentUsageSnapshot {
     secondary_reset_at: number | null;
     /** 月总额度已用百分比（仅 Kimi：会员月总额度 totalQuota） */
     monthly_pct?: number | null;
+    thirty_day_pct?: number | null;
+    thirty_day_reset_at?: number | null;
     /** 月总额度重置时间（毫秒时间戳，仅 Kimi） */
     monthly_reset_at?: number | null;
     /** Sonnet 模型专属周窗口已用百分比（仅 Claude，API 返回才有值） */
@@ -98,6 +100,7 @@ interface Props {
   planLabel?: string | null;
   /** 周额度今日增量；仅周窗口显示。 */
   agentQuotaDelta?: AgentQuotaDelta;
+  thirtyDayDelta?: AgentQuotaDelta;
   /** 渲染在额度卡之前的内容（页顶额度块、加油包余额等） */
   before?: ReactNode;
   /** 渲染在模型用量之后的内容（「其他账号」区等） */
@@ -128,6 +131,7 @@ export function AgentUsagePanel({
   cacheRateMode,
   planLabel,
   agentQuotaDelta,
+  thirtyDayDelta,
   before,
   after,
 }: Props) {
@@ -218,6 +222,15 @@ export function AgentUsagePanel({
         resetAt: rate.secondary_reset_at,
         // 今日增量只挂在周窗口上（与改版前一致）
         delta: agentQuotaDelta,
+      });
+    }
+    if (rate.thirty_day_pct != null) {
+      quotaRows.push({
+        key: "codex_30d",
+        label: t("stats.codex30d"),
+        remaining: 100 - rate.thirty_day_pct,
+        resetAt: rate.thirty_day_reset_at ?? null,
+        delta: thirtyDayDelta,
       });
     }
     // 模型专属周窗口（仅 Claude：API 返回 seven_day_opus/sonnet 或

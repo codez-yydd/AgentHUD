@@ -10,6 +10,8 @@
 
 ## 快速开始
 
+[首次安装图解 · 从选择安装包到核对第一条请求](doc/first-run.zh-CN.md)
+
 1. 从 [GitHub](https://github.com/codez-yydd/AgentHUD/releases) 或 [Gitee](https://gitee.com/codezwx/AgentHUD/releases) 下载 Windows x64 或 macOS 安装包。macOS 请按芯片选择 Apple Silicon 或 Intel，Linux 用户可[从源码构建](#从源码构建)。
 2. 用你常用的 Agent 完成一次请求。点击系统托盘图标（macOS 菜单栏），或按 <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>Z</kbd> 打开面板。macOS 上用 <kbd>Option</kbd> 代替 <kbd>Alt</kbd>。
 3. 右键点击托盘图标，在菜单中开启**灵动岛**，或选择**打开主窗口**。用量来自本机会话记录。要查订阅额度，请先登录对应服务，或在「凭证与账号」添加凭证。
@@ -63,7 +65,7 @@
 
 | 来源 | 可以查看的内容 |
 | --- | --- |
-| Codex、Claude Code | 本机会话与模型用量，订阅的 5 小时和周额度。Claude 还可显示服务返回的独立模型额度和额外消费 |
+| Codex、Claude Code | 本机会话与模型用量，订阅的 5 小时和周额度。Codex 还会单列服务明确返回的固定 30 天额度。Claude 还可显示服务返回的独立模型额度和额外消费 |
 | ZCode / Z.ai、Kimi Code | 本地用量、速度、套餐余量与重置时间。GLM Coding Plan 可查看 MCP 月额度，Kimi 可查看加油包 |
 | Cursor | 套餐用量、模型明细与花费。有 Auto 或 API 分项时分别显示。付费套餐只返回总百分比时，托盘面板显示套餐总额度 |
 | OpenCode、MiniMax Code、DeepSeek Harness | 本地请求与 Token 统计，另可查询 OpenCode Go、MiniMax 套餐或 DeepSeek 开放平台余额 |

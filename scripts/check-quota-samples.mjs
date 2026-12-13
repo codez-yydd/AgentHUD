@@ -18,7 +18,7 @@ const claudeWindow = { utilization: optional(pct), resets_at: optional(timestamp
 const claude = optional(fields(claudeWindow));
 const codex = optional(fields({
   used_percent: optional(pct),
-  window_minutes: oneOf(300, 10080),
+  window_minutes: oneOf(300, 10080, 43200),
   resets_at: optional(oneOf(1893456000)),
 }));
 const demand = fields({ enabled: oneOf(true, false), remaining: amount });
@@ -38,7 +38,7 @@ const providers = {
     }),
   },
   codex: {
-    windows: ["hour5", "weekly"],
+    windows: ["hour5", "weekly", "codex_30d"],
     input: fields({ primary: codex, secondary: codex }),
   },
   cursor: {

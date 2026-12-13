@@ -25,7 +25,7 @@ export const dashboard = {
   "dashboard.overview": "用量总览",
   "dashboard.logs": "请求日志",
   "dashboard.speed": "模型速度",
-  "dashboard.compare": "周额度对比",
+  "dashboard.compare": "额度对比",
   "dashboard.quota": "额度驾驶舱",
   "dashboard.logs.tier.standard": "Standard",
   "dashboard.logs.tier.fast": "Fast",
@@ -216,7 +216,7 @@ export const dashboard = {
   "dashboard.overview.colToday": "今日 Token",
   "dashboard.overview.colRange": "范围内 Token",
   "dashboard.overview.colCost": "范围内花费",
-  "dashboard.overview.colQuota": "周额度剩余",
+  "dashboard.overview.colQuota": "套餐剩余",
   // 5 小时窗口剩余列（Z.ai / Codex / Claude / Kimi 快照，OpenCode Go 等
   // provider quota 通道的同名窗口；无该窗口的 Agent 显示 "--"）
   "dashboard.overview.colHour5": "5 小时",
@@ -277,11 +277,11 @@ export const dashboard = {
   // 汇总模式下远端历史取数失败：降级为仅本机口径，用弱提示条说明（不清空已有数据）
   "dashboard.compare.remoteDegraded":
     "其他设备数据本次未能获取，当前仅本机口径",
-  "dashboard.compare.emptyTitle": "暂无周额度数据",
+  "dashboard.compare.emptyTitle": "暂无额度数据",
   "dashboard.compare.emptyHint":
-    "应用开启后会自动采样各订阅的周额度。\n保持运行以积累数据，或在本机查看一次对应 Agent 的统计后再刷新。",
+    "应用开启后会自动采样各订阅的额度。\n保持运行以积累数据，或在本机查看一次对应 Agent 的统计后再刷新。",
   "dashboard.compare.retry": "重新加载",
-  "dashboard.compare.matrixTitle": "各 Agent 周额度剩余",
+  "dashboard.compare.matrixTitle": "各 Agent 套餐剩余",
   "dashboard.compare.matrixSub": "每个系列取最近一次采样（本机 + 其他设备合并去重）",
   // 卡片副标题直接写出最近一次采样时刻（原先是额度块上的原生 title 悬停，
   // 悬停前看不到；矩阵里各系列取的都是这一时刻各自的最新采样）
@@ -290,13 +290,13 @@ export const dashboard = {
   "dashboard.compare.matrixNextReset": "下次重置",
   "dashboard.compare.matrixEmpty": "暂无可展示的额度系列",
   "dashboard.compare.matrixNoData": "无数据",
-  "dashboard.compare.trendTitle": "周额度趋势",
+  "dashboard.compare.trendTitle": "额度趋势",
   "dashboard.compare.trendSub": "{range} · 各系列已用比例随时间变化",
   "dashboard.compare.trendEmpty": "该范围内没有额度采样",
   "dashboard.compare.trendLegendHint": "点击图例可显示 / 隐藏系列",
   "dashboard.compare.trendShowAll": "全部显示",
   "dashboard.compare.trendFootnote":
-    "折线为各系列周额度的「已用 %」（= 100 − 剩余），按采样时刻连线；无采样时段不连线。",
+    "折线显示各套餐的已用百分比。不同套餐的重置周期可能不同。",
   // 自定义范围下趋势卡的补充说明：额度快照只读到 COMPARE_HISTORY_DAYS 天前
   "dashboard.compare.trendSnapshotNote":
     "额度快照仅保留近 {days} 天，更早的日期不可选。",
@@ -309,7 +309,7 @@ export const dashboard = {
   "dashboard.compare.tokensFootnote":
     "Token = 各 Agent 在所选范围内的实际用量：本机按来源聚合 + 已同步设备的上传数据求和。Cursor 明细不上传，仅本机口径。",
   "dashboard.compare.footnote":
-    "额度 % = 各订阅周额度窗口的已用比例（本机与远端采样按「时间 + 账号」去重取较高值）；Token = 所选范围内已启用 Agent 的实际用量。两者不是同一指标。",
+    "额度按各套餐的重置周期计算，同一时刻的重复采样取较高的已用比例。Token 统计所选时间范围内的实际用量。",
 
   // ===== 额度驾驶舱页（大窗）：当前额度总览 / 历史趋势 / 重置时间线 =====
   // 口径：本页百分比与进度条统一为剩余额度（= 100 − 已用），与总览页

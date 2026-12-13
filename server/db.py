@@ -147,9 +147,9 @@ INDEX_AGENT_QUOTA_SNAPSHOT_SOURCE_TS = (
 )
 
 AGENT_QUOTA_WINDOWS = {
-    "codex": {"hour5", "weekly"},
+    "codex": {"hour5", "weekly", "codex_30d"},
     "claude": {"hour5", "weekly"},
-    "cursor": {"cursor_auto", "cursor_api"},
+    "cursor": {"cursor_auto", "cursor_api", "cursor_total"},
     # Kimi Code（客户端 lib.rs 以 hour5 / weekly 两个窗口上传）：此前不在本表里，
     # 服务端会**静默丢弃**它的额度快照，导致多设备额度视图里 kimi 永远没有数据。
     # 窗口键与 codex/claude 同款，直接并进来即可。
@@ -1285,7 +1285,7 @@ def insert_agent_quota_snapshots(device_id, snapshots, uploaded_at):
             if window_key not in AGENT_QUOTA_WINDOWS[source]:
                 continue
             try:
-                used_pct = float(window.get("used_pct", 0))
+                used_pct = float(window.get("used_pct"))
             except (TypeError, ValueError):
                 continue
             if not math.isfinite(used_pct) or not 0 <= used_pct <= 100:

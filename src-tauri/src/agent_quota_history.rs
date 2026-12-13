@@ -28,7 +28,7 @@ static INFLATED_CURSOR_CLEANED: OnceLock<Mutex<Option<(Option<i64>, f64)>>> = On
 /// 一个 Agent 额度窗口的快照。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AgentQuotaWindow {
-    /// 稳定窗口键：hour5 / weekly / cursor_auto / cursor_api。
+    /// 稳定窗口键：hour5 / weekly / codex_30d / cursor_auto / cursor_api / cursor_total。
     pub key: String,
     /// 已用百分比（0-100）。
     pub used_pct: f64,
@@ -397,10 +397,6 @@ pub(crate) fn latest_by_source(
     let mut rows: Vec<_> = latest.into_values().collect();
     rows.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.source.cmp(&b.source)));
     Ok(rows)
-}
-
-pub fn load_after(cursor: i64) -> Result<Vec<AgentQuotaSnapshot>, String> {
-    collect_history(&history_path()?, |s| s.ts > cursor)
 }
 
 /// 删除 Agent 额度快照历史。
