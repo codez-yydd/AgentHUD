@@ -6432,6 +6432,21 @@ html.dark .db-shell-lights--blur .db-shell-light {
   margin-top: 6px;
 }
 
+.db-codex-quota__backtest {
+  border-top: 1px solid var(--db-row-border);
+  padding-top: 6px;
+  line-height: 1.55;
+}
+
+.db-codex-quota__backtest summary { color: var(--db-accent); }
+.db-codex-quota__trial {
+  display: grid;
+  gap: 2px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--db-row-border);
+}
+.db-codex-quota__trial strong { color: var(--db-text); font-size: 12px; }
+
 .db-qc-select {
   flex: 0 1 190px;
   width: 190px;

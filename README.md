@@ -45,6 +45,8 @@ The tray panel covers today, the last 24 hours, 7 days, 30 days or a custom rang
 
 In **Codex quota changes and local usage**, select a drop from the past 72 hours to see matching local sessions, requests and tokens. Click a session to open its task timeline. The comparison uses consecutive readings up to 30 minutes apart for the same account, plan and reset cycle. Fixed 30-day readings start accumulating after the upgrade and are available for review only. Windows can overlap, so avoid adding their totals. Other devices, concurrent tasks and reporting delays make it impossible to assign the drop to an individual task.
 
+Expand **7-day backtest** to compare estimated and observed quota drops for the selected model. Each replay uses current price settings and samples settled before the interval, then applies the estimated rate to the actual token count. Each window and mode checks up to 24 recent eligible intervals with drops of at least 2 percentage points. Mean absolute error appears after 3 checks. Reference multipliers and log-based estimates are excluded.
+
 ![Codex forecast, remaining quotas and upcoming resets](doc/img/en/dashboard-quota.png)
 
 ### Which model used the most tokens? Which requests slowed down?

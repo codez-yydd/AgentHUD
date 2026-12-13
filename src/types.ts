@@ -866,6 +866,18 @@ export interface CodexQuotaEstimate {
 export interface CodexQuotaScenario {
   samples: number;
   estimate: CodexQuotaEstimate | null;
+  backtest: {
+    count: number;
+    mean_absolute_error: number | null;
+    latest: {
+      start: number;
+      end: number;
+      tokens: number;
+      predicted: number;
+      observed: number;
+      training_samples: number;
+    };
+  } | null;
 }
 
 export interface CodexQuotaChange {

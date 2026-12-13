@@ -1,5 +1,6 @@
 //! Local-only calibration from fresh account quota observations and settled Codex requests.
 
+mod backtest;
 mod changes;
 
 use rusqlite::{params, Connection};
@@ -329,6 +330,8 @@ struct Request {
 
 #[derive(Clone, Copy)]
 struct Sample {
+    start: i64,
+    end: i64,
     delta: f64,
     tokens: Tokens,
 }
@@ -453,6 +456,8 @@ fn collect_samples(
     for_each_interval(same_plan, now, |first, obs| {
         if let Some((key, tokens)) = sample_requests(requests, first.observed_at, obs.observed_at) {
             samples.entry(key).or_default().push(Sample {
+                start: first.observed_at,
+                end: obs.observed_at,
                 delta: obs.used_pct - first.used_pct,
                 tokens,
             });
@@ -642,6 +647,7 @@ struct ModelWindow {
 
 #[derive(Serialize)]
 struct Scenario {
+    backtest: Option<backtest::Report>,
     samples: usize,
     estimate: Option<Estimate>,
 }
@@ -818,7 +824,12 @@ mod tests {
         let mut samples = Samples::new();
         samples.insert(
             ("test-model".into(), "standard"),
-            vec![Sample { delta: 5.0, tokens }; 3],
+            vec![Sample {
+                start: 0,
+                end: 1,
+                delta: 5.0,
+                tokens,
+            }; 3],
         );
         let window = WindowAnalysis {
             minutes: 300,
@@ -896,17 +907,14 @@ mod tests {
     }
 }
 
-fn analyze_model_window(
-    model: &str,
+// Share both the priced weighting and the unpriced mix guard with historical replay.
+fn calibration<'a>(
+    model: &'a str,
     profile: Tokens,
-    window: &WindowAnalysis,
-    samples: &Samples,
-    pricing: &crate::pricing::PricingConfig,
-    fast_reference: Option<f64>,
-    rollout: &[RolloutSample],
-) -> ModelWindow {
+    pricing: &'a crate::pricing::PricingConfig,
+) -> (f64, impl Fn(Tokens) -> Option<f64> + 'a) {
     let profile_workload = profile.workload(model, pricing);
-    let workload = |tokens: Tokens| {
+    let workload = move |tokens: Tokens| {
         if profile_workload.is_some() {
             tokens.workload(model, pricing)
         } else {
@@ -917,22 +925,36 @@ fn analyze_model_window(
             similar.then_some(tokens.total() as f64)
         }
     };
+    let workload_per_token =
+        profile_workload.unwrap_or(profile.total() as f64) / profile.total() as f64;
+    (workload_per_token, workload)
+}
+
+fn analyze_model_window(
+    model: &str,
+    profile: Tokens,
+    window: &WindowAnalysis,
+    samples: &Samples,
+    pricing: &crate::pricing::PricingConfig,
+    fast_reference: Option<f64>,
+    rollout: &[RolloutSample],
+) -> ModelWindow {
+    let (workload_per_token, workload) = calibration(model, profile, pricing);
     let fits = |tier: &'static str| {
         fitted_rate(
             samples
                 .get(&(model.to_owned(), tier))
                 .map(Vec::as_slice)
                 .unwrap_or_default(),
-            workload,
+            &workload,
         )
     };
     let (standard_samples, standard) = fits("standard");
     let (fast_samples, fast) = fits("fast");
-    let workload_per_token =
-        profile_workload.unwrap_or(profile.total() as f64) / profile.total() as f64;
     let predict =
         |rate, reference| estimate(rate, window.remaining_pct, workload_per_token, reference);
     let rollout_estimates = fast_reference.and_then(|multiplier| {
+        let priced = profile.workload(model, pricing).is_some();
         let mut rates = Vec::new();
         for sample in rollout {
             let mut total = sample.standard;
@@ -942,7 +964,7 @@ fn analyze_model_window(
                 continue;
             };
             let component = |tokens: Tokens| {
-                if profile_workload.is_some() {
+                if priced {
                     tokens.workload(model, pricing).unwrap_or(0.0)
                 } else {
                     tokens.total() as f64
@@ -979,12 +1001,14 @@ fn analyze_model_window(
     ModelWindow {
         minutes: window.minutes,
         standard: Scenario {
+            backtest: None,
             samples: standard_samples,
             estimate: standard
                 .map(|rate| predict(rate, None))
                 .or(rollout_standard),
         },
         fast: Scenario {
+            backtest: None,
             samples: fast_samples,
             estimate: fast
                 .map(|rate| predict(rate, None))
@@ -1050,14 +1074,23 @@ pub(crate) fn analyze() -> Result<Option<QuotaAnalysis>, String> {
         .iter()
         .rposition(|(_, p)| Some(p) != plan.as_ref())
         .map_or(observations.as_slice(), |index| &observations[index + 1..]);
-    let requests = load_requests(&conn, &account, cutoff, now).map_err(|e| e.to_string())?;
-    let mut profiles = BTreeMap::<String, Tokens>::new();
-    for request in requests.iter().filter(|r| r.at >= now - 7 * DAY_MS) {
-        if request.attributable && request.tokens.valid() && !request.model.is_empty() {
-            profiles
-                .entry(request.model.clone())
+    // If a plan switch was observed, the gap between the last old reading
+    // and first new reading cannot safely be assigned to either plan.
+    let request_cutoff = if current_epoch.len() < observations.len() {
+        current_epoch[0].0.observed_at
+    } else {
+        cutoff
+    };
+    let mut requests =
+        load_requests(&conn, &account, request_cutoff, now).map_err(|e| e.to_string())?;
+    let index = changes::prepare(&conn, &account, &mut requests).ok();
+    let mut histories = BTreeMap::<String, backtest::History>::new();
+    for row in &requests {
+        if row.attributable && row.tokens.valid() && !row.model.is_empty() {
+            histories
+                .entry(row.model.clone())
                 .or_default()
-                .add(request.tokens);
+                .push(row.at, row.tokens);
         }
     }
     let mut windows = Vec::new();
@@ -1101,16 +1134,22 @@ pub(crate) fn analyze() -> Result<Option<QuotaAnalysis>, String> {
         }
     }
     let pricing = crate::pricing::load_pricing().unwrap_or_default();
-    let mut profiles: Vec<_> = profiles.into_iter().collect();
-    profiles.sort_by(|(_, a), (_, b)| b.total().cmp(&a.total()));
+    let mut profiles: Vec<_> = histories
+        .into_iter()
+        .filter_map(|(model, history)| {
+            let profile = history.profile(now);
+            (profile.total() > 0).then_some((model, profile, history))
+        })
+        .collect();
+    profiles.sort_by_key(|(_, profile, _)| std::cmp::Reverse(profile.total()));
     let models = profiles
         .into_iter()
-        .map(|(model, profile)| {
+        .map(|(model, profile, history)| {
             let model_windows = windows
                 .iter()
                 .zip(&sample_sets)
                 .map(|(window, (samples, rollout))| {
-                    analyze_model_window(
+                    let mut result = analyze_model_window(
                         &model,
                         profile,
                         window,
@@ -1118,7 +1157,18 @@ pub(crate) fn analyze() -> Result<Option<QuotaAnalysis>, String> {
                         &pricing,
                         fast_reference,
                         rollout.get(&model).map_or(&[], Vec::as_slice),
-                    )
+                    );
+                    if index.is_some() {
+                        for (tier, scenario) in [
+                            ("standard", &mut result.standard),
+                            ("fast", &mut result.fast),
+                        ] {
+                            if let Some(series) = samples.get(&(model.clone(), tier)) {
+                                scenario.backtest = history.replay(&model, series, &pricing, now);
+                            }
+                        }
+                    }
+                    result
                 })
                 .collect();
             ModelAnalysis {
@@ -1131,9 +1181,15 @@ pub(crate) fn analyze() -> Result<Option<QuotaAnalysis>, String> {
         .collect();
     // Keep chart failures separate from forecasts. Only load display names
     // when a confirmed local session actually occurs in a change interval.
-    let changes = changes::recent(
-        &conn, &account, current_epoch, &requests, now, crate::session_inspect::codex_titles,
-    ).ok();
+    let changes = index.as_ref().map(|sessions| {
+        changes::recent(
+            sessions,
+            current_epoch,
+            &requests,
+            now,
+            crate::session_inspect::codex_titles,
+        )
+    });
     let changes_pending_until = current_epoch.last()
         .map(|(o, _)| o.observed_at + SETTLE_DELAY_MS)
         .filter(|time| *time > now);

@@ -105,6 +105,29 @@ try {
   assert.doesNotMatch(renderChanges([drop]), /<table/);
   assert.notEqual(renderChanges([]), renderChanges(null));
 
+  const { CodexQuotaCard } = await server.ssrLoadModule("/src/dashboard/quota/CodexQuotaCard.tsx");
+  const renderForecast = backtest => {
+    const estimate = { low: 100, center: 150, high: 210, official_reference: false, rollout_samples: 0 };
+    const analysis = {
+      windows: [{ minutes: 300, observed_at: 1000, reset_at: 90000, remaining_pct: 42, used_changed: true }],
+      models: [{ model: "demo", cache_rate: 0.5, output_share: 0.1, windows: [{
+        minutes: 300, standard: { samples: 8, estimate, backtest },
+        fast: { samples: 0, estimate: { ...estimate, official_reference: true }, backtest: null },
+      }] }],
+    };
+    return renderToStaticMarkup(createElement(I18nProvider, null, createElement(CodexQuotaCard, {
+      analysis, status: "loaded", now: 2000,
+    })));
+  };
+  const latest = { start: 100, end: 500, tokens: 220, predicted: 3.75, observed: 4, training_samples: 5 };
+  assert.doesNotMatch(renderForecast(null), /db-codex-quota__trial/);
+  const few = renderForecast({ count: 1, mean_absolute_error: null, latest });
+  assert.match(few, /3[.,]75/);
+  assert.doesNotMatch(few, /NaN|undefined|null/);
+  const checked = renderForecast({ count: 4, mean_absolute_error: 1.25, latest });
+  assert.equal(checked.match(/db-codex-quota__trial/g)?.length, 1);
+  assert.match(checked, /1[.,]25/);
+
   const model = (model_id, requests, cost_usd, unpriced_requests = 0) => ({
     model_id, requests, total_tokens: requests * 200, cost_usd, cost_cny: cost_usd * 7,
     retries: 0, unpriced_requests,

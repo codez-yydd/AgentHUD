@@ -7,6 +7,53 @@ import { formatDateTime } from "./format";
 
 const FRESH_FOR_MS = 15 * 60_000;
 
+type ModelWindow = CodexQuotaAnalysis["models"][number]["windows"][number];
+
+function Backtest({ prediction }: { prediction: ModelWindow }) {
+  const { t, locale } = useI18n();
+  const points = new Intl.NumberFormat(locale, { maximumFractionDigits: 2 });
+  const modes = ["standard", "fast"] as const;
+  if (!modes.some(mode => prediction[mode].backtest || prediction[mode].estimate)) return null;
+  return (
+    <details className="db-codex-quota__basis db-codex-quota__backtest">
+      <summary>
+        {t("dashboard.backtest.title")}
+        {modes.map(mode => {
+          const report = prediction[mode].backtest;
+          return report && <span key={mode}> · {t("dashboard.backtest.count", {
+            mode: t(`dashboard.logs.tier.${mode}`), count: report.count,
+          })}</span>;
+        })}
+      </summary>
+      {modes.map(mode => {
+        const report = prediction[mode].backtest;
+        const name = t(`dashboard.logs.tier.${mode}`);
+        if (!report) return <div key={mode}>{t("dashboard.backtest.empty", { mode: name })}</div>;
+        const latest = report.latest;
+        return (
+          <div key={mode} className="db-codex-quota__trial num">
+            <strong>{name} · {report.mean_absolute_error == null
+              ? t("dashboard.backtest.small")
+              : t("dashboard.backtest.error", { value: points.format(report.mean_absolute_error) })}</strong>
+            <span>{t("dashboard.backtest.latest", {
+              tokens: latest.tokens.toLocaleString(locale),
+              predicted: points.format(latest.predicted), observed: points.format(latest.observed),
+            })}</span>
+            <span>{t("dashboard.backtest.interval", {
+              start: formatDateTime(latest.start),
+              end: new Date(latest.start).toDateString() === new Date(latest.end).toDateString()
+                ? formatDateTime(latest.end).slice(-5) : formatDateTime(latest.end),
+              count: latest.training_samples,
+            })}</span>
+          </div>
+        );
+      })}
+      <div>{t("dashboard.backtest.method")}</div>
+      <div>{t("dashboard.backtest.limits")}</div>
+    </details>
+  );
+}
+
 function Scenario({
   mode,
   scenario,
@@ -116,7 +163,7 @@ export function CodexQuotaCard({
             const fresh = now < window.reset_at && now - window.observed_at < FRESH_FOR_MS;
             const hasEstimate = fresh && (predicted?.standard.estimate || predicted?.fast.estimate);
             return (
-              <section className="db-codex-quota__window" key={window.minutes}>
+              <section className="db-codex-quota__window" key={`${model?.model}/${window.minutes}`}>
                 <div className="db-codex-quota__window-head">
                   <h3>{t(window.minutes === 300 ? "dashboard.codexQuota.hour5" : "dashboard.codexQuota.weekly")}</h3>
                   {now < window.reset_at && (
@@ -141,6 +188,7 @@ export function CodexQuotaCard({
                     {t("dashboard.codexQuota.measured", { value: multiplier.format(predicted.fast_multiplier) })}
                   </p>
                 )}
+                {predicted && <Backtest prediction={predicted} />}
               </section>
             );
           })}

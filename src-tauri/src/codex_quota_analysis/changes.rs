@@ -36,6 +36,8 @@ struct Activity {
     output: i64,
 }
 
+pub(super) struct SessionIndex(HashMap<String, Indexed>);
+
 struct Indexed {
     task_key: String,
     context: QuotaContext,
@@ -128,27 +130,52 @@ fn indexed_sessions(
     Ok(result)
 }
 
-pub(super) fn recent(
+// Drop confirmed inherited/replayed settlements once for all windows, live
+// fits and historical checks. At equal timestamps the last events are replays.
+pub(super) fn prepare(
     conn: &Connection,
     account: &str,
+    requests: &mut Vec<Request>,
+) -> rusqlite::Result<SessionIndex> {
+    let active = requests
+        .iter()
+        .filter(|row| row.attributable)
+        .map(|row| row.session_id.as_str())
+        .collect();
+    let mut indexed = indexed_sessions(conn, account, &active)?;
+    requests.reverse();
+    requests.retain(|row| {
+        let Some(meta) = indexed.get_mut(&row.session_id) else {
+            return true;
+        };
+        if meta.context.inherited_at(row.at) {
+            return false;
+        }
+        if !row.attributable {
+            return true;
+        }
+        if let Some(left) = meta.repeats.get_mut(&row.at) {
+            if *left > 0 {
+                *left -= 1;
+                return false;
+            }
+        }
+        true
+    });
+    requests.reverse();
+    Ok(SessionIndex(indexed))
+}
+
+pub(super) fn recent(
+    index: &SessionIndex,
     observations: &[(Observation, String)],
     requests: &[Request],
     now: i64,
     titles: impl FnOnce() -> HashMap<String, String>,
-) -> rusqlite::Result<Vec<Change>> {
+) -> Vec<Change> {
     let spans = intervals(observations, now);
-    let active: HashSet<_> = spans
-        .iter()
-        .flat_map(|(a, b)| requests_between(requests, a.observed_at, b.observed_at))
-        .filter(|row| row.attributable)
-        .map(|row| row.session_id.as_str())
-        .collect();
-    let indexed = indexed_sessions(conn, account, &active)?;
-    let names = if indexed.is_empty() {
-        HashMap::new()
-    } else {
-        titles()
-    };
+    let indexed = &index.0;
+    let names = std::cell::LazyCell::new(titles);
     let mut result = Vec::new();
     for (a, b) in spans {
         let mut change = Change {
@@ -165,13 +192,7 @@ pub(super) fn recent(
             sessions: Vec::new(),
         };
         let mut by_session = HashMap::new();
-        // Each window has an independent view of the same request stream.
-        // Consume repeated settlement timestamps only within this interval.
-        let mut seen = HashMap::new();
-        for row in requests_between(requests, change.start, change.end)
-            .iter()
-            .rev()
-        {
+        for row in requests_between(requests, change.start, change.end) {
             let id = row.session_id.as_str();
             let Some(meta) = indexed
                 .get(id)
@@ -180,16 +201,6 @@ pub(super) fn recent(
                 change.incomplete = true;
                 continue;
             };
-            if meta.context.inherited_at(row.at) {
-                continue;
-            }
-            if let Some(&replays) = meta.repeats.get(&row.at) {
-                let count = seen.entry((id, row.at)).or_insert(0);
-                *count += 1;
-                if *count <= replays {
-                    continue;
-                }
-            }
             let entry = by_session.entry(id).or_insert_with(|| Activity {
                 task_key: meta.task_key.clone(),
                 title: names
@@ -222,7 +233,7 @@ pub(super) fn recent(
             .collect();
         result.push(change);
     }
-    Ok(result)
+    result
 }
 
 #[cfg(test)]
@@ -316,6 +327,25 @@ mod tests {
     }
 
     #[test]
+    fn live_and_replayed_samples_count_one_settlement_at_a_shared_timestamp() {
+        let db = db();
+        index(&db, "demo", "a", vec![5 * MINUTE_MS]);
+        request(&db, "demo", 1, 5, Some("a"), "codex");
+        request(&db, "demo", 2, 5, Some("a"), "codex");
+        db.execute("UPDATE model_usage SET service_tier='default'", [])
+            .unwrap();
+        let now = 12 * MINUTE_MS;
+        let mut requests = load_requests(&db, "a", 0, now).unwrap();
+        let index = prepare(&db, "a", &mut requests).unwrap();
+        let rows = [reading(1, 2., 300), reading(10, 5., 300)];
+        let samples = super::super::collect_samples(&rows, &requests, "pro", now);
+        let changes = recent(&index, &rows, &requests, now, HashMap::new);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(samples[&("demo".into(), "standard")][0].tokens.total(), 105);
+        assert_eq!(changes[0].tokens, 105);
+    }
+
+    #[test]
     fn scoped_intervals_exclude_replays_other_accounts_and_unknown_pools() {
         let db = db();
         let account = "private-account";
@@ -344,11 +374,13 @@ mod tests {
         request(&db, "missing", 1, 8, Some(account), "codex");
         let now = 15 * MINUTE_MS;
         let observations = load_observations(&db, account, 0, now).unwrap();
-        let requests = load_requests(&db, account, 0, now).unwrap();
-        let changes = recent(&db, account, &observations, &requests, now, || {
+        let mut requests = load_requests(&db, account, 0, now).unwrap();
+        let index = prepare(&db, account, &mut requests).unwrap();
+        assert!(!requests.iter().any(|r| r.at == 4 * MINUTE_MS));
+        assert!(requests.windows(2).all(|w| w[0].at <= w[1].at));
+        let changes = recent(&index, &observations, &requests, now, || {
             HashMap::from([("alpha".to_owned(), "Example".to_owned())])
-        })
-        .unwrap();
+        });
         assert_eq!(changes.len(), 3);
         for change in &changes {
             assert!(change.incomplete);
@@ -377,10 +409,10 @@ mod tests {
     fn no_local_settlements_still_show_the_change_and_history_is_capped() {
         let db = db();
         let rows: Vec<_> = (1..=20).map(|i| reading(i, i as f64, 300)).collect();
-        let changes = recent(&db, "a", &rows, &[], 22 * MINUTE_MS, || {
+        let index = prepare(&db, "a", &mut Vec::new()).unwrap();
+        let changes = recent(&index, &rows, &[], 22 * MINUTE_MS, || {
             panic!("no titles needed")
-        })
-        .unwrap();
+        });
         assert_eq!(changes.len(), PER_WINDOW);
         assert_eq!(changes[0].end, 20 * MINUTE_MS);
         assert_eq!(changes[0].session_count, 0);
@@ -407,8 +439,9 @@ mod tests {
         )
         .unwrap();
         let now = 4 * MINUTE_MS;
-        let requests = load_requests(&db, "a", 0, now).unwrap();
-        let changes = recent(&db, "a", &rows, &requests, now, HashMap::new).unwrap();
+        let mut requests = load_requests(&db, "a", 0, now).unwrap();
+        let index = prepare(&db, "a", &mut requests).unwrap();
+        let changes = recent(&index, &rows, &requests, now, HashMap::new);
         let change = &changes[0];
         assert_eq!(change.sessions.len(), MAX_SESSIONS);
         assert_eq!(change.session_count, 9);
