@@ -124,7 +124,7 @@ fn range_start_ms(days: i64, now_ms: i64) -> i64 {
 ///   查询（含上界 started_at < to_ms，to 可在过去），忽略 days——窄窗
 ///   ModelSpeedPanel 只传 days 不受影响（区间参数可选）。
 /// scope：None / "local" = 仅本机；"all" = 全部设备（并入远端其他设备的
-/// 同步明细，见模块头「全部设备口径」）。遍历 7 个本地来源按
+/// 同步明细，见模块头「全部设备口径」）。遍历本地来源按
 /// (source, provider, model_id) 分组聚合。多库 SQLite 查询 + scope=all 时
 /// 的同步 HTTP 统一 async + spawn_blocking 卸载到阻塞线程池（与
 /// request_logs 同款，不跑主线程）；单测直接构造同步实现。
@@ -1685,13 +1685,16 @@ mod tests {
         assert_eq!(json["remoteFailed"], false);
         assert!(json["stats"].is_array());
 
-        // Err 路径：远端失败 → remote_failed = true，本机 7 源照常返回
+        // Err 路径：远端失败 → remote_failed = true，本机各来源照常返回
         let (out, failed) = collect_all_speeds(
             Some(Err("同步未启用或未注册设备".to_string())),
             |source, _rows| Ok(vec![make(source, "m")]),
         );
         assert!(failed, "远端拉取失败应置 remote_failed");
-        assert_eq!(out.len(), 7, "本机数据照常返回，不被远端失败拖垮");
+        let mut expected = crate::request_logs::SOURCES;
+        expected.sort_unstable();
+        let actual: Vec<_> = out.iter().map(|row| row.source.as_str()).collect();
+        assert_eq!(actual, expected, "远端失败时本机各来源仍各返回一次");
     }
 
     #[test]
