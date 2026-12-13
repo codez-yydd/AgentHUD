@@ -61,6 +61,8 @@ Open **Sessions → Task timeline** to see local Codex and Claude Code sessions 
 
 Choose **Tool calls** to see up to 100 recent calls in the selected session. Bars show the interval between logged calls and results. Missing endpoints have no estimated duration. A returned result alone does not confirm success. The view reads up to the last 8 MiB of the local log plus Codex session metadata. It displays built-in tool names, groups custom tools under MCP or Other, and omits arguments and result text.
 
+In **Island → Messages → +**, add Codex or Claude to enable local reminders. Both are off by default. The island reports the end of a reply, a request error or a prompt for input when the main session logs a matching event. Codex can also report interruptions. Notifications show only the source and status. Click a message to open the task timeline. A reply can end while other work continues.
+
 | Live sessions and request counts | Input tokens and cache reads for one session |
 | --- | --- |
 | ![Live session totals](doc/img/en/dashboard-sessions.png) | ![Context usage over time](doc/img/en/dashboard-context.png) |

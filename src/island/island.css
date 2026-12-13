@@ -7077,6 +7077,33 @@ html.island-preview .island::after {
   font-size: calc(12px * var(--fs-scale, 1));
 }
 
+.msg-tiles.is-stacked .msg-tile {
+  padding: 5px 3px;
+}
+
+.msg-tiles.is-stacked .msg-tile-head {
+  flex-direction: column;
+  gap: 1px;
+}
+
+.msg-tiles.is-stacked .msg-tile-name {
+  max-width: 100%;
+  font-size: calc(10.5px * var(--fs-scale, 1));
+}
+
+.msg-tiles.is-stacked .msg-tile-foot {
+  justify-content: center;
+  gap: 3px;
+}
+
+.msg-tiles.is-stacked .msg-tile-foot b {
+  font-size: 15px;
+}
+
+.msg-tiles.is-stacked .msg-tile-foot em {
+  font-size: 9px;
+}
+
 .msg-tile-head {
   display: flex;
   align-items: center;

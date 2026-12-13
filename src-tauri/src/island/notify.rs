@@ -38,6 +38,7 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 
 mod deepseek;
+mod tasks;
 pub(super) mod mail;
 
 pub const NOTIFY_EVENT: &str = "zbar://island-notify";
@@ -227,7 +228,8 @@ fn emit(app: &AppHandle) {
 
 /// 配置变更后立即按新开关重算视图并广播（`island_set_config` 调用），
 /// 前端勾选模块磁贴后不用等下一拍轮询。
-pub fn refresh() {
+pub fn refresh(previous: &[String], next: &[String]) {
+    tasks::modules_changed(previous, next);
     mail::settings_changed();
     if let Some(app) = app_slot().lock().ok().and_then(|g| g.clone()) {
         emit(&app);
@@ -637,7 +639,7 @@ fn start_inner(app: AppHandle, reset_history: bool) {
                 }
             }
             mail::start(app.clone(), gen);
-            start_deepseek_watch(app.clone(), gen);
+            start_session_watch(app.clone(), gen);
             while running(gen) {
                 poll_new(&app, gen);
                 thread::sleep(Duration::from_millis(POLL_MS));
@@ -649,15 +651,28 @@ fn start_inner(app: AppHandle, reset_history: bool) {
     start_flash_watch(flash_app, gen);
 }
 
-fn start_deepseek_watch(app: AppHandle, gen: u64) {
+fn start_session_watch(app: AppHandle, gen: u64) {
     thread::Builder::new()
-        .name("zbar-island-deepseek".into())
+        .name("zbar-island-sessions".into())
         .spawn(move || {
             let mut watcher = deepseek::Watcher::default();
+            let mut tasks = tasks::TaskWatch::new();
             // 上一拍是否启用：关闭后只复位一次 Watcher，之后不再读配置/扫日志。
             let mut was_enabled = false;
             while running(gen) {
-                let enabled = NotifyPrefs::from_config().module_enabled("dsh");
+                let prefs = NotifyPrefs::from_config();
+                let items = tasks.poll(&prefs);
+                if !items.is_empty() && running(gen) {
+                    let current = NotifyPrefs::from_config();
+                    let mut changed = false;
+                    for item in items {
+                        changed |= push_item(item, &current);
+                    }
+                    if changed && running(gen) {
+                        emit(&app);
+                    }
+                }
+                let enabled = prefs.module_enabled("dsh");
                 if !enabled {
                     // 与旧实现（每拍 poll(&DshDoc::default(), false)）等价的
                     // 状态复位：把 root 置回 None、清空游标与已投递表，避免重新
@@ -832,8 +847,16 @@ fn open_message_app(kind: &str, exe: Option<&str>) -> Result<(), String> {
 
 /// 消息页点按：聚焦 / 启动来源应用，并把该类消息标记为已读。
 #[tauri::command]
-pub fn island_notify_open(kind: String, exe: Option<String>) -> Result<NotifyState, String> {
-    open_message_app(&kind, exe.as_deref())?;
+pub async fn island_notify_open(
+    app: AppHandle,
+    kind: String,
+    exe: Option<String>,
+) -> Result<NotifyState, String> {
+    if super::task_module(&kind) {
+        crate::main_window::open_main_window(app, Some("tasks".into())).await?;
+    } else {
+        open_message_app(&kind, exe.as_deref())?;
+    }
     mark_kind_read(&kind);
     if let Some(app) = app_slot().lock().ok().and_then(|g| g.clone()) {
         emit(&app);

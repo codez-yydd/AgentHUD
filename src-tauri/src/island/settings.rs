@@ -975,6 +975,7 @@ impl OpenDoc {
         // 手动标记只留 `NOTIFY_KINDS` 白名单：trim + 小写 + 去重（顺序按
         // NOTIFY_KINDS 固定，与消息模块开关同口径）。
         self.open_manual = super::normalize_notify_kinds(&self.open_manual);
+        self.open_manual.retain(|kind| !super::task_module(kind));
         self
     }
 }

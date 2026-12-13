@@ -611,9 +611,9 @@ function ContextPanel({
   );
 }
 
-export function SessionsPage() {
+export function SessionsPage({ initialTab = "live" }: { initialTab?: "live" | "tasks" }) {
   const { t, locale } = useI18n();
-  const [tab, setTab] = useState<"live" | "tasks" | "context">("live");
+  const [tab, setTab] = useState<"live" | "tasks" | "context">(initialTab);
   const [windowHours, setWindowHours] = useState(6);
   const [stateFilter, setStateFilter] = useState<StateFilter>("all");
   const [sourceFilter, setSourceFilter] = useState<string>("all");

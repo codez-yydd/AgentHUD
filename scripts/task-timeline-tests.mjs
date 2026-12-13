@@ -55,7 +55,22 @@ try {
     [[0, 100, 200], [25, 25, 50], [100, 0, null], [20, 0, null]]);
   assert.equal(toolTracks([{ started_at: 0, ended_at: 0 }])[0].duration, 0);
   assert.deepEqual(toolTracks([]), []);
-  console.log("Task grouping, parallel spans, totals, missing links and tool intervals passed.");
+  const [settings, brands, pulse] = await Promise.all([
+    server.ssrLoadModule("/src/dashboard/islandSettings/wset/schema.ts"),
+    server.ssrLoadModule("/src/island/notifyBrand.tsx"),
+    server.ssrLoadModule("/src/island/notifyPulse.ts"),
+  ]);
+  for (const source of ["codex", "claude"]) {
+    const errors = settings.validateDraft(key =>
+      ["notify.modules", "notify.body_preview"].includes(key) ? [source] : undefined
+    );
+    assert.ok(!errors.some(e => e.key === "notify.modules"));
+    assert.ok(errors.some(e => e.key === "notify.body_preview"));
+    assert.ok(brands.NOTIFY_BRAND_LABELS[source]);
+    assert.match(brands.NOTIFY_BRAND_ICONS[source], /^data:image\/svg/);
+    assert.notEqual(pulse.notifyPulseColor(source, {}, "fallback"), "fallback");
+  }
+  console.log("Task grouping, tool intervals and island reminder settings passed.");
 } finally {
   await server.close();
 }

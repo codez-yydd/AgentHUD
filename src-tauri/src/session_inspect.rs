@@ -22,6 +22,7 @@
 #[cfg(test)]
 mod fixture;
 mod lineage;
+pub(crate) use lineage::read_meta as read_codex_meta;
 mod metadata;
 pub(crate) mod tools;
 use serde::Serialize;

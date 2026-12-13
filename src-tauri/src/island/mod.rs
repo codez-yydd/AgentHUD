@@ -1885,7 +1885,13 @@ fn default_tab_key() -> String {
 }
 
 /// 消息模块 kind 全集（顺序 = 前端消息页磁贴顺序）。
-pub const NOTIFY_KINDS: [&str; 6] = ["qq", "wechat", "mail", "feishu", "dingtalk", "dsh"];
+pub const NOTIFY_KINDS: [&str; 8] = [
+    "qq", "wechat", "mail", "feishu", "dingtalk", "dsh", "codex", "claude",
+];
+
+pub(super) fn task_module(kind: &str) -> bool {
+    matches!(kind, "codex" | "claude")
+}
 
 /// 归一化消息模块列表：trim + 小写、白名单过滤、去重，按 `NOTIFY_KINDS`
 /// 固定顺序输出。允许返回空数组（= 该功能整体关闭）。
@@ -1906,7 +1912,7 @@ pub fn normalize_notify_kinds(list: &[String]) -> Vec<String> {
 
 fn normalize_notify_body_preview(list: &[String]) -> Vec<String> {
     let mut kinds = normalize_notify_kinds(list);
-    kinds.retain(|kind| kind != "dsh");
+    kinds.retain(|kind| kind != "dsh" && !task_module(kind));
     kinds
 }
 
@@ -1981,7 +1987,8 @@ pub fn normalize_notify_open(
         .filter_map(|(key, value)| {
             let key = key.trim().to_ascii_lowercase();
             let value = value.trim().to_string();
-            (NOTIFY_KINDS.contains(&key.as_str()) && !value.is_empty()).then_some((key, value))
+            (NOTIFY_KINDS.contains(&key.as_str()) && !task_module(&key) && !value.is_empty())
+                .then_some((key, value))
         })
         .collect()
 }
@@ -3991,7 +3998,7 @@ pub(crate) async fn apply_config(
     // 消息模块开关/正文预览变化：立刻按新配置重算可见列表并广播一次，
     // 前端磁贴勾选后无需等下一拍轮询，也不用重启。
     if notify_prefs_changed {
-        notify::refresh();
+        notify::refresh(&prev.notify_modules, &next.notify_modules);
     }
     if hotkey_changed {
         let app_hotkey = app.clone();
@@ -4626,12 +4633,12 @@ mod tests {
         assert!(normalize_notify_kinds(&["bogus".into()]).is_empty());
         // clamped：保留合法项、非法项丢弃（不偷偷回退默认）
         let cfg = IslandConfig {
-            notify_modules: vec!["DSH".into(), "MAIL".into(), "x".into()],
-            notify_body_preview: vec!["dsh".into(), "mail".into()],
+            notify_modules: vec!["DSH".into(), "MAIL".into(), "Claude".into(), "Codex".into(), "x".into()],
+            notify_body_preview: vec!["dsh".into(), "mail".into(), "codex".into(), "claude".into()],
             ..IslandConfig::default()
         }
         .clamped();
-        assert_eq!(cfg.notify_modules, vec!["mail", "dsh"]);
+        assert_eq!(cfg.notify_modules, vec!["mail", "dsh", "codex", "claude"]);
         assert_eq!(cfg.notify_body_preview, vec!["mail"]);
         // 默认值契约：modules = qq/wechat/mail，bodyPreview = feishu/dingtalk
         let default = IslandConfig::default();

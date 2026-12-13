@@ -36,7 +36,7 @@ fn valid_id(id: &str) -> bool {
     id.len() == 36 && uuid::Uuid::parse_str(id).is_ok_and(|v| !v.is_nil())
 }
 
-pub(super) fn read_meta(file: &std::fs::File) -> Option<serde_json::Value> {
+pub(crate) fn read_meta(file: &std::fs::File) -> Option<serde_json::Value> {
     const LIMIT: u64 = 512 * 1024;
     let mut first = Vec::new();
     let n = BufReader::new(file.take(LIMIT))

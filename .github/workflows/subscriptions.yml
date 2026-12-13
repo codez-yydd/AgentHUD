@@ -36,6 +36,7 @@ jobs:
         run: |
           cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- \
             copilot:: gemini_usage:: local_agents:: model_speed:: session_inspect:: \
+            island::notify::tasks:: island::tests::notify_module_lists_are_normalized main_window::tests:: \
             request_logs::tests::pre_query_import request_logs::tests::only_registered_sync_sources \
             fixed_30d_live_and_scoped_cache sync::tests::extended_quota_replays_only_unconfirmed_windows \
             community_quota_samples subscription_quota:: gemini:: claude::tests:: \

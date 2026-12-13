@@ -99,6 +99,7 @@ const NAVIGATABLE_VIEWS: readonly string[] = [
   "overview",
   "logs",
   "sessions",
+  "tasks",
   "speed",
   "compare",
   "quota",
@@ -284,7 +285,14 @@ function SidebarShellTop() {
 
 export function DashboardApp() {
   const { locale, setLocale, t } = useI18n();
-  const [view, setView] = useState<View>("overview");
+  // Task reminders deep-link into the Sessions tab, including on cold start.
+  const [route, setView] = useState<View | "tasks">("overview");
+  const [taskVisit, setTaskVisit] = useState(0);
+  const view = route === "tasks" ? "sessions" : route;
+  const openRoute = (page: string) => {
+    if (page === "tasks") setTaskVisit(n => n + 1);
+    setView(page as View | "tasks");
+  };
   const shown = useFirstShow();
   const [navigationReady, setNavigationReady] = useState(false);
   const navigationRevision = useRef(0);
@@ -352,7 +360,7 @@ export function DashboardApp() {
     listen<string>(DASHBOARD_NAVIGATE_EVENT, (event) => {
       if (NAVIGATABLE_VIEWS.includes(event.payload)) {
         navigationRevision.current++;
-        setView(event.payload as View);
+        openRoute(event.payload);
       }
     })
       .then((unlisten) => {
@@ -376,7 +384,7 @@ export function DashboardApp() {
     invoke<string | null>("take_pending_dashboard_page")
       .then((page) => {
         if (revision === navigationRevision.current && page && NAVIGATABLE_VIEWS.includes(page)) {
-          setView(page as View);
+          openRoute(page);
         }
       })
       .catch(() => {
@@ -451,7 +459,7 @@ export function DashboardApp() {
               ) : view === "logs" ? (
                 <LogsPage />
               ) : view === "sessions" ? (
-                <SessionsPage />
+                <SessionsPage key={route === "tasks" ? taskVisit : "sessions"} initialTab={route === "tasks" ? "tasks" : "live"} />
               ) : view === "speed" ? (
                 <SpeedPage />
               ) : view === "compare" ? (

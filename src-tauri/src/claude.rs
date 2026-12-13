@@ -59,7 +59,7 @@ pub(crate) fn config_root() -> PathBuf {
     )
 }
 
-fn projects_dir_path() -> PathBuf {
+pub(crate) fn projects_dir_path() -> PathBuf {
     config_root().join("projects")
 }
 

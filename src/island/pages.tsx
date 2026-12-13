@@ -796,7 +796,7 @@ export function MessagesPage({
     return map;
   }, [visibleItems, wechatUnread]);
   const missingModules = NOTIFY_MODULE_KEYS.filter((kind) => !enabledSet.has(kind));
-  const denseTiles = enabled.length === NOTIFY_MODULE_KEYS.length;
+  const denseTiles = enabled.length >= 6;
 
   const closeMenu = () => setMenu(null);
 
@@ -815,7 +815,7 @@ export function MessagesPage({
     const rect = pageRef.current?.getBoundingClientRect();
     if (!rect) return;
     const x = Math.max(6, Math.min(clientX - rect.left, Math.max(6, rect.width - 188)));
-    const y = Math.max(6, Math.min(clientY - rect.top, Math.max(6, rect.height - 140)));
+    const y = Math.max(6, Math.min(clientY - rect.top, Math.max(6, rect.height - (next.mode === "plus" ? 16 + 29 * missingModules.length : 140))));
     setMenu({ ...next, x, y } as MsgMenu);
   };
 
@@ -896,7 +896,7 @@ export function MessagesPage({
       />
 
       {/* 模块磁贴：84px，色圆图标 + 名称 + 未读数 + 最近一条 HH:MM */}
-      <div className={`msg-tiles${denseTiles ? " is-dense" : ""}`}>
+      <div className={`msg-tiles${denseTiles ? " is-dense" : ""}${enabled.length > 6 ? " is-stacked" : ""}`}>
         {enabled.map((kind) => {
           const meta = moduleMeta(kind);
           const stat = stats[kind];
@@ -907,7 +907,7 @@ export function MessagesPage({
               className="msg-tile"
               onClick={() => openModule(kind)}
               onContextMenu={(event) => handleTileContextMenu(event, kind)}
-              title={`${meta.label} · 右键管理模块`}
+              title={`${meta.label}${kind === "codex" || kind === "claude" ? " · 查看任务时间线" : ""} · 右键管理模块`}
             >
               <span className="msg-tile-head">
                 {NOTIFY_BRAND_ICONS[kind] ? (

@@ -43,7 +43,7 @@ pub(crate) fn codex_home() -> PathBuf {
         .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".codex"))
 }
 
-fn sessions_dir_path() -> PathBuf {
+pub(crate) fn sessions_dir_path() -> PathBuf {
     codex_home().join("sessions")
 }
 

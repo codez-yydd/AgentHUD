@@ -101,6 +101,9 @@ export function NotifyPage({ draft }: PageProps) {
             onChange={(next) => draft.setValue("notify.modules", next)}
           />
         </Row>
+        <Note>
+          启用 Codex 或 Claude 后，灵动岛会根据本机主会话日志提醒本轮回复结束、请求出错或需要回答问题。仅显示来源和状态，点击消息可打开任务时间线。
+        </Note>
         <Row
           wide
           title="显示正文预览"
