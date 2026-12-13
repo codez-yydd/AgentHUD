@@ -49,6 +49,11 @@
 //! 余额查询在 `deepseek` provider 的零凭证回退链路里实现（见 deepseek.rs 的
 //! `fetch_local_login_entry`），本模块只负责读凭证文件里的 grant token（且仅认
 //! issuer 匹配 platform origin 的记录，绝不取 browser-session 的 secret）。
+//! **0.3.0-rc.1 起凭证文件的记录顺序变了**：DSH 会在
+//! `deepseek-account-platform/default` **之后**追加
+//! `client-remote-connection/browser-session` 等新记录（`refs:` 仍留在末尾）。
+//! 解析必须**与记录顺序无关**——只在目标记录块内取 payload.token，后续同层记录
+//! 不得清空已收集结果（旧状态机只在目标记录是最后一条时才成立）。
 
 use crate::db;
 use crate::pricing::config_dir;
@@ -66,7 +71,10 @@ pub(crate) const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 // ============================================================
 
 /// DSH 根目录（ZBAR_DSH_HOME 优先，其次 ~/.dsh）。不做存在性检查。
-fn dsh_home_path() -> PathBuf {
+///
+/// 供本模块读会话日志 / 凭证文件，也供 deepseek.rs 的版本探测读
+/// `<home>/dsh-runtimes/*/runtime.json`（同一口径，ZBAR_DSH_HOME 覆盖时一致）。
+pub(crate) fn dsh_home_path() -> PathBuf {
     if let Ok(home) = std::env::var("ZBAR_DSH_HOME") {
         let home = home.trim();
         if !home.is_empty() {
@@ -116,44 +124,93 @@ const PLATFORM_GRANT_ISSUER: &str = "https://platform.deepseek.com";
 /// 从 `.credentials.yaml` 文本里提取 `deepseek-account-platform/default` 记录
 /// payload 的 token（纯函数，便于单测，不联网）。
 ///
-/// 手写缩进解析（YAML 形态简单，避免依赖 yaml_serde 0.10 的 API 细节）：只在
-/// 命中 `PLATFORM_GRANT_RECORD` 记录键、且后续仍未退出该记录时，才读它的
-/// `payload.token` 与 `payload.issuer`；其他记录（尤其 browser-session 的
-/// secret）一律跳过。token 为空 / issuer 不匹配 origin → None。
+/// 解析策略：**按缩进切记录块**，只在目标记录块内读它的 `payload.token` 与
+/// `payload.issuer`，与记录顺序无关。0.3.0-rc.1 起 DSH 会在目标记录**之后**追加
+/// `client-remote-connection/browser-session` 等新记录；旧实现用「当前是否处于
+/// 目标记录内」的状态机，遇到后续同层记录键就把已收集的 token 清空，导致只有目标
+/// 记录是文件最后一条时才解析成功（余额与 presence 同时失效）。
+///
+/// 安全边界：只认 `PLATFORM_GRANT_RECORD` 这一条记录键，绝不把
+/// `client-connection/browser-session` / `client-remote-connection/browser-session`
+/// 的 secret（或其它记录里同名的 `token:` 键）当 token；issuer 必须等于 platform
+/// origin（允许尾斜杠差异）。token 为空 / issuer 缺失或不匹配 → None。
 /// token 只在内存里流转，绝不写日志或错误消息。
 fn parse_platform_grant(text: &str) -> Option<String> {
-    // 记录层级：顶格 `records:` 下的 2 空格 `  <key>:` 即一条记录；`payload:`
-    // 及其子字段再缩进 2 空格。用「当前是否处于目标记录内」做状态机。
+    // 层级（实测形态）：顶格 `records:` → 2 空格 `<记录键>:` → 4 空格 `payload:`
+    // → 6 空格 `token:` / `issuer:`。用缩进切块而非顺序状态机。
+    let mut in_records = false;
+    // records 段内的记录键缩进：首次见到的记录键缩进即基准（实测 2 空格）。
+    let mut record_indent: Option<usize> = None;
     let mut in_target = false;
+    // 目标记录内 `payload:` 的缩进：只认比它更深处的 key，记录级同层字段不参与。
+    let mut payload_indent: Option<usize> = None;
     let mut token: Option<String> = None;
     let mut issuer: Option<String> = None;
 
     for raw in text.lines() {
+        // `lines()` 已吃掉 CRLF 的 `\r`，这里再 trim_end 兜住尾随空白。
         let line = raw.trim_end();
-        let indent = line.len() - line.trim_start().len();
         let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue; // 空行与注释不参与缩进切块
+        }
+        let indent = line.len() - line.trim_start().len();
+        let Some((key, value)) = yaml_key_value(trimmed) else {
+            continue;
+        };
+        // 行尾注释（`payload:  # 凭据`）先剥掉再判「块起始」，否则会被当成
+        // 「键带值」而漏掉记录键 / payload 块。
+        let value = yaml_strip_comment(value);
 
-        // 记录键固定在 2 空格缩进；遇到同层或更浅缩进的新键即退出当前记录。
-        // 顶层 `records:` / `version:` 为 0 缩进，也会重置。
-        if indent <= 2 && trimmed.ends_with(':') {
-            in_target = trimmed.trim_end_matches(':').trim() == PLATFORM_GRANT_RECORD;
-            if !in_target {
-                token = None;
-                issuer = None;
-            }
+        // 顶格键：`records:` 进入记录段；`version:` / `refs:` 等把它结束掉。
+        // 这样 records 之外的顶格行（0.3.0-rc.1 的 `refs: {...}`）不会干扰切块。
+        if indent == 0 {
+            in_records = key == "records" && value.is_empty();
+            record_indent = None;
+            in_target = false;
+            payload_indent = None;
+            continue;
+        }
+        if !in_records {
+            continue;
+        }
+        let rec_indent = *record_indent.get_or_insert(indent);
+        if indent < rec_indent {
+            // 段内更浅缩进（非实测形态）：保守放弃当前记录，不猜。
+            in_target = false;
+            payload_indent = None;
+            continue;
+        }
+        if indent == rec_indent && value.is_empty() {
+            // 记录键（只有键、无值）：命中目标记录才进入采集，其它记录一律跳过。
+            // 这正是「后续新增记录不影响结果」的关键——切到别的记录只是翻转
+            // in_target，绝不清空已收集的 token / issuer。
+            in_target = key == PLATFORM_GRANT_RECORD;
+            payload_indent = None;
             continue;
         }
         if !in_target {
             continue;
         }
-        // 目标记录内部：payload 子字段（4+ 空格缩进）。
-        let Some((key, value)) = trimmed.split_once(':') else {
+        if key == "payload" && value.is_empty() {
+            payload_indent = Some(indent);
+            continue;
+        }
+        // 只认 payload 子块（比 `payload:` 更深）里的 token / issuer；
+        // 记录级同层字段（kind 等）不参与，避免误取。
+        let Some(pindent) = payload_indent else {
             continue;
         };
-        let value = value.trim().trim_matches('"').trim_matches('\'').trim();
+        if indent <= pindent {
+            continue;
+        }
+        let scalar = yaml_scalar(value);
+        if scalar.is_empty() {
+            continue;
+        }
         match key {
-            "token" if !value.is_empty() => token = Some(value.to_string()),
-            "issuer" => issuer = Some(value.trim_end_matches('/').to_string()),
+            "token" => token = Some(scalar),
+            "issuer" => issuer = Some(scalar.trim_end_matches('/').to_string()),
             _ => {}
         }
     }
@@ -166,6 +223,44 @@ fn parse_platform_grant(text: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// 拆一行 YAML 的 `key: value`（取首次出现的冒号；value 为空表示块起始行）。
+/// 键里不允许空白（列表项 / 纯标量行一律视为非映射行，返回 None）。
+fn yaml_key_value(line: &str) -> Option<(&str, &str)> {
+    let (key, value) = line.split_once(':')?;
+    let key = key.trim();
+    if key.is_empty() || key.contains(char::is_whitespace) {
+        return None;
+    }
+    Some((key, value.trim()))
+}
+
+/// 去掉 YAML 行尾注释并去首尾空白：`#` 只有位于行首或前面是空白时才起注释
+/// 作用（`payload:  # 凭据` → ""；`token: abc  # 说明` → "abc"）。
+/// 引号内的 `#` 本函数不区分——grant token 的字符集（base64 + `+` `/` `=`）
+/// 不含 `#`，故对目标字段无影响。
+fn yaml_strip_comment(value: &str) -> &str {
+    let bytes = value.as_bytes();
+    for (i, b) in bytes.iter().enumerate() {
+        if *b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+            return value[..i].trim();
+        }
+    }
+    value.trim()
+}
+
+/// 去引号 + 去首尾空白（YAML 纯量：token 可能被单/双引号包裹）。
+/// 只剥掉成对的同种引号，值内字符（`+` `/` `=`）保持原样。
+fn yaml_scalar(value: &str) -> String {
+    let v = value.trim();
+    if v.len() >= 2 {
+        let first = v.as_bytes()[0];
+        if (first == b'"' || first == b'\'') && v.as_bytes()[v.len() - 1] == first {
+            return v[1..v.len() - 1].trim().to_string();
+        }
+    }
+    v.to_string()
 }
 
 /// 读 `<dsh_home>/.credentials.yaml` 里的平台 grant token（无网络）。
@@ -1655,6 +1750,190 @@ records:
       secret: only-secret-here
 "#;
         assert!(parse_platform_grant(no_target).is_none());
+    }
+
+    /// 0.3.0-rc.1 真机形状（token 已替换为同字符集的假值）：目标记录**不是**
+    /// 最后一条——其后还有 `client-remote-connection/browser-session`，末尾还有
+    /// 顶格 `refs:`。这正是本次事故的回归测试：旧状态机在这里会清空 token。
+    const CREDENTIALS_030_RC1: &str = r#"version: 1
+records:
+  client-connection/browser-session:
+    kind: grant
+    payload:
+      version: 1
+      secret: browser-session-secret-must-not-be-used
+  deepseek-account-platform/device:
+    kind: grant
+    payload:
+      id: device-id-only
+  deepseek-account-platform/default:
+    kind: grant
+    payload:
+      version: 1
+      token: FaKe+Tok/en0123456789abcdefghij
+      issuer: https://platform.deepseek.com
+  client-remote-connection/browser-session:
+    kind: grant
+    payload:
+      version: 1
+      secret: remote-browser-session-secret-must-not-be-used
+refs: { OPENCODE_GO_API_KEY: oc_sk_decoy }
+"#;
+
+    /// 目标记录在中间 / 在末尾 / 后面追加任意新记录，解析结果都必须一致。
+    #[test]
+    fn parses_platform_grant_after_target_record_has_more_records() {
+        assert_eq!(
+            parse_platform_grant(CREDENTIALS_030_RC1).as_deref(),
+            Some("FaKe+Tok/en0123456789abcdefghij")
+        );
+        // 记录顺序无关：目标记录在最前、且后面还有记录（含 browser-session）
+        const TARGET_FIRST: &str = r#"version: 1
+records:
+  deepseek-account-platform/default:
+    kind: grant
+    payload:
+      token: FaKe+Tok/en0123456789abcdefghij
+      issuer: https://platform.deepseek.com
+  client-remote-connection/browser-session:
+    kind: grant
+    payload:
+      secret: remote-browser-session-secret-must-not-be-used
+refs: []
+"#;
+        assert_eq!(
+            parse_platform_grant(TARGET_FIRST).as_deref(),
+            Some("FaKe+Tok/en0123456789abcdefghij"),
+            "目标记录位置变化不应影响解析结果"
+        );
+        // CRLF 行尾（Windows 上 DSH 重写文件可能带 \r\n）
+        let crlf = CREDENTIALS_030_RC1.replace('\n', "\r\n");
+        assert_eq!(
+            parse_platform_grant(&crlf).as_deref(),
+            Some("FaKe+Tok/en0123456789abcdefghij")
+        );
+        // 单引号 / 双引号包裹的 token 与 issuer
+        for quoted in [
+            "\"FaKe+Tok/en0123456789abcdefghij\"",
+            "'FaKe+Tok/en0123456789abcdefghij'",
+        ] {
+            let text = CREDENTIALS_030_RC1.replace(
+                "token: FaKe+Tok/en0123456789abcdefghij",
+                &format!("token: {quoted}"),
+            );
+            assert_eq!(
+                parse_platform_grant(&text).as_deref(),
+                Some("FaKe+Tok/en0123456789abcdefghij"),
+                "引号包裹的 token 应被正确剥离"
+            );
+        }
+        let quoted_issuer = CREDENTIALS_030_RC1.replace(
+            "issuer: https://platform.deepseek.com",
+            "issuer: \"https://platform.deepseek.com/\"",
+        );
+        assert_eq!(
+            parse_platform_grant(&quoted_issuer).as_deref(),
+            Some("FaKe+Tok/en0123456789abcdefghij"),
+            "带引号 + 尾斜杠的 issuer 仍应匹配 platform origin"
+        );
+    }
+
+    /// 其它记录里的 `token:` 键（诱饵）绝不被取用：
+    /// - 目标记录存在 → 取目标记录的 token，而不是同名记录 / 诱饵的；
+    /// - 只有诱饵记录、没有目标记录 → None（绝不回退，尤其不取 secret）。
+    #[test]
+    fn ignores_token_keys_outside_target_record() {
+        const WITH_DECOY: &str = r#"version: 1
+records:
+  client-remote-connection/browser-session:
+    kind: grant
+    payload:
+      token: decoy-token-in-other-record
+      issuer: https://platform.deepseek.com
+  deepseek-account-platform/default:
+    kind: grant
+    payload:
+      token: real-token-in-target
+      issuer: https://platform.deepseek.com
+"#;
+        assert_eq!(
+            parse_platform_grant(WITH_DECOY).as_deref(),
+            Some("real-token-in-target")
+        );
+
+        const DECOY_ONLY: &str = r#"version: 1
+records:
+  client-remote-connection/browser-session:
+    kind: grant
+    payload:
+      token: decoy-token-only
+      issuer: https://platform.deepseek.com
+"#;
+        assert!(
+            parse_platform_grant(DECOY_ONLY).is_none(),
+            "没有目标记录时不得回退到其它记录的 token"
+        );
+
+        // 目标记录的 issuer 不匹配时同样不得回退到诱饵记录
+        let wrong_issuer = WITH_DECOY.replace(
+            "      token: real-token-in-target\n      issuer: https://platform.deepseek.com",
+            "      token: real-token-in-target\n      issuer: https://evil.example.com",
+        );
+        assert!(parse_platform_grant(&wrong_issuer).is_none());
+    }
+
+    /// 行尾注释（YAML 允许）不得干扰「块起始」判定：目标记录键与 `payload:`
+    /// 都带 `# 注释` 时仍必须解析出 token（未来 DSH 或用户手改都可能出现）。
+    #[test]
+    fn parses_platform_grant_with_trailing_comments() {
+        const YAML: &str = r#"version: 1
+records:
+  client-connection/browser-session:  # 浏览器会话（不得取 secret）
+    kind: grant
+    payload:
+      secret: browser-session-secret-must-not-be-used
+  deepseek-account-platform/default:  # 平台账号
+    kind: grant  # 授权
+    payload:  # 凭据
+      token: FaKe+Tok/en0123456789abcdefghij  # grant token
+      issuer: https://platform.deepseek.com  # 发行方
+  client-remote-connection/browser-session:
+    kind: grant
+    payload:
+      secret: remote-browser-session-secret-must-not-be-used
+refs: { OPENCODE_GO_API_KEY: oc_sk_decoy }
+"#;
+        assert_eq!(
+            parse_platform_grant(YAML).as_deref(),
+            Some("FaKe+Tok/en0123456789abcdefghij"),
+            "记录键 / payload 带行尾注释时仍应解析出 token"
+        );
+    }
+
+    /// 真机冒烟（只读、绝不打印 token）：本机 `.credentials.yaml` 含目标记录键时，
+    /// 解析必须成功且非空——验收「0.3.0-rc.1 在目标记录后追加新记录后仍能取到
+    /// 余额 token」。文件不存在 / 无目标记录时静默跳过（CI/他机不算失败）。
+    #[test]
+    fn real_credentials_file_parses_platform_grant() {
+        let path = dsh_home_path().join(".credentials.yaml");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            eprintln!("[test] 本机无 .credentials.yaml，跳过");
+            return;
+        };
+        if !text.contains(PLATFORM_GRANT_RECORD) {
+            eprintln!("[test] 本机凭证文件无目标记录，跳过");
+            return;
+        }
+        match parse_platform_grant(&text) {
+            Some(token) => {
+                assert!(!token.is_empty(), "解析出的 grant token 不应为空");
+                eprintln!("[test] 真机凭证解析成功（token 长度 {}，不打印内容）", token.len());
+            }
+            None => panic!(
+                "凭证文件含目标记录却解析不出 token（解析回归）：{}",
+                path.display()
+            ),
+        }
     }
 
     /// 真实事件的 JSON 行（从本机 DSH 日志采样，形状与字段名均为实测）。

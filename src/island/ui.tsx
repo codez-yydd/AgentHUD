@@ -730,9 +730,29 @@ export function fmtDuration(seconds: number): string {
   return `${m}:${String(r).padStart(2, "0")}`;
 }
 
+/** 币种符号映射：CNY/¥ → ¥、USD/$ → $，其余币种原样输出。 */
+function moneySymbol(currency: string): string {
+  return currency === "CNY" || currency === "¥"
+    ? "¥"
+    : currency === "USD" || currency === "$"
+      ? "$"
+      : currency;
+}
+
 export function fmtMoney(amount: number, currency: string): string {
-  const symbol =
-    currency === "CNY" || currency === "¥" ? "¥" : currency === "USD" || currency === "$" ? "$" : currency;
+  return `${moneySymbol(currency)}${amount.toFixed(2)}`;
+}
+
+/** 收起态额度环下方小字用的紧凑金额（如 ¥9.39、¥123.5、¥1235）。
+ *  那一行只有 8~11px，圆环本身仅 54px 宽，余额上四位数时全精度会把胶囊横向
+ *  撑开，所以按量级收敛小数位：|amount| ≥ 1000 取整、≥ 100 保留 1 位、
+ *  其余保留 2 位；负数由 toFixed/Math.round 自带符号。符号与 fmtMoney 同口径，
+ *  展开态主页的余额卡仍用 fmtMoney 展示全精度。 */
+export function fmtMoneyCompact(amount: number, currency: string): string {
+  const symbol = moneySymbol(currency);
+  const abs = Math.abs(amount);
+  if (abs >= 1000) return `${symbol}${Math.round(amount)}`;
+  if (abs >= 100) return `${symbol}${amount.toFixed(1)}`;
   return `${symbol}${amount.toFixed(2)}`;
 }
 

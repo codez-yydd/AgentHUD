@@ -949,6 +949,19 @@ html.island-preview .island::after {
   white-space: nowrap;
 }
 
+/* 余额型条目的环下标是金额（¥9.39），要和旁边的百分比列同一视觉档位：
+   同字号、同字重、等宽数字；金额不是档位名，不做 uppercase。 */
+.pill-ring-plan.is-amount {
+  font-size: clamp(8.5px, calc(9.5px * var(--fs-scale, 1)), 11px);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  text-transform: none;
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .pill-ring.is-offline {
   opacity: 0.45;
   filter: saturate(0.45);
