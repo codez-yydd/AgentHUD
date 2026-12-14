@@ -161,6 +161,9 @@ pub struct SyncConfig {
     /// Protocol 14 adds personal windows previously dropped by credits-only servers.
     #[serde(default)]
     pub last_uploaded_bailian_quota_ts: i64,
+    /// Only rolling windows and aggregate credits require protocol 15.
+    #[serde(default)]
+    pub last_uploaded_stepfun_quota_ts: i64,
     /// 上次成功同步的毫秒时间戳。
     #[serde(default)]
     pub last_sync_at: i64,
@@ -203,6 +206,7 @@ impl Default for SyncConfig {
             last_uploaded_provider_quota_ts: 0,
             last_uploaded_grok_quota_ts: 0,
             last_uploaded_bailian_quota_ts: 0,
+            last_uploaded_stepfun_quota_ts: 0,
             last_sync_at: 0,
         }
     }
@@ -589,6 +593,7 @@ fn provider_quota_cursor_after(
 const EXTENDED_QUOTA_PROTO: u32 = 12;
 const GROK_QUOTA_PROTO: u32 = 13;
 const BAILIAN_QUOTA_PROTO: u32 = 14;
+const STEPFUN_QUOTA_PROTO: u32 = 15;
 
 fn confirm_provider_windows(
     cfg: &mut SyncConfig,
@@ -600,6 +605,9 @@ fn confirm_provider_windows(
     }
     if let Some(ts) = maxima.bailian.filter(|_| response_proto >= BAILIAN_QUOTA_PROTO) {
         cfg.last_uploaded_bailian_quota_ts = ts;
+    }
+    if let Some(ts) = maxima.stepfun.filter(|_| response_proto >= STEPFUN_QUOTA_PROTO) {
+        cfg.last_uploaded_stepfun_quota_ts = ts;
     }
 }
 
@@ -706,6 +714,7 @@ pub fn upload_incremental() -> Result<SyncOutcome, String> {
             standard: Some(cfg.last_uploaded_provider_quota_ts),
             grok: (zcode_proto >= GROK_QUOTA_PROTO).then_some(cfg.last_uploaded_grok_quota_ts),
             bailian: (zcode_proto >= BAILIAN_QUOTA_PROTO).then_some(cfg.last_uploaded_bailian_quota_ts),
+            stepfun: (zcode_proto >= STEPFUN_QUOTA_PROTO).then_some(cfg.last_uploaded_stepfun_quota_ts),
         }).unwrap_or_default()
     } else {
         Vec::new()
@@ -965,6 +974,7 @@ fn merge_config_for_save(
     merged.last_uploaded_extended_quota_ts = ran.last_uploaded_extended_quota_ts;
     merged.last_uploaded_grok_quota_ts = ran.last_uploaded_grok_quota_ts;
     merged.last_uploaded_bailian_quota_ts = ran.last_uploaded_bailian_quota_ts;
+    merged.last_uploaded_stepfun_quota_ts = ran.last_uploaded_stepfun_quota_ts;
     merged.last_sync_at = latest.last_sync_at.max(ran.last_sync_at);
     Some(merged)
 }
@@ -3040,6 +3050,7 @@ mod tests {
         ran.last_uploaded_extended_quota_ts = 17;
         ran.last_uploaded_grok_quota_ts = 18;
         ran.last_uploaded_bailian_quota_ts = 19;
+        ran.last_uploaded_stepfun_quota_ts = 20;
         ran.last_sync_at = 123_456;
         ran.speed_evidence_version = 1;
         ran.timing_fields_version = 1;
@@ -3081,6 +3092,7 @@ mod tests {
         assert_eq!(merged.last_uploaded_extended_quota_ts, 17);
         assert_eq!(merged.last_uploaded_grok_quota_ts, 18);
         assert_eq!(merged.last_uploaded_bailian_quota_ts, 19);
+        assert_eq!(merged.last_uploaded_stepfun_quota_ts, 20);
         assert_eq!(merged.last_sync_at, 123_456);
         // 本轮运行结果携带的能力标记也取本轮值（盘上旧值 0 不覆盖）
         assert_eq!(merged.speed_evidence_version, 1);
@@ -3119,13 +3131,14 @@ mod tests {
             "timing_fields_version 应随断开归零（重连旧服务端升级后仍能触发一次）"
         );
         // 额度快照通道的游标不属于「来源明细」，reset_source_cursors 刻意不动
-        const SNAPSHOT_CURSORS: [&str; 6] = [
+        const SNAPSHOT_CURSORS: [&str; 7] = [
             "last_uploaded_snapshot_ts",
             "last_uploaded_agent_quota_snapshot_ts",
             "last_uploaded_provider_quota_ts",
             "last_uploaded_extended_quota_ts",
             "last_uploaded_grok_quota_ts",
             "last_uploaded_bailian_quota_ts",
+            "last_uploaded_stepfun_quota_ts",
         ];
         let mut checked = 0usize;
         for (key, value) in after.iter() {
@@ -3276,13 +3289,16 @@ mod tests {
     fn personal_cursor_waits_for_an_acknowledgement_from_a_capable_server() {
         let mut cfg = SyncConfig::default();
         let maxima = crate::provider_quota_history::UploadCursors {
-            grok: Some(50), bailian: Some(30), standard: None,
+            grok: Some(50), bailian: Some(30), stepfun: Some(25), standard: None,
         };
         confirm_provider_windows(&mut cfg, maxima, 13);
         assert_eq!(cfg.last_uploaded_grok_quota_ts, 50);
         assert_eq!(cfg.last_uploaded_bailian_quota_ts, 0);
         confirm_provider_windows(&mut cfg, maxima, 14);
         assert_eq!(cfg.last_uploaded_bailian_quota_ts, 30);
+        assert_eq!(cfg.last_uploaded_stepfun_quota_ts, 0);
+        confirm_provider_windows(&mut cfg, maxima, 15);
+        assert_eq!(cfg.last_uploaded_stepfun_quota_ts, 25);
     }
 
     #[test]

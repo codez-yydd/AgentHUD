@@ -134,6 +134,9 @@ try {
   assert(providerRefreshFailed([], true));
   assert(!providerRefreshFailed([], false));
   assert(!providerRefreshFailed([official], true));
+  assert(providerRefreshFailed([plan("fuel", { fuel: 50 })], true, "longcat"));
+  assert(!providerRefreshFailed([plan("both", { quota: 0, fuel: 50 })], true, "longcat"));
+  assert(!providerRefreshFailed([plan("topup", { topup_credits: 0 })], true, "stepfun"));
   assert(providerRefreshFailed([official, plan("b", {}, "pending")], true));
   assert(providerRefreshFailed([official, plan("b", { credits: undefined })], true));
   assert(!providerRefreshFailed([plan("a", { credits: 0 })], true));
@@ -333,6 +336,22 @@ try {
       entry: { ...plan("sample", values), updatedAt: 1000, label: "sample", ...extras },
     }))
   );
+  const longcat = renderPlan("longcat", {}, { windows: [
+    { key: "quota", usedPercent: 20, used: 20, total: 100 },
+    { key: "fuel", usedPercent: 75, used: 150, total: 200, resetsAt: 1893456000000 },
+  ] });
+  assert.match(longcat, /50 \/ 200/);
+  assert.match(longcat, /最早到期时间|First fuel pack expiry/);
+  assert.match(longcat, /25%/);
+  const fuelOnly = renderPlan("longcat", {}, { message: "partial",
+    windows: [{ key: "fuel", used: 75, resetsAt: 1893456000000 }],
+  });
+  assert.match(fuelOnly, /主配额暂不可用|Main quota unavailable/);
+  assert.match(fuelOnly, /剩余 75|75 tokens left/);
+  assert.doesNotMatch(fuelOnly, /p-qcard__ringnum/);
+  const stepTotal = renderPlan("stepfun", { credits: 10 });
+  assert.match(stepTotal, /积分合计|Combined credits/);
+  assert.match(stepTotal, /90%/);
   const monthlyBailian = renderPlan("alibabatoken", { monthly: 25 });
   assert.match(monthlyBailian, /75%/);
   assert.match(monthlyBailian, /订阅月额度|Billing month/);
@@ -430,6 +449,20 @@ try {
     for (const lang of [zh, en]) assert.notEqual(windowLabel(k => lang[k], key), key);
   }
   const providerSeries = provider => model.buildCockpitSeries({ zai: [], agent: [], accounts: null, provider });
+  const step = providerSeries([
+    sample("stepfun", 1, "weekly", 100),
+    sample("stepfun", 2, "sub_credits", 25),
+    sample("stepfun", 3, "topup_credits", 0),
+  ]);
+  assert.deepEqual(step[0].windows.map(w => w.key), ["topup_credits"]);
+  assert.equal(model.worstRemainingOf(step[0]), 100);
+  for (const lang of [zh, en]) {
+    for (const key of ["quota", "fuel", "sub_credits", "topup_credits"]) {
+      assert.equal(windowLabel(k => lang[k], key), lang["credentials.windowTitle." + key]);
+    }
+    assert.equal(windowLabel(k => lang[k], "credits", "stepfun"), lang["credentials.stepfun.combined"]);
+    assert.equal(windowLabel(k => lang[k], "credits", "grok"), lang["dashboard.quota.win.credits"]);
+  }
   const personal = providerSeries([
     sample("alibabatoken", 1, "credits", 90),
     sample("alibabatoken", 2, "monthly", 0),

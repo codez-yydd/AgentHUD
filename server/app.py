@@ -60,7 +60,10 @@ def _quota_protocol():
     if not {"weekly", "monthly", "credits"}.issubset(grok):
         return 12
     bailian = db.AGENT_QUOTA_WINDOWS.get("alibabatoken", ())
-    return 14 if {"credits", "hour5", "weekly", "monthly"}.issubset(bailian) else 13
+    if not {"credits", "hour5", "weekly", "monthly"}.issubset(bailian):
+        return 13
+    stepfun = db.AGENT_QUOTA_WINDOWS.get("stepfun", ())
+    return 15 if {"sub_credits", "topup_credits", "credits", "hour5", "weekly"}.issubset(stepfun) else 14
 
 
 def _agent_quota_storage_available():
@@ -321,6 +324,7 @@ def sync():
         "max_snapshot_ts": max_snapshot_ts,
         "accepted_agent_quota_snapshots": accepted_agent_quota_snapshots,
         "max_agent_quota_snapshot_ts": max_agent_quota_snapshot_ts,
+        # 15 adds StepFun rolling windows and combined credits.
         # 14 adds Alibaba Token Plan personal windows alongside team credits.
         # 13 adds Grok weekly and unspecified-period credit windows.
         # 12 adds Codex fixed 30-day and Cursor total quota windows.

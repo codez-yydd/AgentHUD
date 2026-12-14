@@ -45,7 +45,29 @@ class QuotaWindows(unittest.TestCase):
             windows = db.AGENT_QUOTA_WINDOWS["alibabatoken"] - {key}
             with patch.dict(db.AGENT_QUOTA_WINDOWS, {"alibabatoken": windows}):
                 self.assertEqual(self.send()["proto"], 13)
-        self.assertEqual(self.send()["proto"], 14)
+        for key in ("sub_credits", "topup_credits", "credits", "hour5", "weekly"):
+            with patch.dict(db.AGENT_QUOTA_WINDOWS, {"stepfun": db.AGENT_QUOTA_WINDOWS["stepfun"] - {key}}):
+                self.assertEqual(self.send()["proto"], 14)
+        self.assertEqual(self.send()["proto"], 15)
+
+    def test_stepfun_rate_and_credit_plans_survive_upgrade_and_retry(self):
+        def reading(ts, *windows):
+            return {"source": "stepfun", "label": "Sample", "ts": ts, "plan_name": "Sample",
+                    "windows": [{"key": key, "used_pct": pct} for key, pct in windows]}
+
+        rate = reading(1, ("hour5", 0), ("weekly", 100))
+        credits = reading(2, ("credits", 25))
+        separate = reading(3, ("sub_credits", 10), ("topup_credits", 20))
+        with patch.dict(db.AGENT_QUOTA_WINDOWS, {"stepfun": {"sub_credits", "topup_credits"}}):
+            self.assertEqual(self.send(rate, separate)["proto"], 14)
+        self.assertEqual(self.send(rate, credits, separate)["accepted_agent_quota_snapshots"], 3)
+        self.assertEqual(self.send(rate, credits, separate)["accepted_agent_quota_snapshots"], 0)
+        snapshots = self.client.get("/agent-quota-snapshots?source=stepfun",
+                                    headers=self.headers).json["snapshots"]
+        self.assertEqual(len(snapshots), 3)
+        self.assertEqual({s["ts"]: {w["key"]: w["used_pct"] for w in s["windows"]} for s in snapshots},
+                         {1: {"hour5": 0, "weekly": 100}, 2: {"credits": 25},
+                          3: {"sub_credits": 10, "topup_credits": 20}})
 
     def test_personal_windows_replace_empty_legacy_reading_on_replay(self):
         source = "alibabatoken"

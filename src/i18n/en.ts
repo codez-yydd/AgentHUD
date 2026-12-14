@@ -1208,6 +1208,10 @@ export const en: typeof zh = {
     //      sent by the Rust provider modules are hardcoded Chinese, translated
     //      here for the English UI. Unknown keys fall back to the Rust title.)
     //      zh picks the most common wording across providers. =====
+    "credentials.longcat.remaining": "{amount} tokens left",
+    "credentials.longcat.mainUnavailable": "Main quota unavailable. Showing fuel balance",
+    "credentials.longcat.expiry": "First fuel pack expiry {time}",
+    "credentials.stepfun.combined": "Combined credits",
     "credentials.tokenPlan.monthly": "Billing month",
     "credentials.tokenPlan.weekly": "7-day quota",
     "credentials.tokenPlan.team": "Team credits",
@@ -1347,7 +1351,7 @@ export const en: typeof zh = {
     "credentials.guide.kilo": "Open Your Profile on app.kilo.ai and paste your personal API key. Shows personal balance and Kilo Pass usage when available. Organization credit pools are excluded. Keys are encrypted on this device.",
     "credentials.guide.synthetic": "Create a key at synthetic.new and paste it here to check subscription and search quotas. Keys are encrypted on this device.",
     "credentials.guide.longcat":
-      "Sign in to longcat.chat → open the platform/usage page → copy the Cookie request header of any request (or the whole \"Copy as cURL\") from the F12 Network panel → paste it here; token quota and fuel-package balance will appear automatically.",
+      "Sign in to longcat.chat → open the platform/usage page → copy the Cookie request header of any request (or the whole \"Copy as cURL\") from the F12 Network panel → paste it here; AgentHUD checks the active token pack first and shows the fuel balance and nearest expiry separately.",
     "credentials.guide.mimo":
       "Either way works: (1) Token Plan API key — get a dedicated tp- key from the Token Plan console of the Xiaomi MiMo platform, choose \"API Key\" as the credential type, and pick the region (China / Singapore) that matches the API host shown in your console; current credit usage and the reset time will appear automatically, no browser needed. (2) Cookie — sign in to the Xiaomi MiMo platform (platform.xiaomimimo.com) → copy the Cookie request header of any request (or the whole \"Copy as cURL\", which must include both api-platform_serviceToken and userId) from the F12 Network panel → paste it here; AgentHUD displays your balance and plan usage independently.",
     "credentials.guide.alibaba":
@@ -1355,7 +1359,7 @@ export const en: typeof zh = {
     "credentials.guide.alibabatoken":
       "Sign in to the Alibaba Cloud Bailian console subscription page (China: bailian.console.aliyun.com / Global: modelstudio.console.alibabacloud.com — pick the region matching your credential) → filter \"tokenplan\" requests in the F12 Network panel → copy the Cookie request header of that request (or the whole \"Copy as cURL\") → paste it here; AgentHUD shows the team credit pool or the 5-hour, 7-day and billing-month quotas reported for Personal/Solo (Personal/Solo needs the Cookie of a request under the quota host bailian-cs.console.aliyun.com / bailian-singapore-cs.alibabacloud.com).",
     "credentials.guide.stepfun":
-      "Sign in to the StepFun platform (platform.stepfun.com) → find any Dashboard request in the F12 Network panel → copy the Oasis-Token value from the request Cookie and paste it here; 5-hour/weekly usage or subscription/top-up credit balances will appear automatically.",
+      "Sign in to the StepFun platform (platform.stepfun.com) → find any Dashboard request in the F12 Network panel → copy the Oasis-Token value from the request Cookie and paste it here; AgentHUD shows five-hour and weekly quotas or separate subscription and top-up balances. If only complete bucket counts are available, it shows combined credits.",
     "credentials.guide.doubao":
       "Get an API key from Volcengine Ark and paste it here; usage and quota will appear automatically once connected.",
   } satisfies typeof credentials),

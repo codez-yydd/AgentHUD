@@ -1,0 +1,35 @@
+[
+  {
+    "input": {
+      "summary": {"code": 0, "data": {"currentLot": {"status": "ACTIVE", "totalToken": 100, "consumedToken": 25}}},
+      "fuel": {"data": {"totalQuota": 200, "list": [
+        {"availableToken": 30, "expireTime": "2030-01-01T00:00:00Z"}, {"availableToken": 20}
+      ]}}
+    },
+    "usedPercent": {"quota": 25, "fuel": 75},
+    "resetMs": {"fuel": 1893456000000}
+  },
+  {
+    "input": {"summary": {"currentLot": {"status": "ACTIVE", "totalToken": 100, "consumedToken": 0}}},
+    "usedPercent": {"quota": 0}
+  },
+  {
+    "input": {
+      "summary": {"data": {"currentLot": {"status": "EXPIRED", "totalToken": 100, "consumedToken": 90}}},
+      "legacy": {"data": {"usage": {"totalToken": 200, "availableToken": 199}}}
+    },
+    "usedPercent": {"quota": 0.5}
+  },
+  {
+    "input": {
+      "summary": {"currentLot": {"status": "ACTIVE", "totalToken": 0, "consumedToken": 0}},
+      "legacy": {"usage": {"totalToken": 50, "usedToken": 50}},
+      "fuel": {"data": {"totalQuota": 100, "list": [{"availableToken": 0}]}}
+    },
+    "usedPercent": {"quota": 100, "fuel": 100}
+  },
+  {
+    "input": {"legacy": {"data": {"totalToken": 400, "usedToken": 100}}},
+    "usedPercent": {"quota": 25}
+  }
+]

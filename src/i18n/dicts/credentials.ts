@@ -98,6 +98,10 @@ export const credentials = {
   // ===== 额度窗口标题（QuotaEntryCard 按 window.key 映射；Rust 各 provider
   //      模块下发的 title 为硬编码中文，英文界面经此翻译，未收录的 key 回落
   //      Rust title）。zh 取各 provider 当前中文标题的最通用口径 =====
+  "credentials.longcat.remaining": "剩余 {amount} Token",
+  "credentials.longcat.mainUnavailable": "主配额暂不可用，已显示加油包余额",
+  "credentials.longcat.expiry": "加油包最早到期时间 {time}",
+  "credentials.stepfun.combined": "积分合计",
   "credentials.tokenPlan.monthly": "订阅月额度",
   "credentials.tokenPlan.weekly": "7 天额度",
   "credentials.tokenPlan.team": "团队积分池",
@@ -233,7 +237,7 @@ export const credentials = {
   "credentials.guide.kilo": "在 app.kilo.ai 个人账号的 Your Profile 页面复制 API Key，粘贴后可查个人余额和可用的 Kilo Pass 当期用量。不含组织额度。密钥在本机加密保存。",
   "credentials.guide.synthetic": "在 synthetic.new 创建 API Key，粘贴后可查询订阅和搜索额度。密钥在本机加密保存。",
   "credentials.guide.longcat":
-    "登录 longcat.chat → 打开 platform/usage 用量页 → F12 Network 面板复制任意请求的 Cookie 请求头（或整段 Copy as cURL）→ 粘贴保存，将自动展示 Token 配额与加油包剩余。",
+    "登录 longcat.chat → 打开 platform/usage 用量页 → F12 Network 面板复制任意请求的 Cookie 请求头（或整段 Copy as cURL）→ 粘贴保存，优先显示当前生效的 Token 包，另列加油包余额和最近到期时间。",
   "credentials.guide.mimo":
     "两种方式任选：① Token Plan 专用 API Key——在小米 MiMo 开放平台的 Token Plan 控制台获取 tp- 开头的 Key，凭证类型选「API Key」，区域与控制台展示的接口站点一致（中国大陆 / 新加坡），将自动展示当前积分用量与重置时间，无需浏览器；② Cookie——登录小米 MiMo 开放平台（platform.xiaomimimo.com）→ F12 Network 面板复制任意请求的 Cookie 请求头（或整段 Copy as cURL，需含 api-platform_serviceToken 与 userId 两项）→ 粘贴保存，账户余额和套餐用量分别显示。",
   "credentials.guide.alibaba":
@@ -241,7 +245,7 @@ export const credentials = {
   "credentials.guide.alibabatoken":
     "登录阿里云百炼控制台订阅页（中国站 bailian.console.aliyun.com / 国际站 modelstudio.console.alibabacloud.com，区域需与所添凭证一致）→ F12 Network 面板筛选 tokenplan 请求 → 复制该请求的 Cookie 请求头（或整段 Copy as cURL）→ 粘贴保存，展示团队积分池或个人版实际返回的 5 小时、7 天和订阅月额度（Personal/Solo 需 quota 主机 bailian-cs.console.aliyun.com / bailian-singapore-cs.alibabacloud.com 域下请求的 Cookie）。",
   "credentials.guide.stepfun":
-    "登录阶跃星辰开放平台（platform.stepfun.com）→ F12 Network 面板找任意 Dashboard 请求 → 复制 Cookie 里 Oasis-Token 的值粘贴保存，将自动展示 5 小时/本周用量或订阅/充值积分余量。",
+    "登录阶跃星辰开放平台（platform.stepfun.com）→ F12 Network 面板找任意 Dashboard 请求 → 复制 Cookie 里 Oasis-Token 的值粘贴保存，按套餐展示 5 小时和周额度，或分别展示订阅和充值积分。仅有完整积分明细时显示合计。",
   "credentials.guide.doubao":
     "在火山引擎（火山方舟）获取 API Key 后粘贴保存，额度查询接入后自动展示用量与额度。",
 };

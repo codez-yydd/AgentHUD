@@ -167,7 +167,7 @@ AGENT_QUOTA_WINDOWS = {
     "qoder": {"credits"},
     "longcat": {"quota", "fuel"},
     "mimo": {"credits"},
-    "stepfun": {"sub_credits", "topup_credits"},
+    "stepfun": {"sub_credits", "topup_credits", "credits", "hour5", "weekly"},
     "grok": {"monthly", "weekly", "credits"},
     "alibabatoken": {"credits", "hour5", "weekly", "monthly"},
 }

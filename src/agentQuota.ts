@@ -14,8 +14,9 @@ import type {
   ProviderQuotaWindow,
 } from "./types";
 
-/** A billing month or rolling week need not follow the calendar. */
-export function tokenPlanWindowLabel(t: TFn, source: string | undefined, key: string) {
+/** Identical wire keys can refer to different credit pools and billing periods. */
+export function providerWindowLabel(t: TFn, source: string | undefined, key: string) {
+  if (source === "stepfun" && key === "credits") return t("credentials.stepfun.combined");
   if (source !== "alibabatoken") return null;
   switch (key) {
     case "monthly": return t("credentials.tokenPlan.monthly");

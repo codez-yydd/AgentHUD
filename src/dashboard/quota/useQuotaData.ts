@@ -59,12 +59,16 @@ const PROVIDER_LIVE_SOURCES: readonly QuotaCockpitSource[] =
   );
 
 /** Commands can succeed while one credential fails. Report only the service name. */
-export function providerRefreshFailed(entries: ProviderQuotaEntry[], expected: boolean) {
+export function providerRefreshFailed(
+  entries: ProviderQuotaEntry[], expected: boolean, source?: QuotaCockpitSource
+) {
   if (!entries.length) return expected;
   return entries.some(entry => {
     if (entry.status !== "ok") return expected || entry.status !== "pending";
     if (!expected || Number.isFinite(entry.balance?.amount)) return false;
-    return !entry.windows.some(({ usedPercent: pct }) =>
+    // Fuel is supplemental. It cannot confirm that the main quota was refreshed.
+    return !entry.windows.some(({ key, usedPercent: pct }) =>
+      (source !== "longcat" || key === "quota") &&
       pct != null && Number.isFinite(pct) && pct >= 0 && pct <= 100
     );
   });
@@ -234,7 +238,7 @@ export function useQuotaData(): QuotaCockpitState {
     const tasks: { name: string; run: () => Promise<boolean> }[] = [];
     const hadReading = (source: QuotaCockpitSource) => historySourcesRef.current.has(source);
     const queryProvider = async (source: QuotaCockpitSource, expected: boolean) =>
-      !providerRefreshFailed(await fetchProviderQuota(source), expected);
+      !providerRefreshFailed(await fetchProviderQuota(source), expected, source);
     const enabled = (id: AgentId) => visibility[id] !== false;
     if (enabled("zai")) {
       tasks.push({ name: sourceLabelOf("zai"), run: async () => { await fetchQuota(); return true; } });

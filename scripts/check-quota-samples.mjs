@@ -61,7 +61,32 @@ const aliInstances = list(fields({
 }));
 const ratio = v => amount(v) && v <= 1;
 const mimoResponse = data => fields({ code: oneOf(0), data: fields(data) });
+const longcatLot = fields({ status: oneOf("ACTIVE", "EXPIRED"), totalToken: amount, consumedToken: amount });
+const longcatUsage = { totalToken: amount, usedToken: amount, availableToken: amount };
+const stepTime = value => timestamp(value) || oneOf(0, 1893456000, 1893456000000)(value);
 const providers = {
+  longcat: {
+    windows: ["quota", "fuel"],
+    input: fields({
+      summary: fields({ code: oneOf(0, 200), currentLot: longcatLot, data: fields({ currentLot: longcatLot }) }),
+      legacy: fields({ usage: fields(longcatUsage), data: fields({ ...longcatUsage, usage: fields(longcatUsage) }) }),
+      fuel: fields({ data: fields({
+        totalQuota: amount, list: list(fields({ availableToken: amount, expireTime: timestamp })),
+      }) }),
+    }),
+  },
+  stepfun: {
+    windows: ["hour5", "weekly", "sub_credits", "topup_credits", "credits"],
+    input: fields({
+      status: oneOf(1), plan_family: oneOf(1, 2),
+      five_hour_usage_left_rate: ratio, weekly_usage_left_rate: ratio, weekly_usage_reset_time: stepTime,
+      data: fields({ weeklyUsageLeftRate: ratio, weeklyUsageResetTime: stepTime }),
+      plan_credit_rate_limit: fields({
+        subscription_credit_left_rate: ratio, subscription_credit_reset_time: stepTime,
+        topup_credit_left_rate: ratio, credit_buckets: list(fields({ credit_total: amount, credit_residual: amount })),
+      }),
+    }),
+  },
   alibabatoken: {
     windows: ["credits", "hour5", "weekly", "monthly"],
     input: fields({
@@ -246,6 +271,10 @@ for (const [name, provider] of Object.entries(providers)) {
 
 // Test the guard independently of the checked-in examples.
 for (const [provider, input] of [
+  [providers.longcat, { summary: { data: { currentLot: { token: "example" } } } }],
+  [providers.longcat, { fuel: { data: { list: [{ availableToken: -1 }] } } }],
+  [providers.stepfun, { weekly_usage_left_rate: 50 }],
+  [providers.stepfun, { plan_credit_rate_limit: { credit_buckets: [{ user: "example" }] } }],
   [providers.alibabatoken, { usage: { per1MonthPercentage: 25 } }],
   [providers.alibabatoken, { team: { Data: { name: "example" } } }],
   [providers.mimo, { usage: { data: { monthUsage: { percent: -1 } } } }],

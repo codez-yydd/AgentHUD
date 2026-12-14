@@ -6,7 +6,7 @@
  * 不变：窗口统一按「剩余」展示（条长 / 百分比 / 三档色都按剩余，
  * usedPercent 是已用口径，渲染层取补数），绝对值另起「已用 N / 总量」。
  */
-import { claudeSpending, tokenPlanWindowLabel } from "./agentQuota";
+import { claudeSpending, providerWindowLabel } from "./agentQuota";
 import { useState, type ReactNode } from "react";
 import type { MessageKey } from "./i18n";
 import { useI18n } from "./i18n";
@@ -134,7 +134,7 @@ export function QuotaEntryCard({
   // 无百分比只有绝对值的窗口不画条，文字照旧显示绝对值本身。
   const rows: QuotaCardRow[] = entry.windows.map((w) => {
     const titleKey = WINDOW_TITLE_KEYS[w.key];
-    const label = tokenPlanWindowLabel(t, provider, w.key) ?? (titleKey ? t(titleKey) : w.title);
+    const label = providerWindowLabel(t, provider, w.key) ?? (titleKey ? t(titleKey) : w.title);
     if (w.key === "extra_usage") {
       const spending = claudeSpending({ extra_used: w.used, extra_limit: w.total, extra_pct: w.usedPercent }, t);
       const only = entry.windows.length === 1;
@@ -147,7 +147,18 @@ export function QuotaEntryCard({
     }
     const usedPct =
       w.usedPercent ?? (w.used != null && w.total != null && w.total > 0 ? (w.used / w.total) * 100 : undefined);
-    const hasBar = usedPct != null && isFinite(usedPct);
+    const remain = usedPct != null && Number.isFinite(usedPct) ? 100 - Math.min(Math.max(usedPct, 0), 100) : null;
+    if (provider === "longcat" && w.key === "fuel" && w.used != null) {
+      // Amount-only legacy packages report the balance without a capacity.
+      const left = w.total != null ? w.total - w.used : w.used;
+      const amount = w.total != null ? left + " / " + w.total : String(left);
+      return {
+        key: w.key,
+        label,
+        remaining: remain,
+        resetText: t("credentials.longcat.remaining", { amount }),
+      };
+    }
     const absText =
       w.used != null && w.total != null
         ? t("credentials.windowUsedAbs", {
@@ -155,7 +166,7 @@ export function QuotaEntryCard({
             total: String(w.total),
           })
         : null;
-    if (!hasBar) {
+    if (remain == null) {
       const numText =
         w.used != null
           ? w.unit
@@ -172,13 +183,14 @@ export function QuotaEntryCard({
         delta: deltas?.[w.key],
       };
     }
-    const remain = Math.max(0, 100 - Math.min(Math.max(usedPct, 0), 100));
+    const inlineCounts = (provider === "longcat" || provider === "stepfun") && !w.resetsAt;
     return {
       key: w.key,
       label,
       remaining: remain,
       resetAt: w.resetsAt,
-      below: absText ?? undefined,
+      resetText: inlineCounts ? absText : undefined,
+      below: inlineCounts ? undefined : absText ?? undefined,
       delta: deltas?.[w.key],
     };
   });
@@ -187,10 +199,17 @@ export function QuotaEntryCard({
   // 是说明文字（中性灰，例：本地估算条目的「本地用量估算，非官方额度数据」、
   // 本地登录条目的「当前账号没有生效的订阅」。这类 message 以前只在
   // error/expired 时渲染，等于静默丢弃了这些说明）。显示条件与改版前一致。
-  const noticeText = provider === "mimo" && entry.status === "ok" && entry.message
+  let noticeText = provider === "mimo" && entry.status === "ok" && entry.message
     ? t(!entry.balance ? "credentials.mimo.walletUnavailable"
         : entry.planName ? "credentials.mimo.usageUnavailable" : "credentials.mimo.expiredPlan")
     : entry.message;
+  if (provider === "longcat" && entry.status === "ok") {
+    const expiry = entry.windows.find(w => w.key === "fuel")?.resetsAt;
+    noticeText = [
+      entry.message ? t("credentials.longcat.mainUnavailable") : null,
+      expiry ? t("credentials.longcat.expiry", { time: formatResetStamp(expiry) }) : null,
+    ].filter(Boolean).join(" · ");
+  }
   const notice = noticeText
     ? isError
       ? {

@@ -232,6 +232,7 @@ export interface SyncConfig {
   last_uploaded_provider_quota_ts?: number;
   last_uploaded_grok_quota_ts?: number;
   last_uploaded_bailian_quota_ts?: number;
+  last_uploaded_stepfun_quota_ts?: number;
   last_sync_at: number;
 }
 

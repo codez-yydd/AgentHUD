@@ -1,0 +1,36 @@
+[
+  {
+    "input": {"status": 1, "plan_family": 1, "five_hour_usage_left_rate": 0.995, "weekly_usage_left_rate": 0,
+      "weekly_usage_reset_time": "2030-01-01T00:00:00Z"},
+    "usedPercent": {"hour5": 0.5, "weekly": 100},
+    "resetMs": {"weekly": 1893456000000}
+  },
+  {
+    "input": {"plan_family": 2, "plan_credit_rate_limit": {
+      "subscription_credit_left_rate": 0.3, "subscription_credit_reset_time": 1893456000, "topup_credit_left_rate": 1
+    }},
+    "usedPercent": {"sub_credits": 70, "topup_credits": 0},
+    "resetMs": {"sub_credits": 1893456000000}
+  },
+  {
+    "input": {"plan_credit_rate_limit": {"topup_credit_left_rate": 0.2}},
+    "usedPercent": {"topup_credits": 80}
+  },
+  {
+    "input": {"plan_credit_rate_limit": {"credit_buckets": [
+      {"credit_total": 20, "credit_residual": 0}, {"credit_total": 80, "credit_residual": 80}
+    ]}},
+    "usedPercent": {"credits": 20}
+  },
+  {
+    "input": {"plan_family": 2, "five_hour_usage_left_rate": 0, "plan_credit_rate_limit": {
+      "subscription_credit_left_rate": 0, "subscription_credit_reset_time": 0, "credit_buckets": [{"credit_total": 40}]
+    }},
+    "usedPercent": {"sub_credits": 100}
+  },
+  {
+    "input": {"data": {"weeklyUsageLeftRate": 1, "weeklyUsageResetTime": 1893456000000}},
+    "usedPercent": {"weekly": 0},
+    "resetMs": {"weekly": 1893456000000}
+  }
+]

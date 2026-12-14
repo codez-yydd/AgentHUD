@@ -184,7 +184,8 @@ fn window_to_agent_window(window: &ProviderQuotaWindow) -> Option<crate::agent_q
     Some(crate::agent_quota_history::AgentQuotaWindow {
         key: window.key.clone(),
         used_pct,
-        reset_at: window.resets_at,
+        // LongCat reports the nearest package expiry, not a replenishment.
+        reset_at: if window.key == "fuel" { None } else { window.resets_at },
     })
 }
 
@@ -411,6 +412,7 @@ pub(crate) struct UploadCursors {
     pub standard: Option<i64>,
     pub grok: Option<i64>,
     pub bailian: Option<i64>,
+    pub stepfun: Option<i64>,
 }
 
 impl UploadCursors {
@@ -419,6 +421,7 @@ impl UploadCursors {
         match row.source.as_str() {
             "grok" if has(&["weekly", "credits"]) => &mut self.grok,
             "alibabatoken" if has(&["hour5", "weekly", "monthly"]) => &mut self.bailian,
+            "stepfun" if has(&["hour5", "weekly", "credits"]) => &mut self.stepfun,
             _ => &mut self.standard,
         }
     }
@@ -486,7 +489,7 @@ mod tests {
     use super::*;
 
     fn cursors(standard: i64, grok: Option<i64>) -> UploadCursors {
-        UploadCursors { standard: Some(standard), grok, bailian: None }
+        UploadCursors { standard: Some(standard), grok, ..Default::default() }
     }
 
     fn window(key: &str, used_percent: Option<f64>) -> ProviderQuotaWindow {
@@ -689,6 +692,39 @@ mod tests {
         ]);
         assert_eq!(local_sync_label("本地估算", &labels), "本地估算 (3)");
         assert_eq!(local_sync_label("其他", &labels), "其他");
+    }
+
+    #[test]
+    fn fuel_expiry_does_not_become_a_reset_in_history() {
+        let fuel = window("fuel", Some(30.0));
+        let snapshot = window_to_agent_window(&fuel).unwrap();
+        assert!(fuel.resets_at.is_some());
+        assert_eq!(snapshot.used_pct, 30.0);
+        assert!(snapshot.reset_at.is_none());
+    }
+
+    #[test]
+    fn stepfun_rollout_replays_only_new_windows() {
+        let path = std::env::temp_dir().join(format!("stepfun-{}.jsonl", uuid::Uuid::new_v4()));
+        let lines = ["hour5", "weekly", "credits", "sub_credits", "topup_credits"]
+            .into_iter().enumerate().map(|(i, key)| {
+                let mut reading = entry("ok");
+                reading.windows = vec![window(key, Some(0.0))];
+                reading.updated_at = i as i64 + 1;
+                serde_json::to_string(&entry_to_snapshot("stepfun", &reading)).unwrap()
+            }).collect::<Vec<_>>();
+        fs::write(&path, lines.join("\n")).unwrap();
+        let old = load_for_sync(&path, cursors(0, None)).unwrap();
+        assert_eq!(old.len(), 2);
+        let mut sent = UploadCursors::maxima(&old);
+        assert_eq!((sent.standard, sent.stepfun), (Some(5), None));
+        sent.stepfun = Some(0);
+        let replay = load_for_sync(&path, sent).unwrap();
+        assert_eq!(replay.len(), 3);
+        sent.stepfun = UploadCursors::maxima(&replay).stepfun;
+        assert_eq!(sent.stepfun, Some(3));
+        assert!(load_for_sync(&path, sent).unwrap().is_empty());
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

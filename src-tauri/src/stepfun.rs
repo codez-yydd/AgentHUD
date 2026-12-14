@@ -15,17 +15,17 @@
 //! 可能需要连 Oasis-Webid 一起复制）。
 //!
 //! 用量响应两形态（键名 snake_case，camelCase 别名兜底）：
-//! - 速率套餐（`plan_family` 缺失或 ≠2，或速率字段有非零值）：
+//! - 速率套餐（优先采用有重置时间的有效速率读数）：
 //!   `five_hour_usage_left_rate` / `weekly_usage_left_rate`（0-1 剩余率，
 //!   usedPercent=(1-left)*100）+ `*_usage_reset_time`（字符串/整数自适应）
 //!   → 双窗口 hour5「5小时窗口」/ weekly「本周」；
-//! - 积分套餐（`plan_family==2` 且速率字段为 0/缺失）：
+//! - 积分套餐（有独立积分数据或 plan_family==2）：
 //!   `plan_credit_rate_limit.subscription_credit_left_rate` +
 //!   `subscription_credit_reset_time` → sub_credits「订阅积分」；
 //!   `topup_credit_left_rate` → topup_credits「充值积分」（订阅/充值积分
 //!   百分比不可相加，分别成窗）；`credit_buckets[]`
-//!   （`{credit_total, credit_residual, expire_at, next_reset_at}`）存在时把
-//!   buckets 汇总剩余作订阅积分窗的 used/total 原始值。
+//!   （`{credit_total, credit_residual, expire_at, next_reset_at}`）
+//!   仅在没有独立积分比例且明细完整时用于计算合计，不归入订阅积分。
 //!
 //! 错误映射：401/403 → expired「Oasis-Token 无效或已过期…」；其他错误 → error。
 //!
@@ -36,7 +36,8 @@
 use crate::cookie_util::parse_time_flexible;
 use crate::provider_credentials::CredentialQuerySnapshot;
 use crate::provider_quota::{
-    flatten_response, get_any, now_ms, quota_http_agent, ProviderQuotaEntry, ProviderQuotaWindow,
+    flatten_response, get_any, now_ms, num_any, quota_http_agent, ProviderQuotaEntry,
+    ProviderQuotaWindow,
 };
 
 /// 站点根（Origin / Referer / 错误文案共用）。
@@ -56,8 +57,8 @@ fn strip_wrapping_quotes(s: &str) -> &str {
     let mut s = s.trim();
     while s.len() >= 2 {
         let b = s.as_bytes();
-        let paired = (b[0] == b'\'' && b[s.len() - 1] == b'\'')
-            || (b[0] == b'"' && b[s.len() - 1] == b'"');
+        let paired =
+            (b[0] == b'\'' && b[s.len() - 1] == b'\'') || (b[0] == b'"' && b[s.len() - 1] == b'"');
         if !paired {
             break;
         }
@@ -152,16 +153,27 @@ pub(crate) fn fetch_quota_entries(
             let usable = !token.is_empty() && token.matches('.').count() >= 2;
             let (raw, plan_name) = if !usable {
                 (
-                    Err("未能从粘贴内容中解析出 Oasis-Token，请复制 Cookie 里 Oasis-Token 的值".to_string()),
+                    Err(
+                        "未能从粘贴内容中解析出 Oasis-Token，请复制 Cookie 里 Oasis-Token 的值"
+                            .to_string(),
+                    ),
                     None,
                 )
             } else {
                 let device_id = device_id_from_token(&token);
                 let raw = fetch_post_raw(&agent, RATE_LIMIT_PATH, &token, device_id.as_deref());
                 // 套餐名非致命：请求或解析失败静默为 None，不影响用量条目
-                let plan_raw =
-                    fetch_post_raw(&agent, PLAN_STATUS_PATH, &token, device_id.as_deref());
-                (raw, plan_name_from_raw(&plan_raw))
+                let name = if matches!(&raw, Ok((200, _))) {
+                    plan_name_from_raw(&fetch_post_raw(
+                        &agent,
+                        PLAN_STATUS_PATH,
+                        &token,
+                        device_id.as_deref(),
+                    ))
+                } else {
+                    None
+                };
+                (raw, name)
             };
             entry_from_raw(&cred.id, &cred.label, &raw, plan_name)
         })
@@ -206,6 +218,9 @@ fn plan_name_from_raw(raw: &Result<(u16, Option<String>), String>) -> Option<Str
         return None;
     };
     let v = serde_json::from_str::<serde_json::Value>(body.trim()).ok()?;
+    if !response_ok(&v) {
+        return None;
+    }
     let subscription = find_first_obj_with_keys(&v, &["subscription"])?;
     subscription
         .get("name")
@@ -230,11 +245,12 @@ fn find_first_obj_with_keys<'a>(
                     }
                 }
             }
-            map.values().find_map(|val| find_first_obj_with_keys(val, keys))
+            map.values()
+                .find_map(|val| find_first_obj_with_keys(val, keys))
         }
-        serde_json::Value::Array(items) => {
-            items.iter().find_map(|it| find_first_obj_with_keys(it, keys))
-        }
+        serde_json::Value::Array(items) => items
+            .iter()
+            .find_map(|it| find_first_obj_with_keys(it, keys)),
         _ => None,
     }
 }
@@ -243,13 +259,23 @@ fn find_first_obj_with_keys<'a>(
 // 解析纯函数（网络无关，单测直接构造输入）
 // ============================================================
 
+// Some legacy successful responses omit status. Explicit failures can carry
+// placeholder quotas, which should never replace the last valid reading.
+fn response_ok(v: &serde_json::Value) -> bool {
+    let code = num_any(v, &["code"]);
+    if v.get("status").is_some() {
+        return num_any(v, &["status"]) == Some(1.0) && !matches!(code, Some(401.0 | 403.0));
+    }
+    v.get("code").is_none() || matches!(code, Some(0.0 | 200.0))
+}
+
 /// 剩余率（0-1）→ 已用百分比：usedPercent=(1-left)*100，clamp 0-100；
-/// 结果保留两位小数（消除浮点尾差，展示口径）；left 越出 0-1 视为脏值（None）。
+/// 保留很小的真实用量。越界的剩余率无效。
 fn used_percent_from_left(left: f64) -> Option<f64> {
     if !(0.0..=1.0).contains(&left) {
         return None;
     }
-    Some((((1.0 - left) * 100.0).clamp(0.0, 100.0) * 100.0).round() / 100.0)
+    Some(100.0 - left * 100.0)
 }
 
 /// 解析单凭证查询结果 → 展示条目（纯函数，网络无关，单测直接构造输入）。
@@ -274,7 +300,10 @@ fn entry_from_raw(
     };
 
     let Ok((http_status, body)) = raw else {
-        return fail("error", format!("StepFun 额度{}", raw.as_ref().unwrap_err()));
+        return fail(
+            "error",
+            format!("StepFun 额度{}", raw.as_ref().unwrap_err()),
+        );
     };
     // Oasis-Token 被服务端拒绝：视为凭证过期（凭证卡显示「已过期」徽章）。
     // JWT 解不出 device_id（未带 Oasis-Webid）时服务端也可能 401，提示里
@@ -286,7 +315,10 @@ fn entry_from_raw(
         );
     }
     if *http_status != 200 {
-        return fail("error", format!("StepFun 额度查询失败（HTTP {http_status}）"));
+        return fail(
+            "error",
+            format!("StepFun 额度查询失败（HTTP {http_status}）"),
+        );
     }
     let Some(body) = body.as_deref().filter(|b| !b.trim().is_empty()) else {
         return fail("error", "StepFun 额度响应为空".to_string());
@@ -295,6 +327,13 @@ fn entry_from_raw(
         return fail("error", "StepFun 额度响应解析失败".to_string());
     };
 
+    if !response_ok(&v) {
+        return if matches!(num_any(&v, &["code"]), Some(401.0 | 403.0)) {
+            fail("expired", "StepFun 登录已失效，请更新 Token".into())
+        } else {
+            fail("error", "StepFun 暂未返回有效额度".into())
+        };
+    }
     let windows = parse_windows(&v);
     if windows.is_empty() {
         return fail("error", "StepFun 额度响应缺少配额数据".to_string());
@@ -312,23 +351,39 @@ fn entry_from_raw(
     }
 }
 
-/// 从用量响应提取窗口组（纯函数）：速率套餐（plan_family 缺失/≠2，或速率
-/// 字段有非零值）优先；plan_family==2 且速率字段全 0/缺失时按积分套餐解析
-/// （订阅积分与充值积分百分比不可相加，分别成窗）。无任何窗口返回空数组
-/// （由调用方报 error）。
+fn reset_time(v: &serde_json::Value, keys: &[&str]) -> Option<i64> {
+    get_any(v, keys)
+        .and_then(parse_time_flexible)
+        .filter(|t| (1_000_000_000_000..=253402300799999).contains(t))
+}
+
 fn parse_windows(v: &serde_json::Value) -> Vec<ProviderQuotaWindow> {
-    let plan_family = crate::provider_quota::num_any(v, &["plan_family", "planFamily"]);
-    let five_left =
-        crate::provider_quota::num_any(v, &["five_hour_usage_left_rate", "fiveHourUsageLeftRate"]);
-    let weekly_left =
-        crate::provider_quota::num_any(v, &["weekly_usage_left_rate", "weeklyUsageLeftRate"]);
-    let rate_available = five_left.map(|l| l != 0.0).unwrap_or(false)
-        || weekly_left.map(|l| l != 0.0).unwrap_or(false);
-    let is_credit_plan = plan_family == Some(2.0) && !rate_available;
-    if is_credit_plan {
-        return parse_credit_windows(v);
+    let data = v.get("data").filter(|data| data.is_object()).unwrap_or(v);
+    let rates = parse_rate_windows(
+        data,
+        num_any(
+            data,
+            &["five_hour_usage_left_rate", "fiveHourUsageLeftRate"],
+        ),
+        num_any(data, &["weekly_usage_left_rate", "weeklyUsageLeftRate"]),
+    );
+    if rates.iter().any(|w| w.resets_at.is_some()) {
+        return rates;
     }
-    parse_rate_windows(v, five_left, weekly_left)
+    let credit = get_any(data, &["plan_credit_rate_limit", "planCreditRateLimit"]);
+    if let Some(credit) = credit {
+        let credits = parse_credit_windows(credit);
+        if !credits.is_empty() {
+            return credits;
+        }
+    }
+    // Credit plans often contain two zero-valued placeholder rate fields.
+    if (num_any(data, &["plan_family", "planFamily"]) == Some(2.0) || credit.is_some())
+        && rates.iter().all(|w| w.used_percent == Some(100.0))
+    {
+        return vec![];
+    }
+    rates
 }
 
 /// 速率套餐双窗口（纯函数）：left_rate 任一有值才产出对应窗口；
@@ -359,94 +414,91 @@ fn parse_rate_windows(
             Some(ProviderQuotaWindow {
                 key: (*key).to_string(),
                 title: (*title).to_string(),
-                used_percent: used_percent_from_left(left),
+                used_percent: Some(used_percent_from_left(left)?),
                 used: None,
                 total: None,
                 unit: None,
-                resets_at: get_any(v, reset_keys).and_then(parse_time_flexible),
+                resets_at: reset_time(v, reset_keys),
             })
         })
         .collect()
 }
 
-/// 积分套餐双窗口（纯函数）：
-/// - sub_credits「订阅积分」：subscription_credit_left_rate 反推百分比；
-///   credit_buckets[] 存在时汇总 residual/total 作 used/total 原始值
-///   （used = Σtotal - Σresidual）；reset 优先 subscription_credit_reset_time，
-///   缺失时 buckets 内 next_reset_at 兜底；
-/// - topup_credits「充值积分」：topup_credit_left_rate 反推百分比。
-fn parse_credit_windows(v: &serde_json::Value) -> Vec<ProviderQuotaWindow> {
-    let credit = get_any(v, &["plan_credit_rate_limit", "planCreditRateLimit"])
-        .filter(|c| c.is_object());
-    let mut windows = Vec::new();
-
-    // 订阅积分：left_rate 与 buckets 任一有值即产出
-    let sub_left = credit.and_then(|c| {
-        crate::provider_quota::num_any(c, &["subscription_credit_left_rate", "subscriptionCreditLeftRate"])
-    });
-    let buckets = credit
-        .and_then(|c| get_any(c, &["credit_buckets", "creditBuckets"]))
-        .and_then(|b| b.as_array());
-    let (sum_total, sum_residual): (Option<f64>, Option<f64>) = match buckets {
-        Some(items) if !items.is_empty() => {
-            let total: f64 = items
-                .iter()
-                .filter_map(|b| crate::provider_quota::num_any(b, &["credit_total", "creditTotal"]))
-                .sum();
-            let residual: f64 = items
-                .iter()
-                .filter_map(|b| {
-                    crate::provider_quota::num_any(b, &["credit_residual", "creditResidual"])
-                })
-                .sum();
-            (Some(total), Some(residual))
+/// The buckets may span both types of credit. Totals and residuals must
+/// cover exactly the same buckets, and a partial renewal is not a full reset.
+fn combined_credits(credit: &serde_json::Value) -> Option<ProviderQuotaWindow> {
+    let buckets = get_any(credit, &["credit_buckets", "creditBuckets"])?.as_array()?;
+    let mut capacity = 0.0;
+    let mut balance = 0.0;
+    let next = |item: &serde_json::Value| reset_time(item, &["next_reset_at", "nextResetAt"]);
+    let mut resets_at = next(buckets.first()?);
+    for bucket in buckets {
+        let size = num_any(bucket, &["credit_total", "creditTotal"]).filter(|n| *n > 0.0)?;
+        let left = num_any(bucket, &["credit_residual", "creditResidual"])
+            .filter(|n| (0.0..=size).contains(n))?;
+        capacity += size;
+        balance += left;
+        if next(bucket) != resets_at {
+            resets_at = None;
         }
-        _ => (None, None),
-    };
-    if sub_left.is_some() || sum_total.is_some() {
-        let sub_reset = credit
-            .and_then(|c| {
-                get_any(c, &["subscription_credit_reset_time", "subscriptionCreditResetTime"])
-            })
-            .and_then(parse_time_flexible)
-            .or_else(|| {
-                buckets
-                    .and_then(|items| {
-                        items
-                            .iter()
-                            .find_map(|b| get_any(b, &["next_reset_at", "nextResetAt"]))
-                    })
-                    .and_then(parse_time_flexible)
-            });
-        let used = match (sum_total, sum_residual) {
-            (Some(t), Some(r)) => Some((t - r).max(0.0)),
-            _ => None,
+    }
+    if !capacity.is_finite() || !balance.is_finite() {
+        return None;
+    }
+    Some(ProviderQuotaWindow {
+        key: "credits".into(),
+        title: "积分合计".into(),
+        used_percent: used_percent_from_left(balance / capacity),
+        used: Some(capacity - balance),
+        total: Some(capacity),
+        unit: Some("积分".into()),
+        resets_at,
+    })
+}
+
+fn parse_credit_windows(credit: &serde_json::Value) -> Vec<ProviderQuotaWindow> {
+    let mut windows = Vec::new();
+    for (key, title, fields) in [
+        (
+            "sub_credits",
+            "订阅积分",
+            [
+                "subscription_credit_left_rate",
+                "subscriptionCreditLeftRate",
+            ],
+        ),
+        (
+            "topup_credits",
+            "充值积分",
+            ["topup_credit_left_rate", "topupCreditLeftRate"],
+        ),
+    ] {
+        let Some(percent) = num_any(credit, &fields).and_then(used_percent_from_left) else {
+            continue;
+        };
+        let resets_at = if key == "sub_credits" {
+            reset_time(
+                credit,
+                &[
+                    "subscription_credit_reset_time",
+                    "subscriptionCreditResetTime",
+                ],
+            )
+        } else {
+            None
         };
         windows.push(ProviderQuotaWindow {
-            key: "sub_credits".to_string(),
-            title: "订阅积分".to_string(),
-            used_percent: sub_left.and_then(used_percent_from_left),
-            used,
-            total: sum_total,
-            unit: Some("积分".to_string()),
-            resets_at: sub_reset,
-        });
-    }
-
-    // 充值积分：left_rate 有值才产出（与订阅积分不可相加，独立成窗）
-    let topup_left = credit.and_then(|c| {
-        crate::provider_quota::num_any(c, &["topup_credit_left_rate", "topupCreditLeftRate"])
-    });
-    if let Some(left) = topup_left {
-        windows.push(ProviderQuotaWindow {
-            key: "topup_credits".to_string(),
-            title: "充值积分".to_string(),
-            used_percent: used_percent_from_left(left),
+            key: key.into(),
+            title: title.into(),
+            used_percent: Some(percent),
             used: None,
             total: None,
-            unit: Some("积分".to_string()),
-            resets_at: None,
+            unit: None,
+            resets_at,
         });
+    }
+    if windows.is_empty() {
+        windows.extend(combined_credits(credit));
     }
     windows
 }
@@ -469,14 +521,89 @@ mod tests {
     /// 构造测试用 JWT：header.payload.signature（payload 为 base64url JSON）。
     fn make_jwt(payload_json: &str) -> String {
         use base64::Engine;
-        let header =
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("{\"alg\":\"HS256\"}");
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("{\"alg\":\"HS256\"}");
         let payload =
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload_json.as_bytes());
         format!("{header}.{payload}.sig")
     }
 
     /// 速率套餐样例：双窗口 + 剩余率反推百分比（0.7 → 30%）+ reset 字符串。
+    #[test]
+    fn community_quota_samples() {
+        for case in crate::quota_samples::cases(include_str!("../fixtures/quota/stepfun.json")) {
+            let result = entry_from_raw(CRED_ID, LABEL, &ok_raw(&case.input.to_string()), None);
+            assert_eq!(result.status, "ok");
+            case.check(&result.windows, None);
+        }
+    }
+
+    #[test]
+    fn invalid_fields_do_not_publish_placeholder_windows() {
+        for body in [
+            r#"{"status":0,"weekly_usage_left_rate":1,"message":"private fixture"}"#,
+            r#"{"plan_family":2,"plan_credit_rate_limit":{"credit_buckets":[{"credit_total":1,"credit_residual":2}]}}"#,
+            r#"{"weekly_usage_left_rate":1.5}"#,
+            r#"{"code":503,"weekly_usage_left_rate":1}"#,
+            r#"{"weekly_usage_left_rate":0,"plan_credit_rate_limit":{"credit_buckets":[{"credit_total":80}]}}"#,
+            r#"{"plan_family":2,"weekly_usage_left_rate":0,"weekly_usage_reset_time":0}"#,
+        ] {
+            let entry = entry_from_raw(CRED_ID, LABEL, &ok_raw(body), None);
+            assert_eq!(entry.status, "error");
+            assert!(entry.windows.is_empty());
+            assert!(!entry.message.unwrap().contains("private fixture"));
+        }
+    }
+
+    #[test]
+    fn different_bucket_resets_do_not_imply_one_refill() {
+        let raw = ok_raw(
+            r#"{"planCreditRateLimit":{"creditBuckets":[
+            {"creditTotal":10,"creditResidual":5,"nextResetAt":1893456000},
+            {"creditTotal":40,"creditResidual":20,"nextResetAt":1893556000}
+        ]}}"#,
+        );
+        let entry = entry_from_raw(CRED_ID, LABEL, &raw, None);
+        assert_eq!(entry.windows[0].used_percent, Some(50.0));
+        assert_eq!(entry.windows[0].resets_at, None);
+    }
+
+    #[test]
+    fn bucket_only_percent_uses_the_combined_capacity() {
+        let raw = ok_raw(
+            r#"{"plan_family":2,"plan_credit_rate_limit":{"credit_buckets":[
+            {"credit_total":20,"credit_residual":10},{"credit_total":80,"credit_residual":80}
+        ]}}"#,
+        );
+        let entry = entry_from_raw(CRED_ID, LABEL, &raw, None);
+        assert_eq!(entry.windows[0].key, "credits");
+        assert_eq!(entry.windows[0].used_percent, Some(10.0));
+        assert_eq!(entry.windows[0].used, Some(10.0));
+        assert_eq!(entry.windows[0].total, Some(100.0));
+    }
+
+    #[test]
+    fn missing_residual_does_not_fabricate_exhaustion() {
+        let raw = ok_raw(
+            r#"{"plan_family":2,"plan_credit_rate_limit":{
+            "topup_credit_left_rate":0.5,"credit_buckets":[{"credit_total":100}]
+        }}"#,
+        );
+        let entry = entry_from_raw(CRED_ID, LABEL, &raw, None);
+        assert_eq!(entry.windows.len(), 1);
+        assert_eq!(entry.windows[0].key, "topup_credits");
+    }
+
+    #[test]
+    fn exhausted_rolling_limit_with_reset_wins_over_placeholder_credits() {
+        let raw = ok_raw(
+            r#"{"plan_family":2,"weekly_usage_left_rate":0,"weekly_usage_reset_time":1893456000,
+            "plan_credit_rate_limit":{"subscription_credit_left_rate":1}}"#,
+        );
+        let entry = entry_from_raw(CRED_ID, LABEL, &raw, None);
+        assert_eq!(entry.windows[0].key, "weekly");
+        assert_eq!(entry.windows[0].used_percent, Some(100.0));
+    }
+
     #[test]
     fn parses_rate_plan_dual_windows() {
         let raw = ok_raw(
@@ -508,7 +635,7 @@ mod tests {
     }
 
     /// 积分套餐样例：plan_family==2 且速率字段为 0 → sub/topup 双窗，
-    /// buckets 汇总作订阅积分窗 used/total 原始值。
+    /// 混合积分明细不能归入订阅积分窗。
     #[test]
     fn parses_credit_plan_with_buckets() {
         let raw = ok_raw(
@@ -533,10 +660,8 @@ mod tests {
         let sub = &entry.windows[0];
         assert_eq!(sub.key, "sub_credits");
         assert_eq!(sub.title, "订阅积分");
-        assert_eq!(sub.used_percent, Some(45.0)); // (1-0.55)*100
-        assert_eq!(sub.total, Some(1500.0)); // 1000 + 500
-        assert_eq!(sub.used, Some(650.0)); // (1000-600) + (500-250)
-        assert_eq!(sub.unit.as_deref(), Some("积分"));
+        assert!((sub.used_percent.unwrap() - 45.0).abs() < 1e-8); // (1-0.55)*100
+        assert!(sub.total.is_none() && sub.used.is_none());
         assert_eq!(sub.resets_at, Some(1_919_721_600_000)); // ISO → 毫秒
 
         let topup = &entry.windows[1];
@@ -602,7 +727,10 @@ mod tests {
             let msg = entry.message.as_deref().unwrap_or("");
             assert!(msg.contains("Oasis-Token"), "文案应指向 Oasis-Token: {msg}");
             assert!(msg.contains("platform.stepfun.com"));
-            assert!(msg.contains("Oasis-Webid"), "401 文案应提示核对 Oasis-Webid");
+            assert!(
+                msg.contains("Oasis-Webid"),
+                "401 文案应提示核对 Oasis-Webid"
+            );
             assert!(!msg.contains("eyJ"), "错误消息不得含 token 片段");
             assert!(entry.windows.is_empty());
         }
@@ -673,7 +801,10 @@ mod tests {
         assert_eq!(extract_token(jwt), jwt);
         assert_eq!(extract_token("Oasis-Token=abc.def.gh"), "abc.def.gh");
         assert_eq!(extract_token("oasis-token: abc.def.gh"), "abc.def.gh");
-        assert_eq!(extract_token("Cookie: Oasis-Token=abc.def.gh"), "abc.def.gh");
+        assert_eq!(
+            extract_token("Cookie: Oasis-Token=abc.def.gh"),
+            "abc.def.gh"
+        );
         assert_eq!(extract_token(" \"a.b.c\" "), "a.b.c");
         // 整串 cookie（含 Oasis-Webid）：只取 Oasis-Token 段
         assert_eq!(
