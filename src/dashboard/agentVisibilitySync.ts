@@ -7,6 +7,9 @@
  *     同窗 window 事件与跨窗 Tauri 事件（zbar://credentials-changed）双路：
  *     凭证操作 UI 全在悬浮窗（CredentialsCard / 添加服务表单），跨窗事件
  *     让本 hook 在主窗口在场时接住联动（= 升级前悬浮窗内联动的等价行为）；
+ *     主窗聚焦/恢复可见时仅对尚未发现的 Grok 补一次本地检查（合并连续的
+ *     visibilitychange/focus，识别外部终端刚完成的 grok login；不轮询，
+ *     已有账号的周期切换与退出仍由 useLoginChange 和本地历史负责）；
  *  2) 「有凭证自动显示」：presence 由无到有的瞬间 enableAgentByCredential
  *     （幂等；显式关闭过的 agent 不再自动开启）；
  *  3) visibility 变化监听：同窗 window 事件 + 跨窗 zbar://agent-visibility-
@@ -63,6 +66,9 @@ export function useAgentVisibilitySync(): {
   const [agentVisibility, setAgentVisibility] = useState<AgentVisibility>(() =>
     loadAgentVisibility()
   );
+  // focus/visibility 补查读取最新 presence，不把探测结果绑进监听 effect。
+  const credentialPresenceRef = useRef(credentialPresence);
+  credentialPresenceRef.current = credentialPresence;
 
   // 设置页开关写路径（主窗口是唯一设置入口；写 localStorage + Rust 镜像 +
   // 跨窗广播，悬浮窗监听后重读刷新 tab 显隐）。显式关闭标记：手动关闭的
@@ -94,8 +100,12 @@ export function useAgentVisibilitySync(): {
   //    provider（同窗事件源：未来主窗口内的凭证操作；跨窗事件源：悬浮窗
   //    的 CredentialsCard / 添加服务表单，见 notifyCredentialsChanged）
   useEffect(() => {
+    let alive = true;
+    let grokSeq = 0;
+    let resumeTimer: number | undefined;
     const probe = (providers: readonly string[]) => {
       for (const p of providers) {
+        const seq = p === "grok" ? ++grokSeq : 0;
         // deepseek 是混合型 provider：有手动 API Key 走开放平台余额接口，
         // 没有 Key 时后端回退到 DSH 本地登录条目（grant）。两条路任一存在
         // 都应置 presence=true，才能触发联动开启 dsh tab（与悬浮窗同款口径）。
@@ -108,11 +118,13 @@ export function useAgentVisibilitySync(): {
               ]).then(([hasKey, hasGrant]) => hasKey || hasGrant)
             : hasProviderCredentials(p);
         presence$
-          .then((has) =>
+          .then((has) => {
+            if (!alive) return;
+            if (p === "grok" && seq !== grokSeq) return;
             setCredentialPresence((prev) =>
               prev[p] === has ? prev : { ...prev, [p]: has }
-            )
-          )
+            );
+          })
           .catch(() => {
             // 探测失败视为无凭证（不触发自动开启），不阻断启动
           });
@@ -131,11 +143,32 @@ export function useAgentVisibilitySync(): {
     const onWindowEvent = (e: Event) => {
       onCredentialsChanged((e as CustomEvent<{ provider: string }>).detail?.provider);
     };
+    // 恢复可见时系统常先发 visibilitychange 再发 focus，用一个短定时器
+    // 合并这对连续事件；仅补查尚未发现的 Grok，已有账号的登录周期切换与
+    // 退出仍由 useLoginChange 和本地历史负责。卸载或已切回隐藏窗口时丢弃
+    // 待执行的检查。
+    const scheduleGrokCheck = () => {
+      if (resumeTimer !== undefined) return;
+      resumeTimer = window.setTimeout(() => {
+        resumeTimer = undefined;
+        if (!alive || document.visibilityState !== "visible") return;
+        if (!credentialPresenceRef.current.grok) probe(["grok"]);
+      }, 50);
+    };
+    const onResume = () => {
+      if (document.visibilityState === "visible") scheduleGrokCheck();
+    };
     window.addEventListener(CREDENTIALS_CHANGED_EVENT, onWindowEvent);
+    document.addEventListener("visibilitychange", onResume);
+    window.addEventListener("focus", onResume);
     const stopBridge = bridgeCredentialChanges();
     return () => {
+      alive = false;
+      if (resumeTimer !== undefined) window.clearTimeout(resumeTimer);
       stopBridge();
       window.removeEventListener(CREDENTIALS_CHANGED_EVENT, onWindowEvent);
+      document.removeEventListener("visibilitychange", onResume);
+      window.removeEventListener("focus", onResume);
     };
   }, []);
 

@@ -1025,6 +1025,116 @@ async function checkCursorWeeklyDashboard(shell) {
   await pause(150);
 }
 
+async function checkDashboardGrokDiscovery(shell) {
+  const {
+    loadAgentVisibility, saveAgentVisibility, AGENT_VISIBILITY_EVENT,
+    CREDENTIALS_CHANGED_EVENT, markAgentManuallyDisabled,
+    clearAgentManuallyDisabled, isAgentManuallyDisabled,
+  } = await import("../src/agentVisibility");
+  const originalVisibility = loadAgentVisibility();
+  const originalHistory = providerHistory;
+  const originalPresent = grokPresent;
+  const originalDisabled = isAgentManuallyDisabled("grok");
+  const now = Date.now();
+  const grokRow = (login_period, label, used_pct) => ({
+    source: "grok", login_period, ts: now - 20, plan_type: null, label,
+    plan_name: null, balance: null, message: null,
+    windows: [{ key: "weekly", used_pct, reset_at: now + 86400000 }],
+  });
+  const setGrokVisible = async visible => {
+    saveAgentVisibility(Object.fromEntries(
+      Object.keys(loadAgentVisibility()).map(id => [id, id === "grok" && visible])
+    ));
+    window.dispatchEvent(new Event(AGENT_VISIBILITY_EVENT));
+    await pause(150);
+  };
+  const cardFor = label => [...shell.querySelectorAll(".db-qc-instrument")].find(
+    node => node.querySelector(".db-qc-instrument__title")?.textContent === label
+  );
+  const liveReads = () =>
+    grokQuotaCalls + usageReads + ranges.length + cliQueries.length +
+    cursorQueries.length + forecastReads;
+  const notifyGrokCredentials = () =>
+    window.dispatchEvent(new CustomEvent(CREDENTIALS_CHANGED_EVENT, {
+      detail: { provider: "grok" },
+    }));
+
+  try {
+    clearAgentManuallyDisabled("grok");
+    providerHistory = [];
+    grokPresent = false;
+    await setGrokVisible(false);
+    notifyGrokCredentials();
+    await emit("zbar://dashboard-navigate", "quota");
+    await pause(250);
+    assert(!loadAgentVisibility().grok && !isAgentManuallyDisabled("grok"),
+      "Grok discovery started from a non-default visibility state");
+
+    // 隐藏期间外部首次登录：show(true) 连续发 visibilitychange/focus，
+    // 只补查一次并自动开启 Grok，读数来自本地历史而非实时查询。
+    show(false);
+    await pause(80);
+    grokPresent = true;
+    providerHistory = [grokRow("grok-hidden", "Grok local", 37)];
+    const hiddenReads = liveReads();
+    const hiddenProbes = grokPresenceCalls;
+    show(true);
+    await pause(300);
+    assert(grokPresenceCalls === hiddenProbes + 1 &&
+      loadAgentVisibility().grok &&
+      cardFor("Grok·Grok local")?.textContent.includes("63%"),
+      "Hidden Grok login was not discovered once or not read from local history");
+    assert(liveReads() === hiddenReads,
+      "Grok discovery issued a live query");
+
+    // 主窗保持可见、仅恢复焦点也要发现外部登录。
+    grokPresent = false;
+    providerHistory = [];
+    notifyGrokCredentials();
+    await setGrokVisible(false);
+    grokPresent = true;
+    providerHistory = [grokRow("grok-focus", "Grok focus", 37)];
+    const focusReads = liveReads();
+    const focusProbes = grokPresenceCalls;
+    window.dispatchEvent(new Event("focus"));
+    await pause(300);
+    assert(grokPresenceCalls === focusProbes + 1 &&
+      loadAgentVisibility().grok &&
+      cardFor("Grok·Grok focus")?.textContent.includes("63%"),
+      "Focus-only Grok login was not discovered once or not read from local history");
+    assert(liveReads() === focusReads,
+      "Focus-only Grok discovery issued a live query");
+
+    // 用户显式关闭后，再次出现外部登录也只探测、不重开。
+    markAgentManuallyDisabled("grok");
+    grokPresent = false;
+    providerHistory = [];
+    notifyGrokCredentials();
+    await setGrokVisible(false);
+    grokPresent = true;
+    providerHistory = [grokRow("grok-closed", "Grok closed", 37)];
+    const closedReads = liveReads();
+    const closedProbes = grokPresenceCalls;
+    window.dispatchEvent(new Event("focus"));
+    await pause(300);
+    assert(grokPresenceCalls === closedProbes + 1 &&
+      !loadAgentVisibility().grok &&
+      isAgentManuallyDisabled("grok") &&
+      !cardFor("Grok·Grok closed"),
+      "Manually closed Grok was reopened or its hidden history resurrected it");
+    assert(liveReads() === closedReads,
+      "Manually closed Grok discovery issued a live query");
+  } finally {
+    if (originalDisabled) markAgentManuallyDisabled("grok");
+    else clearAgentManuallyDisabled("grok");
+    providerHistory = originalHistory;
+    grokPresent = originalPresent;
+    saveAgentVisibility(originalVisibility);
+    window.dispatchEvent(new Event(AGENT_VISIBILITY_EVENT));
+    notifyGrokCredentials();
+  }
+}
+
 async function checkCursorRefresh(shell) {
   cursorQueries.length = 0;
   await emit("zbar://dashboard-navigate", "quota");
@@ -1937,6 +2047,7 @@ async function run() {
     await checkCursorWeeklyHelpers();
     await checkCursorWeeklyDashboard(shell);
     await checkDeviceLogin(shell);
+    await checkDashboardGrokDiscovery(shell);
   } else {
     assert(shell.querySelector(".p-tabs") && ranges.length === 1, "Unexpected first request count");
     show(false);
