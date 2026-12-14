@@ -273,6 +273,26 @@ pub fn fetch_fx_rate() -> Result<(f64, String), String> {
 // 宽松数值反序列化（Cursor API 部分数字序列化为字符串）
 // ============================================================
 
+const MAX_SAFE_CENTS: u64 = 9_007_199_254_740_991;
+
+fn parse_nonnegative_cents(value: &serde_json::Value) -> Option<i64> {
+    let cents = match value {
+        serde_json::Value::Number(number) => number.as_u64()?,
+        serde_json::Value::String(text)
+            if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            text.parse::<u64>().ok()?
+        }
+        _ => return None,
+    };
+    (cents <= MAX_SAFE_CENTS).then_some(cents as i64)
+}
+
+fn opt_strict_cents<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
+    let value: Option<serde_json::Value> = Option::deserialize(d)?;
+    Ok(value.as_ref().and_then(parse_nonnegative_cents))
+}
+
 fn opt_i64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
     let v: Option<serde_json::Value> = Option::deserialize(d)?;
     match v {
@@ -327,7 +347,6 @@ struct UsageSummary {
     #[serde(default)]
     individual_usage: Option<IndividualUsage>,
     #[serde(default)]
-    #[allow(dead_code)]
     team_usage: Option<TeamUsage>,
 }
 
@@ -338,6 +357,8 @@ struct IndividualUsage {
     plan: Option<PlanUsage>,
     #[serde(default)]
     on_demand: Option<OnDemandUsage>,
+    #[serde(default, deserialize_with = "deserialize_cursor_budget")]
+    overall: Option<CursorBudgetInfo>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -345,9 +366,9 @@ struct IndividualUsage {
 struct PlanUsage {
     #[serde(default)]
     enabled: Option<bool>,
-    #[serde(default, deserialize_with = "opt_i64")]
+    #[serde(default, deserialize_with = "opt_strict_cents")]
     used: Option<i64>,
-    #[serde(default, deserialize_with = "opt_i64")]
+    #[serde(default, deserialize_with = "opt_strict_cents")]
     limit: Option<i64>,
     #[serde(default, deserialize_with = "opt_i64")]
     remaining: Option<i64>,
@@ -374,12 +395,12 @@ struct OnDemandUsage {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[allow(dead_code)]
 struct TeamUsage {
     #[serde(default)]
+    #[allow(dead_code)]
     on_demand: Option<OnDemandUsage>,
-    #[serde(default)]
-    pooled: Option<OnDemandUsage>,
+    #[serde(default, deserialize_with = "deserialize_cursor_budget")]
+    pooled: Option<CursorBudgetInfo>,
 }
 
 /// GET /api/auth/me 的响应
@@ -913,21 +934,76 @@ pub struct CursorPlanInfo {
 /// 前后空白都不敏感）。这两种**没有订阅额度**，不能当"有额度订阅"看。
 const FREE_MEMBERSHIPS: &[&str] = &["free", "hobby"];
 
-/// 该账号是否有付费订阅（决定 HUD 停靠条要不要常驻这个 agent）。
+/// 已知付费档位。未知档位不能只凭非空 membership 或 enabled=true 判成付费。
+const PAID_MEMBERSHIPS: &[&str] = &[
+    "pro",
+    "pro_plus",
+    "pro-plus",
+    "pro+",
+    "pro_legacy",
+    "pro-legacy",
+    "pro_student",
+    "pro-student",
+    "ultra",
+    "business",
+    "team",
+    "teams",
+    "enterprise",
+    "start",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MembershipTier {
+    Free,
+    Paid,
+    Unknown,
+}
+
+fn membership_tier(membership: Option<&str>) -> MembershipTier {
+    let Some(value) = membership.map(str::trim).filter(|value| !value.is_empty()) else {
+        return MembershipTier::Unknown;
+    };
+    if FREE_MEMBERSHIPS
+        .iter()
+        .any(|tier| value.eq_ignore_ascii_case(tier))
+    {
+        MembershipTier::Free
+    } else if PAID_MEMBERSHIPS
+        .iter()
+        .any(|tier| value.eq_ignore_ascii_case(tier))
+    {
+        MembershipTier::Paid
+    } else {
+        MembershipTier::Unknown
+    }
+}
+
+fn is_positive_pct(value: Option<f64>) -> bool {
+    value.is_some_and(|pct| pct.is_finite() && pct > 0.0)
+}
+
+fn has_positive_plan_evidence(plan: &CursorPlanInfo) -> bool {
+    plan.used_cents.is_some_and(|cents| cents > 0)
+        || plan.limit_cents.is_some_and(|cents| cents > 0)
+        || is_positive_pct(plan.auto_pct)
+        || is_positive_pct(plan.api_pct)
+        || is_positive_pct(plan.total_pct)
+}
+
+/// 该账号是否有付费订阅（决定 HUD 停靠条、历史与面板是否按付费档展示）。
 ///
 /// 为什么需要单独判定：免费账号的 `usage-summary` 同样返回 `plan`，而且
 /// `autoPercentUsed` / `apiPercentUsed` / `totalPercentUsed` 都是 0、
 /// `used` / `limit` / `remaining` 也是 0——"plan 存在且有百分比"区分不了
-/// 「没订阅」和「有订阅但本周期还没用量」。判据按可信度分三层：
-/// 1. `membershipType` 明确是 free / hobby → 没订阅；
-/// 2. `membershipType` 是其它非空值（pro / pro_plus / ultra / business /
-///    team …）→ 有订阅。**不能再看金额**：团队档可能 limit 为 0（不限量）；
-/// 3. `membershipType` 缺失（旧接口/异常响应）→ 退回看额度痕迹：limit 或
-///    used 大于 0 才算有订阅，全 0 视为免费。
+/// 「没订阅」和「有订阅但本周期还没用量」。
 pub fn plan_is_paid(membership: Option<&str>, plan: &CursorPlanInfo) -> bool {
-    match membership.map(|value| value.trim().to_ascii_lowercase()) {
-        Some(value) if !value.is_empty() => !FREE_MEMBERSHIPS.contains(&value.as_str()),
-        _ => plan.limit_cents.unwrap_or(0) > 0 || plan.used_cents.unwrap_or(0) > 0,
+    if plan.enabled == Some(false) {
+        return false;
+    }
+    match membership_tier(membership) {
+        MembershipTier::Free => false,
+        MembershipTier::Paid => true,
+        MembershipTier::Unknown => has_positive_plan_evidence(plan),
     }
 }
 
@@ -947,6 +1023,50 @@ pub struct CursorOnDemandInfo {
     pub used_cents: Option<i64>,
     pub limit_cents: Option<i64>,
     pub remaining_cents: Option<i64>,
+}
+
+/// Cursor 团队/企业成员的个人消费限额或团队共享额度（美分）。
+/// 缺失/null 或非法数值均为未知；零上限不算有限上限。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CursorBudgetInfo {
+    pub used_cents: Option<i64>,
+    pub limit_cents: Option<i64>,
+    pub remaining_cents: Option<i64>,
+}
+
+fn budget_from_value(value: &serde_json::Value) -> Option<CursorBudgetInfo> {
+    let block = value.as_object()?;
+    match block.get("enabled") {
+        None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(true)) => {}
+        Some(_) => return None,
+    }
+
+    let used_cents = block.get("used").and_then(parse_nonnegative_cents);
+    let limit_cents = block
+        .get("limit")
+        .and_then(parse_nonnegative_cents)
+        .filter(|cents| *cents > 0);
+    let remaining_cents = block.get("remaining").and_then(parse_nonnegative_cents);
+    if limit_cents.is_none()
+        && used_cents.unwrap_or(0) == 0
+        && remaining_cents.unwrap_or(0) == 0
+    {
+        return None;
+    }
+    Some(CursorBudgetInfo {
+        used_cents,
+        limit_cents,
+        remaining_cents,
+    })
+}
+
+/// 共同解码 `individualUsage.overall` 与 `teamUsage.pooled`。
+/// 只保留已知的严格整数美分，不把原始 JSON 子树存入订阅缓存。
+fn deserialize_cursor_budget<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<CursorBudgetInfo>, D::Error> {
+    let value: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    Ok(value.as_ref().and_then(budget_from_value))
 }
 
 /// Event aggregates for usage-only views. No account, plan or billing fields.
@@ -994,6 +1114,10 @@ pub struct CursorSnapshot {
     pub billing_cycle_end: Option<String>,
     pub plan: Option<CursorPlanInfo>,
     pub on_demand: Option<CursorOnDemandInfo>,
+    /// `individualUsage.overall`：个人消费限额（独立于团队池与按量余额）
+    pub personal_budget: Option<CursorBudgetInfo>,
+    /// `teamUsage.pooled`：团队共享额度（独立于个人限额与按量余额）
+    pub team_pool: Option<CursorBudgetInfo>,
     pub events: Option<CursorEventsSummary>,
     pub today_quota: Option<CursorTodayQuota>,
     pub daily: Vec<CursorDailyEntry>,
@@ -1121,16 +1245,33 @@ fn plan_from_summary(summary: &UsageSummary) -> Option<CursorPlanInfo> {
         auto_pct: percent(p.auto_percent_used),
         api_pct: percent(p.api_percent_used),
     };
-    if p.enabled == Some(false) || !plan_is_paid(summary.membership_type.as_deref(), &plan) {
+    if p.enabled == Some(false) {
         plan.total_pct = None;
-    }
-    // Missing membership metadata is common on API-only responses.
-    // Suppress only explicitly disabled pools or free-tier zero placeholders.
-    let free = summary.membership_type.as_deref()
-        .is_some_and(|m| FREE_MEMBERSHIPS.iter().any(|tier| m.trim().eq_ignore_ascii_case(tier)));
-    if p.enabled == Some(false) || (free && plan.auto_pct.unwrap_or(0.) == 0. && plan.api_pct.unwrap_or(0.) == 0.) {
         plan.auto_pct = None;
         plan.api_pct = None;
+        return Some(plan);
+    }
+
+    let has_positive_reading = has_positive_plan_evidence(&plan);
+    if !plan_is_paid(summary.membership_type.as_deref(), &plan) {
+        plan.total_pct = None;
+    }
+    match membership_tier(summary.membership_type.as_deref()) {
+        MembershipTier::Free
+            if plan.auto_pct.unwrap_or(0.0) == 0.0
+                && plan.api_pct.unwrap_or(0.0) == 0.0 =>
+        {
+            plan.auto_pct = None;
+            plan.api_pct = None;
+        }
+        // Missing or unrecognized membership: suppress all-zero placeholders
+        // unless personal plan values prove this is a real reading.
+        MembershipTier::Unknown if !has_positive_reading => {
+            plan.total_pct = None;
+            plan.auto_pct = None;
+            plan.api_pct = None;
+        }
+        _ => {}
     }
     Some(plan)
 }
@@ -1246,6 +1387,14 @@ pub fn fetch_cursor_snapshot(from_ms: i64, to_ms: i64) -> Result<CursorSnapshot,
             remaining_cents: od.remaining,
         }
     });
+    let personal_budget = summary
+        .individual_usage
+        .as_ref()
+        .and_then(|usage| usage.overall.clone());
+    let team_pool = summary
+        .team_usage
+        .as_ref()
+        .and_then(|usage| usage.pooled.clone());
 
     login::verify(&subscription)?;
     Ok(CursorSnapshot {
@@ -1261,6 +1410,8 @@ pub fn fetch_cursor_snapshot(from_ms: i64, to_ms: i64) -> Result<CursorSnapshot,
         billing_cycle_end: summary.billing_cycle_end.clone(),
         plan,
         on_demand,
+        personal_budget,
+        team_pool,
         events: events_summary,
         today_quota,
         daily,
@@ -1556,6 +1707,8 @@ mod tests {
         let payload = serde_json::to_value(&usage).unwrap();
         assert_eq!(payload.as_object().unwrap().len(), 5);
         assert_eq!(payload["events_incomplete"], false);
+        assert!(payload.get("personal_budget").is_none());
+        assert!(payload.get("team_pool").is_none());
         for field in ["events", "daily", "by_model", "by_model_daily"] {
             assert!(payload.get(field).is_some());
         }
@@ -1638,6 +1791,153 @@ mod tests {
             ..zero_plan
         };
         assert!(plan_is_paid(None, &limited_plan));
+    }
+
+    #[test]
+    fn disabled_known_and_unknown_memberships_share_plan_evidence() {
+        let zero = CursorPlanInfo {
+            enabled: Some(true), used_cents: Some(0), limit_cents: Some(0),
+            remaining_cents: Some(0), total_pct: Some(0.0), auto_pct: Some(0.0), api_pct: Some(0.0),
+        };
+        let disabled = CursorPlanInfo {
+            enabled: Some(false), used_cents: Some(120), limit_cents: Some(30000),
+            auto_pct: Some(50.0), ..zero.clone()
+        };
+        for membership in [Some("pro"), Some("enterprise"), Some("future_plan"), None] {
+            assert!(!plan_is_paid(membership, &disabled));
+        }
+        for membership in [
+            "PRO ", "pro_plus", "PRO-PLUS", "pro+", "pro-legacy", "pro_legacy",
+            "pro_student", "ultra", "team", "TEAMS", "enterprise", "start",
+        ] {
+            assert!(plan_is_paid(Some(membership), &zero), "{membership}");
+        }
+        for membership in [None, Some(""), Some("  "), Some("future_plan")] {
+            assert!(!plan_is_paid(membership, &zero));
+        }
+        let remaining = CursorPlanInfo { remaining_cents: Some(500), ..zero.clone() };
+        assert!(!plan_is_paid(Some("future_plan"), &remaining));
+        let limited = CursorPlanInfo { limit_cents: Some(1), ..zero.clone() };
+        let positive_pct = CursorPlanInfo { api_pct: Some(0.5), ..zero.clone() };
+        assert!(plan_is_paid(Some("future_plan"), &limited));
+        assert!(plan_is_paid(Some("future_plan"), &positive_pct));
+        let invalid_pct = CursorPlanInfo {
+            total_pct: Some(-1.0), auto_pct: Some(f64::NAN), api_pct: Some(f64::INFINITY), ..zero
+        };
+        assert!(!plan_is_paid(Some("future_plan"), &invalid_pct));
+    }
+
+    #[test]
+    fn cursor_budgets_strictly_decode_partial_and_zero_values() {
+        let decode = |overall: serde_json::Value, pooled: serde_json::Value| {
+            let summary: UsageSummary = serde_json::from_value(serde_json::json!({
+                "individualUsage": { "overall": overall }, "teamUsage": { "pooled": pooled }
+            })).unwrap();
+            (summary.individual_usage.unwrap().overall, summary.team_usage.unwrap().pooled)
+        };
+        let (personal, pool) = decode(
+            serde_json::json!({ "enabled": true, "used": "0", "limit": 1000, "remaining": 0,
+                "unexpected": { "raw": true } }),
+            serde_json::json!({ "used": 500, "limit": 0, "remaining": "900" }),
+        );
+        assert_eq!(personal, Some(CursorBudgetInfo {
+            used_cents: Some(0), limit_cents: Some(1000), remaining_cents: Some(0)
+        }));
+        assert_eq!(pool, Some(CursorBudgetInfo {
+            used_cents: Some(500), limit_cents: None, remaining_cents: Some(900)
+        }));
+        let (personal, pool) = decode(
+            serde_json::json!({ "remaining": "9007199254740991" }),
+            serde_json::json!({
+                "used": "inf", "limit": "1.25", "remaining": "9007199254740992"
+            }),
+        );
+        assert_eq!(personal.unwrap().remaining_cents, Some(MAX_SAFE_CENTS as i64));
+        assert_eq!(pool, None);
+        let (partial, _) = decode(
+            serde_json::json!({ "used": "inf", "limit": "1.25", "remaining": 900 }),
+            serde_json::Value::Null,
+        );
+        assert_eq!(partial, Some(CursorBudgetInfo {
+            used_cents: None, limit_cents: None, remaining_cents: Some(900)
+        }));
+        for block in [
+            serde_json::Value::Null, serde_json::json!("bad"),
+            serde_json::json!([]), serde_json::json!({}),
+            serde_json::json!({ "enabled": false, "used": 500, "limit": 1000 }),
+            serde_json::json!({ "enabled": "true", "used": 500, "limit": 1000 }),
+            serde_json::json!({ "used": 0, "limit": 0, "remaining": 0 }),
+            serde_json::json!({ "used": 12.5, "limit": 1000.0, "remaining": "NaN" }),
+            serde_json::json!({ "used": -1, "limit": -10, "remaining": "-0" }),
+        ] {
+            assert_eq!(decode(block.clone(), block), (None, None));
+        }
+    }
+
+    #[test]
+    fn invalid_plan_evidence_and_optional_budgets_are_ignored() {
+        let primary: UsageSummary = serde_json::from_value(serde_json::json!({
+            "membershipType": "pro", "individualUsage": {
+                "plan": { "enabled": true, "autoPercentUsed": 12.5, "apiPercentUsed": 3.25 },
+                "overall": "malformed"
+            },
+            "teamUsage": { "pooled": { "enabled": "true", "used": "NaN", "remaining": -1 } }
+        })).unwrap();
+        assert!(primary.individual_usage.as_ref().unwrap().overall.is_none());
+        assert!(primary.team_usage.as_ref().unwrap().pooled.is_none());
+        let plan = plan_from_summary(&primary).unwrap();
+        assert_eq!((plan.auto_pct, plan.api_pct), (Some(12.5), Some(3.25)));
+
+        for (membership, enabled, auto_pct) in [("future_plan", true, 0), ("pro", false, 50)] {
+            let summary: UsageSummary = serde_json::from_value(serde_json::json!({
+                "membershipType": membership,
+                "individualUsage": { "plan": {
+                    "enabled": enabled, "used": "inf", "limit": "1.25",
+                    "autoPercentUsed": auto_pct, "apiPercentUsed": 0
+                }}
+            })).unwrap();
+            let plan = plan_from_summary(&summary).unwrap();
+            assert!(!plan_is_paid(Some(membership), &plan));
+            assert!(plan.quota_windows(None).is_empty());
+        }
+    }
+
+    #[test]
+    fn snapshot_serializes_independent_budgets_without_extra_keys() {
+        let snapshot = CursorSnapshot {
+            login_period: String::new(),
+            logged_in: true,
+            error: None,
+            events_error: None,
+            events_incomplete: false,
+            account_email: None,
+            account_name: None,
+            membership_type: None,
+            billing_cycle_start: None,
+            billing_cycle_end: None,
+            plan: None,
+            on_demand: None,
+            personal_budget: Some(CursorBudgetInfo {
+                used_cents: Some(0), limit_cents: Some(1000), remaining_cents: Some(0)
+            }),
+            team_pool: Some(CursorBudgetInfo {
+                used_cents: None, limit_cents: None, remaining_cents: Some(900)
+            }),
+            events: None,
+            today_quota: None,
+            daily: Vec::new(),
+            by_model: Vec::new(),
+            by_model_daily: Vec::new(),
+            current_model: None,
+        };
+        let value = serde_json::to_value(snapshot).unwrap();
+        assert_eq!(value["personal_budget"],
+            serde_json::json!({ "used_cents": 0, "limit_cents": 1000, "remaining_cents": 0 }));
+        assert_eq!(value["team_pool"],
+            serde_json::json!({ "used_cents": null, "limit_cents": null, "remaining_cents": 900 }));
+        assert_eq!(value["personal_budget"].as_object().unwrap().len(), 3);
+        assert_eq!(value["plan"], serde_json::Value::Null);
+        assert_eq!(value["on_demand"], serde_json::Value::Null);
     }
 
     #[test]

@@ -590,6 +590,13 @@ export interface CursorOnDemandInfo {
   remaining_cents: number | null;
 }
 
+/** Cursor 独立预算金额（美分；缺失/null 表示未知） */
+export interface CursorBudgetInfo {
+  used_cents?: number | null;
+  limit_cents?: number | null;
+  remaining_cents?: number | null;
+}
+
 /** Cursor events 聚合汇总 */
 export interface CursorEventsSummary {
   /** API 标价总花费（美元） */
@@ -660,6 +667,10 @@ export interface CursorSnapshot {
   billing_cycle_end: string | null;
   plan: CursorPlanInfo | null;
   on_demand: CursorOnDemandInfo | null;
+  /** individualUsage.overall：个人消费限额 */
+  personal_budget?: CursorBudgetInfo | null;
+  /** teamUsage.pooled：团队共享额度 */
+  team_pool?: CursorBudgetInfo | null;
   events: CursorEventsSummary | null;
   today_quota?: CursorTodayQuota | null;
   daily: CursorDailyEntry[];

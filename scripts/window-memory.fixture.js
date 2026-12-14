@@ -30,6 +30,36 @@ const copilotPlanByPeriod = { first: "enterprise", other: "proPlus", new: "max" 
 const openedUrls = [];
 let delayCopilotRead = false;
 let error;
+const cursorPanelSnapshot = {
+  login_period: "cursor-panel-budget",
+  logged_in: true,
+  error: null,
+  events_error: null,
+  events_incomplete: false,
+  account_email: "billed@example.invalid",
+  account_name: "Billed User",
+  membership_type: "pro",
+  billing_cycle_start: "2026-12-01T00:00:00Z",
+  billing_cycle_end: "2026-12-31T00:00:00Z",
+  plan: {
+    enabled: false,
+    used_cents: null,
+    limit_cents: null,
+    remaining_cents: null,
+    total_pct: null,
+    auto_pct: null,
+    api_pct: null,
+  },
+  on_demand: null,
+  personal_budget: { used_cents: 1235, limit_cents: 8000, remaining_cents: 6765 },
+  team_pool: { used_cents: 3420, limit_cents: 12500, remaining_cents: 9080 },
+  events: null,
+  today_quota: null,
+  daily: [],
+  by_model: [],
+  by_model_daily: [],
+  current_model: null,
+};
 window.isTauri = true;
 window.addEventListener("error", event => { error = event.message; });
 Object.defineProperties(document, {
@@ -152,13 +182,16 @@ mockIPC(async (cmd, args) => {
       return true;
     }
   }
+  if (!dashboard && cmd === "get_cursor_usage") return cursorPanelSnapshot;
   if (cmd === "plugin:window|is_visible") return visible;
   if (cmd === "take_pending_dashboard_page") return "settings";
   if (cmd === "get_sync_config") return { enabled: false, device_token: "" };
   if (cmd === "get_pricing") return { usd: {} };
   if (cmd === "load_fx_rate") return 7.2;
   if (cmd === "get_cursor_config") return { usd_cny_rate: 7.2 };
-  if (cmd === "get_currency_setting") return { mode: "follow", currency: "cny" };
+  if (cmd === "get_currency_setting") {
+    return dashboard ? { mode: "follow", currency: "cny" } : { mode: "cny", currency: "cny" };
+  }
   if (cmd === "get_hud_bar_state") return { enabled: false };
   if (cmd === "get_trend" || cmd.endsWith("_quota_history")) return [];
   if (cmd.startsWith("plugin:window|") || cmd.startsWith("set_")) return false;
@@ -528,6 +561,70 @@ async function checkCopilotLogin(shell) {
   assert(openedUrls.join() === "https://github.com/settings/copilot", "Unexpected Copilot link");
 }
 
+async function checkCursorBudgets(shell) {
+  const tab = [...shell.querySelectorAll(".p-tabs .p-tab")]
+    .find(node => node.textContent.trim() === "Cursor");
+  assert(tab, "Missing Cursor panel tab");
+  const cursorRequests = cursorQueries.length;
+  tab.click();
+  await pause(100);
+  assert(tab.getAttribute("aria-pressed") === "true", "Cursor tab was not selected");
+  assert(cursorQueries.length === cursorRequests, "Selecting Cursor triggered a fetch");
+
+  const content = shell.querySelector(".panel-body");
+  assert(content, "Missing Cursor panel content");
+  const zh = document.documentElement.lang.toLowerCase().startsWith("zh");
+  const copy = zh ? {
+    planTitle: "套餐额度",
+    planDisabled: "个人套餐额度已停用",
+    budgetTitle: "消费预算与共享额度",
+    personal: "个人消费限额",
+    team: "团队共享额度",
+    personalAmounts: "已用 ¥88.92 · 上限 ¥576.00 · 剩余 ¥487.08",
+    teamAmounts: "已用 ¥246.24 · 上限 ¥900.00 · 剩余 ¥653.76",
+    teamNote: "团队共享额度由团队成员共同使用",
+  } : {
+    planTitle: "Plan quotas",
+    planDisabled: "Personal plan quota is disabled",
+    budgetTitle: "Spending budgets and shared pools",
+    personal: "Personal spending cap",
+    team: "Shared team pool",
+    personalAmounts: "Used ¥88.92 · Limit ¥576.00 · Remaining ¥487.08",
+    teamAmounts: "Used ¥246.24 · Limit ¥900.00 · Remaining ¥653.76",
+    teamNote: "used across your team",
+  };
+  const cards = [...content.querySelectorAll(".p-qcard")];
+  const titled = title => cards.find(
+    card => card.querySelector(".p-qcard__titletext")?.textContent === title
+  );
+  const planCard = titled(copy.planTitle);
+  assert(planCard, "Missing disabled Cursor plan card");
+  assert(planCard.textContent.includes(copy.planDisabled), "Missing disabled Cursor plan notice");
+  assert(!planCard.textContent.includes("%") &&
+    !planCard.querySelector(".p-qrow__pct, .p-qcard__ring, .p-qbar"),
+  "Disabled Cursor plan fabricated a percentage");
+
+  const budgetCard = titled(copy.budgetTitle);
+  assert(budgetCard, "Missing Cursor budget card");
+  const rows = [...budgetCard.querySelectorAll(".p-qrow")];
+  assert(rows.length === 2, "Cursor budgets must stay as two separate rows");
+  const row = label => rows.find(
+    node => node.querySelector(".p-qrow__lab")?.textContent === label
+  );
+  const personal = row(copy.personal);
+  const team = row(copy.team);
+  assert(personal, "Missing personal spending cap");
+  assert(team, "Missing shared team pool");
+  assert(personal.querySelector(".p-qrow__grp--b")?.textContent === copy.personalAmounts,
+    "Wrong personal spending cap amounts: " + personal.textContent);
+  assert(team.querySelector(".p-qrow__grp--b")?.textContent === copy.teamAmounts,
+    "Wrong shared team pool amounts: " + team.textContent);
+  assert(budgetCard.textContent.includes(copy.teamNote), "Missing shared team pool ownership");
+  assert(!budgetCard.textContent.includes("%") &&
+    !budgetCard.querySelector(".p-qrow__pct, .p-qcard__ring, .p-qbar"),
+  "Cursor budgets fabricated a percentage");
+}
+
 async function run() {
   if (dashboard) await import("../src/dashboard-main");
   else await import("../src/main");
@@ -557,6 +654,7 @@ async function run() {
     assert(ranges.length === 5 && new Set(ranges.slice(1)).size === 4, "Missing or repeated preset");
     assert(historyModes.length && historyModes.every(mode => !mode), "Panel requires complete samples");
     await checkQuotaAnchors();
+    await checkCursorBudgets(shell);
   }
   await checkCopilotLogin(shell);
 }

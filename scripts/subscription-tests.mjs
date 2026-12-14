@@ -516,9 +516,10 @@ try {
     assert.doesNotMatch(limit.text, /\$0\.00/);
     assert.equal(claudeSpending({}, translate), null);
   }
-  const [{ I18nProvider }, { QuotaEntryCard }] = await Promise.all([
+  const [{ I18nProvider }, { QuotaEntryCard }, { CursorPanelContent }] = await Promise.all([
     server.ssrLoadModule("/src/i18n/index.tsx"),
     server.ssrLoadModule("/src/QuotaEntryCard.tsx"),
+    server.ssrLoadModule("/src/CursorPanel.tsx"),
   ]);
   const [{ CopilotQuotaSection, CopilotQuotaReading }, { copilotErrorCode, copilotQuotaNote }, { CopilotQuotaCard, CopilotQuotaMeters }] = await Promise.all([
     server.ssrLoadModule("/src/CopilotQuotaSection.tsx"),
@@ -557,7 +558,7 @@ try {
   assert.doesNotMatch(cpQuiet, /p-qbar|100%|stats\.copilotQuota/);
   // Only the Copilot button is live. It has no series in the historical dashboard.
   assert(!model.QUOTA_COCKPIT_SOURCES.includes("copilot"));
-  const renderCopilotView = (component, props, locale = "zh") => {
+  const renderWithLocale = (component, props, locale = "zh") => {
     const storage = new Map([["zbar-locale", locale]]);
     const previousStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
     Object.defineProperty(globalThis, "localStorage", {
@@ -580,14 +581,14 @@ try {
       else delete globalThis.localStorage;
     }
   };
-  assert.match(renderCopilotView(CopilotQuotaCard), /查询额度|Check quota/);
+  assert.match(renderWithLocale(CopilotQuotaCard), /查询额度|Check quota/);
   const copilotChrome = {
     zh: { title: "Copilot 订阅额度", query: "查询额度" },
     en: { title: "Copilot quota", query: "Check quota" },
   };
   for (const [locale, chrome] of Object.entries(copilotChrome)) {
     for (const component of [CopilotQuotaSection, CopilotQuotaCard]) {
-      const html = renderCopilotView(component, {}, locale);
+      const html = renderWithLocale(component, {}, locale);
       assert.ok(html.includes(chrome.title), `${locale} Copilot title missing for ${component.name}`);
       assert.ok(html.includes(chrome.query), `${locale} Copilot query button missing for ${component.name}`);
     }
@@ -618,7 +619,7 @@ try {
     const lang = locale === "zh" ? zh : en;
     for (const [plan, labels] of Object.entries(copilotPlans)) {
       const snapshot = { ...seat, plan };
-      const reading = renderCopilotView(CopilotQuotaReading, { snapshot }, locale);
+      const reading = renderWithLocale(CopilotQuotaReading, { snapshot }, locale);
       assert.ok(
         reading.includes(`<span class="p-chip">${labels[locale]}</span>`),
         `Floating Copilot card missed the ${locale} label for ${plan}`
@@ -630,7 +631,7 @@ try {
         `Shared-budget note mismatch for ${locale} ${plan}`
       );
       for (const component of [CopilotQuotaReading, CopilotQuotaMeters]) {
-        const html = renderCopilotView(component, { snapshot }, locale);
+        const html = renderWithLocale(component, { snapshot }, locale);
         assert.equal(
           /组织共享预算|shared budgets/.test(html),
           isOrg,
@@ -639,28 +640,28 @@ try {
       }
     }
   }
-  assert.match(renderCopilotView(CopilotQuotaMeters, { snapshot: seat }, "zh"), /高级请求/);
-  assert.match(renderCopilotView(CopilotQuotaMeters, { snapshot: seat }, "en"), /Premium requests/);
+  assert.match(renderWithLocale(CopilotQuotaMeters, { snapshot: seat }, "zh"), /高级请求/);
+  assert.match(renderWithLocale(CopilotQuotaMeters, { snapshot: seat }, "en"), /Premium requests/);
   for (const component of [CopilotQuotaReading, CopilotQuotaMeters]) {
-    const html = renderCopilotView(component, { snapshot: seat });
+    const html = renderWithLocale(component, { snapshot: seat });
     assert.match(html, /AI 积分|AI credit/);
     assert.match(html, /组织共享预算|shared budgets/);
     assert.match(html, /99\.5%/);
     assert.match(html, /暂停使用|Usage paused/);
     assert.doesNotMatch(html, /100%|stats\.copilotQuota/);
-    const personal = renderCopilotView(component, {
+    const personal = renderWithLocale(component, {
       snapshot: { ...seat, plan: "individual", usageBased: false },
     });
     assert.doesNotMatch(personal, /组织共享预算|shared budgets|AI 积分|AI credit/);
   }
   for (const component of [CopilotQuotaReading, CopilotQuotaMeters]) {
     for (const creditsUsed of [0, 37.25]) {
-      const html = renderCopilotView(component, { snapshot: { ...seat, creditsUsed, meters: [] } });
+      const html = renderWithLocale(component, { snapshot: { ...seat, creditsUsed, meters: [] } });
       assert.match(html, /本期 AI 积分|AI credits this cycle/);
       assert.ok(html.includes("已用 " + creditsUsed) || html.includes("Used " + creditsUsed));
       assert.doesNotMatch(html, /%|p-qbar|db-copilot-meter__track|stats\.copilotQuota/);
     }
-    const html = renderCopilotView(component, { snapshot: {
+    const html = renderWithLocale(component, { snapshot: {
       ...seat, creditsUsed: 37.25, meters: [
         { key: "premium_interactions", unlimited: true, remainingPct: null },
         { key: "chat", used: 3, total: 4, remainingPct: 25 },
@@ -672,9 +673,136 @@ try {
     assert.match(html, /25%/);
     assert.doesNotMatch(html, /37\.25%|37\.25 \/|100%/);
   }
-  assert.match(renderCopilotView(CopilotQuotaReading, { snapshot: seat }), /Enterprise/);
-  assert.equal(renderCopilotView(CopilotQuotaMeters, { snapshot: seat })
+  assert.match(renderWithLocale(CopilotQuotaReading, { snapshot: seat }), /Enterprise/);
+  assert.equal(renderWithLocale(CopilotQuotaMeters, { snapshot: seat })
     .match(/db-copilot-meter__track/g)?.length, 2);
+
+  const cursorSnapshot = (overrides = {}) => ({
+    login_period: "sample", logged_in: true, error: null, events_error: null,
+    events_incomplete: false, account_email: "dev@example.com", account_name: "Dev",
+    membership_type: null, billing_cycle_start: null, billing_cycle_end: null,
+    plan: null, on_demand: null, personal_budget: null, team_pool: null,
+    events: null, today_quota: null, daily: [], by_model: [], by_model_daily: [],
+    current_model: null,
+    ...overrides,
+  });
+  const cursorPlan = (overrides = {}) => ({
+    enabled: true, used_cents: null, limit_cents: null, remaining_cents: null,
+    total_pct: null, auto_pct: null, api_pct: null, ...overrides,
+  });
+  const renderCursor = (overrides = {}, { locale = "zh", currency = "usd", fxRate = 7 } = {}) =>
+    renderWithLocale(CursorPanelContent, {
+      snapshot: cursorSnapshot(overrides),
+      loading: false,
+      error: null,
+      currency,
+      fxRate,
+    }, locale);
+  const assertMoneyOnly = (html) => assert.doesNotMatch(html, /%|p-qbar|p-qcard__ring/);
+
+  // Personal budget renders without a plan in both languages and CNY.
+  const personalBudget = { used_cents: 125, limit_cents: 1000, remaining_cents: 875 };
+  for (const [locale, currency, expected] of [
+    ["zh", "usd", [/消费预算与共享额度/, /个人消费限额/, /已用 \$1\.25 · 上限 \$10\.00 · 剩余 \$8\.75/]],
+    ["en", "usd", [/Spending budgets and shared pools/, /Personal spending cap/, /Used \$1\.25 · Limit \$10\.00 · Remaining \$8\.75/]],
+    ["zh", "cny", [/已用 ¥8\.75 · 上限 ¥70\.00 · 剩余 ¥61\.25/]],
+  ]) {
+    const html = renderCursor({ personal_budget: personalBudget }, { locale, currency });
+    for (const pattern of expected) assert.match(html, pattern);
+    assert.doesNotMatch(html, /团队共享额度|Shared team pool|套餐额度|Plan quotas/);
+    if (currency === "cny") assert.doesNotMatch(html, /\$/);
+    assertMoneyOnly(html);
+  }
+
+  // Separate personal and team amounts stay separate; missing or partial
+  // readings never gain fabricated zeros or percentage bars.
+  const bothBudgets = renderCursor({
+    personal_budget: { used_cents: 100, limit_cents: 1000, remaining_cents: 900 },
+    team_pool: { used_cents: 200, limit_cents: 2000, remaining_cents: 1800 },
+  }, { locale: "en" });
+  assert.match(bothBudgets, /Personal spending cap/);
+  assert.match(bothBudgets, /Shared team pool/);
+  assert.match(bothBudgets, /Used \$1\.00 · Limit \$10\.00 · Remaining \$9\.00/);
+  assert.match(bothBudgets, /Used \$2\.00 · Limit \$20\.00 · Remaining \$18\.00/);
+  assert.match(bothBudgets, /used across your team/);
+  assert.doesNotMatch(bothBudgets, /\$3\.00|\$30\.00|\$27\.00/);
+  assertMoneyOnly(bothBudgets);
+
+  const partialBudgets = renderCursor({
+    personal_budget: { remaining_cents: 450 },
+    team_pool: { limit_cents: 3000 },
+  });
+  assert.match(partialBudgets, /个人消费限额/);
+  assert.match(partialBudgets, /剩余 \$4\.50/);
+  assert.match(partialBudgets, /团队共享额度由团队成员共同使用/);
+  assert.match(partialBudgets, /上限 \$30\.00/);
+  assert.doesNotMatch(partialBudgets, /\$0\.00/);
+  assertMoneyOnly(partialBudgets);
+
+  // True zero readings survive with positive evidence; zero caps, empty
+  // blocks, missing budgets and malformed cents do not render defaults.
+  const zeros = renderCursor({
+    personal_budget: { used_cents: 0, limit_cents: 1000, remaining_cents: 1000 },
+    team_pool: { used_cents: 1000, limit_cents: 1000, remaining_cents: 0 },
+  }, { locale: "en" });
+  assert.match(zeros, /Used \$0\.00 · Limit \$10\.00 · Remaining \$10\.00/);
+  assert.match(zeros, /Used \$10\.00 · Limit \$10\.00 · Remaining \$0\.00/);
+  assertMoneyOnly(zeros);
+
+  const zeroLimit = renderCursor({
+    personal_budget: { used_cents: 0, limit_cents: 0, remaining_cents: 100 },
+    team_pool: {},
+  }, { locale: "en" });
+  assert.match(zeroLimit, /Used \$0\.00 · Remaining \$1\.00/);
+  assert.doesNotMatch(zeroLimit, /Limit \$0\.00|Shared team pool/);
+  assertMoneyOnly(zeroLimit);
+
+  const placeholder = renderCursor({
+    personal_budget: { used_cents: 0, limit_cents: 0, remaining_cents: 0 },
+    team_pool: { used_cents: 0, remaining_cents: 0 },
+  }, { locale: "en" });
+  assert.doesNotMatch(
+    placeholder,
+    /Spending budgets and shared pools|Personal spending cap|Shared team pool|\$0\.00/
+  );
+  assert.doesNotMatch(renderCursor(), /消费预算与共享额度|个人消费限额|团队共享额度/);
+
+  const invalid = renderCursor({
+    personal_budget: { used_cents: "125", limit_cents: 1000.5, remaining_cents: -1 },
+    team_pool: { used_cents: "200", limit_cents: 2000, remaining_cents: 1800 },
+  }, { locale: "en" });
+  assert.match(invalid, /Limit \$20\.00 · Remaining \$18\.00/);
+  assert.doesNotMatch(invalid, /Personal spending cap|\$2\.00|Used \$0\.00|\$0\.00/);
+  assertMoneyOnly(invalid);
+
+  // Disabled plans never render stale percentages, but on-demand and team
+  // budgets remain available independently.
+  const disabledZh = renderCursor({
+    plan: cursorPlan({
+      enabled: false, used_cents: 0, limit_cents: 2000, remaining_cents: 0,
+      total_pct: 0, auto_pct: 0, api_pct: 0,
+    }),
+    on_demand: { enabled: true, used_cents: 100, limit_cents: 1000, remaining_cents: 900 },
+    team_pool: { used_cents: 250, limit_cents: 1500, remaining_cents: 1250 },
+  });
+  assert.match(disabledZh, /个人套餐额度已停用/);
+  assert.match(disabledZh, /按需用量/);
+  assert.match(disabledZh, /90%/);
+  assert.match(disabledZh, /已用 \$2\.50 · 上限 \$15\.00 · 剩余 \$12\.50/);
+  assert.doesNotMatch(disabledZh, /100%|套餐总额度|Auto 剩余|API 剩余/);
+
+  const disabledEn = renderCursor({
+    plan: cursorPlan({ enabled: false, total_pct: 0 }),
+  }, { locale: "en" });
+  assert.match(disabledEn, /Personal plan quota is disabled/);
+  assert.doesNotMatch(disabledEn, /No quota data|Plan total|100%|p-qbar/);
+
+  const enabledPlan = renderCursor({
+    plan: cursorPlan({ total_pct: 25 }),
+  }, { locale: "en" });
+  assert.match(enabledPlan, /75%/);
+  assert.doesNotMatch(enabledPlan, /disabled/);
+
   const renderClaude = (used, total, other = []) => renderToStaticMarkup(
     createElement(I18nProvider, null, createElement(QuotaEntryCard, {
       accent: "#d97948",

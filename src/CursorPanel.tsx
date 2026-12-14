@@ -2,6 +2,7 @@ import { cursorTotalOnly } from "./agentQuota";
 import { useState } from "react";
 import type {
   AgentQuotaDelta,
+  CursorBudgetInfo,
   CursorModelStat,
   CursorSnapshot,
   Currency,
@@ -40,6 +41,77 @@ interface Props {
 /** 美分 → 美元 */
 function centsToUsd(cents: number | null): number | null {
   return cents == null ? null : cents / 100;
+}
+
+/** 美分必须是非负安全整数；坏值按未知处理，不能折成 0。 */
+function budgetCents(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+    ? value
+    : null;
+}
+
+/** 零上限不是有限上限；没有正上限或其他正数依据的全零预算视为占位值。 */
+function usableBudget(
+  budget: CursorBudgetInfo | null | undefined
+): Required<CursorBudgetInfo> | null {
+  if (!budget) return null;
+  const used = budgetCents(budget.used_cents);
+  const limit = budgetCents(budget.limit_cents);
+  const remaining = budgetCents(budget.remaining_cents);
+  const cap = limit != null && limit > 0 ? limit : null;
+  if (cap == null && (used ?? 0) === 0 && (remaining ?? 0) === 0) return null;
+  return { used_cents: used, limit_cents: cap, remaining_cents: remaining };
+}
+
+function budgetAmountText(
+  budget: Required<CursorBudgetInfo>,
+  currency: Currency,
+  fxRate: number,
+  t: TFn
+): string {
+  const fmt = (cents: number) => {
+    const usd = cents / 100;
+    return formatCost(currency === "cny" ? usd * fxRate : usd, currency);
+  };
+  const parts: string[] = [];
+  if (budget.used_cents != null) {
+    parts.push(t("cursor.budgetUsed", { amount: fmt(budget.used_cents) }));
+  }
+  if (budget.limit_cents != null) {
+    parts.push(t("cursor.budgetLimit", { amount: fmt(budget.limit_cents) }));
+  }
+  if (budget.remaining_cents != null) {
+    parts.push(
+      t("cursor.budgetRemaining", { amount: fmt(budget.remaining_cents) })
+    );
+  }
+  return parts.join(" · ");
+}
+
+/** 独立预算行：只显示金额，不画百分比条，也不与其他预算相加。 */
+function cursorBudgetRows(
+  snapshot: CursorSnapshot,
+  currency: Currency,
+  fxRate: number,
+  t: TFn
+): QuotaCardRow[] {
+  const budgets = [
+    ["personal_budget", "cursor.personalBudget", snapshot.personal_budget],
+    ["team_pool", "cursor.teamPool", snapshot.team_pool],
+  ] as const;
+  return budgets.flatMap(([key, labelKey, raw]) => {
+    const budget = usableBudget(raw);
+    return budget
+      ? [
+          {
+            key,
+            label: t(labelKey),
+            remaining: null,
+            below: budgetAmountText(budget, currency, fxRate, t),
+          },
+        ]
+      : [];
+  });
 }
 
 /** 按量余额行（cursor.on_demand）：有上限画条 + 剩余百分比，金额写法保持
@@ -138,7 +210,7 @@ export function CursorPanel(props: Props) {
   );
 }
 
-function CursorPanelContent({
+export function CursorPanelContent({
   snapshot,
   loading,
   error,
@@ -208,7 +280,8 @@ function CursorPanelContent({
   // Auto / API 两行传 headLabel：英文窗口名与「剩余」直接拼接会挤成
   // 「Auto剩余」，改用带空格的专用文案（中文「Auto 剩余」/ 英文「Auto left」）
   const planRows: QuotaCardRow[] = [];
-  if (plan?.auto_pct != null) {
+  const planEnabled = plan != null && plan.enabled !== false;
+  if (planEnabled && plan.auto_pct != null) {
     planRows.push({
       key: "auto",
       label: "Auto",
@@ -217,7 +290,7 @@ function CursorPanelContent({
       delta: autoQuotaDelta,
     });
   }
-  if (plan?.api_pct != null) {
+  if (planEnabled && plan.api_pct != null) {
     planRows.push({
       key: "api",
       label: "API",
@@ -226,7 +299,7 @@ function CursorPanelContent({
       delta: apiQuotaDelta,
     });
   }
-  const totalOnly = cursorTotalOnly(plan);
+  const totalOnly = planEnabled ? cursorTotalOnly(plan) : null;
   if (totalOnly != null) {
     planRows.push({
       key: "cursor_total",
@@ -237,6 +310,13 @@ function CursorPanelContent({
   }
   const odRow = onDemandRow(onDemand, currency, fxRate, t);
   if (odRow) planRows.push(odRow);
+  const planNotice =
+    plan?.enabled === false
+      ? { tone: "neutral" as const, text: t("cursor.planDisabled") }
+      : plan != null && planRows.length === 0
+        ? { tone: "neutral" as const, text: t("cursor.noQuotaData") }
+        : undefined;
+  const budgetRows = cursorBudgetRows(snapshot, currency, fxRate, t);
 
   // 计费周期（foot：两端对齐，放不下折行）
   const billingFoot =
@@ -297,12 +377,22 @@ function CursorPanelContent({
         <QuotaCard
           title={t("cursor.planQuota")}
           rows={planRows}
+          notice={planNotice}
+          foot={billingFoot}
+        />
+      )}
+
+      {/* 独立预算：仅在存在可显示金额时出现，金额不加总、不画百分比条 */}
+      {budgetRows.length > 0 && (
+        <QuotaCard
+          compact
+          title={t("cursor.budgets")}
+          rows={budgetRows}
           notice={
-            plan != null && planRows.length === 0
-              ? { tone: "neutral", text: t("cursor.noQuotaData") }
+            budgetRows.some((row) => row.key === "team_pool")
+              ? { tone: "neutral", text: t("cursor.teamPoolNote") }
               : undefined
           }
-          foot={billingFoot}
         />
       )}
 

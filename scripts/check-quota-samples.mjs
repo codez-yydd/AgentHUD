@@ -13,6 +13,7 @@ const oneOf = (...allowed) => (v) => allowed.includes(v);
 const list = (check) => (v) => Array.isArray(v) && v.length <= 32 && v.every(check);
 const amount = (v) => Number.isFinite(v) && v >= 0 && v <= 1_000_000;
 const pct = (v) => amount(v) && v <= 100;
+const cents = (v) => Number.isSafeInteger(v) && v >= 0 && v <= 1_000_000;
 const timestamp = oneOf("2030-01-01T00:00:00Z");
 const claudeWindow = { utilization: optional(pct), resets_at: optional(timestamp) };
 const claude = optional(fields(claudeWindow));
@@ -22,6 +23,10 @@ const codex = optional(fields({
   resets_at: optional(oneOf(1893456000)),
 }));
 const demand = fields({ enabled: oneOf(true, false), remaining: amount });
+const cursorAmounts = {
+  used: optional(cents), limit: optional(cents), remaining: optional(cents),
+};
+const cursorBudget = fields({ enabled: oneOf(true, false), ...cursorAmounts });
 const kimiCount = optional(fields({ limit: amount, remaining: amount, used: amount, resetTime: timestamp }));
 const kimiRatio = optional(fields({
   used_ratio: (n) => typeof n === "number" && n >= 0 && n <= 1,
@@ -231,15 +236,19 @@ const providers = {
     windows: ["auto", "api", "cursor_total"],
     input: fields({
       billingCycleEnd: timestamp,
-      membershipType: oneOf("free", "hobby", "team", "pro", "pro_plus", "ultra", "business"),
+      membershipType: oneOf(
+        "free", "hobby", "team", "pro", "pro_plus", "pro_student", "ultra",
+        "business", "enterprise", "future_plan"
+      ),
       individualUsage: fields({
+        overall: cursorBudget,
         plan: fields({
-          enabled: oneOf(true, false), autoPercentUsed: optional(pct),
+          enabled: oneOf(true, false), ...cursorAmounts, autoPercentUsed: optional(pct),
           apiPercentUsed: optional(pct), totalPercentUsed: optional(pct),
         }),
         onDemand: demand,
       }),
-      teamUsage: fields({ pooled: demand, onDemand: demand }),
+      teamUsage: fields({ pooled: cursorBudget, onDemand: demand }),
     }),
   },
   gemini: {
@@ -364,6 +373,27 @@ for (const bad of [
   { input: { membershipType: "example" }, usedPercent: {} },
   { input: { individualUsage: { plan: { token: 0 } } }, usedPercent: {} },
   { input: { individualUsage: { plan: { apiPercentUsed: "example" } } }, usedPercent: {} },
+  { input: { individualUsage: { overall: { used: -1 } } }, usedPercent: {} },
+  { input: { individualUsage: { overall: { limit: -1 } } }, usedPercent: {} },
+  { input: { individualUsage: { overall: { remaining: -1 } } }, usedPercent: {} },
+  { input: { individualUsage: { overall: { used: 1.5 } } }, usedPercent: {} },
+  { input: { individualUsage: { overall: { limit: 0.5 } } }, usedPercent: {} },
+  { input: { individualUsage: { overall: { remaining: 1.5 } } }, usedPercent: {} },
+  { input: { individualUsage: { overall: { limit: "1000" } } }, usedPercent: {} },
+  { input: { individualUsage: { overall: { enabled: "true" } } }, usedPercent: {} },
+  { input: { individualUsage: { overall: { token: 0 } } }, usedPercent: {} },
+  { input: { teamUsage: { pooled: { used: -1 } } }, usedPercent: {} },
+  { input: { teamUsage: { pooled: { limit: -1 } } }, usedPercent: {} },
+  { input: { teamUsage: { pooled: { remaining: -1 } } }, usedPercent: {} },
+  { input: { teamUsage: { pooled: { used: 1.5 } } }, usedPercent: {} },
+  { input: { teamUsage: { pooled: { limit: 0.5 } } }, usedPercent: {} },
+  { input: { teamUsage: { pooled: { remaining: 900.5 } } }, usedPercent: {} },
+  { input: { teamUsage: { pooled: { enabled: "true" } } }, usedPercent: {} },
+  { input: { teamUsage: { pooled: { token: 0 } } }, usedPercent: {} },
+  { input: { individualUsage: { plan: { used: -1 } } }, usedPercent: {} },
+  { input: { individualUsage: { plan: { limit: -1 } } }, usedPercent: {} },
+  { input: { individualUsage: { plan: { remaining: -1 } } }, usedPercent: {} },
+  { input: { individualUsage: { plan: { limit: 0.5 } } }, usedPercent: {} },
   { input: {}, usedPercent: { label: 10 } },
   { input: {}, usedPercent: {}, resetMs: { api: 1893456000000 } },
 ]) assert(!accepts(providers.cursor, JSON.stringify([bad])));
