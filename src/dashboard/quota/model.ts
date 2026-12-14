@@ -479,6 +479,13 @@ function currentRowOf(
   ) {
     return null;
   }
+  if (
+    series.source === "grok" &&
+    latest.resetAt != null &&
+    nowMs >= latest.resetAt
+  ) {
+    return null;
+  }
   return {
     series,
     windowKey: win.key,
@@ -486,6 +493,16 @@ function currentRowOf(
     resetAt: latest.resetAt,
     sampledAt: latest.ts,
   };
+}
+
+/** 指定窗口的当前行；过期或不可用的窗口返回 null，历史采样保持不变。 */
+export function currentRowForKeyOf(
+  series: CockpitSeries,
+  windowKey: string,
+  nowMs = Date.now()
+): CockpitCurrentRow | null {
+  const win = series.windows.find((item) => item.key === windowKey);
+  return win ? currentRowOf(series, win, nowMs) : null;
 }
 
 /** 系列的全部当前行；按剩余升序（最紧的在前，页面分组内的行排序口径） */

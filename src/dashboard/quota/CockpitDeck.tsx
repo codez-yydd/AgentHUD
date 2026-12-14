@@ -169,33 +169,28 @@ export function CockpitDeck({
     "";
   // 主状态按「最严重的窗口」而不是平均值：平均 89% 也可能藏着 1 个告急窗口，
   // 控制台必须先说最危险的那件事（圆环本身仍显示平均值）
-  const statusKey =
-    summary.riskCounts.critical > 0
-      ? "critical"
-      : summary.riskCounts.warning > 0
-        ? "warning"
-        : "healthy";
-  // 数量 = 1 走 …One 单数键（英文形态不同；t() 只有 {name} 插值，没有复数）
   const statusText =
-    statusKey === "critical"
-      ? t(
-          summary.riskCounts.critical === 1
-            ? "dashboard.quota.deckStatusCriticalCountOne"
-            : "dashboard.quota.deckStatusCriticalCount",
-          {
-            count: summary.riskCounts.critical,
-          }
-        )
-      : statusKey === "warning"
+    summary.windowCount === 0
+      ? t("dashboard.quota.noCurrentQuota")
+      : summary.riskCounts.critical > 0
         ? t(
-            summary.riskCounts.warning === 1
-              ? "dashboard.quota.deckStatusWarningCountOne"
-              : "dashboard.quota.deckStatusWarningCount",
+            summary.riskCounts.critical === 1
+              ? "dashboard.quota.deckStatusCriticalCountOne"
+              : "dashboard.quota.deckStatusCriticalCount",
             {
-              count: summary.riskCounts.warning,
+              count: summary.riskCounts.critical,
             }
           )
-        : t("dashboard.quota.deckStatusHealthy");
+        : summary.riskCounts.warning > 0
+          ? t(
+              summary.riskCounts.warning === 1
+                ? "dashboard.quota.deckStatusWarningCountOne"
+                : "dashboard.quota.deckStatusWarningCount",
+              {
+                count: summary.riskCounts.warning,
+              }
+            )
+          : t("dashboard.quota.deckStatusHealthy");
 
   const worst = summary.worstRow;
   const worstTone = worst ? quotaTone(worst.remainingPct) : undefined;
@@ -217,14 +212,16 @@ export function CockpitDeck({
         />
         <div className="db-qc-hero__copy">
           <div className="db-qc-hero__status">{statusText}</div>
-          <p className="db-qc-hero__sub">
-            {t(
-              summary.averageWindowCount === 1
-                ? "dashboard.quota.deckSubOne"
-                : "dashboard.quota.deckSub",
-              { count: summary.averageWindowCount }
-            )}
-          </p>
+          {summary.windowCount > 0 && (
+            <p className="db-qc-hero__sub">
+              {t(
+                summary.averageWindowCount === 1
+                  ? "dashboard.quota.deckSubOne"
+                  : "dashboard.quota.deckSub",
+                { count: summary.averageWindowCount }
+              )}
+            </p>
+          )}
           <div className="db-qc-legend">
             {RISKS.map((risk) => (
               <span

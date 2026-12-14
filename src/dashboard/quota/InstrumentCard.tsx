@@ -99,7 +99,7 @@ export function InstrumentCard({
 }) {
   const rows = currentRowsInOrderOf(series, nowMs);
   const worst = worstRemainingOf(series, nowMs);
-  const risk = riskOf(worst ?? 100);
+  const risk = worst == null ? null : riskOf(worst);
   const primaryKey = primaryWindowOf(series);
   /** 重置时间展示偏好（设置页「重置时间展示」）：与面板额度行同一套三态 */
   const resetDisplay = useResetDisplay();
@@ -130,7 +130,7 @@ export function InstrumentCard({
 
   return (
     <article
-      className={`db-qc-instrument db-qc-instrument--${risk}`}
+      className={`db-qc-instrument${risk ? ` db-qc-instrument--${risk}` : ""}`}
       style={{ "--qc-source": sourceColor } as CSSProperties}
     >
       <header className="db-qc-instrument__head">
@@ -156,53 +156,57 @@ export function InstrumentCard({
         {plan && <span className="db-qc-plan">{plan}</span>}
       </header>
 
-      <div
-        className={`db-qc-gauges ${
-          rows.length <= 1 ? "db-qc-gauges--single" : ""
-        }`}
-      >
-        {rows.map((row) => {
-          const tone = quotaTone(row.remainingPct);
-          const countdown =
-            row.resetAt != null ? countdownCore(row.resetAt, nowMs) : null;
-          const stamp = row.resetAt != null ? formatResetStamp(row.resetAt) : null;
-          // 三态：双开「↻ 10-15 05:17 · 3h48m」，仅时间点 / 仅倒计时各一项，
-          // 都关则不显示重置文案（有重置时刻时仍保留 title 提示）
-          const resetText =
-            row.resetAt == null
-              ? t("dashboard.quota.windowNoReset")
-              : resetDisplay.countdown && resetDisplay.datetime && stamp
-                ? `↻ ${stamp} · ${countdown}`
-                : resetDisplay.datetime && stamp
-                  ? `↻ ${stamp}`
-                  : resetDisplay.countdown && countdown
-                    ? `↻ ${t("dashboard.quota.resetIn", { time: countdown })}`
-                    : "";
-          return (
-            <div className="db-qc-gauge" key={`${series.id}:${row.windowKey}`}>
-              <QuotaDial
-                pct={row.remainingPct}
-                size={size}
-                tone={tone}
-                label={`${series.label} · ${windowLabel(t, row.windowKey, series.source)} · ${quotaPercentText(row.remainingPct)}%`}
-              />
-              <span className="db-qc-gauge__label">
-                <span className="db-qc-gauge__window">
-                  {windowLabel(t, row.windowKey, series.source)}
+      {rows.length > 0 ? (
+        <div
+          className={`db-qc-gauges ${
+            rows.length <= 1 ? "db-qc-gauges--single" : ""
+          }`}
+        >
+          {rows.map((row) => {
+            const tone = quotaTone(row.remainingPct);
+            const countdown =
+              row.resetAt != null ? countdownCore(row.resetAt, nowMs) : null;
+            const stamp = row.resetAt != null ? formatResetStamp(row.resetAt) : null;
+            // 三态：双开「↻ 10-15 05:17 · 3h48m」，仅时间点 / 仅倒计时各一项，
+            // 都关则不显示重置文案（有重置时刻时仍保留 title 提示）
+            const resetText =
+              row.resetAt == null
+                ? t("dashboard.quota.windowNoReset")
+                : resetDisplay.countdown && resetDisplay.datetime && stamp
+                  ? `↻ ${stamp} · ${countdown}`
+                  : resetDisplay.datetime && stamp
+                    ? `↻ ${stamp}`
+                    : resetDisplay.countdown && countdown
+                      ? `↻ ${t("dashboard.quota.resetIn", { time: countdown })}`
+                      : "";
+            return (
+              <div className="db-qc-gauge" key={`${series.id}:${row.windowKey}`}>
+                <QuotaDial
+                  pct={row.remainingPct}
+                  size={size}
+                  tone={tone}
+                  label={`${series.label} · ${windowLabel(t, row.windowKey, series.source)} · ${quotaPercentText(row.remainingPct)}%`}
+                />
+                <span className="db-qc-gauge__label">
+                  <span className="db-qc-gauge__window">
+                    {windowLabel(t, row.windowKey, series.source)}
+                  </span>
+                  <span
+                    className="db-qc-gauge__reset"
+                    title={
+                      row.resetAt != null ? formatDateTime(row.resetAt) : undefined
+                    }
+                  >
+                    {resetText}
+                  </span>
                 </span>
-                <span
-                  className="db-qc-gauge__reset"
-                  title={
-                    row.resetAt != null ? formatDateTime(row.resetAt) : undefined
-                  }
-                >
-                  {resetText}
-                </span>
-              </span>
-            </div>
-          );
-        })}
-      </div>
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="db-empty">{t("dashboard.quota.noCurrentQuota")}</div>
+      )}
 
       <footer className="db-qc-instrument__foot">
         <div className="db-qc-instrument__spark-head">
@@ -211,9 +215,11 @@ export function InstrumentCard({
               window: windowLabel(t, primaryKey, series.source),
             })}
           </span>
-          <span className={`db-qc-risk db-qc-risk--${risk}`}>
-            {riskLabel(t, risk)}
-          </span>
+          {risk && (
+            <span className={`db-qc-risk db-qc-risk--${risk}`}>
+              {riskLabel(t, risk)}
+            </span>
+          )}
         </div>
         {/* 折线的悬停说明包一层普通 div（svg 自身 aria-hidden 无语义） */}
         <div title={t(series.source === "codex" ? "dashboard.quota.codexPeriodHint" : usesLoginPeriod(series.source) ? "dashboard.quota.loginPeriodHint" : "dashboard.quota.sparkHint")}>

@@ -454,8 +454,8 @@ async function checkCursorWeeklyHelpers() {
     ),
   "Cockpit stopped clamping finite overages on other providers");
 
-  const grokRow = (login_period, label, used_pct, reset_at, key = "weekly") => ({
-    source: "grok", ts: thirdAt, login_period, plan_type: null, label,
+  const grokRow = (login_period, label, used_pct, reset_at, key = "weekly", ts = thirdAt) => ({
+    source: "grok", ts, login_period, plan_type: null, label,
     plan_name: null, balance: null, message: null,
     windows: [{ key, used_pct, reset_at }],
   });
@@ -536,9 +536,17 @@ async function checkCursorWeeklyHelpers() {
     pair("week-one", "grok:grok-week")
   );
   assert(inactive.weeklyPairing.choices === null &&
-    inactive.averageWindowCount === 2 && inactive.averageRemaining === 52.5 &&
-    credits.weeklyPairing.choices === null && credits.averageWindowCount === 2,
-  "Expired or credits-only Grok quota was eligible for pairing");
+    inactive.weeklyPairing.active === null &&
+    inactive.windowCount === 1 && inactive.averageWindowCount === 1 &&
+    inactive.averageRemaining === 60 &&
+    inactive.rows.length === 1 && inactive.rows[0].series.source === "cursor" &&
+    inactive.seriesCount === 2 && inactive.sourceCount === 2 &&
+    inactive.resets.length === 1 &&
+    credits.weeklyPairing.choices === null &&
+    credits.weeklyPairing.active === null &&
+    credits.windowCount === 2 && credits.averageWindowCount === 2 &&
+    credits.averageRemaining === 70,
+  "Expired Grok quota contributed to current readings or credits became pairable");
 
   const mixedProviders = [
     grokRow("grok-a", "Same", 55, reset + day),
@@ -558,12 +566,21 @@ async function checkCursorWeeklyHelpers() {
   const mixedChoices = mixedDefault.weeklyPairing.choices;
   assert(mixedChoices?.grokSeries.map(item => item.id).join() === "grok:grok-a,grok:grok-b" &&
     mixedChoices.grokSeries.map(item => item.label).join() === "Grok·Same (1),Grok·Same (2)" &&
-    mixedDefault.windowCount === 6 && mixedDefault.averageWindowCount === 6 &&
-    mixedPaired.windowCount === 6 && mixedPaired.averageWindowCount === 5 &&
-    mixedPaired.averageRemaining === 62 &&
+    mixedSeries.length === 6 &&
+    cockpitModel.currentRowsOf(
+      mixedSeries.find(item => item.id === "grok:grok-missing"), now
+    ).length === 1 &&
+    mixedDefault.windowCount === 5 && mixedDefault.averageWindowCount === 5 &&
+    mixedDefault.averageRemaining === 58 &&
+    mixedDefault.riskCounts.healthy === 3 && mixedDefault.riskCounts.warning === 2 &&
+    mixedDefault.riskCounts.critical === 0 &&
+    mixedDefault.resets.length === 4 &&
+    mixedPaired.windowCount === 5 && mixedPaired.averageWindowCount === 4 &&
+    mixedPaired.averageRemaining === 57.5 &&
     mixedPaired.weeklyPairing.active?.grokSeriesId === "grok:grok-b" &&
     JSON.stringify(mixedPaired.riskCounts) === JSON.stringify(mixedDefault.riskCounts) &&
-    mixedPaired.resets.length === mixedDefault.resets.length,
+    mixedPaired.resets.length === mixedDefault.resets.length &&
+    mixedDefault.seriesCount === 6 && mixedDefault.sourceCount === 2,
   "Multiple Grok accounts changed eligibility, denominator or non-average summary");
   const renamed = summary(
     [weeklyTwo],
@@ -587,9 +604,112 @@ async function checkCursorWeeklyHelpers() {
     expiringSeries, now + 60000, pair("week-one", "grok:grok-soon")
   );
   assert(expiringNow.weeklyPairing.choices?.grokSeries[0]?.id === "grok:grok-soon" &&
+    expiringNow.windowCount === 2 && expiringNow.averageWindowCount === 2 &&
+    expiringNow.averageRemaining === 57.5 &&
     expiringLater.weeklyPairing.active === null &&
-    expiringLater.averageWindowCount === 2,
-  "Expired Grok weekly stayed eligible for pairing");
+    expiringLater.weeklyPairing.choices === null &&
+    expiringLater.windowCount === 1 && expiringLater.averageWindowCount === 1 &&
+    expiringLater.averageRemaining === 70 &&
+    expiringLater.rows[0]?.series.source === "cursor" &&
+    expiringLater.seriesCount === 2 && expiringLater.sourceCount === 2 &&
+    expiringLater.resets.length === 1,
+  "Expired Grok weekly stayed current or eligible for pairing");
+
+  const clock = 1_800_000_000_000;
+  const cursorRow = {
+    source: "cursor", ts: clock - 1000, login_period: "cursor-clock", plan_type: "pro",
+    windows: [{ key: "weekly", used_pct: 40, reset_at: clock + day }],
+  };
+  const clockSeries = cockpitModel.buildCockpitSeries({
+    zai: [], agent: [cursorRow], accounts: null,
+    provider: [
+      grokRow("grok-active-a", "Active A", 20, clock + 2 * day, "weekly", clock - 6000),
+      grokRow("grok-active-b", "Active B", 60, clock + 3 * day, "weekly", clock - 5000),
+      grokRow("grok-expired-week", "Expired week", 10, clock, "weekly", clock - 4000),
+      grokRow("grok-month-undated", "Month undated", 50, null, "monthly", clock - 4000),
+      grokRow("grok-month-expired", "Month expired", 30, clock - 1, "monthly", clock - 4000),
+      grokRow("grok-credits-dated", "Credits dated", 70, clock + day, "credits", clock - 3000),
+      grokRow("grok-credits-expired", "Credits expired", 80, clock, "credits", clock - 2000),
+      grokRow("grok-credits-undated", "Credits undated", 25, null, "credits", clock - 1000),
+    ],
+  });
+  const clockSummary = cockpitModel.summarizeCockpit(clockSeries, clock, {
+    cursorLoginPeriod: "cursor-clock",
+  });
+  const clockPaired = cockpitModel.summarizeCockpit(clockSeries, clock, {
+    cursorLoginPeriod: "cursor-clock",
+    weeklyPairing: { cursorLoginPeriod: "cursor-clock", grokSeriesId: "grok:grok-active-b" },
+  });
+  const clockOldPair = cockpitModel.summarizeCockpit(clockSeries, clock, {
+    cursorLoginPeriod: "cursor-clock",
+    weeklyPairing: { cursorLoginPeriod: "cursor-clock", grokSeriesId: "grok:grok-expired-week" },
+  });
+  const clockSeriesById = id => clockSeries.find(item => item.id === id);
+  assert(clockSeries.length === 9 &&
+    cockpitModel.currentRowsOf(
+      clockSeriesById("grok:grok-expired-week"), clock
+    ).length === 0 &&
+    cockpitModel.currentRowsOf(
+      clockSeriesById("grok:grok-month-expired"), clock
+    ).length === 0 &&
+    cockpitModel.currentRowsOf(
+      clockSeriesById("grok:grok-credits-expired"), clock
+    ).length === 0 &&
+    cockpitModel.currentRowsOf(
+      clockSeriesById("grok:grok-month-undated"), clock
+    ).length === 1 &&
+    cockpitModel.currentRowsOf(
+      clockSeriesById("grok:grok-credits-undated"), clock
+    ).length === 1 &&
+    cockpitModel.currentRowForKeyOf(
+      clockSeriesById("grok:grok-credits-dated"), "credits", clock
+    )?.remainingPct === 30 &&
+    cockpitModel.remainingPointsOf(
+      clockSeriesById("grok:grok-expired-week"), "weekly"
+    ).map(point => point.remaining).join() === "90",
+  "Grok dropped historical series or mishandled dated and undated windows");
+  assert(
+    clockSummary.windowCount === 6 && clockSummary.averageWindowCount === 6 &&
+    Math.abs(clockSummary.averageRemaining - 335 / 6) < 1e-9 &&
+    clockSummary.seriesCount === 9 && clockSummary.sourceCount === 2,
+  "Cockpit counts or average included a timed out Grok window");
+  assert(
+    clockSummary.earliestSampleAt === clock - 6000 &&
+    clockSummary.latestSampleAt === clock - 1000 &&
+    JSON.stringify(clockSummary.riskCounts) === JSON.stringify({
+      critical: 0, warning: 3, healthy: 3,
+    }) &&
+    clockSummary.resets.length === 4,
+  "Cockpit time, risk or reset summary included a timed out Grok window");
+  assert(
+    clockSummary.weeklyPairing.choices?.grokSeries
+      .map(item => item.id).join() === "grok:grok-active-a,grok:grok-active-b" &&
+    clockPaired.windowCount === 6 && clockPaired.averageWindowCount === 5 &&
+    clockPaired.averageRemaining === 55 &&
+    clockOldPair.weeklyPairing.active === null &&
+    clockOldPair.windowCount === 6 && clockOldPair.averageWindowCount === 6 &&
+    clockOldPair.rows.some(row => row.series.source === "cursor") &&
+    clockOldPair.weeklyPairing.choices?.grokSeries.length === 2,
+  "Timed out Grok pairing changed Cursor pairing or average selection");
+
+  const boundaryAt = clock + 60000;
+  const boundarySeries = cockpitModel.buildCockpitSeries({
+    zai: [], agent: [], accounts: null,
+    provider: [
+      grokRow("grok-boundary", "Boundary", 55, boundaryAt, "weekly", clock),
+      grokRow("grok-no-fallback", "No fallback", 30, boundaryAt, "weekly", clock - 120000),
+      grokRow("grok-no-fallback", "No fallback", 70, clock - 1, "weekly", clock - 60000),
+    ],
+  });
+  const boundaryGrok = boundarySeries.find(item => item.id === "grok:grok-boundary");
+  const noFallbackGrok = boundarySeries.find(item => item.id === "grok:grok-no-fallback");
+  assert(
+    cockpitModel.currentRowsOf(boundaryGrok, boundaryAt - 1).length === 1 &&
+    cockpitModel.currentRowsOf(boundaryGrok, boundaryAt).length === 0 &&
+    cockpitModel.remainingPointsOf(boundaryGrok, "weekly")[0]?.remaining === 45 &&
+    cockpitModel.currentRowsOf(noFallbackGrok, clock).length === 0 &&
+    cockpitModel.remainingPointsOf(noFallbackGrok, "weekly").length === 2,
+  "Grok did not expire at the exact reset boundary or fell back to an older sample");
 }
 
 async function checkCursorWeeklyDashboard(shell) {
@@ -603,10 +723,10 @@ async function checkCursorWeeklyDashboard(shell) {
     await pause(250);
   };
   const now = Date.now();
-  const grokRow = (login_period, label, used_pct, reset_at) => ({
-    source: "grok", login_period, ts: now - 20, plan_type: null, label,
+  const grokRow = (login_period, label, used_pct, reset_at, key = "weekly", ts = now - 20) => ({
+    source: "grok", login_period, ts, plan_type: null, label,
     plan_name: null, balance: null, message: null,
-    windows: [{ key: "weekly", used_pct, reset_at }],
+    windows: [{ key, used_pct, reset_at }],
   });
   providerHistory = [grokRow("grok-week-dashboard", "Grok test", 55, now + 2 * 86400000)];
   cursorHistoryMode = "weekly";
@@ -759,6 +879,77 @@ async function checkCursorWeeklyDashboard(shell) {
   providerHistory = [grokRow("grok-week-dashboard", "Grok test", 55, now + 2 * 86400000)];
   cursorHistoryMode = "weekly";
   cursorPeriod = "cursor-week-dashboard";
+
+  const historyOnly = grokRow(
+    "grok-week-history", "Grok history", 55, now - 60000, "weekly", now - 120000
+  );
+  providerHistory = [historyOnly];
+  await setVisible("grok");
+  await reloadProviders();
+  const historyCard = cardFor("Grok·Grok history");
+  const noCurrent = /暂无当前额度|No current quota/;
+  const firstTrendLabel = () =>
+    shell.querySelector(".db-qc-trend-stat__label")?.textContent.trim() ?? "";
+  assert(historyCard && shell.querySelectorAll(".db-qc-instrument").length === 1 &&
+    noCurrent.test(historyCard.textContent) &&
+    !historyCard.querySelector(".db-qc-dial") &&
+    !historyCard.querySelector(".db-qc-risk") &&
+    noCurrent.test(shell.querySelector(".db-qc-hero__status")?.textContent ?? "") &&
+    !shell.querySelector(".db-qc-hero__sub") &&
+    ringValue() === "—" && /^0(?!\d)/.test(fleetCount()),
+  "History-only Grok showed empty gauges, a healthy headline or a current average");
+  triggers = [...shell.querySelectorAll(".db-qc-trend-toolbar [aria-haspopup=listbox]")];
+  assert(triggers.length === 2 &&
+    /周额度|Weekly quota/.test(triggers[1].textContent ?? "") &&
+    /^(上次采样|Last reading)$/.test(firstTrendLabel()) &&
+    shell.querySelector(".db-qc-trend-stats")?.textContent.includes("45%") &&
+    shell.querySelector(".db-qc-linechart .db-linechart__svg"),
+  "History-only Grok trend was not selectable or was mislabeled as current: " +
+    JSON.stringify({
+      triggers: triggers.length,
+      window: triggers[1]?.textContent,
+      label: firstTrendLabel(),
+      stats: shell.querySelector(".db-qc-trend-stats")?.textContent,
+      chart: !!shell.querySelector(".db-qc-linechart .db-linechart__svg"),
+    }));
+  providerHistory = [
+    historyOnly,
+    grokRow("grok-week-history", "Grok history", 25, now + 2 * 86400000, "weekly", now - 1000),
+  ];
+  await reloadProviders();
+  const freshCard = cardFor("Grok·Grok history");
+  assert(freshCard?.querySelector(".db-qc-dial") &&
+    freshCard.textContent.includes("75%") &&
+    !noCurrent.test(shell.querySelector(".db-qc-hero__status")?.textContent ?? "") &&
+    averageIs(75, 1) && /^1(?!\d)/.test(fleetCount()) &&
+    /^(当前剩余|Current)$/.test(firstTrendLabel()) &&
+    shell.querySelector(".db-qc-trend-stats")?.textContent.includes("75%"),
+  "Fresh Grok data did not restore the current card, status and trend");
+
+  const mixed = {
+    ...grokRow("grok-week-mixed", "Grok mixed", 55, now - 60000, "weekly", now - 30000),
+    windows: [
+      { key: "weekly", used_pct: 55, reset_at: now - 60000 },
+      { key: "credits", used_pct: 20, reset_at: now + 86400000 },
+    ],
+  };
+  providerHistory = [mixed];
+  await reloadProviders();
+  triggers = [...shell.querySelectorAll(".db-qc-trend-toolbar [aria-haspopup=listbox]")];
+  assert(triggers.length === 2 &&
+    /^(上次采样|Last reading)$/.test(firstTrendLabel()) &&
+    shell.querySelector(".db-qc-trend-stats")?.textContent.includes("45%"),
+  "Expired window on a mixed Grok series was mislabeled as current");
+  triggers[1].click();
+  await pause(50);
+  const creditsOption = [...document.querySelectorAll('[role="option"]')]
+    .find(node => /额度点数|Credits/.test(node.textContent ?? ""));
+  assert(creditsOption, "Missing active credits option on a mixed Grok series");
+  creditsOption.click();
+  await pause(80);
+  assert(/^(当前剩余|Current)$/.test(firstTrendLabel()) &&
+    shell.querySelector(".db-qc-trend-stats")?.textContent.includes("80%"),
+  "Current window on a mixed Grok series was mislabeled as historical");
 
   await setVisible("cursor");
   await emit("zbar://dashboard-navigate", "overview");

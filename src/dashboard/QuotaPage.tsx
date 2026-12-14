@@ -44,6 +44,7 @@ import { ResetRail } from "./quota/ResetRail";
 import { useQuotaData, QUOTA_COCKPIT_DAYS } from "./quota/useQuotaData";
 import {
   quotaScope,
+  currentRowForKeyOf,
   primaryWindowOf,
   remainingPointsOf,
   sortSeriesByRisk,
@@ -70,9 +71,9 @@ function useNow(intervalMs: number): number {
   return nowMs;
 }
 
-/** 趋势图的四点摘要（当前 / 区间最低 / 区间最高 / 采样点数） */
+/** 趋势图的四点摘要（最新 / 区间最低 / 区间最高 / 采样点数） */
 interface TrendStats {
-  current: number;
+  last: number;
   low: number;
   high: number;
   count: number;
@@ -87,7 +88,7 @@ function trendStatsOf(points: RemainingPoint[]): TrendStats | null {
     if (point.remaining > high) high = point.remaining;
   }
   return {
-    current: points[points.length - 1].remaining,
+    last: points[points.length - 1].remaining,
     low,
     high,
     count: points.length,
@@ -144,6 +145,9 @@ export function QuotaPage({ onOpenTask, agentVisibility }: {
     : selected
       ? primaryWindowOf(selected)
       : "";
+  const windowHasCurrent = selected
+    ? currentRowForKeyOf(selected, effWindowKey, nowMs) != null
+    : false;
 
   // 暂无历史数据的来源名单（已开启 − 有数据的；弱提示行，不占卡片）
   const emptySources = scope.sources.filter(
@@ -421,13 +425,17 @@ export function QuotaPage({ onOpenTask, agentVisibility }: {
                       <div className="db-qc-trend-stats">
                         <div className="db-qc-trend-stat">
                           <span className="db-qc-trend-stat__label">
-                            {t("dashboard.quota.trendCurrent")}
+                            {t(
+                              windowHasCurrent
+                                ? "dashboard.quota.trendCurrent"
+                                : "dashboard.quota.trendLastReading"
+                            )}
                           </span>
                           <span
                             className="db-qc-trend-stat__value num"
-                            style={{ color: quotaTone(stats.current) }}
+                            style={{ color: quotaTone(stats.last) }}
                           >
-                            {quotaPercentText(stats.current)}%
+                            {quotaPercentText(stats.last)}%
                           </span>
                         </div>
                         <div className="db-qc-trend-stat">
@@ -468,7 +476,7 @@ export function QuotaPage({ onOpenTask, agentVisibility }: {
                       fromMs={trendStart}
                       toMs={trendEnd}
                       footnote={codexPeriod ? t("dashboard.quota.codexPeriodHint") : loginPeriod ? t("dashboard.quota.loginPeriodHint") : undefined}
-                      color={quotaTone(stats?.current ?? 100)}
+                      color={quotaTone(stats?.last ?? 100)}
                     />
                   </>
                 ) : (
