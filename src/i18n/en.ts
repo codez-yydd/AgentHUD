@@ -168,6 +168,8 @@ export const en: typeof zh = {
     // 悬浮面板改版：来源详情页额度卡（QuotaCard）与「其他账号」单行卡
     "quota.windowRemaining": "{name} left",
     "quota.extraUsedOf": "{used} of {limit} used",
+    "quota.extraLimitOnly": "Limit {limit}",
+    "stats.claudeMonthlySpend": "Monthly budget",
     "quota.extraUsedOnly": "{used} used",
     "quota.expand": "Show",
     "quota.collapse": "Hide",

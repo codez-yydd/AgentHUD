@@ -976,6 +976,7 @@ export interface ClaudeRateLimits {
   opus_weekly_pct?: number | null;
   /** Opus 模型专属周窗口重置时间（毫秒时间戳） */
   opus_weekly_reset_at?: number | null;
+  extra_pct?: number | null;
   /** 超额消费已用金额（美元；月度 extra_usage，后端双兼容解析） */
   extra_used?: number | null;
   /** 超额消费上限金额（美元；缺省时只展示已用金额） */

@@ -1,9 +1,12 @@
 // Exercise the real desktop registries and dashboard projection with offline samples.
 import assert from "node:assert/strict";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
 
 const server = await createServer({
   configFile: false,
+  esbuild: { jsx: "automatic" },
   server: { middlewareMode: true, hmr: false, watch: null },
   optimizeDeps: { noDiscovery: true },
 });
@@ -18,7 +21,7 @@ try {
       server.ssrLoadModule(`/src/dashboard/${page}/model.ts`)
     )
   );
-  const { cursorTotalOnly, claudeModelWindows } = await server.ssrLoadModule("/src/agentQuota.ts");
+  const { cursorTotalOnly, claudeModelWindows, claudeSpending } = await server.ssrLoadModule("/src/agentQuota.ts");
   const { mergeAgentQuotaSnapshots, calculateAgentQuotaDeltas } = await server.ssrLoadModule("/src/agentQuota.ts");
   const { agentQuotasFrom } = await server.ssrLoadModule("/src/dashboard/overview/useOverviewData.ts");
   const { windowLabel } = await server.ssrLoadModule("/src/dashboard/quota/format.ts");
@@ -70,7 +73,43 @@ try {
   for (const lang of [zh, en]) {
     assert(lang["cursor.planTotal"]);
     for (const row of scoped) assert(lang[row.title]);
+    const translate = (key, vars) => lang[key].replace(/\{(\w+)\}/g, (_, name) => vars[name]);
+    const budget = claudeSpending({ extra_used: 25, extra_limit: 100 }, translate);
+    assert.equal(budget.pct, 25);
+    assert.match(budget.text, /\$25\.00/);
+    assert.match(budget.text, /\$100\.00/);
+    assert.equal(claudeSpending({ extra_used: 0, extra_limit: 100 }, translate).pct, 0);
+    assert.equal(claudeSpending({ extra_used: 7, extra_limit: 0 }, translate).pct, null);
+    assert.equal(claudeSpending({ extra_used: 25, extra_limit: 100, extra_pct: 20 }, translate).pct, 20);
+    assert.equal(claudeSpending({ extra_pct: 10 }, translate).text, null);
+    const limit = claudeSpending({ extra_limit: 50 }, translate);
+    assert.equal(limit.pct, null);
+    assert.doesNotMatch(limit.text, /\$0\.00/);
+    assert.equal(claudeSpending({}, translate), null);
   }
+  const [{ I18nProvider }, { QuotaEntryCard }] = await Promise.all([
+    server.ssrLoadModule("/src/i18n/index.tsx"),
+    server.ssrLoadModule("/src/QuotaEntryCard.tsx"),
+  ]);
+  const renderClaude = (used, total, other = []) => renderToStaticMarkup(
+    createElement(I18nProvider, null, createElement(QuotaEntryCard, {
+      accent: "#d97948",
+      entry: {
+        label: "demo", status: "ok", updatedAt: 1000,
+        windows: [...other, { key: "extra_usage", used, total, unit: "$" }],
+      },
+    }))
+  );
+  const creditOnly = renderClaude(25, 100);
+  assert.match(creditOnly, /75%/);
+  assert.match(creditOnly, /\$25\.00/);
+  assert.match(creditOnly, /\$100\.00/);
+  const unknown = renderClaude(null, 50);
+  assert.match(unknown, /\$50\.00/);
+  assert.doesNotMatch(unknown, /\$0\.00|p-qcard__ringnum/);
+  const subscription = renderClaude(100, 100, [{ key: "weekly", usedPercent: 33 }]);
+  assert.match(subscription, /67%/);
+  assert.match(subscription, /\$100\.00/);
   assert(agents.PRESENCE_PROVIDERS.includes("gemini"));
   assert(agents.CREDENTIAL_AGENTS.includes("gemini"));
   assert(!agents.canAddCredential("gemini"));

@@ -19,5 +19,43 @@
       ]
     },
     "usedPercent": { "opus_weekly": 25, "sonnet_weekly": 0 }
+  },
+  {
+    "input": {
+      "seven_day": { "utilization": null },
+      "seven_day_oauth_apps": { "utilization": 38, "resets_at": "2030-01-01T00:00:00Z" }
+    },
+    "usedPercent": { "weekly": 38 },
+    "resetMs": { "weekly": 1893456000000 }
+  },
+  {
+    "input": {
+      "seven_day": { "utilization": 0 },
+      "seven_day_oauth_apps": { "utilization": 87 }
+    },
+    "usedPercent": { "weekly": 0 }
+  },
+  {
+    "input": {
+      "limits": [
+        { "scope": "All models", "limit_type": "seven_day", "utilization": 11 },
+        { "scope": "Sonnet", "weekly_scoped": true, "limit_type": "seven_day", "utilization": 23 }
+      ]
+    },
+    "usedPercent": { "weekly": 11, "sonnet_weekly": 23 }
+  },
+  {
+    "input": {
+      "five_hour": null,
+      "seven_day": null,
+      "extra_usage": { "is_enabled": true, "currency": "USD", "used_credits": 2500, "monthly_limit": 10000, "utilization": 25 }
+    },
+    "usedPercent": { "extra_usage": 25 }
+  },
+  {
+    "input": {
+      "extra_usage": { "is_enabled": false, "used_credits": 0, "monthly_limit": 0, "utilization": 0 }
+    },
+    "usedPercent": {}
   }
 ]

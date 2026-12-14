@@ -2752,7 +2752,10 @@ pub struct ClaudeRateLimits {
     /// Opus 模型专属周窗口重置时间（毫秒时间戳）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub opus_weekly_reset_at: Option<i64>,
-    /// 超额消费已用金额（美元；月度 extra_usage，字段双兼容解析）
+    /// Monthly spending is independent of session and weekly windows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra_pct: Option<f64>,
+    /// 超额消费已用金额（美元）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extra_used: Option<f64>,
     /// 超额消费上限金额（美元；缺省时前端只展示已用金额）
@@ -2926,186 +2929,11 @@ fn load_claude_auth() -> Result<ClaudeAuth, ClaudeUsageFailure> {
     ))
 }
 
-/// /api/oauth/usage 响应结构（窗口字段名与 Codex 的 wham/usage 不同：
-/// 这里是 five_hour/seven_day + utilization 百分比(0-100) + resets_at ISO8601）。
-/// 增量字段：seven_day_sonnet / seven_day_opus 模型专属周窗口、extra_usage
-/// 月度超额消费、limits[] 补充窗口数组——均为 Option/默认值，旧响应不受影响。
-#[derive(Debug, Deserialize)]
-struct OAuthUsageResponse {
-    #[serde(default)]
-    five_hour: Option<OAuthWindow>,
-    #[serde(default)]
-    seven_day: Option<OAuthWindow>,
-    /// Sonnet 模型专属周窗口（部分套餐返回；结构与 seven_day 相同）
-    #[serde(default)]
-    seven_day_sonnet: Option<OAuthWindow>,
-    /// Opus 模型专属周窗口（结构与 seven_day 相同）
-    #[serde(default)]
-    seven_day_opus: Option<OAuthWindow>,
-    /// 月度超额消费（金额结构；字段名做 used/limit 双兼容尝试，见
-    /// parse_extra_usage——保留原始 Value 以兼容字段名差异）
-    #[serde(default)]
-    extra_usage: Option<serde_json::Value>,
-    /// limits[] 补充窗口（带 weekly_scoped 标识的模型专属行，见
-    /// apply_scoped_weekly_limit）
-    #[serde(default)]
-    limits: Option<Vec<OAuthLimit>>,
-}
+mod usage;
+pub(crate) use usage::parse_usage_response;
 
-#[derive(Debug, Deserialize)]
-struct OAuthWindow {
-    /// 已用百分比（0-100，社区实测与 CodexBar 均按百分数直读）
-    #[serde(default)]
-    utilization: Option<f64>,
-    /// 重置时间（ISO8601，如 2026-08-14T12:34:56Z）
-    #[serde(default)]
-    resets_at: Option<String>,
-}
-
-/// limits[] 条目（CodexBar 口径）：weekly_scoped=true 表示模型专属周窗口，
-/// 进模型专属行；scope 含 "All models" 的通用行留在主周行，不进专属槽位。
-#[derive(Debug, Deserialize)]
-struct OAuthLimit {
-    #[serde(default)]
-    utilization: Option<f64>,
-    #[serde(default)]
-    resets_at: Option<String>,
-    /// 窗口类型（"five_hour" / "seven_day"；仅周窗口类型进模型专属周行）
-    #[serde(default)]
-    limit_type: Option<String>,
-    /// 归属范围（"All models" / "Opus" / "Sonnet"，大小写不敏感识别）
-    #[serde(default)]
-    scope: Option<String>,
-    /// 模型专属周窗口标识
-    #[serde(default)]
-    weekly_scoped: Option<bool>,
-}
-
-/// extra_usage（月度超额消费，美元）→ (已用, 上限)。字段名按 utilization
-/// 响应惯例做双兼容尝试：已用取 spend|used，上限取 limit|monthly_limit；
-/// 两者全缺（或结构不是对象）→ None（不渲染附加信息行）。
-fn parse_extra_usage(v: &serde_json::Value) -> Option<(Option<f64>, Option<f64>)> {
-    let used = crate::provider_quota::num_any(v, &["spend", "used"]);
-    let limit = crate::provider_quota::num_any(v, &["limit", "monthly_limit"]);
-    (used.is_some() || limit.is_some()).then_some((used, limit))
-}
-
-/// limits[] 中带 weekly_scoped 标识的单条模型专属周窗口补位（纯函数）。
-/// 只在对应槽位为空时写入（顶层 seven_day_opus/sonnet 已验证字段优先）；
-/// "All models" 通用 scope 与非周窗口类型（five_hour）跳过，无法识别模型名
-/// 的 scoped 条目保守忽略（不猜测归属）。
-fn apply_scoped_weekly_limit(
-    sonnet: &mut Option<OAuthWindow>,
-    opus: &mut Option<OAuthWindow>,
-    limit: &OAuthLimit,
-) {
-    if limit.weekly_scoped != Some(true) || limit.utilization.is_none() {
-        return;
-    }
-    // 仅周窗口类型进模型专属周行（five_hour 的 scoped 条目不展示）
-    if matches!(limit.limit_type.as_deref(), Some(t)
-        if !t.contains("seven_day") && !t.contains("weekly"))
-    {
-        return;
-    }
-    let Some(scope) = limit.scope.as_deref().map(str::to_ascii_lowercase) else {
-        return;
-    };
-    if scope.contains("all model") || scope.contains("all_model") {
-        return; // 通用 scope 留主周行（seven_day），不进模型专属槽位
-    }
-    let slot = if scope.contains("opus") {
-        opus
-    } else if scope.contains("sonnet") {
-        sonnet
-    } else {
-        return;
-    };
-    // A null placeholder can be filled by a scoped limit. An explicit zero wins.
-    if slot.as_ref().and_then(|w| w.utilization).is_none() {
-        *slot = Some(OAuthWindow {
-            utilization: limit.utilization,
-            resets_at: limit.resets_at.clone(),
-        });
-    }
-}
-
-/// /api/oauth/usage 响应体 → 结构化额度（纯函数，本地登录态链路与手动凭证
-/// 链路共用；plan_type 由调用方按凭证信息填充，此处恒为 None）。
-pub(crate) fn parse_usage_response(
-    body: &str,
-) -> Result<ClaudeRateLimits, ClaudeUsageFailure> {
-    let mut resp: OAuthUsageResponse = serde_json::from_str(body).map_err(|e| {
-        ClaudeUsageFailure::Other(format!("解析实时额度失败: {e}"))
-    })?;
-    // limits[] 中带 weekly_scoped 标识的模型专属窗口补位（顶层字段优先）
-    let limits = resp.limits.take().unwrap_or_default();
-    for limit in &limits {
-        apply_scoped_weekly_limit(&mut resp.seven_day_sonnet, &mut resp.seven_day_opus, limit);
-    }
-
-    let conv =
-        |w: &OAuthWindow| -> (Option<f64>, Option<i64>) { (w.utilization, w.resets_at.as_deref().and_then(parse_ts_ms)) };
-    let (primary_pct, primary_reset_at) = resp
-        .five_hour
-        .as_ref()
-        .map(conv)
-        .unwrap_or((None, None));
-    let (secondary_pct, secondary_reset_at) = resp
-        .seven_day
-        .as_ref()
-        .map(conv)
-        .unwrap_or((None, None));
-    let (sonnet_weekly_pct, sonnet_weekly_reset_at) = resp
-        .seven_day_sonnet
-        .as_ref()
-        .map(conv)
-        .unwrap_or((None, None));
-    let (opus_weekly_pct, opus_weekly_reset_at) = resp
-        .seven_day_opus
-        .as_ref()
-        .map(conv)
-        .unwrap_or((None, None));
-    let (extra_used, extra_limit) = resp
-        .extra_usage
-        .as_ref()
-        .and_then(parse_extra_usage)
-        .unwrap_or((None, None));
-
-    Ok(ClaudeRateLimits {
-        plan_type: None,
-        primary_pct,
-        primary_reset_at,
-        secondary_pct,
-        secondary_reset_at,
-        sonnet_weekly_pct,
-        sonnet_weekly_reset_at,
-        opus_weekly_pct,
-        opus_weekly_reset_at,
-        extra_used,
-        extra_limit,
-    })
-}
-
-/// 实时额度结果缓存（成功 60s / 失败 15s 双 TTL）。
-/// 成功缓存：前端多命令高频触发，防止打爆端点（该端点对高频请求返回 429）。
-/// 失败负缓存：无凭据/网络不通时同样会被高频触发，一轮 30s tick 内并发
-/// 4~5 个真实 HTTP 请求（各 10s 超时）既浪费也可能触发 Anthropic 限流，
-/// 故失败结果也短暂缓存。
-static LIVE_LIMITS_CACHE: OnceLock<
-    Mutex<Option<(std::time::Instant, Result<Option<ClaudeRateLimits>, ClaudeUsageFailure>)>>,
-> = OnceLock::new();
-
-/// single-flight 在途标记：True = 有线程正在发真实 HTTP（照 codex.rs 模式）。
-/// 同一轮多个命令并发同时 cache miss 时，只有首个线程发请求，其余在
-/// Condvar 上等待共享同一份结果（否则一轮 30s tick 内并发 4~5 个重复
-/// HTTP 各 10s 超时，还可能触发 Anthropic 429 限流）。等待有上限
-/// （大于 HTTP 总超时），leader 意外挂死时等待者超时后退回各自请求，
-/// 不会永久阻塞。
-static LIVE_LIMITS_INFLIGHT: OnceLock<(Mutex<bool>, std::sync::Condvar)> = OnceLock::new();
-
-/// single-flight 等待上限：略大于 HTTP 总超时 10s，leader 正常必然先完成。
-const LIVE_LIMITS_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+mod live_cache;
+static LIVE_LIMITS_CACHE: OnceLock<live_cache::LiveCache> = OnceLock::new();
 
 /// OAuth 额度端点（Claude Code CLI 内部同款；需 claude.ai 订阅 OAuth 登录，
 /// 需带 anthropic-beta: oauth-2025-04-20 头）。
@@ -3127,58 +2955,9 @@ pub fn fetch_live_rate_limits() -> Result<Option<ClaudeRateLimits>, String> {
 /// 同一轮的采样由 leader 完成一次即可，避免并发命令各自重复写入历史。
 pub fn fetch_live_rate_limits_with_freshness(
 ) -> Result<(Option<ClaudeRateLimits>, bool), ClaudeUsageFailure> {
-    loop {
-        // 1) 缓存命中（双 TTL）：Ok 60s / Err 15s（负缓存防重试风暴）
-        let cache = LIVE_LIMITS_CACHE.get_or_init(|| Mutex::new(None));
-        {
-            let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some((at, val)) = guard.as_ref() {
-                let ttl = if val.is_ok() { 60 } else { 15 };
-                if at.elapsed() < std::time::Duration::from_secs(ttl) {
-                    return val.clone().map(|limits| (limits, false));
-                }
-            }
-        }
-
-        // 2) single-flight：有在途请求则等待（leader 完成后先写缓存再清标记，
-        //    醒来回到循环头必然命中缓存）；等待超时视为 leader 挂死，退回直接请求
-        let (lock, cond) = LIVE_LIMITS_INFLIGHT
-            .get_or_init(|| (Mutex::new(false), std::sync::Condvar::new()));
-        {
-            let mut inflight = lock.lock().unwrap_or_else(|p| p.into_inner());
-            if *inflight {
-                let deadline = std::time::Instant::now() + LIVE_LIMITS_MAX_WAIT;
-                while *inflight {
-                    let remain = deadline.saturating_duration_since(std::time::Instant::now());
-                    if remain.is_zero() {
-                        break;
-                    }
-                    let (guard, _) = cond
-                        .wait_timeout(inflight, remain)
-                        .unwrap_or_else(|p| p.into_inner());
-                    inflight = guard;
-                }
-                if !*inflight {
-                    continue; // leader 已完成并写入缓存，回循环头取结果
-                }
-                // 超时（leader 意外挂死）：放弃等待，本线程直接请求
-                //（退化为无 single-flight 的旧行为，多发一次无害）
-                eprintln!("[agenthud-claude] 实时额度在途请求等待超时，本线程改为直接请求");
-            }
-            *inflight = true;
-        }
-
-        // 3) leader：执行真实 HTTP，写缓存后广播唤醒所有等待者
-        let result = fetch_live_rate_limits_uncached();
-        *cache.lock().unwrap_or_else(|p| p.into_inner()) =
-            Some((std::time::Instant::now(), result.clone()));
-        {
-            let mut inflight = lock.lock().unwrap_or_else(|p| p.into_inner());
-            *inflight = false;
-            cond.notify_all();
-        }
-        return result.map(|limits| (limits, true));
-    }
+    LIVE_LIMITS_CACHE
+        .get_or_init(Default::default)
+        .get(load_claude_auth, fetch_live_rate_limits_uncached)
 }
 
 /// 用指定 OAuth access token 请求 usage 端点（本地登录态链路与手动凭证
@@ -3203,8 +2982,7 @@ fn fetch_usage_raw(
     Ok((status, body))
 }
 
-fn fetch_live_rate_limits_uncached() -> Result<Option<ClaudeRateLimits>, ClaudeUsageFailure> {
-    let auth = load_claude_auth()?;
+fn fetch_live_rate_limits_uncached(auth: &ClaudeAuth) -> Result<Option<ClaudeRateLimits>, ClaudeUsageFailure> {
     let mut builder = ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs(10));
     // 复用 Codex 模块的代理探测（环境变量 > 系统代理 > 直连）：
@@ -3223,15 +3001,8 @@ fn fetch_live_rate_limits_uncached() -> Result<Option<ClaudeRateLimits>, ClaudeU
             "实时额度查询失败（HTTP {status}）"
         )));
     }
-    let mut limits = parse_usage_response(body.as_deref().unwrap_or_default())?;
-    // 套餐名：parse_credentials_json 已做乘数档位归一（Max 5x / Max 20x）
-    limits.plan_type = auth.plan_label;
-
-    let has_window = limits.primary_pct.is_some()
-        || limits.secondary_pct.is_some()
-        || limits.opus_weekly_pct.is_some()
-        || limits.sonnet_weekly_pct.is_some();
-    Ok(has_window.then_some(limits))
+    let limits = parse_usage_response(body.as_deref().unwrap_or_default())?;
+    Ok((!quota_windows_from_limits(&limits).is_empty()).then_some(limits))
 }
 
 // ===== 手动凭证多账号查询（provider_quota 的 "claude" 分支调用）=====
@@ -3271,11 +3042,11 @@ fn quota_windows_from_limits(
     {
         out.push(w);
     }
-    if limits.extra_used.is_some() || limits.extra_limit.is_some() {
+    if limits.extra_used.is_some() || limits.extra_limit.is_some() || limits.extra_pct.is_some() {
         out.push(ProviderQuotaWindow {
             key: "extra_usage".to_string(),
             title: "超额消费".to_string(),
-            used_percent: None,
+            used_percent: limits.extra_pct,
             used: limits.extra_used,
             total: limits.extra_limit,
             unit: Some("$".to_string()),
@@ -3533,13 +3304,13 @@ mod tests {
     /// OAuth 额度响应解析口径：utilization 百分比直读、resets_at ISO 转毫秒。
     #[test]
     fn oauth_usage_response_parsing() {
-        let v: OAuthUsageResponse = serde_json::from_str(
+        let v = parse_usage_response(
             r#"{"five_hour":{"utilization":42.5,"resets_at":"2026-08-14T12:00:00Z"},
                 "seven_day":{"utilization":13.0,"resets_at":"2026-08-17T03:30:00Z"}}"#,
         )
         .expect("响应解析失败");
-        assert_eq!(v.five_hour.as_ref().unwrap().utilization, Some(42.5));
-        assert_eq!(v.seven_day.as_ref().unwrap().utilization, Some(13.0));
+        assert_eq!(v.primary_pct, Some(42.5));
+        assert_eq!(v.secondary_pct, Some(13.0));
         // 毫秒换算用纪元原点验证（数值直观不易错），另验证带毫秒小数的时间可解析
         assert_eq!(parse_ts_ms("1970-01-01T00:00:00Z"), Some(0));
         assert!(parse_ts_ms("2026-06-12T19:12:00.759Z").is_some());

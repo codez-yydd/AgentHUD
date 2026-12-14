@@ -6,6 +6,7 @@
  * 不变：窗口统一按「剩余」展示（条长 / 百分比 / 三档色都按剩余，
  * usedPercent 是已用口径，渲染层取补数），绝对值另起「已用 N / 总量」。
  */
+import { claudeSpending } from "./agentQuota";
 import { useState, type ReactNode } from "react";
 import type { MessageKey } from "./i18n";
 import { useI18n } from "./i18n";
@@ -131,6 +132,16 @@ export function QuotaEntryCard({
   const rows: QuotaCardRow[] = entry.windows.map((w) => {
     const titleKey = WINDOW_TITLE_KEYS[w.key];
     const label = titleKey ? t(titleKey) : w.title;
+    if (w.key === "extra_usage") {
+      const spending = claudeSpending({ extra_used: w.used, extra_limit: w.total, extra_pct: w.usedPercent }, t);
+      const only = entry.windows.length === 1;
+      return {
+        key: w.key,
+        label: only ? t("stats.claudeMonthlySpend") : label,
+        remaining: spending?.pct != null && (only || !spending.text) ? 100 - spending.pct : null,
+        resetText: spending?.text,
+      };
+    }
     const usedPct =
       w.usedPercent ?? (w.total ? ((w.used ?? 0) / w.total) * 100 : undefined);
     const hasBar = usedPct != null && isFinite(usedPct);

@@ -28,9 +28,14 @@ const counter = fields({
 });
 const providers = {
   claude: {
-    windows: ["hour5", "weekly", "opus_weekly", "sonnet_weekly"],
+    windows: ["hour5", "weekly", "opus_weekly", "sonnet_weekly", "extra_usage"],
     input: fields({
       five_hour: claude, seven_day: claude, seven_day_opus: claude, seven_day_sonnet: claude,
+      seven_day_oauth_apps: claude,
+      extra_usage: optional(fields({
+        is_enabled: oneOf(true, false), currency: oneOf("USD"), utilization: optional(pct),
+        used_credits: optional(amount), monthly_limit: optional(amount),
+      })),
       limits: optional(list(fields({
         ...claudeWindow, weekly_scoped: oneOf(true, false),
         scope: oneOf("Opus", "Sonnet", "All models"), limit_type: oneOf("five_hour", "seven_day"),
@@ -121,6 +126,14 @@ for (const [name, provider] of Object.entries(providers)) {
 }
 
 // Test the guard independently of the checked-in examples.
+for (const input of [
+  { seven_day_oauth_apps: { utilization: 101 } },
+  { extra_usage: { currency: "example" } },
+  { extra_usage: { is_enabled: "true" } },
+  { extra_usage: { used_credits: "example" } },
+  { extra_usage: { monthly_limit: -1 } },
+  { extra_usage: { token: 0 } },
+]) assert(!accepts(providers.claude, JSON.stringify([{ input, usedPercent: {} }])));
 for (const bad of [
   { input: { email: "example" }, usedPercent: {} },
   { input: { membershipType: "example" }, usedPercent: {} },

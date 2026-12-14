@@ -894,6 +894,9 @@ fn quota_label(key: &str) -> Option<(&'static str, &'static str)> {
     match key {
         "hour5" | "interval" => Some(("5h", "5h")),
         "weekly" => Some(("每周", "wk")),
+        "opus_weekly" => Some(("Opus 周", "Opus wk")),
+        "sonnet_weekly" => Some(("Sonnet 周", "Sonnet wk")),
+        "claude_budget" => Some(("月预算", "Budget")),
         "monthly" => Some(("每月", "mo")),
         "codex_30d" => Some(("30天", "30d")),
         "cursor_auto" => Some(("Auto", "Auto")),
@@ -1030,17 +1033,36 @@ fn build_usage(
         );
     }
     if let Some(limits) = claude {
+        let mut windows = rate_limit_windows(
+            limits.primary_pct,
+            limits.primary_reset_at,
+            limits.secondary_pct,
+            limits.secondary_reset_at,
+            None,
+        );
+        windows.extend(quota_window(
+            "opus_weekly",
+            limits.opus_weekly_pct,
+            limits.opus_weekly_reset_at,
+        ));
+        windows.extend(quota_window(
+            "sonnet_weekly",
+            limits.sonnet_weekly_pct,
+            limits.sonnet_weekly_reset_at,
+        ));
+        // Optional spending must not make a healthy subscription look exhausted.
+        if windows.is_empty() {
+            let pct = limits.extra_pct.or_else(|| {
+                let cap = limits.extra_limit.filter(|n| *n > 0.)?;
+                Some((limits.extra_used? / cap * 100.).clamp(0., 100.))
+            });
+            windows.extend(quota_window("claude_budget", pct, None));
+        }
         push_agent(
             &mut agents,
             "claude",
             plan_of(limits.plan_type.as_deref()),
-            rate_limit_windows(
-                limits.primary_pct,
-                limits.primary_reset_at,
-                limits.secondary_pct,
-                limits.secondary_reset_at,
-                None,
-            ),
+            windows,
         );
     }
     if let Some(limits) = kimi {
@@ -3946,6 +3968,24 @@ mod tests {
         assert_eq!(agents[1].quotas.len(), 2); // kimi 月窗口未填：仅 5h + 周
                                                // 全部失败：空列表（前端空态占位）
         assert!(build_usage(None, None, None, None, None, None, None).is_empty());
+    }
+
+    #[test]
+    fn claude_model_windows_and_budget_only_accounts_have_distinct_labels() {
+        let build = |body| {
+            let limits = crate::claude::parse_usage_response(body).unwrap();
+            build_usage(None, None, Some(&limits), None, None, None, None)
+        };
+        let budget = build(r#"{"extra_usage":{"used_credits":1234,"monthly_limit":10000}}"#);
+        let row = &budget[0].quotas[0];
+        assert_eq!(row.key, "claude_budget");
+        assert!((row.used_pct - 12.34).abs() < 1e-8);
+        assert!(row.reset_at.is_none());
+        assert!(build(r#"{"extra_usage":{"used_credits":0,"monthly_limit":null}}"#).is_empty());
+        let scoped = build(r#"{"seven_day_sonnet":{"utilization":0},
+            "seven_day_opus":{"utilization":32},"extra_usage":{"utilization":100}}"#);
+        let keys: Vec<_> = scoped[0].quotas.iter().map(|w| w.key.as_str()).collect();
+        assert_eq!(keys, ["opus_weekly", "sonnet_weekly"]);
     }
 
     #[test]

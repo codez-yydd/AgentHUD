@@ -1052,6 +1052,15 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
         migrateSplitCacheKey<AgentEntry>("zbar-claude-cache") ??
           loadCacheByPrefix<AgentEntry>("zbar-claude-cache|")
       );
+      // Discard legacy login-specific readings on restore. Only the local
+      // usage ledger belongs in the persisted, time-range keyed cache.
+      for (const entry of Object.values(raw)) {
+        if (entry.snapshot) {
+          const { stats, trend } = entry.snapshot;
+          entry.snapshot = { stats, trend, rate_limits: null };
+          entry.ts = 0;
+        }
+      }
       return LEGACY_SPEED_CACHE ? migrateSpeedEntries(raw) : raw;
     }
   );
@@ -1747,6 +1756,22 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     [refreshAgentRange]
   );
 
+  // Quota follows the current local login across all time ranges. Do not
+  // let a slower, earlier range fetch restore the previous login's limits.
+  const [claudeLive, setClaudeLive] = useState<Pick<ClaudeSnapshot, "rate_limits" | "rate_limits_error"> | null>(null);
+  const claudeLiveRequest = useRef(0);
+  const fetchLocalClaude = useCallback(async (from: number, to: number, bucket: TrendBucket) => {
+    const id = ++claudeLiveRequest.current;
+    try {
+      const { stats, trend, rate_limits, rate_limits_error } = await fetchClaudeUsage(from, to, bucket);
+      if (id === claudeLiveRequest.current) setClaudeLive({ rate_limits, rate_limits_error });
+      return { stats, trend, rate_limits: null };
+    } catch (error) {
+      if (id === claudeLiveRequest.current) setClaudeLive(null);
+      throw error;
+    }
+  }, []);
+
   const refreshClaudeRange = useCallback(
     (
       df: string,
@@ -1759,7 +1784,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
         {
           source: "claude",
           label: "Claude",
-          fetchLocal: fetchClaudeUsage,
+          fetchLocal: fetchLocalClaude,
           inflight: claudeInflight.current,
           setCache: setClaudeCache,
         },
@@ -1769,7 +1794,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
         to,
         bucket
       ),
-    [refreshAgentRange]
+    [refreshAgentRange, fetchLocalClaude]
   );
 
   /**
@@ -2848,6 +2873,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
       claude: curClaude.snapshot
         ? {
             ...curClaude.snapshot,
+            ...(deviceFilter === "all" || deviceFilter === "local" ? claudeLive : null),
             stats: foldByModelStats(curClaude.snapshot.stats),
           }
         : curClaude.snapshot,
@@ -2923,6 +2949,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
       curZai,
       curCodex,
       curClaude,
+      claudeLive,
       curCursor,
       curKimi,
       curDsh,

@@ -1,4 +1,4 @@
-import { claudeModelWindows, cursorTotalOnly } from "./agentQuota";
+import { claudeModelWindows, claudeSpending, cursorTotalOnly } from "./agentQuota";
 import type {
   AccountQuotaEntry,
   AgentQuotaDelta,
@@ -901,6 +901,12 @@ export function SummaryTab({
           ),
         ]
       : [];
+  if (claudeRate && !claudeMetrics.length) {
+    const spending = claudeSpending(claudeRate, t);
+    if (spending?.pct != null) {
+      claudeMetrics.push({ label: t("stats.claudeMonthlySpend"), usedPct: spending.pct, resetAt: null });
+    }
+  }
   // 注意：正则匹配 Rust 后端返回的中文错误串（未找到/未安装/会话目录），仅做布尔分支，不能翻译
   const claudeEmpty = claudeError
     ? /未找到|未安装|会话目录/i.test(claudeError)

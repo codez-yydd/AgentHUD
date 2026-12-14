@@ -1,3 +1,4 @@
+import type { TFn } from "./i18n";
 import type {
   AgentQuotaDelta,
   AgentQuotaDeltaMap,
@@ -24,6 +25,22 @@ export function claudeModelWindows(rate: Pick<ClaudeRateLimits,
     { key: "opus-weekly", title: "stats.claudeOpusWeekly", pct: rate.opus_weekly_pct, reset: rate.opus_weekly_reset_at },
     { key: "sonnet-weekly", title: "stats.claudeSonnetWeekly", pct: rate.sonnet_weekly_pct, reset: rate.sonnet_weekly_reset_at },
   ] as const;
+}
+
+/** Keep monetary budgets separate from the time-based subscription windows. */
+export function claudeSpending(rate: Pick<ClaudeRateLimits, "extra_used" | "extra_limit" | "extra_pct">, t: TFn) {
+  const money = (v?: number | null) => v != null && Number.isFinite(v) && v >= 0 ? v : null;
+  const used = money(rate.extra_used);
+  const limit = money(rate.extra_limit);
+  const pct = rate.extra_pct != null && isValidUsedPct(rate.extra_pct) ? rate.extra_pct
+    : used != null && limit != null && limit > 0 ? Math.min(100, used / limit * 100) : null;
+  if (pct == null && used == null && limit == null) return null;
+  const usd = (value: number) => `$${value.toFixed(2)}`;
+  const text = used != null
+    ? limit != null ? t("quota.extraUsedOf", { used: usd(used), limit: usd(limit) })
+      : t("quota.extraUsedOnly", { used: usd(used) })
+    : limit != null ? t("quota.extraLimitOnly", { limit: usd(limit) }) : null;
+  return { pct, text };
 }
 
 export function todayStartMs(nowMs = Date.now()): number {

@@ -1,4 +1,4 @@
-import { claudeModelWindows } from "./agentQuota";
+import { claudeModelWindows, claudeSpending } from "./agentQuota";
 import { useState, type ReactNode } from "react";
 import type {
   AgentQuotaDelta,
@@ -64,6 +64,7 @@ export interface AgentUsageSnapshot {
     opus_weekly_pct?: number | null;
     /** Opus 模型专属周窗口重置时间（毫秒时间戳，仅 Claude） */
     opus_weekly_reset_at?: number | null;
+    extra_pct?: number | null;
     /** 超额消费已用金额（美元，仅 Claude extra_usage） */
     extra_used?: number | null;
     /** 超额消费上限金额（美元；缺省时只展示已用金额） */
@@ -105,12 +106,6 @@ interface Props {
   before?: ReactNode;
   /** 渲染在模型用量之后的内容（「其他账号」区等） */
   after?: ReactNode;
-}
-
-/** 金额展示（美元，保留两位小数；服务端金额已由后端弹性解析为有限数值，
- *  脏值兜底 0，不因 NaN 渲染破版） */
-function formatUsd(v: number | null | undefined): string {
-  return (typeof v === "number" && Number.isFinite(v) ? v : 0).toFixed(2);
 }
 
 /** 单 CLI Agent 的用量面板（Codex / Claude / Kimi / DeepSeek Harness /
@@ -244,21 +239,13 @@ export function AgentUsagePanel({
         resetAt: w.reset ?? null,
       });
     }
-    // 超额消费金额行（仅 Claude extra_usage：月度超额金额，美元计价；
-    // 没有百分比，下行写「已用 $x / $y」，上限缺失时只写已用）
-    if (rate.extra_used != null || rate.extra_limit != null) {
-      const used = `$${formatUsd(rate.extra_used)}`;
+    const spending = claudeSpending(rate, t);
+    if (spending) {
       quotaRows.push({
         key: "extra",
-        label: t("stats.claudeExtraUsage"),
-        remaining: null,
-        resetText:
-          rate.extra_limit != null
-            ? t("quota.extraUsedOf", {
-                used,
-                limit: `$${formatUsd(rate.extra_limit)}`,
-              })
-            : t("quota.extraUsedOnly", { used }),
+        label: t(quotaRows.length ? "stats.claudeExtraUsage" : "stats.claudeMonthlySpend"),
+        remaining: spending.pct != null && (!quotaRows.length || !spending.text) ? 100 - spending.pct : null,
+        resetText: spending.text,
       });
     }
     // 月总额度（仅 Kimi 的 totalQuota 有值时出现，无今日增量口径）

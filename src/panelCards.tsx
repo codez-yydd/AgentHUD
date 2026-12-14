@@ -424,6 +424,7 @@ export function QuotaCard({
             </div>
             <div className="p-qcard__meta">
               {(() => {
+                if (primary.resetText) return <span title={primary.resetText}>{primary.resetText}</span>;
                 const primaryReset = build(primary.resetAt);
                 return primaryReset ? <ResetStamp parts={primaryReset} /> : null;
               })()}

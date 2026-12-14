@@ -56,6 +56,8 @@ export const stats = {
   // 悬浮面板改版：来源详情页额度卡（QuotaCard）与「其他账号」单行卡
   "quota.windowRemaining": "{name}剩余",
   "quota.extraUsedOf": "已用 {used} / {limit}",
+  "quota.extraLimitOnly": "上限 {limit}",
+  "stats.claudeMonthlySpend": "月度预算",
   "quota.extraUsedOnly": "已用 {used}",
   "quota.expand": "展开",
   "quota.collapse": "收起",
