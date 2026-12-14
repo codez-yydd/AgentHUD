@@ -31,6 +31,8 @@ let copilotReads = 0;
 let grokQuotaEntries = [];
 let grokManualCredentials = [];
 let grokQuotaCalls = 0;
+let grokPresenceCalls = 0;
+let grokPresent = false;
 let failGrokQuota = false;
 const copilotPlanByPeriod = { first: "enterprise", other: "proPlus", new: "max" };
 const openedUrls = [];
@@ -108,6 +110,10 @@ mockIPC(async (cmd, args) => {
     return dashboard && args.provider === "kimi" && signedIn
       ? [{ id: "fixture", kind: "token", label: "Kimi test account", maskedSecret: "••••" }]
       : [];
+  }
+  if (cmd === "has_provider_credentials" && args.provider === "grok") {
+    grokPresenceCalls++;
+    return grokPresent;
   }
   if (cmd === "start_kimi_device_auth") {
     const sessionId = String(++loginStarts);
@@ -1865,6 +1871,49 @@ async function checkGrokQuotaPanel(shell) {
     noAccountNote && !content().querySelectorAll(".p-qcard").length &&
     !content().querySelector(".p-quotaerr"),
   "Grok without any account lost its onboarding");
+
+  // Hiding/showing with still no account re-probes Grok once but must not
+  // issue another quota request.
+  const absentCalls = grokQuotaCalls;
+  const absentProbes = grokPresenceCalls;
+  show(false);
+  await pause(80);
+  show(true);
+  await pause(320);
+  assert(grokPresenceCalls === absentProbes + 1 && grokQuotaCalls === absentCalls &&
+    !content().querySelectorAll(".p-qcard").length,
+  "Visibility re-probe queried Grok or lost its empty state");
+
+  // Local login completed while hidden after an earlier empty quota cache.
+  // The presence transition must refill that cache exactly once.
+  show(false);
+  await pause(80);
+  grokPresent = true;
+  grokQuotaEntries = [{
+    credentialId: "local", label: localLabel, status: "ok", updatedAt: Date.now(),
+    windows: [{ key: "weekly", title: "周额度", usedPercent: 37, resetsAt: futureReset }],
+  }];
+  show(true);
+  await pause(320);
+  const discoveredCalls = grokQuotaCalls;
+  assert(discoveredCalls === absentCalls + 1 &&
+    card(localLabel)?.querySelector(".p-qcard__ringnum")?.textContent.trim() === "63%" &&
+    !content().querySelector(".p-quotaerr"),
+  "Hidden Grok login did not refresh the empty cache once");
+
+  // Existing accounts continue through DataCache's normal visibility refresh
+  // without being double-queried by the presence re-probe.
+  show(false);
+  await pause(80);
+  grokQuotaEntries = [{
+    credentialId: "local", label: localLabel, status: "ok", updatedAt: Date.now(),
+    windows: [{ key: "weekly", title: "周额度", usedPercent: 55, resetsAt: futureReset }],
+  }];
+  show(true);
+  await pause(320);
+  assert(grokQuotaCalls === discoveredCalls + 1 &&
+    card(localLabel)?.querySelector(".p-qcard__ringnum")?.textContent.trim() === "45%",
+  "Restoring an existing Grok account duplicated or skipped its quota refresh");
 }
 
 async function run() {

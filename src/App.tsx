@@ -85,6 +85,13 @@ export default function App() {
   const [credentialPresence, setCredentialPresence] = useState<
     Record<string, boolean>
   >({});
+  // visibility 监听在挂载时注册一次，用 ref 读取最新 presence 决定是否补探。
+  const credentialPresenceRef = useRef(credentialPresence);
+  credentialPresenceRef.current = credentialPresence;
+  // Grok 的探测请求版本：启动/凭证事件/可见性探测可能并发，只允许最新
+  // 一次请求的结果落状态，避免旧结果覆盖较新的凭证状态。其他 provider
+  // 维持原有逻辑，不在本批扩展防乱序范围。
+  const grokPresenceProbeSeqRef = useRef(0);
 
   // 外观双向同步（补面板侧跟随）：主题/语言切换后 applyTheme / setLocale 都会
   // 广播 zbar://appearance-changed——面板此前只发不收，在主窗口里切主题/语言后
@@ -149,6 +156,7 @@ export default function App() {
   useEffect(() => {
     const probe = (providers: readonly string[]) => {
       for (const p of providers) {
+        const seq = p === "grok" ? ++grokPresenceProbeSeqRef.current : 0;
         // deepseek 是混合型 provider：有手动 API Key 走开放平台余额接口，
         // 没有 Key 时后端回退到 DSH 本地登录条目（grant）。两条路任一存在
         // 都应置 presence=true，才能触发 120s 额度轮询把本地余额拉出来。
@@ -161,11 +169,12 @@ export default function App() {
               ]).then(([hasKey, hasGrant]) => hasKey || hasGrant)
             : hasProviderCredentials(p);
         presence$
-          .then((has) =>
+          .then((has) => {
+            if (p === "grok" && grokPresenceProbeSeqRef.current !== seq) return;
             setCredentialPresence((prev) =>
               prev[p] === has ? prev : { ...prev, [p]: has }
-            )
-          )
+            );
+          })
           .catch(() => {
             // 探测失败视为无凭证（tab 不显示），不阻断启动
           });
@@ -183,12 +192,22 @@ export default function App() {
         probe([provider]);
       }
     };
+    // 窗口隐藏期间在外部终端完成 grok login 等操作不会触发凭证事件，
+    // 恢复可见时只补探尚未发现的 Grok；已存在账号的补刷仍由 DataCache
+    // 的 visibilitychange 恢复逻辑负责，避免重复查询。
+    const onVisibility = () => {
+      if (document.visibilityState !== "visible") return;
+      if (!credentialPresenceRef.current.grok) probe(["grok"]);
+    };
     window.addEventListener(CREDENTIALS_CHANGED_EVENT, onCredentialsChanged);
-    return () =>
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
       window.removeEventListener(
         CREDENTIALS_CHANGED_EVENT,
         onCredentialsChanged
       );
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, []);
 
   // 2) 「有凭证自动显示」：presence 由无到有的瞬间自动开启对应 agent

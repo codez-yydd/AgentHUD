@@ -1186,6 +1186,9 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
   useEffect(() => {
     credentialPresenceRef.current = credentialPresence;
   }, [credentialPresence]);
+  // 上一次 Grok 的 presence：用于识别「原本无账号 → 现在有账号」的迁移，
+  // 只在迁移时补查空缓存，避免其他 provider 的状态变化误触发重复查询。
+  const previousGrokPresentRef = useRef(false);
 
   /** 刷新某 provider 的额度（120s 轮询与手动刷新共用）：inflight 去重，
    *  刷新期间保留旧 entries（不清空、无闪烁）；command 整体失败保留旧值并
@@ -1291,13 +1294,23 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
   // 首条凭证）时立即查一轮，不等下一个 120s tick
   useEffect(() => {
     for (const [provider, has] of Object.entries(credentialPresence)) {
-      const entries = providerQuotaRef.current[provider]?.entries;
+      const cached = providerQuotaRef.current[provider];
+      const entries = cached?.entries;
+      const becamePresent =
+        provider === "grok" && has && !previousGrokPresentRef.current;
       if (!has && (provider === "gemini" ? entries?.length : entries?.some(e => e.credentialId === "local"))) {
         void refreshProviderQuota(provider, { force: true });
-      } else if (has && !providerQuotaRef.current[provider]) {
+      } else if (
+        has &&
+        (!cached ||
+          // Grok 本地登录可能在上次查询（空结果）之后才被发现：已有缓存但
+          // 没有条目时也要补一轮，否则会一直显示无账号。
+          (provider === "grok" && becamePresent && entries?.length === 0))
+      ) {
         void refreshProviderQuota(provider);
       }
     }
+    previousGrokPresentRef.current = !!credentialPresence.grok;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [credentialPresence, refreshProviderQuota]);
 
