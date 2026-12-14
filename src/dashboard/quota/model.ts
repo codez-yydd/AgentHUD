@@ -24,6 +24,7 @@ import type {
 } from "../../types";
 import {
   currentLoginHistory,
+  isExpiredProviderQuotaWindow,
   isValidCursorWeek,
   usesLoginPeriod,
 } from "../../agentQuota";
@@ -479,11 +480,7 @@ function currentRowOf(
   ) {
     return null;
   }
-  if (
-    series.source === "grok" &&
-    latest.resetAt != null &&
-    nowMs >= latest.resetAt
-  ) {
+  if (isExpiredProviderQuotaWindow(series.source, latest.resetAt, nowMs)) {
     return null;
   }
   return {

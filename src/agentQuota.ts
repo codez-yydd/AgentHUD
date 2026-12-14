@@ -35,6 +35,22 @@ export function isValidCursorWeek(
   );
 }
 
+/** Grok cached windows stop being current at their known reset boundary.
+ * Other providers keep their own currentness rules. */
+export function isExpiredProviderQuotaWindow(
+  provider: string | undefined,
+  resetAt: number | null | undefined,
+  nowMs: number
+): boolean {
+  return (
+    provider === "grok" &&
+    resetAt != null &&
+    Number.isFinite(resetAt) &&
+    Number.isFinite(nowMs) &&
+    nowMs >= resetAt
+  );
+}
+
 /** Identical wire keys can refer to different credit pools and billing periods. */
 export function providerWindowLabel(t: TFn, source: string | undefined, key: string) {
   if (source === "stepfun" && key === "credits") return t("credentials.stepfun.combined");

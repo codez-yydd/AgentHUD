@@ -28,6 +28,9 @@ let signedIn = false;
 let copilotPeriod = "first";
 let copilotCalls = 0;
 let copilotReads = 0;
+let grokQuotaEntries = [];
+let grokManualCredentials = [];
+let grokQuotaCalls = 0;
 const copilotPlanByPeriod = { first: "enterprise", other: "proPlus", new: "max" };
 const openedUrls = [];
 let delayCopilotRead = false;
@@ -99,8 +102,9 @@ mockIPC(async (cmd, args) => {
   }
   if (cmd === "list_accounts") return { current: null, accounts: [] };
   if (cmd === "fetch_credential_overview") return [];
-  if (dashboard && cmd === "list_provider_credentials") {
-    return args.provider === "kimi" && signedIn
+  if (cmd === "list_provider_credentials") {
+    if (args.provider === "grok") return grokManualCredentials;
+    return dashboard && args.provider === "kimi" && signedIn
       ? [{ id: "fixture", kind: "token", label: "Kimi test account", maskedSecret: "••••" }]
       : [];
   }
@@ -141,6 +145,10 @@ mockIPC(async (cmd, args) => {
   if (cmd === "get_provider_quota" && args.provider === "gemini") {
     cliQueries.push(args.provider);
     return [];
+  }
+  if (cmd === "get_provider_quota" && args.provider === "grok") {
+    grokQuotaCalls++;
+    return grokQuotaEntries;
   }
   if (cmd === "refresh_cli_quota") {
     cliQueries.push(args.source);
@@ -1549,6 +1557,183 @@ async function checkCursorWeeklyPanel(shell) {
   await pause(150);
 }
 
+async function checkGrokQuotaPanel(shell) {
+  const { loadAgentVisibility, saveAgentVisibility, AGENT_VISIBILITY_EVENT } =
+    await import("../src/agentVisibility");
+  saveAgentVisibility({ ...loadAgentVisibility(), grok: true });
+  window.dispatchEvent(new Event(AGENT_VISIBILITY_EVENT));
+  await pause(100);
+  const tab = [...shell.querySelectorAll(".p-tabs .p-tab")]
+    .find(node => node.textContent.includes("Grok"));
+  assert(tab, "Missing Grok panel tab");
+
+  const zh = document.documentElement.lang.toLowerCase().startsWith("zh");
+  const copy = zh
+    ? { weekly: "本周", monthly: "本月", credits: "积分" }
+    : { weekly: "Weekly", monthly: "Monthly", credits: "Credits" };
+  const localLabel = "Grok CLI 账号";
+  const manualCredential = (id, label) => ({
+    id, label, kind: "token", maskedSecret: `${id}***`,
+    region: null, createdAt: 1, updatedAt: 1, lastCheck: null,
+  });
+  const monthlyAmount = (used, resetsAt) => ({
+    key: "monthly", title: "本月额度", used, unit: "$", resetsAt,
+  });
+  const now = Date.now();
+  const futureReset = now + 86_400_000;
+  const expiredReset = now - 1_000;
+  const boundaryReset = now + 1_000;
+  grokManualCredentials = [
+    manualCredential("manual", "Grok manual"),
+    manualCredential("empty", "Grok empty"),
+    manualCredential("error", "Grok error"),
+  ];
+  grokQuotaEntries = [
+    {
+      credentialId: "local", label: localLabel, status: "ok", planName: "SuperGrok",
+      message: "Local note", updatedAt: now,
+      balance: { amount: 12.5, currency: "$", granted: 2.5, toppedUp: 10 },
+      windows: [
+        { key: "weekly", title: "周额度", usedPercent: 20, resetsAt: futureReset },
+        monthlyAmount(3.25, futureReset),
+        { key: "credits", title: "积分", usedPercent: 80, resetsAt: expiredReset },
+        monthlyAmount(4.5, expiredReset),
+        { key: "credits", title: "积分", usedPercent: 35 },
+      ],
+    },
+    {
+      credentialId: "manual", label: "Grok manual", status: "ok", planName: "Manual plan",
+      message: "Manual note", updatedAt: now,
+      balance: { amount: 8.25, currency: "$" },
+      windows: [monthlyAmount(30, boundaryReset)],
+    },
+    {
+      credentialId: "empty", label: "Grok empty", status: "ok",
+      message: "Empty note", updatedAt: now, windows: [],
+    },
+    {
+      credentialId: "error", label: "Grok error", status: "error",
+      message: "Grok request failed", updatedAt: now,
+      windows: [
+        { key: "credits", title: "积分", usedPercent: 60, resetsAt: expiredReset },
+        { key: "weekly", title: "周额度", usedPercent: 25, resetsAt: futureReset },
+      ],
+    },
+  ];
+  const quotaSnapshot = JSON.stringify(grokQuotaEntries);
+  const credentialsSnapshot = JSON.stringify(grokManualCredentials);
+  grokQuotaCalls = 0;
+  tab.click();
+  await pause(220);
+
+  const content = () => {
+    const root = shell.querySelector(".panel-body");
+    assert(root, "Missing Grok panel content");
+    return root;
+  };
+  const card = label => [...content().querySelectorAll(".p-qcard")].find(
+    node => node.querySelector(".p-qcard__titletext")?.textContent === label
+  );
+  const row = (node, label) => [...node.querySelectorAll(".p-qrow")].find(
+    item => item.querySelector(".p-qrow__lab")?.textContent === label
+  );
+  const rowPct = (node, label) =>
+    row(node, label)?.querySelector(".p-qrow__pct")?.textContent.trim();
+  const balance = node => node.querySelector(".p-qbal__num")?.textContent.trim();
+  const noCurrent = /暂无当前额度|No current quota/;
+  assert(tab.getAttribute("aria-pressed") === "true" && grokQuotaCalls === 1,
+    "Opening Grok did not load quota once");
+
+  let cli = card(localLabel);
+  let manual = card("Grok manual");
+  const empty = card("Grok empty");
+  const failure = card("Grok error");
+  assert(cli && manual && empty && failure, "Missing Grok quota cards");
+  assert(rowPct(cli, copy.weekly) === "80%" &&
+    row(cli, copy.monthly)?.textContent.includes("3.25 $") &&
+    cli.querySelectorAll(".p-qrow").length === 2 &&
+    cli.querySelector(".p-qcard__ringnum")?.textContent.trim() === "65%" &&
+    cli.querySelector(".p-qcard__leftname")?.textContent.includes(copy.credits) &&
+    !cli.textContent.includes("20%") && !cli.textContent.includes("4.5 $"),
+  "Valid or undated Grok windows were dropped or expired windows remained");
+  assert(cli.textContent.includes("SuperGrok") && cli.textContent.includes("Local note") &&
+    balance(cli) === "$12.50" &&
+    !cli.querySelector(".p-chip--warn, .p-chip--danger") && !noCurrent.test(cli.textContent),
+  "Expired Grok windows damaged card metadata or notice");
+  assert(row(manual, copy.monthly)?.textContent.includes("30 $") &&
+    !manual.querySelector(".p-qcard__ringnum") && manual.textContent.includes("Manual plan") &&
+    manual.textContent.includes("Manual note") &&
+    balance(manual) === "$8.25" &&
+    !manual.querySelector(".p-chip--warn, .p-chip--danger") && !noCurrent.test(manual.textContent),
+  "Manual Grok window or metadata was lost");
+  assert(empty.textContent.includes("Empty note") && !noCurrent.test(empty.textContent) &&
+    !empty.querySelector(".p-qrow, .p-qcard__ring"),
+  "Windowless Grok entry showed a refresh hint");
+  assert(failure.querySelector(".p-chip--danger") &&
+    failure.querySelector(".p-qcard__notice--danger")?.textContent.includes("Grok request failed") &&
+    failure.querySelector(".p-qcard__ringnum")?.textContent.trim() === "75%" &&
+    failure.querySelector(".p-qcard__leftname")?.textContent.includes(copy.weekly) &&
+    !failure.textContent.includes("40%") && !noCurrent.test(failure.textContent),
+  "Grok error status, message or active window changed");
+
+  await pause(2200);
+  cli = card(localLabel);
+  manual = card("Grok manual");
+  assert(grokQuotaCalls === 1 && JSON.stringify(grokQuotaEntries) === quotaSnapshot &&
+    JSON.stringify(grokManualCredentials) === credentialsSnapshot,
+  "Expiry tick mutated Grok cache or issued a request");
+  assert(cli && row(cli, copy.weekly) && row(cli, copy.monthly) &&
+    cli.querySelector(".p-qcard__ringnum")?.textContent.trim() === "65%",
+  "Clock advance hid a current Grok window");
+  const manualNotice = manual?.querySelector(".p-qcard__notice--neutral")?.textContent ?? "";
+  assert(manual && !manual.querySelector(".p-qrow, .p-qcard__ring") &&
+    !manual.querySelector(".p-chip--warn, .p-chip--danger") &&
+    manualNotice.includes("Manual note") && noCurrent.test(manualNotice) &&
+    manual.textContent.includes("Manual plan") &&
+    balance(manual) === "$8.25",
+  "All-expired Grok card lost its neutral refresh hint or metadata");
+  const emptyLater = card("Grok empty");
+  const errorLater = card("Grok error");
+  assert(emptyLater && errorLater && !noCurrent.test(emptyLater.textContent) &&
+    !noCurrent.test(errorLater.textContent) &&
+    errorLater.querySelector(".p-qcard__ringnum")?.textContent.trim() === "75%" &&
+    errorLater.querySelector(".p-qcard__leftname")?.textContent.includes(copy.weekly) &&
+    errorLater.querySelector(".p-chip--danger") &&
+    !errorLater.textContent.includes("40%"),
+  "Expired Grok windows changed another entry");
+
+  [...shell.querySelectorAll(".p-tabs .p-tab")][0].click();
+  await pause(80);
+  const reopenedTab = [...shell.querySelectorAll(".p-tabs .p-tab")]
+    .find(node => node.textContent.includes("Grok"));
+  assert(reopenedTab, "Missing Grok tab after reopening");
+  reopenedTab.click();
+  await pause(180);
+  manual = card("Grok manual");
+  assert(manual && !manual.querySelector(".p-qrow") && noCurrent.test(manual.textContent) &&
+    grokQuotaCalls === 1,
+  "Reopening Grok restored expired cached windows or refetched");
+
+  const freshReset = Date.now() + 86_400_000;
+  grokQuotaEntries = grokQuotaEntries.map(entry =>
+    entry.credentialId === "manual"
+      ? { ...entry, windows: [monthlyAmount(12.25, freshReset)] }
+      : entry
+  );
+  const refresh = shell.querySelector(".panel-body .p-pagehead__end .toolbar-btn");
+  assert(refresh && !refresh.disabled, "Missing Grok panel refresh button");
+  refresh.click();
+  await pause(250);
+  manual = card("Grok manual");
+  assert(grokQuotaCalls === 2 && card(localLabel) &&
+    manual && row(manual, copy.monthly)?.textContent.includes("12.25 $") &&
+    !noCurrent.test(manual.textContent) && manual.textContent.includes("Manual note") &&
+    manual.textContent.includes("Manual plan") &&
+    balance(manual) === "$8.25" &&
+    !manual.querySelector(".p-chip--warn, .p-chip--danger"),
+  "Fresh Grok data did not restore the window or preserve metadata");
+}
+
 async function run() {
   if (dashboard) await import("../src/dashboard-main");
   else await import("../src/main");
@@ -1582,6 +1767,7 @@ async function run() {
     await checkQuotaAnchors();
     await checkCursorBudgets(shell);
     await checkCursorWeeklyPanel(shell);
+    await checkGrokQuotaPanel(shell);
   }
   await checkCopilotLogin(shell);
 }

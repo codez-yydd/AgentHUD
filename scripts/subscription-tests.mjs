@@ -25,7 +25,9 @@ try {
   assert.equal(hasRemoteUsage({ overall: { requests: 0, total_tokens: 0 } }), false);
   assert.equal(hasRemoteUsage({ overall: { requests: 1, total_tokens: 0 } }), true);
   assert.equal(hasRemoteUsage({ overall: { requests: 0, total_tokens: 100 } }), true);
-  const { cursorTotalOnly, claudeModelWindows, claudeSpending } = await server.ssrLoadModule("/src/agentQuota.ts");
+  const {
+    cursorTotalOnly, claudeModelWindows, claudeSpending, isExpiredProviderQuotaWindow,
+  } = await server.ssrLoadModule("/src/agentQuota.ts");
   const { mergeAgentQuotaSnapshots, calculateAgentQuotaDeltas, currentLoginDeltas } = await server.ssrLoadModule("/src/agentQuota.ts");
   const [
     { agentQuotasFrom, overviewLedger, codexQuotaFromRate, overviewQuotaSources, loadOverview },
@@ -1321,6 +1323,19 @@ try {
   assert.equal(mixedAge.latestSampleAt, 91000);
   for (const lang of [zh, en]) {
     assert.equal(windowLabel(k => lang[k], "qoder_org"), lang["credentials.windowTitle.qoder_org"]);
+  }
+  const expiryNow = 1_000_000;
+  const expiredWindow = (provider, resetAt, nowMs = expiryNow) =>
+    isExpiredProviderQuotaWindow(provider, resetAt, nowMs);
+  assert.equal(expiredWindow("grok", expiryNow - 1), true, "Past Grok credits/month stayed current");
+  assert.equal(expiredWindow("grok", expiryNow), true, "Grok stayed current at its reset boundary");
+  assert.equal(expiredWindow("grok", expiryNow + 1), false, "Future Grok window expired early");
+  for (const resetAt of [null, undefined, NaN, Infinity]) {
+    assert.equal(expiredWindow("grok", resetAt), false, "Undated or invalid Grok reset expired");
+  }
+  assert.equal(expiredWindow("grok", expiryNow, NaN), false, "Invalid clock expired Grok");
+  for (const provider of ["cursor", "claude", "codex", "minimax", "alibaba", "other"]) {
+    assert.equal(expiredWindow(provider, expiryNow - 1), false, provider + " past reset was hidden");
   }
   const grok = providerSeries([
     { ...sample("grok", 1, "weekly", 90), login_period: "old" },

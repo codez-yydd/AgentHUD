@@ -6,7 +6,11 @@
  * 不变：窗口统一按「剩余」展示（条长 / 百分比 / 三档色都按剩余，
  * usedPercent 是已用口径，渲染层取补数），绝对值另起「已用 N / 总量」。
  */
-import { claudeSpending, providerWindowLabel } from "./agentQuota";
+import {
+  claudeSpending,
+  isExpiredProviderQuotaWindow,
+  providerWindowLabel,
+} from "./agentQuota";
 import { useState, type ReactNode } from "react";
 import type { MessageKey } from "./i18n";
 import { useI18n } from "./i18n";
@@ -16,6 +20,7 @@ import { isCredResettableError, resetProviderCredentials } from "./api";
 import { notifyCredentialsChanged } from "./agentVisibility";
 import { QuotaCard, type QuotaCardRow } from "./panelCards";
 import { formatResetStamp } from "./format";
+import { useNow } from "./nowClock";
 
 /** 凭证状态 → 状态胶囊的色调与文案（ok 为正常态，不渲染胶囊）。
  *  warn=琥珀浅底（已过期）/ danger=红浅底（查询失败）/ quiet=中性（待查询） */
@@ -80,16 +85,7 @@ const WINDOW_TITLE_KEYS: Record<string, MessageKey> = {
  *    并存于 meta 槽（headmeta 自带 inline-flex + gap 排布）；
  *  - deltas：按窗口 key 挂今日增量，展示口径由 QuotaCard 统一；
  *  - title：卡头标题行的悬浮提示（如账号邮箱）。 */
-export function QuotaEntryCard({
-  entry,
-  provider,
-  accent,
-  compact = false,
-  isCurrent = false,
-  actions,
-  deltas,
-  title,
-}: {
+interface QuotaEntryCardProps {
   entry: ProviderQuotaEntry;
   provider?: string;
   accent: string;
@@ -111,7 +107,34 @@ export function QuotaEntryCard({
    *  QuotaCard.headTitle 承载；不传维持原状（error/expired 时悬浮提示
    *  为更新时刻）。 */
   title?: string;
-}) {
+}
+
+export function QuotaEntryCard(props: QuotaEntryCardProps) {
+  return props.provider === "grok" ? (
+    <GrokQuotaEntryCard {...props} />
+  ) : (
+    <QuotaEntryCardContent {...props} />
+  );
+}
+
+/** Grok cards subscribe to the shared panel clock here, so only Grok rows
+ * recompute each second; other providers keep the existing path. */
+function GrokQuotaEntryCard(props: QuotaEntryCardProps) {
+  const nowMs = useNow();
+  return <QuotaEntryCardContent {...props} nowMs={nowMs} />;
+}
+
+function QuotaEntryCardContent({
+  entry,
+  provider,
+  accent,
+  compact = false,
+  isCurrent = false,
+  actions,
+  deltas,
+  title,
+  nowMs,
+}: QuotaEntryCardProps & { nowMs?: number }) {
   const { t } = useI18n();
   const badge = statusBadge(entry.status);
   const isError = entry.status === "error" || entry.status === "expired";
@@ -132,12 +155,18 @@ export function QuotaEntryCard({
   // 剩余口径：usedPercent 是已用百分比（缺 total 时用 used/total 兜底），
   // 渲染层取补数得剩余；有 used/total 时条下补「已用 N / 总量」；
   // 无百分比只有绝对值的窗口不画条，文字照旧显示绝对值本身。
-  const rows: QuotaCardRow[] = entry.windows.map((w) => {
+  const windows =
+    nowMs == null
+      ? entry.windows
+      : entry.windows.filter(
+          (w) => !isExpiredProviderQuotaWindow(provider, w.resetsAt, nowMs)
+        );
+  const rows: QuotaCardRow[] = windows.map((w) => {
     const titleKey = WINDOW_TITLE_KEYS[w.key];
     const label = providerWindowLabel(t, provider, w.key) ?? (titleKey ? t(titleKey) : w.title);
     if (w.key === "extra_usage") {
       const spending = claudeSpending({ extra_used: w.used, extra_limit: w.total, extra_pct: w.usedPercent }, t);
-      const only = entry.windows.length === 1;
+      const only = windows.length === 1;
       return {
         key: w.key,
         label: only ? t("stats.claudeMonthlySpend") : label,
@@ -209,6 +238,15 @@ export function QuotaEntryCard({
       entry.message ? t("credentials.longcat.mainUnavailable") : null,
       expiry ? t("credentials.longcat.expiry", { time: formatResetStamp(expiry) }) : null,
     ].filter(Boolean).join(" · ");
+  }
+  if (
+    provider === "grok" &&
+    entry.status === "ok" &&
+    entry.windows.length > 0 &&
+    windows.length === 0
+  ) {
+    const hint = t("dashboard.quota.noCurrentQuota");
+    noticeText = noticeText ? `${noticeText} · ${hint}` : hint;
   }
   const notice = noticeText
     ? isError
