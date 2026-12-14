@@ -376,6 +376,41 @@ try {
   assert(!providerRefreshFailed(
     [grokRefreshEntry([grokRefreshWindow(37, grokNow - 1)])], true, "gemini", grokNow
   ));
+  const grokAmountWindow = (used, resetsAt, extras = {}) => ({
+    key: "monthly", title: "Monthly", used, unit: "$",
+    ...(resetsAt === undefined ? {} : { resetsAt }), ...extras,
+  });
+  // Grok's legacy monthly bill has only a used-dollar reading: it confirms a
+  // successful refresh without inventing a total or a percentage.
+  assert(!providerRefreshFailed(
+    [grokRefreshEntry([grokAmountWindow(3.25, grokNow + 1)])], true, "grok", grokNow
+  ));
+  assert(!providerRefreshFailed(
+    [grokRefreshEntry([grokAmountWindow(0, undefined)])], true, "grok", grokNow
+  ));
+  assert(providerRefreshFailed(
+    [grokRefreshEntry([grokAmountWindow(3.25, grokNow)])], true, "grok", grokNow
+  ));
+  assert(providerRefreshFailed(
+    [grokRefreshEntry([grokAmountWindow(3.25, grokNow - 1)])], true, "grok", grokNow
+  ));
+  for (const invalid of [
+    grokAmountWindow(3.25, grokNow + 1, { unit: "€" }),
+    // A present-but-invalid percentage must not fall back to the amount path.
+    grokAmountWindow(3.25, grokNow + 1, { usedPercent: 120 }),
+    grokAmountWindow(3.25, grokNow + 1, { total: 0 }),
+    grokAmountWindow(-0.01, grokNow + 1),
+    grokAmountWindow(Number.NaN, grokNow + 1),
+    grokAmountWindow(Number.POSITIVE_INFINITY, grokNow + 1),
+    grokAmountWindow(undefined, grokNow + 1),
+  ]) {
+    assert(providerRefreshFailed(
+      [grokRefreshEntry([invalid])], true, "grok", grokNow
+    ), "Invalid Grok monthly amount confirmed a refresh");
+  }
+  assert(providerRefreshFailed(
+    [grokRefreshEntry([grokAmountWindow(3.25, grokNow + 1)])], true, "gemini", grokNow
+  ));
   const mixed = mergeAgentQuotaSnapshots([
     { ...snapshot("codex", 1000, "weekly", 98), login_period: "x" },
     { ...snapshot("codex", 2000, "codex_30d", 0), login_period: "x" },
@@ -552,11 +587,15 @@ try {
     assert.doesNotMatch(limit.text, /\$0\.00/);
     assert.equal(claudeSpending({}, translate), null);
   }
-  const [{ I18nProvider }, { QuotaEntryCard }, { CursorPanelContent }, { cursorSummaryQuota }] = await Promise.all([
+  const [
+    { I18nProvider }, { QuotaEntryCard }, { CursorPanelContent }, { cursorSummaryQuota },
+    { InstrumentCard },
+  ] = await Promise.all([
     server.ssrLoadModule("/src/i18n/index.tsx"),
     server.ssrLoadModule("/src/QuotaEntryCard.tsx"),
     server.ssrLoadModule("/src/CursorPanel.tsx"),
     server.ssrLoadModule("/src/SummaryTab.tsx"),
+    server.ssrLoadModule("/src/dashboard/quota/InstrumentCard.tsx"),
   ]);
   const { formatResetStamp } = await server.ssrLoadModule("/src/format.ts");
   const [{ CopilotQuotaSection, CopilotQuotaReading }, { copilotErrorCode, copilotQuotaNote }, { CopilotQuotaCard, CopilotQuotaMeters }] = await Promise.all([
@@ -1421,6 +1460,103 @@ try {
   ]), 100000);
   assert.equal(mixedAge.earliestSampleAt, 2000);
   assert.equal(mixedAge.latestSampleAt, 91000);
+  const grokMonthlyRow = (
+    login_period, ts, used, resetAt, message = "本次未取得额度百分比"
+  ) => ({
+    source: "grok", ts, login_period, plan_type: null, label: "Grok amount",
+    plan_name: null, balance: null, message, windows: [],
+    ...(used == null ? {} : {
+      grok_monthly: {
+        used_usd: used,
+        ...(resetAt === undefined ? {} : { reset_at: resetAt }),
+      },
+    }),
+  });
+  const amountOnly = providerSeries([grokMonthlyRow("grok-amount", 1000, 3.25, 5000)]);
+  assert.equal(amountOnly.length, 1);
+  assert.deepEqual(amountOnly[0].windows, []);
+  assert.equal(amountOnly[0].grokMonthly?.usedUsd, 3.25);
+  assert.equal(amountOnly[0].grokMonthly?.sampledAt, 1000);
+  assert.equal(model.latestSampleAtOf(amountOnly[0]), 1000);
+  assert.equal(model.currentGrokMonthlyOf(amountOnly[0], 1000)?.usedUsd, 3.25);
+  assert.equal(model.currentGrokMonthlyOf(amountOnly[0], 5000), null);
+  const amountSummary = model.summarizeCockpit(amountOnly, 1000);
+  assert.equal(amountSummary.seriesCount, 1);
+  assert.equal(amountSummary.windowCount, 0);
+  assert.equal(amountSummary.averageRemaining, null);
+  assert.equal(amountSummary.latestSampleAt, 1000);
+  assert.equal(amountSummary.riskCounts.healthy + amountSummary.riskCounts.warning +
+    amountSummary.riskCounts.critical, 0);
+  assert.equal(model.latestSampleAtOf(providerSeries([
+    grokMonthlyRow("grok-undated", 1200, 0, undefined),
+  ])[0]), 1200);
+
+  const amountLatest = providerSeries([
+    grokMonthlyRow("grok-latest", 1000, 9.99, 5000),
+    grokMonthlyRow("grok-latest", 2000, 3.25, 6000),
+  ]);
+  assert.equal(amountLatest.length, 1);
+  assert.equal(amountLatest[0].grokMonthly?.usedUsd, 3.25);
+  assert.equal(providerSeries([
+    grokMonthlyRow("grok-latest", 1000, 9.99, 5000),
+    grokMonthlyRow("grok-latest", 2000, null, undefined),
+  ]).length, 0);
+  assert.equal(providerSeries([
+    grokMonthlyRow("grok-latest", 1000, 9.99, 5000),
+    grokMonthlyRow("grok-latest", 2000, null, undefined, "Grok quota unavailable"),
+  ]).length, 0);
+  const amountExpired = providerSeries([
+    grokMonthlyRow("grok-latest", 1000, 9.99, 9000),
+    grokMonthlyRow("grok-latest", 2000, 3.25, 3000),
+  ]);
+  assert.equal(amountExpired[0].grokMonthly?.usedUsd, 3.25);
+  assert.equal(model.currentGrokMonthlyOf(amountExpired[0], 3000), null);
+  const amountReplaced = providerSeries([
+    grokMonthlyRow("grok-latest", 1000, 9.99, 9000),
+    {
+      ...sample("grok", 2000, "weekly", 40, "Grok replaced"),
+      login_period: "grok-latest",
+    },
+  ]);
+  assert.equal(amountReplaced.length, 1);
+  assert.equal(amountReplaced[0].grokMonthly, null);
+  assert.equal(model.worstRemainingOf(amountReplaced[0]), 60);
+
+  const mixedAmount = providerSeries([
+    grokMonthlyRow("grok-amount-mixed", 1000, 3.25, 5000),
+    sample("minimax", 900, "weekly", 20),
+  ]);
+  assert.equal(mixedAmount.length, 2);
+  const mixedAmountSummary = model.summarizeCockpit(mixedAmount, 1000);
+  assert.equal(mixedAmountSummary.seriesCount, 2);
+  assert.equal(mixedAmountSummary.windowCount, 1);
+  assert.equal(mixedAmountSummary.averageRemaining, 80);
+  assert.equal(mixedAmountSummary.riskCounts.healthy, 1);
+  assert.equal(mixedAmountSummary.earliestSampleAt, 900);
+  assert.equal(mixedAmountSummary.latestSampleAt, 1000);
+
+  const translateLang = lang => (key, vars = {}) =>
+    String(lang[key] ?? key).replace(/\{(\w+)\}/g, (_, name) => vars[name] ?? "");
+  const amountCardSeries = amountOnly[0];
+  for (const [locale, lang, expected] of [
+    ["zh", zh, "本月已用 $3.25"], ["en", en, "Used this month $3.25"],
+  ]) {
+    const html = renderWithLocale(InstrumentCard, {
+      series: amountCardSeries, nowMs: 1000, t: translateLang(lang),
+    }, locale);
+    assert.ok(html.includes(expected), `Missing ${locale} Grok monthly amount`);
+    assert.ok(!html.includes(lang["dashboard.quota.noCurrentQuota"]),
+      `${locale} amount-only card rendered the empty gauge`);
+    assert.ok(!html.includes("db-qc-instrument__foot"),
+      `${locale} amount-only card rendered an empty percentage sparkline`);
+  }
+  const expiredAmountCard = renderWithLocale(InstrumentCard, {
+    series: amountCardSeries, nowMs: 5000, t: translateLang(zh),
+  });
+  assert.ok(!expiredAmountCard.includes("$3.25"),
+    "Expired Grok monthly amount stayed visible");
+  assert.ok(expiredAmountCard.includes(zh["dashboard.quota.noCurrentQuota"]),
+    "Expired amount-only card lost its current-quota state");
   for (const lang of [zh, en]) {
     assert.equal(windowLabel(k => lang[k], "qoder_org"), lang["credentials.windowTitle.qoder_org"]);
   }

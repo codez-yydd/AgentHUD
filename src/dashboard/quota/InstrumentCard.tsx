@@ -10,7 +10,13 @@ import { usesLoginPeriod } from "../../agentQuota";
 import { useMemo } from "react";
 import type { CSSProperties } from "react";
 import { BrandIcon } from "../../BrandIcon";
-import { quotaPercentText, formatCodexPlan, formatResetStamp, levelLabel } from "../../format";
+import {
+  quotaPercentText,
+  formatCodexPlan,
+  formatCost,
+  formatResetStamp,
+  levelLabel,
+} from "../../format";
 import type { TFn } from "../../i18n";
 import { useResetDisplay } from "../../resetDisplay";
 import { QuotaDial } from "./QuotaDial";
@@ -22,6 +28,7 @@ import {
   windowLabel,
 } from "./format";
 import {
+  currentGrokMonthlyOf,
   currentRowsInOrderOf,
   decimateRemainingPoints,
   latestSampleAtOf,
@@ -98,6 +105,7 @@ export function InstrumentCard({
   t: TFn;
 }) {
   const rows = currentRowsInOrderOf(series, nowMs);
+  const monthly = currentGrokMonthlyOf(series, nowMs);
   const worst = worstRemainingOf(series, nowMs);
   const risk = worst == null ? null : riskOf(worst);
   const primaryKey = primaryWindowOf(series);
@@ -156,6 +164,16 @@ export function InstrumentCard({
         {plan && <span className="db-qc-plan">{plan}</span>}
       </header>
 
+      {monthly && (
+        <div className="db-qc-grok-monthly">
+          <span className="db-qc-grok-monthly__used num">
+            {t("dashboard.quota.grokMonthlyUsed", {
+              amount: formatCost(monthly.usedUsd, "usd"),
+            })}
+          </span>
+        </div>
+      )}
+
       {rows.length > 0 ? (
         <div
           className={`db-qc-gauges ${
@@ -204,31 +222,33 @@ export function InstrumentCard({
             );
           })}
         </div>
-      ) : (
+      ) : !monthly ? (
         <div className="db-empty">{t("dashboard.quota.noCurrentQuota")}</div>
-      )}
+      ) : null}
 
-      <footer className="db-qc-instrument__foot">
-        <div className="db-qc-instrument__spark-head">
-          <span className="db-qc-instrument__spark-label">
-            {t(series.source === "codex" ? "dashboard.quota.codexPeriod" : usesLoginPeriod(series.source) ? "dashboard.quota.loginPeriod" : "dashboard.quota.sparkLabel", {
-              window: windowLabel(t, primaryKey, series.source),
-            })}
-          </span>
-          {risk && (
-            <span className={`db-qc-risk db-qc-risk--${risk}`}>
-              {riskLabel(t, risk)}
+      {series.windows.length > 0 && (
+        <footer className="db-qc-instrument__foot">
+          <div className="db-qc-instrument__spark-head">
+            <span className="db-qc-instrument__spark-label">
+              {t(series.source === "codex" ? "dashboard.quota.codexPeriod" : usesLoginPeriod(series.source) ? "dashboard.quota.loginPeriod" : "dashboard.quota.sparkLabel", {
+                window: windowLabel(t, primaryKey, series.source),
+              })}
             </span>
-          )}
-        </div>
-        {/* 折线的悬停说明包一层普通 div（svg 自身 aria-hidden 无语义） */}
-        <div title={t(series.source === "codex" ? "dashboard.quota.codexPeriodHint" : usesLoginPeriod(series.source) ? "dashboard.quota.loginPeriodHint" : "dashboard.quota.sparkHint")}>
-          <Sparkline
-            points={sparkPoints}
-            tone={quotaTone(primaryLatest ?? 100)}
-          />
-        </div>
-      </footer>
+            {risk && (
+              <span className={`db-qc-risk db-qc-risk--${risk}`}>
+                {riskLabel(t, risk)}
+              </span>
+            )}
+          </div>
+          {/* 折线的悬停说明包一层普通 div（svg 自身 aria-hidden 无语义） */}
+          <div title={t(series.source === "codex" ? "dashboard.quota.codexPeriodHint" : usesLoginPeriod(series.source) ? "dashboard.quota.loginPeriodHint" : "dashboard.quota.sparkHint")}>
+            <Sparkline
+              points={sparkPoints}
+              tone={quotaTone(primaryLatest ?? 100)}
+            />
+          </div>
+        </footer>
+      )}
     </article>
   );
 }

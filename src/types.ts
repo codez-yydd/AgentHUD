@@ -414,6 +414,13 @@ export interface AgentQuotaWindow {
   reset_at: number | null;
 }
 
+/** Grok 旧月账单的已用美元金额；独立于百分比窗口，仅本机历史携带。 */
+export interface GrokMonthlyUsage {
+  used_usd: number;
+  /** 缺少重置时间时后端省略该字段。 */
+  reset_at?: number | null;
+}
+
 /** Agent 实时额度采样（本地 JSONL 与同步协议共用）。 */
 export interface AgentQuotaSnapshot {
   /** Local login period, independent of the account and credential. */
@@ -460,6 +467,8 @@ export interface ProviderQuotaHistorySnapshot {
   balance?: ProviderQuotaBalance | null;
   /** 查询失败原因（错误态快照） */
   message?: string | null;
+  /** Grok 本月已用金额（无百分比、无总量时存在）。 */
+  grok_monthly?: GrokMonthlyUsage | null;
 }
 
 /** 某个来源/窗口的今日增量。 */

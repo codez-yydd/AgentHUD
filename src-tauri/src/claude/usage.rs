@@ -151,6 +151,7 @@ impl ClaudeRateLimits {
             plan_name: None,
             balance: None,
             message: None,
+            grok_monthly: None,
         }
     }
 

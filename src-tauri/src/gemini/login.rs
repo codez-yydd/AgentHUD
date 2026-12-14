@@ -266,6 +266,7 @@ fn snapshot(reading: &Reading) -> AgentQuotaSnapshot {
         plan_name: None,
         balance: None,
         message: None,
+        grok_monthly: None,
     }
 }
 

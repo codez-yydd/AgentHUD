@@ -189,6 +189,13 @@ export interface CockpitWindowTimeline {
   samples: CockpitSample[];
 }
 
+/** Grok 本月已用金额读数。金额独立于百分比窗口，不参与均值、风险或趋势。 */
+export interface CockpitGrokMonthly {
+  usedUsd: number;
+  resetAt: number | null;
+  sampledAt: number;
+}
+
 /** 一个额度数据系列：zai 每账号一个、CLI 每源一个、provider 每凭证一个 */
 export interface CockpitSeries {
   /** 稳定 id：zai:<指纹> | <cli 源名> | <provider 源名>:<本机周期> */
@@ -201,6 +208,8 @@ export interface CockpitSeries {
   /** 套餐标识（最新采样的 plan_type / plan_name / level；无则 null） */
   plan: string | null;
   windows: CockpitWindowTimeline[];
+  /** Grok 本月已用金额（独立于比例窗口；无则 null） */
+  grokMonthly: CockpitGrokMonthly | null;
 }
 
 /** 快照百分比统一按 0-100 收敛；非法值视为无效采样（与对比页同款） */
@@ -211,6 +220,25 @@ function clampUsedPct(value: number | null | undefined): number | null {
 
 function validResetAt(value: number | null | undefined): number | null {
   return value != null && Number.isFinite(value) ? value : null;
+}
+
+const NO_PERCENTAGE_MARKER = "本次未取得额度百分比";
+
+/** 只接受 Grok 明确标记的旧月账单金额；不据此构造任何伪百分比或趋势。 */
+function validGrokMonthlyOf(
+  snapshot: ProviderQuotaHistorySnapshot
+): { usedUsd: number; resetAt: number | null } | null {
+  if (snapshot.source !== "grok") return null;
+  const monthly = snapshot.grok_monthly;
+  if (
+    !monthly ||
+    !Number.isFinite(monthly.used_usd) ||
+    monthly.used_usd < 0 ||
+    (monthly.reset_at != null && !Number.isFinite(monthly.reset_at))
+  ) {
+    return null;
+  }
+  return { usedUsd: monthly.used_usd, resetAt: monthly.reset_at ?? null };
 }
 
 /** 构建系列输入（useQuotaData 三路本地历史 + 账号列表组装后传入） */
@@ -294,6 +322,7 @@ export function buildCockpitSeries(input: CockpitBuildInput): CockpitSeries[] {
         accountName: name,
         plan: latest ? latest.level || null : null,
         windows: sortWindows(windows),
+        grokMonthly: null,
       });
     }
   }
@@ -329,6 +358,7 @@ export function buildCockpitSeries(input: CockpitBuildInput): CockpitSeries[] {
       accountName: null,
       plan: latestPlanOf(snaps),
       windows: seriesWindows,
+      grokMonthly: null,
     });
   }
 
@@ -348,16 +378,31 @@ export function buildCockpitSeries(input: CockpitBuildInput): CockpitSeries[] {
     for (const [id, snaps] of groups) {
       // Only the latest reading can establish which windows still apply to this account.
       const latest = snaps.reduce((a, b) => (a.ts > b.ts ? a : b));
-      if (latest.message || !latest.windows.length) continue;
+      const monthly = validGrokMonthlyOf(latest);
+      if (
+        latest.message &&
+        (latest.message !== NO_PERCENTAGE_MARKER || !monthly)
+      ) {
+        continue;
+      }
+      if (!monthly && !latest.windows.length) continue;
       const active = new Set(latest.windows
         .filter(w => Number.isFinite(w.used_pct) && w.used_pct >= 0 && w.used_pct <= 100)
         .map(w => w.key));
       const seriesWindows = windowsFromAgentSnaps(snaps).filter(w => active.has(w.key));
-      if (seriesWindows.length === 0) continue;
+      if (seriesWindows.length === 0 && !monthly) continue;
       const source = latest.source as QuotaCockpitSource;
       const name = latest.label?.trim() || null;
       const label = name ? `${SOURCE_META[source].label}·${name}` : SOURCE_META[source].label;
-      const item = { id, source, label, accountName: name, plan: latestPlanOf(snaps), windows: seriesWindows };
+      const item = {
+        id,
+        source,
+        label,
+        accountName: name,
+        plan: latestPlanOf(snaps),
+        windows: seriesWindows,
+        grokMonthly: monthly ? { ...monthly, sampledAt: latest.ts } : null,
+      };
       series.push(item);
       const matches = byLabel.get(label) ?? [];
       matches.push(item);
@@ -535,7 +580,23 @@ export function latestSampleAtOf(series: CockpitSeries): number | null {
     const ts = win.samples[win.samples.length - 1]?.ts;
     if (ts != null && (latest == null || ts > latest)) latest = ts;
   }
+  const monthly = series.grokMonthly;
+  if (monthly && (latest == null || monthly.sampledAt > latest)) {
+    latest = monthly.sampledAt;
+  }
   return latest;
+}
+
+/** 当前仍有效的 Grok 本月已用金额；到达重置边界后不回退到旧金额。 */
+export function currentGrokMonthlyOf(
+  series: CockpitSeries,
+  nowMs = Date.now()
+): CockpitGrokMonthly | null {
+  const monthly = series.grokMonthly;
+  if (!monthly) return null;
+  return isExpiredProviderQuotaWindow("grok", monthly.resetAt, nowMs)
+    ? null
+    : monthly;
 }
 
 /** 当前系列按窗口展示序（weekly → hour5 → ...）的最新行，供仪表卡渲染。
@@ -703,6 +764,17 @@ export function summarizeCockpit(
     }
     if (latestSampleAt == null || row.sampledAt > latestSampleAt) {
       latestSampleAt = row.sampledAt;
+    }
+  }
+  // 金额没有百分比，不进入 rows / 均值 / 风险；只把它作为页面最新采样时间。
+  for (const item of series) {
+    const monthly = currentGrokMonthlyOf(item, nowMs);
+    if (!monthly) continue;
+    if (earliestSampleAt == null || monthly.sampledAt < earliestSampleAt) {
+      earliestSampleAt = monthly.sampledAt;
+    }
+    if (latestSampleAt == null || monthly.sampledAt > latestSampleAt) {
+      latestSampleAt = monthly.sampledAt;
     }
   }
   for (const row of averageRows) sum += row.remainingPct;

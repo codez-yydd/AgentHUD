@@ -34,6 +34,17 @@ pub struct AgentQuotaWindow {
     pub reset_at: Option<i64>,
 }
 
+/// Grok 旧月账单只提供已用美元金额时保留的独立读数。
+/// 仅用于本机历史展示，不参与百分比窗口，也绝不随同步上传。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GrokMonthlyUsage {
+    /// 本月已用美元金额（有限且非负）。
+    pub used_usd: f64,
+    /// 本月重置时间（毫秒）；旧账单可能不提供。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at: Option<i64>,
+}
+
 /// 一个 Agent 在某个时刻的完整额度快照。
 ///
 /// 后四个可选字段为 provider 通道（provider_quota_history）扩展：CLI 通道
@@ -65,6 +76,9 @@ pub struct AgentQuotaSnapshot {
     /// 查询失败原因（status != ok 的错误态快照，≤128 字）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Grok 本月已用金额（独立于比例窗口，仅本机历史使用）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grok_monthly: Option<GrokMonthlyUsage>,
 }
 
 pub fn history_path() -> Result<PathBuf, String> {
@@ -85,6 +99,7 @@ pub fn append_snapshot(snapshot: &AgentQuotaSnapshot) {
         && sanitized.balance.is_none()
         && sanitized.plan_name.is_none()
         && sanitized.message.is_none()
+        && sanitized.grok_monthly.is_none()
     {
         return;
     }
@@ -469,6 +484,7 @@ mod tests {
             plan_name: None,
             balance: None,
             message: None,
+            grok_monthly: None,
         }
     }
 
@@ -635,6 +651,7 @@ mod tests {
             plan_name: None,
             balance: None,
             message: None,
+            grok_monthly: None,
         }
     }
 

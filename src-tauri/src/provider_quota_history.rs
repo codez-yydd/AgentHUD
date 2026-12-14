@@ -28,7 +28,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
-use crate::agent_quota_history::AgentQuotaSnapshot;
+use crate::agent_quota_history::{AgentQuotaSnapshot, GrokMonthlyUsage};
 use crate::pricing::config_dir;
 use crate::provider_quota::{ProviderQuotaBalance, ProviderQuotaEntry, ProviderQuotaWindow};
 
@@ -146,6 +146,7 @@ fn entry_to_snapshot(provider: &str, entry: &ProviderQuotaEntry) -> AgentQuotaSn
         .plan_name
         .as_deref()
         .and_then(|name| truncate_non_empty(name, NAME_LIMIT));
+    let grok_monthly = grok_monthly_usage(provider, entry);
     // 非成功状态也要有记录，避免上次的有效读数被误当成最新值。
     let message = if entry.status != "ok" {
         entry
@@ -170,7 +171,34 @@ fn entry_to_snapshot(provider: &str, entry: &ProviderQuotaEntry) -> AgentQuotaSn
         plan_name,
         balance: sanitize_balance(entry.balance.as_ref()),
         message,
+        grok_monthly,
     }
+}
+
+/// 只接受 Grok 旧月账单的「已用美元金额」形态：无总量、无百分比、无重置
+/// 时间也允许。百分比或总量存在时必须继续走窗口路径，绝不虚构分母。
+fn grok_monthly_usage(
+    provider: &str,
+    entry: &ProviderQuotaEntry,
+) -> Option<GrokMonthlyUsage> {
+    if provider != "grok" || entry.status != "ok" {
+        return None;
+    }
+    let window = entry.windows.iter().find(|window| window.key == "monthly")?;
+    if window.unit.as_deref() != Some("$")
+        || window.used_percent.is_some()
+        || window.total.is_some()
+    {
+        return None;
+    }
+    let used = window.used?;
+    if !used.is_finite() || used < 0.0 {
+        return None;
+    }
+    Some(GrokMonthlyUsage {
+        used_usd: used,
+        reset_at: window.resets_at,
+    })
 }
 
 /// ProviderQuotaWindow → AgentQuotaWindow：协议形状只有 key / used_pct /
@@ -224,6 +252,7 @@ pub fn append_snapshot(snapshot: &AgentQuotaSnapshot) {
         && snapshot.balance.is_none()
         && snapshot.plan_name.is_none()
         && snapshot.message.is_none()
+        && snapshot.grok_monthly.is_none()
     {
         return;
     }
@@ -284,6 +313,7 @@ fn duplicate(last: &AgentQuotaSnapshot, next: &AgentQuotaSnapshot) -> bool {
         && last.login_period == next.login_period && last.label == next.label
         && last.windows == next.windows && last.message == next.message
         && last.plan_name == next.plan_name && last.balance == next.balance
+        && last.grok_monthly == next.grok_monthly
 }
 
 /// 进程异常退出后，若文件尾没有换行，先补齐边界再追加新快照。
@@ -462,6 +492,8 @@ fn load_for_sync(
             row.label = Some("Grok CLI 账号".into());
         }
         row.login_period = None;
+        // 金额只在本机展示；服务端协议没有该字段，旧服务端也会拒收未知载荷。
+        row.grok_monthly = None;
     }
     Ok(rows)
 }
@@ -529,6 +561,29 @@ mod tests {
         }
     }
 
+    fn grok_monthly_entry(
+        used: Option<f64>,
+        used_percent: Option<f64>,
+        total: Option<f64>,
+        unit: Option<&str>,
+        reset_at: Option<i64>,
+    ) -> ProviderQuotaEntry {
+        let mut value = entry("ok");
+        value.plan_name = None;
+        value.balance = None;
+        value.message = None;
+        value.windows = vec![ProviderQuotaWindow {
+            key: "monthly".into(),
+            title: String::new(),
+            used_percent,
+            used,
+            total,
+            unit: unit.map(str::to_owned),
+            resets_at: reset_at,
+        }];
+        value
+    }
+
     #[test]
     fn entry_maps_to_snapshot_with_windows_label_balance() {
         let snapshot = entry_to_snapshot("deepseek", &entry("ok"));
@@ -573,6 +628,144 @@ mod tests {
     }
 
     #[test]
+    fn grok_monthly_amount_is_kept_out_of_windows_and_balance() {
+        let current = grok_monthly_entry(
+            Some(3.25),
+            None,
+            None,
+            Some("$"),
+            Some(1_900_000_000_000),
+        );
+        let row = entry_to_snapshot("grok", &current);
+        assert!(row.windows.is_empty());
+        assert_eq!(
+            row.grok_monthly,
+            Some(GrokMonthlyUsage {
+                used_usd: 3.25,
+                reset_at: Some(1_900_000_000_000),
+            })
+        );
+        assert!(row.balance.is_none());
+        assert!(row.plan_name.is_none());
+        // 原有“无百分比”标记保留，使旧协议仍按哨兵行处理；金额不写入 message。
+        assert_eq!(row.message.as_deref(), Some("本次未取得额度百分比"));
+        let wire = serde_json::to_string(&row).unwrap();
+        assert!(wire.contains("\"grok_monthly\":{\"used_usd\":3.25,\"reset_at\":1900000000000}"));
+        assert!(!wire.contains("\"windows\":[{\"key\""));
+
+        let undated = grok_monthly_entry(Some(0.0), None, None, Some("$"), None);
+        let row = entry_to_snapshot("grok", &undated);
+        assert_eq!(
+            row.grok_monthly,
+            Some(GrokMonthlyUsage {
+                used_usd: 0.0,
+                reset_at: None,
+            })
+        );
+        let wire = serde_json::to_string(&row).unwrap();
+        assert!(wire.contains("\"grok_monthly\":{\"used_usd\":0.0}"));
+        assert!(!wire.contains("\"reset_at\""));
+    }
+
+    #[test]
+    fn only_valid_grok_monthly_amounts_are_accepted() {
+        let valid = |row: &ProviderQuotaEntry| {
+            entry_to_snapshot("grok", row).grok_monthly.is_some()
+        };
+        assert!(valid(&grok_monthly_entry(Some(3.25), None, None, Some("$"), None)));
+
+        for (used, percent, total, unit) in [
+            (Some(3.25), None, None, Some("€")),
+            (Some(3.25), None, None, None),
+            (None, None, None, Some("$")),
+            (Some(-0.01), None, None, Some("$")),
+            (Some(f64::NAN), None, None, Some("$")),
+            (Some(f64::INFINITY), None, None, Some("$")),
+            (Some(3.25), Some(20.0), None, Some("$")),
+            (Some(3.25), None, Some(0.0), Some("$")),
+        ] {
+            assert!(
+                !valid(&grok_monthly_entry(used, percent, total, unit, None)),
+                "accepted invalid Grok monthly amount: {used:?} {percent:?} {total:?} {unit:?}"
+            );
+        }
+
+        let mut non_grok = grok_monthly_entry(Some(3.25), None, None, Some("$"), None);
+        non_grok.credential_id = "cred-1".into();
+        assert!(entry_to_snapshot("deepseek", &non_grok).grok_monthly.is_none());
+
+        let mut failed = grok_monthly_entry(Some(3.25), None, None, Some("$"), None);
+        failed.status = "error".into();
+        assert!(entry_to_snapshot("grok", &failed).grok_monthly.is_none());
+    }
+
+    #[test]
+    fn same_second_grok_monthly_amount_changes_are_distinct_readings() {
+        let current = grok_monthly_entry(
+            Some(3.25),
+            None,
+            None,
+            Some("$"),
+            Some(1_900_000_000_000),
+        );
+        let mut first = entry_to_snapshot("grok", &current);
+        first.login_period = Some("local-grok".into());
+        let mut next = first.clone();
+        next.ts += 20;
+        assert!(duplicate(&first, &next));
+
+        next.grok_monthly = Some(GrokMonthlyUsage {
+            used_usd: 3.5,
+            reset_at: first.grok_monthly.as_ref().and_then(|m| m.reset_at),
+        });
+        assert!(!duplicate(&first, &next));
+        next.grok_monthly = first.grok_monthly.clone();
+        next.grok_monthly.as_mut().unwrap().reset_at = Some(1_900_000_100_000);
+        assert!(!duplicate(&first, &next));
+    }
+
+    #[test]
+    fn legacy_snapshots_without_grok_monthly_remain_compatible() {
+        let legacy = r#"{"login_period":"private","source":"grok","ts":1,"plan_type":null,"windows":[],"label":"Grok CLI 账号","plan_name":null,"balance":null,"message":"本次未取得额度百分比"}"#;
+        let row: AgentQuotaSnapshot = serde_json::from_str(legacy).unwrap();
+        assert!(row.grok_monthly.is_none());
+        assert!(!serde_json::to_string(&row).unwrap().contains("grok_monthly"));
+    }
+
+    #[test]
+    fn grok_monthly_amount_is_removed_from_sync_without_changing_label_or_cursor() {
+        let current = grok_monthly_entry(
+            Some(3.25),
+            None,
+            None,
+            Some("$"),
+            Some(1_900_000_000_000),
+        );
+        let mut row = entry_to_snapshot("grok", &current);
+        row.ts = 7;
+        row.login_period = Some("private-period".into());
+        row.label = Some("Grok CLI 账号（sample@example.invalid）".into());
+        let path = std::env::temp_dir().join(format!("grok-amount-{}.jsonl", uuid::Uuid::new_v4()));
+        fs::write(&path, serde_json::to_string(&row).unwrap()).unwrap();
+
+        let upload = load_for_sync(&path, cursors(0, None)).unwrap();
+        assert_eq!(upload.len(), 1);
+        assert!(upload[0].grok_monthly.is_none());
+        assert_eq!(upload[0].label.as_deref(), Some("Grok CLI 账号"));
+        let wire = serde_json::to_string(&upload).unwrap();
+        for private in ["grok_monthly", "used_usd", "private-period", "sample@example.invalid"] {
+            assert!(!wire.contains(private));
+        }
+        // 无窗口金额行仍沿用 Grok 的标准游标（与原月度路径一致）。
+        assert!(load_for_sync(&path, cursors(7, None)).unwrap().is_empty());
+        assert_eq!(
+            load_for_sync(&path, cursors(0, Some(0))).unwrap().len(),
+            1
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn balance_only_entry_survives_append_gate() {
         // 余额型：windows 全被过滤后为空，但有 balance —— 允许落盘
         let snapshot = entry_to_snapshot("moonshot", &entry("ok"));
@@ -593,6 +786,7 @@ mod tests {
             plan_name: None,
             balance: None,
             message: None,
+            grok_monthly: None,
         };
         assert!(no_payload.balance.is_none()
             && no_payload.plan_name.is_none()
@@ -848,6 +1042,7 @@ mod tests {
             plan_name: None,
             balance: None,
             message: None,
+            grok_monthly: None,
         };
         let mut cli = snap(2_500);
         cli.source = "codex".into();
@@ -920,6 +1115,7 @@ mod tests {
                 total_cost: None,
             }),
             message: None,
+            grok_monthly: None,
         };
         let current = AgentQuotaSnapshot {
             ts: Local::now().timestamp_millis(),

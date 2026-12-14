@@ -61,11 +61,18 @@ export function providerRefreshFailed(
     if (entry.status !== "ok") return expected || entry.status !== "pending";
     if (!expected || Number.isFinite(entry.balance?.amount)) return false;
     // Fuel is supplemental. It cannot confirm that the main quota was refreshed.
-    return !entry.windows.some(({ key, usedPercent: pct, resetsAt }) =>
-      (source !== "longcat" || key === "quota") &&
-      pct != null && Number.isFinite(pct) && pct >= 0 && pct <= 100 &&
-      !isExpiredProviderQuotaWindow(source, resetsAt, nowMs)
-    );
+    return !entry.windows.some(({
+      key, usedPercent: pct, used, total, unit, resetsAt,
+    }) => {
+      const current = !isExpiredProviderQuotaWindow(source, resetsAt, nowMs);
+      const pctReading = pct != null && Number.isFinite(pct) && pct >= 0 && pct <= 100;
+      // Grok's legacy monthly bill has only a used dollar amount: no fake
+      // denominator, and an expired reset boundary cannot confirm a new read.
+      const grokAmount = source === "grok" && key === "monthly" && unit === "$" &&
+        pct == null && total == null &&
+        used != null && Number.isFinite(used) && used >= 0;
+      return (source !== "longcat" || key === "quota") && current && (pctReading || grokAmount);
+    });
   });
 }
 

@@ -386,6 +386,7 @@ export const dashboard = {
   "dashboard.quota.deckStatusCriticalCount": "{count} 个窗口告急",
   "dashboard.quota.deckStatusCriticalCountOne": "{count} 个窗口告急",
   "dashboard.quota.noCurrentQuota": "暂无当前额度，刷新后查看",
+  "dashboard.quota.grokMonthlyUsed": "本月已用 {amount}",
   "dashboard.quota.riskHealthy": "正常",
   "dashboard.quota.riskWarning": "偏低",
   "dashboard.quota.riskCritical": "告急",
@@ -454,6 +455,8 @@ export const dashboard = {
   // 页脚口径说明（数据来源 / 粒度 / 保留期 / 风险分级）
   "dashboard.quota.footnote":
     "本机保留近 90 天的额度采样，按账号或凭证分组。整体余量取已开启来源各窗口剩余百分比的平均值。剩余不超过 20% 标为「告急」，超过 20% 且不超过 50% 标为「偏低」。纯余额服务不参与统计。",
+  "dashboard.quota.grokMonthlyFootnote":
+    "Grok 未提供月额度上限，仅显示本月已用金额。",
 
   // ===== 同步与设备页（大窗）：本机状态卡 / 设备表 / 数据管理 =====
   // 相对时间（沿面板 sync.* 同款措辞，键独立以兼顾本页语境）

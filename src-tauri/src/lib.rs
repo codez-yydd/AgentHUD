@@ -1904,6 +1904,7 @@ fn append_agent_quota_snapshot_at(
         plan_name: None,
         balance: None,
         message: None,
+        grok_monthly: None,
     });
 }
 

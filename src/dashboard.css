@@ -5742,6 +5742,10 @@ html.dark .db-shell-lights--blur .db-shell-light {
   margin-left: auto;
 }
 
+.db-qc-header .db-btn {
+  white-space: nowrap;
+}
+
 /* 页头新鲜度胶囊：绿点 + 「本地采样」 + 相对时间（title 看绝对时间） */
 .db-qc-live {
   display: inline-flex;
@@ -6137,6 +6141,10 @@ html.dark .db-shell-lights--blur .db-shell-light {
   align-items: stretch;
 }
 
+.db-qc-workspace--fleet-only {
+  display: block;
+}
+
 .db-qc-fleet {
   grid-area: fleet;
   min-width: 0;
@@ -6319,6 +6327,22 @@ html.dark .db-shell-lights--blur .db-shell-light {
 .db-qc-gauge__reset {
   font-size: 9px;
   color: var(--db-text-dim);
+  white-space: nowrap;
+}
+
+/* Grok 旧月账单：只有已用金额，没有百分比仪表，单独成块展示。 */
+.db-qc-grok-monthly {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+}
+
+.db-qc-grok-monthly__used {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--db-text);
   white-space: nowrap;
 }
 

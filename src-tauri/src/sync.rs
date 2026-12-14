@@ -625,6 +625,7 @@ impl QuotaBatch {
         // advance a cursor for them.
         if snapshot.source == "gemini" { return; }
         snapshot.login_period = None;
+        snapshot.grok_monthly = None;
         let ts = snapshot.ts;
         let scoped = matches!(snapshot.source.as_str(), "claude" | "kimi");
         let cursor = snapshot.source == "cursor";
@@ -3247,6 +3248,7 @@ mod tests {
             plan_name: None,
             balance: None,
             message: None,
+            grok_monthly: None,
             windows: keys
                 .iter()
                 .map(|key| agent_quota_history::AgentQuotaWindow {
@@ -3300,6 +3302,7 @@ mod tests {
             plan_name: None,
             balance: None,
             message: None,
+            grok_monthly: None,
             windows: keys
                 .iter()
                 .map(|key| agent_quota_history::AgentQuotaWindow {

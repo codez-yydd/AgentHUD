@@ -1821,6 +1821,7 @@ export const en: typeof zh = {
     "dashboard.quota.deckStatusCriticalCount": "{count} windows critical",
     "dashboard.quota.deckStatusCriticalCountOne": "1 window critical",
     "dashboard.quota.noCurrentQuota": "No current quota. Refresh to check again.",
+    "dashboard.quota.grokMonthlyUsed": "Used this month {amount}",
     "dashboard.quota.riskHealthy": "OK",
     "dashboard.quota.riskWarning": "Low",
     "dashboard.quota.riskCritical": "Critical",
@@ -1891,6 +1892,8 @@ export const en: typeof zh = {
     // Footer scope note (data source / granularity / retention / risk bins)
     "dashboard.quota.footnote":
       "Local samples are kept for 90 days and grouped by account or credential. Overall reserve averages the remaining percentages across enabled quota windows. Balance-only services are excluded. Up to 20% is Critical, and above 20% through 50% is Low.",
+    "dashboard.quota.grokMonthlyFootnote":
+      "This Grok bill has no monthly limit listed, so only spending is shown.",
 
     // ===== Sync & devices page (wide window): local status card / device
     // table / server data management =====

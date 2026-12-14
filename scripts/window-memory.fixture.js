@@ -1045,6 +1045,20 @@ async function checkDashboardGrokDiscovery(shell) {
     plan_name: null, balance: null, message: null,
     windows: [{ key: "weekly", used_pct, reset_at: now + 86400000 }],
   });
+  const grokAmountRow = (login_period, label, used, reset_at, extras = {}) => ({
+    source: "grok", login_period, ts: now - 20, plan_type: null, label,
+    plan_name: null, balance: null, message: "本次未取得额度百分比", windows: [],
+    ...(used == null ? {} : {
+      grok_monthly: {
+        used_usd: used, ...(reset_at === undefined ? {} : { reset_at }),
+      },
+    }),
+    ...extras,
+  });
+  const liveGrokAmount = (label, used, resetsAt) => ({
+    credentialId: "local", label, status: "ok", updatedAt: Date.now(),
+    windows: [{ key: "monthly", title: "Monthly", used, unit: "$", resetsAt }],
+  });
   const setVisible = async sources => {
     const enabled = new Set(sources);
     saveAgentVisibility(Object.fromEntries(
@@ -1076,6 +1090,8 @@ async function checkDashboardGrokDiscovery(shell) {
       ? "有额度未能更新，请稍后点击「刷新」重试。"
       : "did not update. Choose Refresh to try again later.",
     noCard: /账号卡片|account card/i,
+    amount: zh ? "本月已用 $3.25" : "Used this month $3.25",
+    noCurrent: /暂无当前额度|No current quota/,
   };
 
   try {
@@ -1167,6 +1183,114 @@ async function checkDashboardGrokDiscovery(shell) {
       !mixedText.includes(copy.grokHint),
       "Mixed-source empty history lost the generic guide");
     await setGrokVisible(true);
+
+    // Grok 旧月账单只有美元已用金额：刷新成功、卡片与空态都不能把它当成失败或无数据。
+    providerHistory = [grokAmountRow("grok-amount", "Grok amount", 3.25, now + 86400000)];
+    grokQuotaEntries = [liveGrokAmount("Grok amount", 3.25, now + 86400000)];
+    failGrokQuota = false;
+    const amountCalls = grokQuotaCalls;
+    shell.querySelector(".db-qc-header .db-btn")?.click();
+    await pause(400);
+    const amountCard = cardFor("Grok·Grok amount");
+    const amountText = shell.textContent ?? "";
+    assert(grokQuotaCalls === amountCalls + 1 &&
+      amountCard &&
+      amountCard.textContent.includes(copy.amount) &&
+      !copy.noCurrent.test(amountCard.textContent) &&
+      !amountCard.querySelector(".db-empty") &&
+      amountCard.querySelector(".db-qc-grok-monthly") &&
+      !amountCard.querySelector(".db-qc-instrument__foot") &&
+      amountCard.querySelector(".db-qc-instrument__meta")?.getAttribute("title") &&
+      amountCard.querySelector(".db-qc-instrument__meta")?.textContent
+        .match(zh ? /更新/ : /Updated/) &&
+      !shell.querySelector(".db-qc-trend") &&
+      !shell.querySelector(".db-qc-console") &&
+      !shell.querySelector(".db-qc-rail") &&
+      !shell.querySelector(".db-qc-timeline") &&
+      !copy.noCurrent.test(amountText) &&
+      !amountText.includes(copy.grokHint) &&
+      !amountText.includes(copy.retry),
+      "Grok monthly amount was missing, empty, falsely failed or entered the trend");
+
+    // 混合来源：Cursor 的百分比卡片与趋势照旧，Grok 仍按金额展示且不被标成无数据。
+    cursorPeriod = "cursor-grok-amount";
+    cursorHistoryMode = "weekly";
+    providerHistory = [grokAmountRow("grok-amount", "Grok amount", 3.25, now + 86400000)];
+    await setVisible(["grok", "cursor"]);
+    await pause(200);
+    const mixedAmountCard = cardFor("Grok·Grok amount");
+    const mixedAmountCursor = cardFor("Cursor");
+    const mixedAmountText = shell.textContent ?? "";
+    assert(mixedAmountCard?.textContent.includes(copy.amount) &&
+      mixedAmountCursor?.textContent.includes("70%") &&
+      !mixedAmountText.includes(copy.grokHint) &&
+      !mixedAmountText.includes(copy.genericHint) &&
+      !(shell.querySelector(".db-qc-empty-sources")?.textContent ?? "").includes("Grok") &&
+      shell.querySelector(".db-qc-trend"),
+      "Mixed-source Grok monthly amount hid other data or was marked missing");
+    const amountTrendTrigger = shell.querySelector(
+      ".db-qc-trend-toolbar [aria-haspopup=listbox]"
+    );
+    amountTrendTrigger?.click();
+    await pause(50);
+    const amountTrendOptions = [...document.querySelectorAll('[role="option"]')]
+      .map(node => node.textContent ?? "");
+    assert(amountTrendOptions.some(text => text.includes("Cursor")) &&
+      !amountTrendOptions.some(text => text.includes("Grok amount")),
+      "Grok monthly amount entered the percentage trend selector");
+    amountTrendTrigger?.click();
+    await pause(50);
+
+    // 到重置边界的最新金额不可用，也不能回退到同一账号更早的有效金额。
+    providerHistory = [
+      grokAmountRow("grok-amount", "Grok amount", 9.99, now + 86400000, { ts: now - 20000 }),
+      grokAmountRow("grok-amount", "Grok amount", 3.25, now - 1000, { ts: now - 10 }),
+    ];
+    await setGrokVisible(true);
+    await pause(250);
+    const expiredAmountCard = cardFor("Grok·Grok amount");
+    const expiredAmountText = shell.textContent ?? "";
+    assert(expiredAmountCard &&
+      !expiredAmountCard.querySelector(".db-qc-grok-monthly") &&
+      !expiredAmountText.includes("$9.99") &&
+      !expiredAmountText.includes("$3.25") &&
+      !shell.querySelector(".db-qc-trend") &&
+      !expiredAmountText.includes(copy.grokHint),
+      "Expired Grok monthly amount fell back to an older amount or became a guide");
+
+    // 最新采样换成百分比后，旧金额不能继续残留在卡上。
+    providerHistory = [
+      grokAmountRow("grok-amount", "Grok amount", 9.99, now + 86400000, { ts: now - 20000 }),
+      grokRow("grok-amount", "Grok amount", 40),
+    ];
+    await emit("zbar://provider-history-updated", { provider: "grok" });
+    await pause(200);
+    const replacedAmountCard = cardFor("Grok·Grok amount");
+    assert(replacedAmountCard?.querySelector(".db-qc-gauge") &&
+      replacedAmountCard.textContent.includes("60%") &&
+      !replacedAmountCard.querySelector(".db-qc-grok-monthly") &&
+      !replacedAmountCard.textContent.includes("$9.99") &&
+      shell.querySelector(".db-qc-trend") &&
+      !copy.noCurrent.test(replacedAmountCard.textContent) &&
+      !(shell.textContent ?? "").includes(copy.grokHint),
+      "Newer percentage reading resurrected an older Grok amount");
+
+    // 最新采样失败时整个账号系列退出当前读数，不能拿旧金额兜底。
+    providerHistory = [
+      grokAmountRow("grok-amount", "Grok amount", 9.99, now + 86400000, { ts: now - 20000 }),
+      grokAmountRow("grok-amount", "Grok amount", null, undefined, {
+        ts: now - 10, message: "Grok quota unavailable",
+      }),
+    ];
+    await emit("zbar://provider-history-updated", { provider: "grok" });
+    await pause(200);
+    assert(!cardFor("Grok·Grok amount") &&
+      !(shell.textContent ?? "").includes("$9.99") &&
+      !(shell.textContent ?? "").includes(copy.amount),
+      "Failed latest Grok sample fell back to an older amount");
+    providerHistory = [];
+    await emit("zbar://provider-history-updated", { provider: "grok" });
+    await pause(200);
 
     // 手动刷新失败：提示按来源重试，不引导查看不存在的卡片，也不泄露原始错误。
     failGrokQuota = true;

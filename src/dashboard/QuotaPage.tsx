@@ -138,8 +138,13 @@ export function QuotaPage({ onOpenTask, agentVisibility }: {
     () => sortSeriesByRisk(series, nowMs),
     [series, nowMs]
   );
+  // 金额不是百分比采样，不能进入趋势选择器；只有金额时整段趋势留空。
+  const trendSeries = useMemo(
+    () => orderedSeries.filter((s) => s.windows.length > 0),
+    [orderedSeries]
+  );
   const selected =
-    orderedSeries.find((s) => s.id === seriesId) ?? orderedSeries[0] ?? null;
+    trendSeries.find((s) => s.id === seriesId) ?? trendSeries[0] ?? null;
   const selectedWindows = selected?.windows ?? [];
   const effWindowKey = selectedWindows.some((w) => w.key === windowKey)
     ? windowKey
@@ -317,31 +322,37 @@ export function QuotaPage({ onOpenTask, agentVisibility }: {
       ) : (
         <>
           {/* ---- 控制台：整体余量 / 风险分布 / 态势读数 ---- */}
-          <CockpitDeck
-            summary={summary}
-            nowMs={nowMs}
-            t={t}
-            weeklyPairing={
-              pairingChoices
-                ? {
-                    groks: pairingChoices.grokSeries,
-                    value: activeWeeklyPairing?.grokSeriesId ?? "",
-                    onChange: (grokSeriesId) => {
-                      if (!grokSeriesId) {
-                        setWeeklyPairing(null);
-                        return;
-                      }
-                      setWeeklyPairing({
-                        cursorLoginPeriod: pairingChoices.cursorLoginPeriod,
-                        grokSeriesId,
-                      });
-                    },
-                  }
-                : undefined
-            }
-          />
+          {trendSeries.length > 0 && (
+            <CockpitDeck
+              summary={summary}
+              nowMs={nowMs}
+              t={t}
+              weeklyPairing={
+                pairingChoices
+                  ? {
+                      groks: pairingChoices.grokSeries,
+                      value: activeWeeklyPairing?.grokSeriesId ?? "",
+                      onChange: (grokSeriesId) => {
+                        if (!grokSeriesId) {
+                          setWeeklyPairing(null);
+                          return;
+                        }
+                        setWeeklyPairing({
+                          cursorLoginPeriod: pairingChoices.cursorLoginPeriod,
+                          grokSeriesId,
+                        });
+                      },
+                    }
+                  : undefined
+              }
+            />
+          )}
 
-          <div className="db-qc-workspace">
+          <div
+            className={`db-qc-workspace${
+              trendSeries.length > 0 ? "" : " db-qc-workspace--fleet-only"
+            }`}
+          >
             {/* ---- 仪表阵列（最紧的系列在前） ---- */}
             <section className="db-qc-fleet" aria-labelledby="db-qc-fleet-title">
               <div className="db-qc-section-head">
@@ -349,21 +360,25 @@ export function QuotaPage({ onOpenTask, agentVisibility }: {
                   <h2 id="db-qc-fleet-title" className="db-qc-section-title">
                     {t("dashboard.quota.fleetTitle")}
                   </h2>
-                  <p className="db-qc-section-sub">
-                    {t(
-                      summary.seriesCount === 1
-                        ? "dashboard.quota.fleetSubOne"
-                        : "dashboard.quota.fleetSub",
-                      {
-                        count: summary.seriesCount,
-                      }
-                    )}
-                  </p>
+                  {trendSeries.length > 0 && (
+                    <p className="db-qc-section-sub">
+                      {t(
+                        summary.seriesCount === 1
+                          ? "dashboard.quota.fleetSubOne"
+                          : "dashboard.quota.fleetSub",
+                        {
+                          count: summary.seriesCount,
+                        }
+                      )}
+                    </p>
+                  )}
                 </div>
-                <span className="db-qc-section-meta num">
-                  {summary.windowCount}
-                  <small>{t(summary.windowCount === 1 ? "dashboard.quota.windowUnitOne" : "dashboard.quota.windowUnit")}</small>
-                </span>
+                {trendSeries.length > 0 && (
+                  <span className="db-qc-section-meta num">
+                    {summary.windowCount}
+                    <small>{t(summary.windowCount === 1 ? "dashboard.quota.windowUnitOne" : "dashboard.quota.windowUnit")}</small>
+                  </span>
+                )}
               </div>
 
               <div className="db-qc-fleet-grid">
@@ -393,6 +408,7 @@ export function QuotaPage({ onOpenTask, agentVisibility }: {
             </section>
 
             {/* ---- 历史趋势：系列 + 窗口选择器 + 90 天剩余曲线 ---- */}
+            {selected && (
             <section className="db-qc-trend">
               <Card
                 title={t("dashboard.quota.trendTitle")}
@@ -407,7 +423,7 @@ export function QuotaPage({ onOpenTask, agentVisibility }: {
                         className="db-qc-select"
                         ariaLabel={t("dashboard.quota.seriesLabel")}
                         label={t("dashboard.quota.seriesLabel")}
-                        options={orderedSeries.map((s) => ({
+                        options={trendSeries.map((s) => ({
                           value: s.id,
                           label: s.label,
                         }))}
@@ -498,18 +514,27 @@ export function QuotaPage({ onOpenTask, agentVisibility }: {
                 )}
               </Card>
             </section>
+            )}
 
             {/* ---- 右侧栏：重置序列 ---- */}
-            <aside className="db-qc-rail">
-              <ResetRail
-                items={summary.resets}
-                nowMs={nowMs}
-                t={t}
-              />
-            </aside>
+            {trendSeries.length > 0 && (
+              <aside className="db-qc-rail">
+                <ResetRail
+                  items={summary.resets}
+                  nowMs={nowMs}
+                  t={t}
+                />
+              </aside>
+            )}
           </div>
 
-          <p className="db-page__footnote">{t("dashboard.quota.footnote")}</p>
+          <p className="db-page__footnote">
+            {t(
+              trendSeries.length > 0
+                ? "dashboard.quota.footnote"
+                : "dashboard.quota.grokMonthlyFootnote"
+            )}
+          </p>
         </>
       )}
     </div>
