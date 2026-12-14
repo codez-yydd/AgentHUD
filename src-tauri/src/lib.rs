@@ -203,7 +203,8 @@ pub(crate) fn priced_cost_for_source<B: Billable>(
 
 /// 当前 USD→CNY 汇率（与 Cursor 配置共用同一来源，每日自动更新；非法值回退 7.2）。
 /// 价格只存美元，人民币花费 = 美元花费 × 该汇率实时折算。
-pub(crate) fn load_fx_rate() -> f64 {
+#[tauri::command]
+fn load_fx_rate() -> f64 {
     let rate = cursor::load_cursor_config()
         .map(|c| c.usd_cny_rate)
         .unwrap_or(7.2);
@@ -1135,6 +1136,23 @@ fn save_agent_visibility(
 struct CursorUsageRequest {
     from_ms: i64,
     to_ms: i64,
+}
+
+/// Only aggregate events. This command never writes a quota sample.
+#[tauri::command]
+async fn get_cursor_usage_events(req: CursorUsageRequest) -> Result<cursor::CursorEventUsage, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        cursor::fetch_cursor_usage_events(req.from_ms, req.to_ms)
+    })
+    .await
+    .map_err(|e| format!("Cursor 用量查询失败: {e}"))?
+}
+
+#[tauri::command]
+async fn get_cursor_usage_period() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(cursor::usage_period)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// 拉取 Cursor 用量快照（套餐额度 + events 明细）。
@@ -4045,6 +4063,9 @@ pub fn run() {
             get_agent_token_summary,
             save_agent_visibility,
             get_cursor_usage,
+            get_cursor_usage_events,
+            get_cursor_usage_period,
+            load_fx_rate,
             get_cursor_config,
             set_cursor_config,
             fetch_fx_rate,

@@ -46,7 +46,7 @@ import {
   fetchFxRate,
   fetchModels,
   fetchPricing,
-  getCursorConfig,
+  loadFxRate,
   savePricing,
   syncModelsdevPricing,
 } from "../api";
@@ -203,11 +203,7 @@ export function PricingPage() {
       })
       .catch((e) => setError(String(e)));
     // 汇率与 Cursor 设置共用同一来源（设置页可改、每日自动更新）
-    getCursorConfig()
-      .then((config) => {
-        if (config.usd_cny_rate > 0) setFxRate(config.usd_cny_rate);
-      })
-      .catch(() => {});
+    loadFxRate().then(setFxRate).catch(() => {});
   }, []);
 
   // 全局币种变化（语言切换推导值变化 / 设置页手动指定变化）时本页回到
@@ -549,14 +545,14 @@ export function PricingPage() {
         setRemoteUpdate(true);
         return;
       }
-      Promise.all([fetchPricing(), getCursorConfig().catch(() => null)])
-        .then(([next, cfg]) => {
+      Promise.all([fetchPricing(), loadFxRate().catch(() => null)])
+        .then(([next, rate]) => {
           setPricing(next);
           setSavedJson(JSON.stringify(next));
           // 同模型被其他设备同时修改时服务端已按最后写入合并，这里保留
           // 一条提示，避免用户误以为所有模型都按自己的版本保存。
           setRemoteUpdate(concurrent);
-          if (cfg && cfg.usd_cny_rate > 0) setFxRate(cfg.usd_cny_rate);
+          if (rate != null) setFxRate(rate);
         })
         .catch(() => {});
     })

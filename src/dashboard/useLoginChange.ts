@@ -1,7 +1,20 @@
 import { useEffect, useRef } from "react";
-import { getAgentQuotaPeriods } from "../api";
+import { getAgentQuotaPeriods, getCursorUsagePeriod } from "../api";
+import { CREDENTIALS_CHANGED_EVENT } from "../agentVisibility";
 
-type Periods = Awaited<ReturnType<typeof getAgentQuotaPeriods>>;
+type Watch = "quota" | "overview" | "cursor";
+type Periods = Partial<Awaited<ReturnType<typeof getAgentQuotaPeriods>>> & { cursor_usage?: string | null };
+
+// A report needs only the local Cursor login marker. It should not inspect
+// unrelated providers or require a successful subscription lookup.
+async function readPeriods(watch: Watch): Promise<Periods> {
+  if (watch === "quota") return getAgentQuotaPeriods();
+  const [periods, cursor_usage] = await Promise.all([
+    watch === "overview" ? getAgentQuotaPeriods() : null,
+    getCursorUsagePeriod(),
+  ]);
+  return { ...periods, cursor_usage };
+}
 
 // Only report source names. An unavailable marker set requires a full recheck.
 export function changedLoginSources(previous: Periods | null, next: Periods | null) {
@@ -21,7 +34,11 @@ export function changedLoginSources(previous: Periods | null, next: Periods | nu
 
 // A dashboard webview can stay mounted while the user signs into a different
 // account elsewhere. Check the local markers on return, without a polling loop.
-export function useLoginChange(onChange: (changed?: ReadonlySet<string>) => void, enabled = true) {
+export function useLoginChange(
+  onChange: (changed?: ReadonlySet<string>) => void,
+  enabled = true,
+  watch: Watch = "quota",
+) {
   const callback = useRef(onChange);
   callback.current = onChange;
   useEffect(() => {
@@ -30,18 +47,23 @@ export function useLoginChange(onChange: (changed?: ReadonlySet<string>) => void
     let generation = 0;
     const check = async (initial: boolean) => {
       const id = ++generation;
-      const periods = await getAgentQuotaPeriods().catch(() => null);
+      const periods = await readPeriods(watch).catch(() => null);
       if (id !== generation) return;
       const changed = changedLoginSources(last, periods);
       last = periods;
       if (!initial && (!changed || changed.size)) callback.current(changed);
     };
     const onFocus = () => void check(false);
+    const onCredential = (event: Event) => {
+      if ((event as CustomEvent).detail?.provider === "cursor") void check(false);
+    };
+    if (watch !== "quota") window.addEventListener(CREDENTIALS_CHANGED_EVENT, onCredential);
     void check(true);
     window.addEventListener("focus", onFocus);
     return () => {
       generation++;
       window.removeEventListener("focus", onFocus);
+      window.removeEventListener(CREDENTIALS_CHANGED_EVENT, onCredential);
     };
-  }, [enabled]);
+  }, [enabled, watch]);
 }

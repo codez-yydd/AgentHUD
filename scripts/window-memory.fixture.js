@@ -30,6 +30,7 @@ mockIPC(async (cmd, args) => {
   if (cmd === "take_pending_dashboard_page") return "settings";
   if (cmd === "get_sync_config") return { enabled: false, device_token: "" };
   if (cmd === "get_pricing") return { usd: {} };
+  if (cmd === "load_fx_rate") return 7.2;
   if (cmd === "get_cursor_config") return { usd_cny_rate: 7.2 };
   if (cmd === "get_currency_setting") return { mode: "follow", currency: "cny" };
   if (cmd === "get_hud_bar_state") return { enabled: false };
@@ -41,7 +42,7 @@ mockIPC(async (cmd, args) => {
 async function checkQuotaAnchors() {
   const { calculateAgentQuotaDeltas, latestQuotaAnchors } = await import("../src/agentQuota");
   const sample = (ts, key, used_pct, reset_at) => ({
-    source: "codex", ts, plan_type: "pro", windows: [{ key, used_pct, reset_at }],
+    source: "codex", ts, plan_type: "pro", login_period: "current", windows: [{ key, used_pct, reset_at }],
   });
   const day = 10000;
   const past = [sample(9800, "weekly", 40, 3), sample(9900, "hour5", 10, 1),
@@ -50,7 +51,8 @@ async function checkQuotaAnchors() {
     sample(10300, "hour5", 8, 2), sample(10200, "hour5", 2, 2)];
   const anchors = [...latestQuotaAnchors(past, day).values()];
   assert(anchors.length === 2, "Expected one anchor per valid quota window");
-  const { codex } = calculateAgentQuotaDeltas([...anchors, ...today], day, 10400);
+  const previous = { ...sample(9999, "weekly", 1, 3), login_period: "previous" };
+  const { codex } = calculateAgentQuotaDeltas([...anchors, previous, ...today], day, 10400);
   assert(codex.weekly.pct === 1 && codex.hour5.pct === 8 && codex.hour5.samples === 4,
     "Incorrect midnight or reset delta");
 }

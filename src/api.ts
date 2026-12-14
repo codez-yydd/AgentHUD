@@ -19,6 +19,7 @@ import type {
   CurrencySetting,
   CursorConfig,
   CursorSnapshot,
+  CursorEventUsage,
   DeviceInfo,
   DshSnapshot,
   KimiSnapshot,
@@ -606,6 +607,21 @@ export async function fetchCursorUsage(
   return invoke<CursorSnapshot>("get_cursor_usage", {
     req: { from_ms: fromMs, to_ms: toMs },
   });
+}
+
+export function fetchCursorUsageEvents(fromMs: number, toMs: number) {
+  return invoke<CursorEventUsage>("get_cursor_usage_events", {
+    req: { from_ms: fromMs, to_ms: toMs },
+  });
+}
+
+export function getCursorUsagePeriod() {
+  return invoke<string | null>("get_cursor_usage_period");
+}
+
+/** 仅返回本地汇率。完整配置可能含手动登录凭证，留给设置页读写。 */
+export function loadFxRate(): Promise<number> {
+  return invoke<number>("load_fx_rate");
 }
 
 /** 读取 Cursor 配置 */

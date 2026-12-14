@@ -56,6 +56,47 @@ try {
   assert.deepEqual([...reusableLocalTotals(local).keys()], ["codex"]);
   assert.equal(local.size, 2);
 
+  // Cursor events are daily. They must work without a plan or any other agent,
+  // and must never be restored from an old account's persisted report.
+  const { assembleReport, rangeModelRows } = await server.ssrLoadModule("/src/ReportPanel.tsx");
+  const cursorModel = {
+    model: "test-model", requests: 1, total_tokens: 42, input_tokens: 30, output_tokens: 10,
+    cache_read_tokens: 2, cost_usd: 1.25,
+  };
+  const cursorUsage = {
+    events: { requests: 2, total_tokens: 84, total_cost_usd: 2.5 },
+    daily: ["12-31", "01-01"].map(date => ({ date, requests: 1, total_tokens: 42, cost_usd: 1.25 })),
+    by_model: [{ ...cursorModel, requests: 2, total_tokens: 84, cost_usd: 2.5 }],
+    by_model_daily: ["2025-12-31", "2026-01-01"].map(date => ({ ...cursorModel, date })),
+  };
+  const cursorReport = (cursor, enabled = true) => assembleReport({
+    fromMs: new Date(2025, 11, 31).getTime(), toMs: new Date(2026, 0, 1, 23).getTime(),
+    bucket: "day", agentVisibility: { cursor: enabled }, pricing: { usd: {} }, t: k => zh[k],
+    local: { cursor, fxRate: 7 }, remote: null,
+  });
+  const report = cursorReport(cursorUsage);
+  assert.deepEqual(report.cache, { sources: {} });
+  assert.equal(report.data.agents.length, 1);
+  const cursorRow = report.data.agents[0];
+  assert.deepEqual([cursorRow.id, cursorRow.total_tokens, cursorRow.requests, cursorRow.cost_cny],
+    ["cursor", 84, 2, 17.5]);
+  assert.deepEqual(cursorRow.trend.map(p => [p.label, p.by_model[0].total_tokens]),
+    [["12-31", 42], ["01-01", 42]]);
+  for (const [currency, cost] of [["usd", 2.5], ["cny", 17.5]]) {
+    const share = {
+      fromMs: report.data.from_ms, toMs: report.data.to_ms, bucket: report.data.bucket,
+      fxRate: report.data.fxRate, agents: report.data.agents, currency, daily: [],
+    };
+    const top = rangeModelRows(share, { usd: {} }, currency, 5);
+    const lastDay = rangeModelRows({ ...share, fromMs: new Date(2026, 0, 1).getTime() }, { usd: {} }, currency, 5);
+    assert.deepEqual([lastDay[0].tokens, lastDay[0].cost], [42, cost / 2]);
+    assert.equal(top.length, 1);
+    assert.deepEqual([top[0].agentId, top[0].tokens, top[0].cost], ["cursor", 84, cost]);
+  }
+  assert.equal(cursorReport(cursorUsage, false).data.agents.length, 0);
+  assert.equal(cursorReport({ ...cursorUsage, daily: [] }).data.agents.length, 0);
+  assert.equal(cursorReport({ ...cursorUsage, daily: [{ ...cursorUsage.daily[0], date: "11-01" }] }).data.agents.length, 0);
+
   // Exercise the real overview and IPC wrappers. Cursor events still require its online API.
   const previousWindow = globalThis.window;
   const api = await server.ssrLoadModule("/src/api.ts");
@@ -64,8 +105,9 @@ try {
   try {
     globalThis.window = { __TAURI_INTERNALS__: { invoke: async (command, args) => {
       requests.set(command, args?.req);
+      if (command === "load_fx_rate") return 7;
       if (command === "get_trend") return [];
-      if (command === "get_cursor_usage") return { daily: [], by_model_daily: [] };
+      if (command === "get_cursor_usage" || command === "get_cursor_usage_events") return cursorUsage;
       if (command === "get_agent_quota_history") return cli.map(source => ({
         source, login_period: "current", ts: 10, windows: [{ key: "weekly", used_pct: 25 }],
       }));
@@ -75,7 +117,7 @@ try {
       };
       return {};
     } } };
-    for (const [show, enabled] of [[false, cli], [true, []], [true, ["claude"]], [true, cli]]) {
+    for (const [show, enabled] of [[false, [...cli, "cursor"]], [true, []], [true, ["claude"]], [true, [...cli, "cursor"]]]) {
       requests.clear();
       const selection = overviewQuotaSources(Object.fromEntries(enabled.map(id => [id, true])), show);
       let result;
@@ -90,7 +132,13 @@ try {
       }
       assert.equal(requests.get("get_codex_usage").with_modes, true);
       assert.equal(requests.has("get_agent_quota_history"), selection.size > 0);
-      assert(requests.has("get_cursor_usage"));
+      assert.equal(requests.has("get_cursor_config"), false);
+      assert.equal(result.fxRate, 7);
+      const cursorQuota = show && enabled.includes("cursor");
+      assert.equal(requests.has("get_cursor_usage"), cursorQuota);
+      assert.equal(requests.has("get_cursor_usage_events"), !cursorQuota);
+      assert.equal(result.cursorByModelByDay.get("12-31").get("test-model").total, 42);
+      assert.equal(result.perAgent.find(row => row.id === "cursor").days.get("01-01").total, 42);
     }
     for (const [id, fetch] of [["codex", api.fetchCodexUsage], ["claude", api.fetchClaudeUsage], ["kimi", api.fetchKimiUsage]]) {
       await fetch(1, 2, "hour");
@@ -104,6 +152,8 @@ try {
   }
 
   const marker = { codex: "A", claude: null, providers: { minimax: "M", opencodego: "G" } };
+  assert.deepEqual([...changedLoginSources({ cursor_usage: "old" }, { cursor_usage: "new" })], ["cursor_usage"]);
+  assert.deepEqual([...changedLoginSources({ cursor_usage: "old" }, { cursor_usage: null })], ["cursor_usage"]);
   assert.equal(changedLoginSources(marker, null), undefined);
   assert.equal(changedLoginSources(null, marker), undefined);
   assert.deepEqual([...changedLoginSources(marker, {

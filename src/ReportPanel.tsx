@@ -11,7 +11,7 @@ import type {
   ClaudeSnapshot,
   CodexSnapshot,
   Currency,
-  CursorSnapshot,
+  CursorEventUsage,
   DeviceInfo,
   DshSnapshot,
   KimiSnapshot,
@@ -27,14 +27,14 @@ import type {
 import {
   fetchClaudeUsage,
   fetchCodexUsage,
-  fetchCursorUsage,
+  fetchCursorUsageEvents,
   fetchDshUsage,
   fetchKimiUsage,
   fetchMinimaxcodeUsage,
   fetchOpencodeUsage,
   fetchStats,
   fetchTrend,
-  getCursorConfig,
+  loadFxRate,
   listRemoteDevices,
   remoteUsage,
   saveReport,
@@ -80,6 +80,7 @@ import { useI18n, type TFn } from "./i18n";
 import { dateLocale, type Locale } from "./i18n/locale";
 import { loadCache, saveCache, removeCache } from "./cache";
 import { DropdownMenu } from "./DropdownMenu";
+import { useLoginChange } from "./dashboard/useLoginChange";
 import { readSyncConfigCached } from "./dashboard/syncConfig";
 
 const EMPTY_PRICING: PricingConfig = { usd: {} };
@@ -335,20 +336,15 @@ function makeAgent(
 }
 
 /** Cursor 返回的是按日明细，转换成报告统一的 Agent 结构。 */
-function makeCursorAgent(
-  snapshot: CursorSnapshot,
-  fromMs: number,
-  toMs: number,
-  fxRate: number
-): ReportAgent | null {
-  if (
-    !snapshot.logged_in &&
-    snapshot.by_model.length === 0 &&
-    !snapshot.events
-  ) {
-    return null;
+function makeCursorAgent(snapshot: CursorEventUsage, fxRate: number): ReportAgent {
+  // The report covers at most 90 days, so MM-DD is unique even across New Year.
+  const byDay = new Map<string, CursorEventUsage["by_model_daily"]>();
+  for (const row of snapshot.by_model_daily) {
+    const label = row.date.slice(-5);
+    const rows = byDay.get(label) ?? [];
+    rows.push(row);
+    byDay.set(label, rows);
   }
-
   // Cursor 数据同理由本组件自拉，折叠在此处收口
   const models: ReportModel[] = foldCursorModelRows(snapshot.by_model).map((model) => ({
     key: "cursor|cursor|" + model.model,
@@ -361,69 +357,32 @@ function makeCursorAgent(
     cost_cny: model.cost_usd * fxRate,
     priced: true,
   }));
-  const modelTotals = models.reduce(
-    (sum, model) => ({
-      requests: sum.requests + model.requests,
-      input_tokens: sum.input_tokens,
-      output_tokens: sum.output_tokens,
-      cache_read_tokens: sum.cache_read_tokens,
-      total_tokens: sum.total_tokens + model.total_tokens,
-    }),
-    {
-      requests: 0,
-      input_tokens: 0,
-      output_tokens: 0,
-      cache_read_tokens: 0,
-      total_tokens: 0,
-    }
-  );
   const events = snapshot.events;
-  const stats: Stats = {
-    from_ms: fromMs,
-    to_ms: toMs,
-    overall: {
-      requests: events?.requests ?? modelTotals.requests,
-      input_tokens: events?.input_tokens ?? modelTotals.input_tokens,
-      output_tokens: events?.output_tokens ?? modelTotals.output_tokens,
-      cache_read_tokens:
-        events?.cache_read_tokens ?? modelTotals.cache_read_tokens,
-      cache_write_tokens: 0,
-      reasoning_tokens: 0,
-      total_tokens: events?.total_tokens ?? modelTotals.total_tokens,
-    },
-    by_model: models.map((model) => ({
-      model_id: model.model_id,
-      provider_id: model.provider_id,
-      requests: model.requests,
-      input_tokens: 0,
-      output_tokens: 0,
-      cache_read_tokens: 0,
-      cache_write_tokens: 0,
-      reasoning_tokens: 0,
-      total_tokens: model.total_tokens,
-    })),
-    earliest_ms: null,
-    latest_ms: null,
-  };
-  const costUsd =
-    events?.total_cost_usd ??
-    models.reduce((sum, model) => sum + model.cost_usd, 0);
-
   return {
     id: "cursor",
     label: REPORT_SOURCE_REGISTRY.cursor.label,
     brand: REPORT_SOURCE_REGISTRY.cursor.brand,
     color: AGENT_COLOR.cursor,
-    requests: stats.overall.requests,
-    total_tokens: stats.overall.total_tokens,
-    cost_cny: costUsd * fxRate,
-    cost_usd: costUsd,
+    requests: events.requests,
+    total_tokens: events.total_tokens,
+    cost_cny: events.total_cost_usd * fxRate,
+    cost_usd: events.total_cost_usd,
     trend: snapshot.daily.map((point) => ({
       label: point.date,
       total_tokens: point.total_tokens,
       requests: point.requests,
       cost_usd: point.cost_usd,
       cost_cny: point.cost_usd * fxRate,
+      by_model: foldCursorModelRows(byDay.get(point.date.slice(-5)) ?? []).map(row => ({
+        model_id: row.model,
+        provider_id: "cursor",
+        requests: row.requests,
+        total_tokens: row.total_tokens,
+        input_tokens: row.input_tokens,
+        output_tokens: row.output_tokens,
+        cache_read_tokens: row.cache_read_tokens,
+        cost_usd: row.cost_usd,
+      })),
     })),
     models,
   };
@@ -432,26 +391,15 @@ function makeCursorAgent(
 /** 来源在报告范围内是否有用量：stats 为查询口径（趋势扩到 89 天时可能
  *  大于报告范围），必须对 trend 逐点做范围切片后判断。 */
 function hasUsageInRange(
-  source: ReportSource,
+  trend: TrendPoint[],
   fromMs: number,
   toMs: number,
   bucket: TrendBucket
 ): boolean {
-  if (
-    source.stats.overall.requests > 0 ||
-    source.stats.overall.total_tokens > 0
-  ) {
-    // stats 本身也可能大于报告范围（89 天查询口径），仍需趋势切片确认
-    return source.trend.some((point) => {
-      const day = labelToDayStart(point.label, fromMs, toMs, bucket);
-      return (
-        day != null &&
-        (point.total_tokens > 0 ||
-          point.requests > 0 ||
-          point.cost_cny > 0 ||
-          point.cost_usd > 0)
-      );
-    });
+  for (const point of trend) {
+    const day = labelToDayStart(point.label, fromMs, toMs, bucket);
+    if (day == null || !Number.isFinite(day) || day < startOfLocalDay(fromMs) || day > toMs) continue;
+    if (point.total_tokens > 0 || point.requests > 0 || point.cost_cny > 0 || point.cost_usd > 0) return true;
   }
   return false;
 }
@@ -549,9 +497,8 @@ function selectedCost(
 // 重建时按当前 pricing 与缓存时汇率重算花费与派生结构。
 // ============================================================
 
-const REPORT_CACHE_KEY = "zbar-report-cache-v5";
-/** 上一版缓存键（按范围多条目），写入新键时顺带清理。 */
-const REPORT_CACHE_KEY_LEGACY = "zbar-report-cache-v4";
+// Cursor is always reloaded from the current session, never persisted with the report.
+const REPORT_CACHE_KEY = "zbar-report-cache-v6";
 /** 口径固定全量后缓存为单条目，scope 恒为该常量。 */
 const REPORT_CACHE_SCOPE = "all";
 /** 最多保留的范围口径数（超出滚动淘汰最旧）。 */
@@ -568,8 +515,6 @@ interface ReportCacheEntry {
   bucket: TrendBucket;
   /** zai/codex/claude/kimi/dsh/opencodego/minimax 已合并来源（stats + trend） */
   sources: Partial<Record<Exclude<ReportAgentSourceId, "cursor">, ReportSource>>;
-  /** Cursor 原始快照（每日明细，重建时再折叠） */
-  cursor: CursorSnapshot | null;
   /** 生成时的汇率（重建 cost_cny 用，刷新完成后自动纠正） */
   fxRate: number;
   ts: number;
@@ -578,6 +523,8 @@ interface ReportCacheEntry {
 type ReportCacheStore = Record<string, ReportCacheEntry>;
 
 function readReportCache(scope: string): ReportCacheEntry | null {
+  removeCache("zbar-report-cache-v4");
+  removeCache("zbar-report-cache-v5");
   const store = loadCache<ReportCacheStore>(REPORT_CACHE_KEY);
   const entry = store?.[scope];
   if (!entry || !Number.isFinite(entry.ts) || !Number.isFinite(entry.fxRate)) {
@@ -588,14 +535,6 @@ function readReportCache(scope: string): ReportCacheEntry | null {
   }
   // 半截/损坏结构防御：任何字段形状不符则整条作废（恢复在 effect 内，
   // 抛错会中断组件树，必须在这里全部拦下）
-  if (entry.cursor) {
-    if (
-      !Array.isArray(entry.cursor.daily) ||
-      !Array.isArray(entry.cursor.by_model)
-    ) {
-      return null;
-    }
-  }
   for (const id of Object.keys(entry.sources) as Exclude<
     ReportAgentSourceId,
     "cursor"
@@ -627,14 +566,7 @@ function slimCacheEntry(entry: ReportCacheEntry): ReportCacheEntry {
   return { ...entry, sources };
 }
 
-let legacyCacheCleaned = false;
-
 function writeReportCache(scope: string, entry: ReportCacheEntry): void {
-  // 结构升级（v2 含已删除的额度快照字段）：首次写入新键时顺带清理旧键
-  if (!legacyCacheCleaned) {
-    removeCache(REPORT_CACHE_KEY_LEGACY);
-    legacyCacheCleaned = true;
-  }
   const store = loadCache<ReportCacheStore>(REPORT_CACHE_KEY) ?? {};
   const next = { ...store, [scope]: entry };
   const keys = Object.keys(next);
@@ -669,7 +601,7 @@ function localResultsFromEntry(entry: ReportCacheEntry): LocalResults {
     dsh: loaded("dsh"),
     opencodego: loaded("opencodego"),
     minimax: loaded("minimax"),
-    cursor: entry.cursor,
+    cursor: null,
     fxRate: entry.fxRate,
   };
 }
@@ -694,7 +626,7 @@ interface LocalResults {
   /** MiniMax Code（本地 ~/.minimax 采集型）：取数走 fetchMinimaxcodeUsage，
    *  键是 UI 侧 agent id `minimax`（后端来源名是 `minimaxcode`，两个域异名） */
   minimax: LoadedSource | null;
-  cursor: CursorSnapshot | null;
+  cursor: CursorEventUsage | null;
   fxRate: number;
 }
 
@@ -719,11 +651,10 @@ interface Assembled {
   /** 可落盘的缓存载荷（已合并口径） */
   cache: {
     sources: Partial<Record<Exclude<ReportAgentSourceId, "cursor">, ReportSource>>;
-    cursor: CursorSnapshot | null;
   };
 }
 
-function assembleReport(args: {
+export function assembleReport(args: {
   fromMs: number;
   toMs: number;
   bucket: TrendBucket;
@@ -753,7 +684,8 @@ function assembleReport(args: {
       bucket
     );
     if (!source) return;
-    if (hasUsageInRange(source, fromMs, toMs, bucket)) {
+    if ((source.stats.overall.requests > 0 || source.stats.overall.total_tokens > 0) &&
+        hasUsageInRange(source.trend, fromMs, toMs, bucket)) {
       agents.push(makeAgent(id, source, pricing, fxRate));
     }
     // 合并后来源无条件入缓存（无用量重建后同样不出卡，口径一致）
@@ -784,35 +716,9 @@ function assembleReport(args: {
   );
   const cursorAgent =
     agentVisibility.cursor && local.cursor
-      ? makeCursorAgent(local.cursor, fromMs, toMs, fxRate)
+      ? makeCursorAgent(local.cursor, fxRate)
       : null;
-  if (
-    cursorAgent &&
-    (hasUsageInRange(
-      {
-        stats: {
-          from_ms: fromMs,
-          to_ms: toMs,
-          overall: {
-            requests: 0,
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
-            reasoning_tokens: 0,
-            total_tokens: 0,
-          },
-          by_model: [],
-          earliest_ms: null,
-          latest_ms: null,
-        },
-        trend: cursorAgent.trend,
-      },
-      fromMs,
-      toMs,
-      bucket
-    ))
-  ) {
+  if (cursorAgent && hasUsageInRange(cursorAgent.trend, fromMs, toMs, bucket)) {
     agents.push(cursorAgent);
   }
 
@@ -840,7 +746,6 @@ function assembleReport(args: {
     },
     cache: {
       sources: cacheSources,
-      cursor: local.cursor,
     },
   };
 }
@@ -1114,6 +1019,8 @@ export function ReportContent({
 
   const load = useCallback(async () => {
     const reqId = ++loadReqId.current;
+    // Never carry a previous account's model rows into another device scope or login.
+    setReport(previous => previous?.agents.some(agent => agent.id === "cursor") ? null : previous);
     // 口径固定全量：from = 89 天收敛下限、to = 现在（热力图与报告共用同一次查询）
     const { fromMs, toMs, bucket } = fixedReportRange();
     const wantLocal = deviceFilter === "all" || deviceFilter === "local";
@@ -1165,9 +1072,9 @@ export function ReportContent({
             return { source: { stats: snapshot.stats, trend: snapshot.trend } };
           })
         : Promise.resolve(null);
-    const localCursorPromise: Promise<CursorSnapshot | null> =
+    const localCursorPromise: Promise<CursorEventUsage | null> =
       agentVisibility.cursor && wantLocal
-        ? safe(() => fetchCursorUsage(fromMs, toMs))
+        ? safe(() => fetchCursorUsageEvents(fromMs, toMs))
         : Promise.resolve(null);
     // Kimi 本机快照（未安装时 safe 兜底为 null）；远端部分见下面的
     // remoteUsageFor（source="kimi"），额度字段不进报告页
@@ -1225,11 +1132,7 @@ export function ReportContent({
             return { source: { stats: snapshot.stats, trend: snapshot.trend } };
           })
         : Promise.resolve(null);
-    const fxRatePromise = getCursorConfig()
-      .then((config) =>
-        config.usd_cny_rate > 0 ? config.usd_cny_rate : 7.2
-      )
-      .catch(() => 7.2);
+    const fxRatePromise = loadFxRate().catch(() => 7.2);
 
     const remoteOptions = (source: string) =>
       deviceFilter === "all"
@@ -1385,6 +1288,12 @@ export function ReportContent({
     return () => { loadReqId.current++; };
   }, [load, loadedPricing, syncConfig]);
 
+  useLoginChange(() => {
+    if (loadedPricing == null || syncConfig === undefined) return;
+    setShareOpen(false);
+    void load();
+  }, !!agentVisibility.cursor && (deviceFilter === "all" || deviceFilter === "local"), "cursor");
+
   // ===== Agent 筛选（纯前端 useMemo，切换不发请求） =====
   // 筛选胶囊列表：agentVisibility 开启 ∩ 本次加载实际有数据——
   // 没数据的 agent 不出现胶囊，避免点开全 0
@@ -1411,8 +1320,8 @@ export function ReportContent({
   // 选中的 agent 被设置页关闭（visibility 隐藏）或本次数据为空时
   // 回退「全部」，胶囊高亮同步
   useEffect(() => {
-    if (agentScope === "all") return;
-    const hasData = (report?.agents ?? []).some(
+    if (agentScope === "all" || !report) return;
+    const hasData = report.agents.some(
       (agent) => agent.id === agentScope && agentHasDataInRange(agent)
     );
     if (!agentVisibility[agentScope] || !hasData) {
@@ -2662,6 +2571,7 @@ export function rangeModelRows(
       input: number;
       output: number;
       cacheRead: number;
+      cursorUsd?: number;
     }
   >();
   for (const agent of data.agents) {
@@ -2676,13 +2586,16 @@ export function rangeModelRows(
       for (const m of point.by_model ?? []) {
         const key = m.provider_id + "|" + m.model_id;
         const existing = perModel.get(key);
+        const cursorUsd = agent.id === "cursor" ? m.cost_usd : undefined;
         if (existing) {
+          if (cursorUsd != null) existing.cursorUsd = (existing.cursorUsd ?? 0) + cursorUsd;
           existing.tokens += m.total_tokens;
           existing.input += m.input_tokens ?? 0;
           existing.output += m.output_tokens ?? 0;
           existing.cacheRead += m.cache_read_tokens ?? 0;
         } else {
           perModel.set(key, {
+            cursorUsd,
             agentId: agent.id,
             modelId: m.model_id,
             tokens: m.total_tokens,
@@ -2698,24 +2611,19 @@ export function rangeModelRows(
     .sort((a, b) => b.tokens - a.tokens)
     .slice(0, limit)
     .map((m) => {
-      const priced =
-        m.tokens > 0 && hasPositivePrice(m.modelId, pricing);
+      // Cursor reports the event cost. Applying a separate model tariff can disagree with the total.
+      let cost: number | null = null;
+      if (m.cursorUsd != null) {
+        cost = m.cursorUsd * (currency === "cny" ? data.fxRate : 1);
+      } else if (m.tokens > 0 && hasPositivePrice(m.modelId, pricing)) {
+        cost = modelCost(m.modelId, m.input, m.output, m.cacheRead, pricing, currency, data.fxRate);
+      }
       return {
         agentId: m.agentId,
         agentLabel: REPORT_SOURCE_REGISTRY[m.agentId].label,
         modelId: m.modelId,
         tokens: m.tokens,
-        cost: priced
-          ? modelCost(
-              m.modelId,
-              m.input,
-              m.output,
-              m.cacheRead,
-              pricing,
-              currency,
-              data.fxRate
-            )
-          : null,
+        cost,
       };
     });
 }

@@ -53,6 +53,54 @@ impl Login for Session {
     }
 }
 
+// Usage-only reads must not create or renew a subscription history period.
+// Give the UI only a random change marker, never the key or the account name.
+#[derive(Default)]
+struct UsageLogin(Option<(Key, String)>);
+
+impl UsageLogin {
+    fn observe(&mut self, key: Option<Key>) -> Option<String> {
+        if self.0.as_ref().map(|(current, _)| *current) != key {
+            self.0 = key.map(|id| (id, uuid::Uuid::new_v4().to_string()));
+        }
+        self.0.as_ref().map(|(_, marker)| marker.clone())
+    }
+}
+
+static USAGE_LOGIN: Mutex<UsageLogin> = Mutex::new(UsageLogin(None));
+
+fn observe(key: Option<Key>) -> Option<String> {
+    USAGE_LOGIN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .observe(key)
+}
+
+pub(crate) fn usage_period() -> Option<String> {
+    observe(load().ok().map(|session| session.key))
+}
+
+fn verified_read<T>(
+    load_session: impl Fn() -> Result<Session, String>,
+    marker: impl Fn(Option<Key>) -> Option<String>,
+    read: impl FnOnce(&str) -> Result<T, String>,
+) -> Result<T, String> {
+    let login = load_session();
+    let initial = marker(login.as_ref().ok().map(|s| s.key));
+    let result = read(&login?.cookie);
+    let current = marker(load_session().ok().map(|s| s.key));
+    if initial.is_none() || initial != current {
+        return Err("Cursor 登录已变更，请刷新用量".into());
+    }
+    result
+}
+
+pub(super) fn with_event_login<T>(
+    read: impl FnOnce(&str) -> Result<T, String>,
+) -> Result<T, String> {
+    verified_read(load, observe, read)
+}
+
 static CACHE: OnceLock<LiveCache<Session>> = OnceLock::new();
 
 pub(crate) fn current_period() -> Option<String> {
@@ -90,6 +138,48 @@ pub(super) fn verify(info: &Subscription) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn event_reads_recheck_login_without_a_subscription() {
+        use std::cell::{Cell, RefCell};
+        let current = Cell::new(Some(1u8));
+        let load = || {
+            current
+                .get()
+                .map(|id| Session {
+                    key: [id; 32],
+                    cookie: "mock".into(),
+                })
+                .ok_or_else(|| "signed out".to_string())
+        };
+        let periods = RefCell::new(UsageLogin::default());
+        let marker = |key| periods.borrow_mut().observe(key);
+        let original = marker(Some([1; 32])).unwrap();
+        assert!(uuid::Uuid::parse_str(&original).is_ok());
+        assert_eq!(verified_read(load, marker, |_| Ok(15)), Ok(15));
+        assert_eq!(marker(Some([1; 32])), Some(original.clone()));
+        for next in [Some(2), None] {
+            current.set(Some(1));
+            let result = verified_read(load, marker, |_| {
+                current.set(next);
+                Ok(15)
+            });
+            assert!(result.unwrap_err().contains("登录已变更"));
+        }
+        assert!(verified_read::<()>(load, marker, |_| panic!("no login")).is_err());
+        current.set(Some(1));
+        assert_ne!(marker(Some([1; 32])), Some(original));
+        let switched_back = verified_read(load, marker, |_| {
+            marker(Some([2; 32]));
+            marker(Some([1; 32]));
+            Ok(42)
+        });
+        assert!(switched_back.is_err());
+        assert_eq!(
+            verified_read::<()>(load, marker, |_| Err("offline".into())),
+            Err("offline".into())
+        );
+    }
+
     #[test]
     fn a_late_events_response_cannot_invalidate_a_new_login() {
         let cache = LiveCache::<Session>::default();

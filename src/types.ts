@@ -135,6 +135,8 @@ export type TrendBucket = "hour" | "day";
  *  （导出 Markdown / 分享卡模型 TOP5）；旧数据与远端旧服务可能缺省，
  *  消费方按 0 处理） */
 export interface TrendPointModel {
+  /** Per-model list cost supplied by Cursor events, when available. */
+  cost_usd?: number;
   model_id: string;
   provider_id: string;
   requests: number;
@@ -631,6 +633,14 @@ export interface CursorModelStat {
 export interface CursorModelDailyEntry extends CursorModelStat {
   /** 完整日期 "2026-08-13"（本地时区） */
   date: string;
+}
+
+/** Usage-only Cursor views do not receive account details or plan information. */
+export interface CursorEventUsage {
+  events: CursorEventsSummary;
+  daily: CursorDailyEntry[];
+  by_model: CursorModelStat[];
+  by_model_daily: CursorModelDailyEntry[];
 }
 
 /** Cursor 完整快照（get_cursor_usage 返回） */

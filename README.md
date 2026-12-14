@@ -57,7 +57,9 @@ Filter **Overview** by date and agent. Switch between tokens, requests and estim
 
 Overview keeps usage totals across all sources, including those hidden in Settings. The quota column shows enabled sources only. A valid quota can appear before the first local session. When you hide a source or the quota table, Overview skips quota lookups for Codex, Claude Code, Kimi Code, OpenCode Go and MiniMax while keeping their local usage totals. Changing a saved OpenCode Go or MiniMax credential refreshes that source without reloading usage history.
 
-Usage reports read Codex, Claude Code and Kimi Code session logs without requesting plan limits. Cursor still needs its online service for usage events. Device sync continues to follow your settings.
+Usage reports read Codex, Claude Code and Kimi Code session logs without requesting plan limits. Device sync continues to follow your settings.
+
+Cursor usage still requires online events. Reports and the Overview with Cursor quota hidden skip the extra profile and plan requests. Reports show daily model usage and list costs for the current local login. Selecting another device excludes these events. Opening a report clears older report caches, and new report caches omit Cursor data.
 
 | 30-day trends and activity heatmap | Cache hits, latency, speed and status by request |
 | --- | --- |

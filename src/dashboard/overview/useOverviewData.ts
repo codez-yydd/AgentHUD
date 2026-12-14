@@ -62,6 +62,7 @@ import {
   fetchClaudeUsage,
   fetchCodexUsage,
   fetchCursorUsage,
+  fetchCursorUsageEvents,
   fetchCopilotUsage,
   fetchGeminiUsage,
   fetchDshUsage,
@@ -71,7 +72,7 @@ import {
   fetchPricing,
   fetchTrend,
   getAgentQuotaHistory,
-  getCursorConfig,
+  loadFxRate,
   remoteUsage,
 } from "../../api";
 import { remoteSourceOf } from "../compare/model";
@@ -421,7 +422,9 @@ async function loadAgentDays(
       // Cursor 走独立快照：daily 为按日明细，事件按请求范围后端已切片；
       // 人民币折算需要汇率，等同一份已发起的汇率读取（不额外串行）。
       // by_model_daily 为「日 + 模型」聚合，供模型用量表按所选范围切片。
-      const snapshot = await fetchCursorUsage(fromMs, toMs);
+      const snapshot = usageOnly
+        ? await fetchCursorUsageEvents(fromMs, toMs)
+        : await fetchCursorUsage(fromMs, toMs);
       addCursorDays(snapshot.daily, await fxPromise, days);
       // 后端按「日 + 模型」返回（完整日期），转成前端统一的 MM-DD 日键；
       // 同一天多个模型各占一条，后续 buildModelRows 按所选 range 的 keys 切片
@@ -595,9 +598,7 @@ export async function loadOverview(
   );
 
   // 汇率仅用于 Cursor / 远端成本的按日人民币折算（其余来源的成本由后端算好）
-  const fxPromise = getCursorConfig()
-    .then((config) => (config.usd_cny_rate > 0 ? config.usd_cny_rate : 7.2))
-    .catch(() => 7.2);
+  const fxPromise = loadFxRate().catch(() => 7.2);
 
   // 价格表：模型用量表要按模型折算本机 + 远端成本（与菜单栏标题 / 面板汇总页
   // 同款口径），远端合并也复用同一份，因此提到主流程统一读取（失败按 null，
@@ -928,8 +929,8 @@ export function useOverviewData(visibility: AgentVisibility, showQuota: boolean)
     if (changed.has("opencodego")) go.refresh();
     if (changed.has("minimax")) mini.refresh();
     // Cursor totals are tied to the signed-in account even when its quota is hidden.
-    if (changed.has("cursor") || [...cliSources].some(id => changed.has(id))) reloadUsage();
-  });
+    if (changed.has("cursor_usage") || [...cliSources].some(id => changed.has(id))) reloadUsage();
+  }, true, "overview");
 
   // Overlay only for rendering. Neither the module cache nor localStorage receives these values.
   const display = useMemo(() => {

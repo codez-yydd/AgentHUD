@@ -10,7 +10,7 @@
 //!    - POST /api/dashboard/get-filtered-usage-events  token 花费明细（分页）
 
 mod login;
-pub(crate) use login::current_period;
+pub(crate) use login::{current_period, usage_period};
 
 use base64::Engine;
 use rusqlite::{Connection, OpenFlags};
@@ -1083,6 +1083,27 @@ pub struct CursorOnDemandInfo {
     pub remaining_cents: Option<i64>,
 }
 
+/// Event aggregates for usage-only views. No account, plan or billing fields.
+#[derive(Serialize)]
+pub struct CursorEventUsage {
+    events: CursorEventsSummary,
+    daily: Vec<CursorDailyEntry>,
+    by_model: Vec<CursorModelStat>,
+    by_model_daily: Vec<CursorModelDailyEntry>,
+}
+
+fn event_usage(events: &[UsageEvent]) -> CursorEventUsage {
+    let (events, daily, by_model, by_model_daily) = aggregate_events(events);
+    CursorEventUsage { events, daily, by_model, by_model_daily }
+}
+
+pub fn fetch_cursor_usage_events(from_ms: i64, to_ms: i64) -> Result<CursorEventUsage, String> {
+    login::with_event_login(|cookie| {
+        let events = fetch_events_cached(cookie, from_ms, to_ms)?;
+        Ok(event_usage(&events))
+    })
+}
+
 /// 前端使用的完整快照
 #[derive(Debug, Clone, Serialize)]
 pub struct CursorSnapshot {
@@ -1351,13 +1372,7 @@ pub fn fetch_cursor_snapshot(from_ms: i64, to_ms: i64) -> Result<CursorSnapshot,
 /// 只走 events（带 120s 缓存），不拉 summary/auth，避免 30s 定时器狂发请求。
 /// 返回 (API 标价花费 USD, 总 token)。未配置/未登录/网络失败时返回 Err，调用方静默降级。
 pub fn fetch_cursor_usage_totals(from_ms: i64, to_ms: i64) -> Result<(f64, i64), String> {
-    let cfg = load_cursor_config()?;
-    let cookie = resolve_cookie(&cfg)?;
-    let events = fetch_events_cached(&cookie, from_ms, to_ms)?;
-    if resolve_cookie(&load_cursor_config()?)? != cookie {
-        return Err("Cursor 登录已变更，请刷新用量".into());
-    }
-    let (summary, _, _, _) = aggregate_events(&events);
+    let summary = fetch_cursor_usage_events(from_ms, to_ms)?.events;
     Ok((summary.total_cost_usd, summary.total_tokens))
 }
 
@@ -1372,12 +1387,13 @@ pub fn fetch_cursor_period_buckets(
     if periods.is_empty() {
         return Ok(Vec::new());
     }
-    let cfg = load_cursor_config()?;
-    let cookie = resolve_cookie(&cfg)?;
-    let events = fetch_events_cached(&cookie, from_ms, to_ms)?;
-    if resolve_cookie(&load_cursor_config()?)? != cookie {
-        return Err("Cursor 登录已变更，请刷新用量".into());
-    }
+    login::with_event_login(|cookie| {
+        let events = fetch_events_cached(cookie, from_ms, to_ms)?;
+        Ok(period_buckets(&events, periods))
+    })
+}
+
+fn period_buckets(events: &[UsageEvent], periods: &[(i64, i64)]) -> Vec<crate::db::PeriodBucket> {
     let mut buckets: Vec<crate::db::PeriodBucket> = periods
         .iter()
         .map(|&(reset_at, end_at)| crate::db::PeriodBucket {
@@ -1412,7 +1428,7 @@ pub fn fetch_cursor_period_buckets(
             buckets[index].requests += 1;
         }
     }
-    Ok(buckets)
+    buckets
 }
 
 // ============================================================
@@ -1611,7 +1627,15 @@ mod tests {
             event(day1, "m2", 50, 0, 50.0),
             event(day2, "m1", 10, 0, 10.0),
         ];
-        let (summary, daily, by_model, by_model_daily) = aggregate_events(&events);
+        let usage = event_usage(&events);
+        let payload = serde_json::to_value(&usage).unwrap();
+        assert_eq!(payload.as_object().unwrap().len(), 4);
+        for field in ["events", "daily", "by_model", "by_model_daily"] {
+            assert!(payload.get(field).is_some());
+        }
+        let buckets = period_buckets(&events, &[(day1, day2), (day2, day2 + 1)]);
+        assert_eq!((buckets[0].total_tokens, buckets[1].total_tokens), (160, 10));
+        let CursorEventUsage { events: summary, daily, by_model, by_model_daily } = usage;
         assert_eq!(summary.total_tokens, 170);
         assert_eq!(summary.requests, 3);
         assert_eq!(daily.len(), 2);

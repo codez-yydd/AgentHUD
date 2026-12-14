@@ -53,7 +53,7 @@ import {
   getAgentQuotaHistory,
   fetchStats,
   fetchTrend,
-  getCursorConfig,
+  loadFxRate,
   getQuotaHistory,
   getSyncConfig,
   getTodayDelta,
@@ -1087,11 +1087,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     let dispose: (() => void) | undefined;
     let cancelled = false;
     listen("zbar://pricing-updated", () => {
-      getCursorConfig()
-        .then((cfg) => {
-          if (cfg.usd_cny_rate > 0) setFxRate(cfg.usd_cny_rate);
-        })
-        .catch(() => {});
+      loadFxRate().then(setFxRate).catch(() => {});
     })
       .then((unlisten) => {
         if (cancelled) unlisten();
@@ -2471,9 +2467,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
   const refreshCursorPreset = useCallback((range: RangePreset) => {
     // 每轮只在当前范围读一次汇率。
     if (range === presetRef.current) {
-      void getCursorConfig().then(cfg => {
-        if (cfg.usd_cny_rate > 0) setFxRate(cfg.usd_cny_rate);
-      }).catch(() => {});
+      void loadFxRate().then(setFxRate).catch(() => {});
     }
     const customRange = customRef.current;
     const [from, to] = resolveRange(range, customRange);
