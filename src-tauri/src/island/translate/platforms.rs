@@ -272,12 +272,7 @@ fn auth_from_credential(
     if credential.kind == "token" {
         // kimi：secret 是 OAuth refresh_token；复用凭证链路既有的换新/缓存/
         // 熔断，base_url 随凭证 region 走。失败原因是中文且不含 secret。
-        let (bearer, base) = crate::kimi::translation_bearer_for_credential(
-            &credential.id,
-            &credential.kind,
-            &credential.secret,
-            credential.region.as_deref(),
-        )?;
+        let (bearer, base) = crate::kimi::translation_bearer_for_credential(credential)?;
         return Ok(PlatformAuth {
             provider,
             bearer,
@@ -496,6 +491,7 @@ mod tests {
 
     fn credential(kind: &str, secret: &str) -> CredentialQuerySnapshot {
         CredentialQuerySnapshot {
+            auth_period: None,
             id: "account-1".into(),
             label: "工作".into(),
             kind: kind.into(),

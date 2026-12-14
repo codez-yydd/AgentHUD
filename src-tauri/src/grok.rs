@@ -782,6 +782,7 @@ mod tests {
 
         // 手动凭证与过期本地 key 重复 → 去重后仅本地条目（同样不发请求）
         let dup = vec![CredentialQuerySnapshot {
+            auth_period: None,
             id: "manual-1".into(),
             label: "手动".into(),
             kind: "token".into(),

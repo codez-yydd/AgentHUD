@@ -1835,6 +1835,7 @@ mod tests {
     fn non_cookie_and_empty_cookie_credentials_short_circuit() {
         let snapshots = [
             CredentialQuerySnapshot {
+                auth_period: None,
                 id: "a".into(),
                 label: "apiKey 条目".into(),
                 kind: "apiKey".into(),
@@ -1842,6 +1843,7 @@ mod tests {
                 region: Some("global".into()),
             },
             CredentialQuerySnapshot {
+                auth_period: None,
                 id: "b".into(),
                 label: "无效 cURL".into(),
                 kind: "cookie".into(),

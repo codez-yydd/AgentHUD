@@ -379,6 +379,102 @@ mod tests {
     }
 
     #[test]
+    fn rotated_kimi_grant_is_encrypted_and_preserves_login_and_pending_quota_results() {
+        use super::super::{apply_quota_checks, into_queries, update_auth, QueryPeriods};
+        let f = Fixture::new();
+        let store = Fake::default();
+        let mut file: ProviderFile = serde_json::from_str(LEGACY).unwrap();
+        file.entries.truncate(1);
+        file.entries[0].kind = "token".into();
+        assert!(kimi_login::prepare_web_logins(&mut file));
+        assert!(!kimi_login::prepare_web_logins(&mut file));
+        // Use an isolated vault name so the real, process-wide Kimi marker is untouched.
+        write(&f.0, "test", &file, &store).unwrap();
+        let before = into_queries(open(&f.0, "test", &store).unwrap());
+        let login = before[0].auth_period.clone().unwrap();
+        let periods = QueryPeriods::from([("one".to_string(), login.clone())]);
+        let mut file = open(&f.0, "test", &store).unwrap();
+        file.entries[0].label = "renamed".into();
+        assert!(
+            kimi_login::replace_if_current(&mut file, &before[0], "fixture-key", "next-grant")
+                .unwrap()
+        );
+        write(&f.0, "test", &file, &store).unwrap();
+        let disk = fs::read_to_string(&f.0).unwrap();
+        for private in ["fixture-key", "next-grant", &login, "renamed"] {
+            assert!(!disk.contains(private));
+        }
+        let mut file = open(&f.0, "test", &store).unwrap();
+        assert_eq!(file.entries[0].secret, "next-grant");
+        assert_eq!(file.entries[0].quota_period.as_ref(), Some(&login));
+        assert!(!kimi_login::replace_if_current(
+            &mut file,
+            &before[0],
+            "fixture-key",
+            "next-grant"
+        )
+        .unwrap());
+        assert!(
+            kimi_login::replace_if_current(&mut file, &before[0], "fixture-key", "late").is_err()
+        );
+        let mut entries = vec![crate::provider_quota::ProviderQuotaEntry {
+            credential_id: "one".into(),
+            label: "private-user".into(),
+            status: "ok".into(),
+            windows: vec![],
+            balance: None,
+            plan_name: None,
+            message: None,
+            updated_at: 42,
+        }];
+        assert!(apply_quota_checks(
+            "kimi",
+            &mut file,
+            &before,
+            &periods,
+            &mut entries
+        ));
+        assert_eq!(entries[0].label, "renamed");
+        assert_eq!(file.entries[0].last_check.as_ref().unwrap().at, 42);
+        // Other services never allow a changed secret through this path.
+        assert!(!apply_quota_checks(
+            "test",
+            &mut file,
+            &before,
+            &periods,
+            &mut entries
+        ));
+        assert!(entries.is_empty());
+        update_auth(&mut file.entries[0], None, Some("global"));
+        assert!(
+            kimi_login::replace_if_current(&mut file, &before[0], "next-grant", "late").is_err()
+        );
+        update_auth(&mut file.entries[0], None, Some(""));
+        assert!(kimi_login::prepare_web_logins(&mut file));
+        assert_ne!(file.entries[0].quota_period.as_ref(), Some(&login));
+        assert!(
+            kimi_login::replace_if_current(&mut file, &before[0], "next-grant", "late").is_err()
+        );
+        write(&f.0, "test", &file, &store).unwrap();
+        let after_region_change = into_queries(open(&f.0, "test", &store).unwrap());
+        update_auth(&mut file.entries[0], Some("manual".into()), None);
+        update_auth(&mut file.entries[0], Some("next-grant".into()), None);
+        assert!(kimi_login::prepare_web_logins(&mut file));
+        assert!(kimi_login::replace_if_current(
+            &mut file,
+            &after_region_change[0],
+            "next-grant",
+            "late"
+        )
+        .is_err());
+        file.entries.clear();
+        assert!(
+            kimi_login::replace_if_current(&mut file, &before[0], "next-grant", "late").is_err()
+        );
+        assert!(file.entries.is_empty());
+    }
+
+    #[test]
     fn late_quota_results_cannot_verify_removed_or_replaced_credentials() {
         use super::super::{apply_quota_checks, into_queries, prepare_periods, update_auth, QueryPeriods};
         let mut file: ProviderFile = serde_json::from_str(LEGACY).unwrap();
@@ -391,12 +487,12 @@ mod tests {
         }).collect();
         file.entries[0].label = "new name".into();
         file.entries.pop();
-        assert!(apply_quota_checks(&mut file, &snapshots, &periods, &mut results));
+        assert!(apply_quota_checks("test", &mut file, &snapshots, &periods, &mut results));
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].label, "new name");
         update_auth(&mut file.entries[0], Some("replacement".into()), None);
         update_auth(&mut file.entries[0], Some("fixture-key".into()), None);
-        assert!(!apply_quota_checks(&mut file, &snapshots, &periods, &mut results));
+        assert!(!apply_quota_checks("test", &mut file, &snapshots, &periods, &mut results));
         assert!(results.is_empty());
         assert!(file.entries[0].last_check.is_none());
     }

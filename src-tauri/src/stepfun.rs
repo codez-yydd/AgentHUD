@@ -819,6 +819,7 @@ mod tests {
     fn non_token_credentials_are_skipped() {
         let snapshots = [
             CredentialQuerySnapshot {
+                auth_period: None,
                 id: "a".into(),
                 label: "apiKey 条目".into(),
                 kind: "apiKey".into(),
@@ -826,6 +827,7 @@ mod tests {
                 region: None,
             },
             CredentialQuerySnapshot {
+                auth_period: None,
                 id: "b".into(),
                 label: "token 条目".into(),
                 kind: "token".into(),

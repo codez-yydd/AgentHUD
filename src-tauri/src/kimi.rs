@@ -1911,13 +1911,9 @@ fn scan_cli_credentials(root: &Path) -> Result<KimiCredential, String> {
     ))
 }
 
-/// 仅供 AgentHUD 网页登录使用，CLI 文件的访问令牌不在此缓存。
-#[derive(Debug, Clone)]
-struct OAuthTokenCache {
-    access_token: String,
-    expires_at_ms: i64,
-}
-
+mod web_login;
+pub(crate) use web_login::retain_web_logins;
+use web_login::{resolve_credential_token, CredentialTokenFailure};
 mod login;
 use login::Scoped;
 use crate::login_cache::Key as LoginKey;
@@ -1929,15 +1925,6 @@ fn token_usable(expires_at_ms: i64, now_ms: i64) -> bool {
 /// OAuth 刷新端点的 client_id（Kimi Code CLI 内置值，从 CLI 源码提取实测可用）。
 /// pub(crate)：kimi_oauth 模块的设备码登录共用同一 client_id。
 pub(crate) const KIMI_OAUTH_CLIENT_ID: &str = "17e5f671-d194-4dfb-9706-5516cb48c098";
-
-/// AgentHUD 内独立登录的续期响应。
-#[derive(Debug, Deserialize)]
-struct OAuthTokenResponse {
-    #[serde(default)]
-    access_token: Option<String>,
-    #[serde(default)]
-    expires_in: Option<i64>,
-}
 
 /// 构建额度/刷新请求共用的 ureq Agent（10s 超时；复用 Codex 模块的代理
 /// 探测——环境变量 > 系统代理 > 直连，Kimi API 在部分网络需代理才可达）。
@@ -2390,34 +2377,6 @@ fn limits_from_quota_entry(
 // - region：凭证所属区域决定域名组（None/空按大陆 .com，与 CLI region
 //   文件语义一致）。
 
-/// 凭证链路的 access_token 内存缓存（key = credential_id）：token 型凭证
-/// 的 secret 是长效 refresh_token，access_token 短效（15 分钟），仅在缓存
-/// 缺失/过期时换新。锁只保护哈希表读写，换新 HTTP 在锁外执行。
-static CREDENTIAL_TOKEN_CACHE: OnceLock<Mutex<HashMap<String, Scoped<OAuthTokenCache>>>> =
-    OnceLock::new();
-
-fn credential_token_cache() -> &'static Mutex<HashMap<String, Scoped<OAuthTokenCache>>> {
-    CREDENTIAL_TOKEN_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// 清空某条凭证的缓存（usages 对换新后的 access_token 仍返回 401/403 时
-/// 调用：token 可能已被服务端吊销，置空使下次查询重新走换新路径，避免
-/// 无效 token 在缓存有效期内反复 401）。
-fn clear_credential_token_cache(credential_id: &str, key: LoginKey) {
-    let mut cache = credential_token_cache().lock().unwrap_or_else(|e| e.into_inner());
-    if cache.get(credential_id).is_some_and(|entry| entry.0 == key) {
-        cache.remove(credential_id);
-    }
-}
-
-#[derive(Debug)]
-enum CredentialTokenFailure {
-    /// refresh_token 被服务端拒绝（invalid_grant 或 401/403）→ 条目按 expired 处理，引导重新登录
-    Rejected,
-    /// 网络/服务不可用或响应异常 → 条目按 error 处理（不误导为过期）
-    Network(String),
-}
-
 // Only explicit OAuth grant rejection should count toward the saved login's
 // failure limit. Never forward the response body to logs or IPC.
 fn saved_grant_rejected(status: u16, body: &str) -> bool {
@@ -2425,169 +2384,6 @@ fn saved_grant_rejected(status: u16, body: &str) -> bool {
         || (status == 400
             && serde_json::from_str::<serde_json::Value>(body)
                 .is_ok_and(|v| v["error"].as_str() == Some("invalid_grant")))
-}
-
-/// 用 refresh_token 换新 access_token（指定 oauth_host：凭证区域可能与
-/// CLI region 文件不同，域名随凭证 region 走）。返回的缓存条目由调用方
-/// 决定只进内存，本函数不碰任何文件（凭证 secret 本身就是 refresh_token）。
-fn refresh_credential_token(
-    oauth_host: &str,
-    refresh_token: &str,
-) -> Result<OAuthTokenCache, CredentialTokenFailure> {
-    let resp = build_kimi_agent()
-        .post(&format!("{oauth_host}/api/oauth/token"))
-        .send_form(&[
-            ("client_id", KIMI_OAUTH_CLIENT_ID),
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh_token),
-        ]);
-    let resp = match resp {
-        Ok(resp) => resp,
-        Err(ureq::Error::Status(status, response)) => {
-            let body = if status == 400 {
-                response.into_string().unwrap_or_default()
-            } else {
-                String::new()
-            };
-            return Err(if saved_grant_rejected(status, &body) {
-                CredentialTokenFailure::Rejected
-            } else {
-                CredentialTokenFailure::Network(format!("刷新登录凭证失败（HTTP {status}）"))
-            });
-        }
-        Err(e) => {
-            return Err(CredentialTokenFailure::Network(format!(
-                "刷新登录凭证失败（网络错误或服务不可用）: {e}"
-            )));
-        }
-    };
-    let body: OAuthTokenResponse = resp
-        .into_json()
-        .map_err(|e| CredentialTokenFailure::Network(format!("解析刷新响应失败: {e}")))?;
-    let access_token = body
-        .access_token
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty())
-        .ok_or(CredentialTokenFailure::Network(
-            "刷新响应缺少 access_token".to_string(),
-        ))?;
-    // expires_in 缺失按 CLI 实测值 900 秒兜底
-    let expires_in_s = body.expires_in.unwrap_or(900).max(0);
-    let expires_at_ms = chrono::Utc::now()
-        .timestamp_millis()
-        .saturating_add(expires_in_s.saturating_mul(1000));
-    Ok(OAuthTokenCache {
-        access_token,
-        expires_at_ms,
-    })
-}
-
-/// 凭证体系链路的续期熔断状态（key = credential_id，进程内，不持久化；阈值
-/// 与 Gemini 共用 MAX_REFRESH_FAILURES）。
-///
-/// 为什么不清理已删除凭证的状态：HashMap 体量极小（每条凭证一个定长状态），
-/// 且重新添加凭证必然带来新 secret → 指纹不同自动重置，无需删除钩子；
-/// 重启后状态归零也只会多打最多 MAX_REFRESH_FAILURES 次换新请求。
-static CREDENTIAL_REFRESH_CIRCUIT: OnceLock<Mutex<HashMap<String, RefreshCircuitState>>> =
-    OnceLock::new();
-
-fn credential_refresh_circuit() -> &'static Mutex<HashMap<String, RefreshCircuitState>> {
-    CREDENTIAL_REFRESH_CIRCUIT.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// 进入换新前：记录/重置指纹，返回是否应跳过换新（短持锁，HTTP 在锁外）。
-fn credential_circuit_before_refresh(credential_id: &str, credential_hash: u64) -> bool {
-    let mut map = credential_refresh_circuit()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let entry = map.entry(credential_id.to_string()).or_default();
-    let (next, skip) = circuit_before_refresh(*entry, credential_hash);
-    *entry = next;
-    skip
-}
-
-/// 回写换新结果：返回本次是否刚触发熔断（调用方据此打唯一一条汇总日志）。
-fn credential_circuit_after_refresh(
-    credential_id: &str,
-    credential_hash: u64,
-    outcome: RefreshOutcome,
-) -> bool {
-    let mut map = credential_refresh_circuit()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let entry = map.entry(credential_id.to_string()).or_default();
-    let (next, just_tripped) = circuit_after_refresh(*entry, credential_hash, outcome);
-    *entry = next;
-    just_tripped
-}
-
-/// 解析单条凭证查询用的 Bearer token（apiKey 直接用；token 型查缓存/换新，
-/// 换新成功写入内存缓存。锁内只做读写判断，换新 HTTP 在锁外）。token 型连续
-/// 「需重登」类失败达 MAX_REFRESH_FAILURES 次后熔断（CREDENTIAL_REFRESH_CIRCUIT），
-/// 之后不再发换新 HTTP，直接按 Rejected 返回（条目文案不变），直至 secret 变化。
-fn resolve_credential_token(
-    credential_id: &str,
-    kind: &str,
-    secret: &str,
-    oauth_host: &str,
-) -> Result<String, CredentialTokenFailure> {
-    let secret = secret.trim();
-    if secret.is_empty() {
-        // 存储层已拦截空 secret，防御性兜底（不暴露任何内容）
-        return Err(CredentialTokenFailure::Network("凭证内容为空".to_string()));
-    }
-    if kind == "apiKey" {
-        return Ok(secret.to_string());
-    }
-    // token 型：secret 视为 refresh_token，先查缓存（60 秒过期提前量同 CLI 链路）
-    let key = login::digest(&[credential_id, kind, oauth_host, secret]);
-    let now_ms = chrono::Utc::now().timestamp_millis();
-    {
-        let cache = credential_token_cache()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(cached) = cache.get(credential_id).and_then(|row| row.for_key(key)) {
-            if token_usable(cached.expires_at_ms, now_ms) {
-                return Ok(cached.access_token.clone());
-            }
-        }
-    }
-    let credential_hash = u64::from_le_bytes(key[..8].try_into().unwrap());
-    if credential_circuit_before_refresh(credential_id, credential_hash) {
-        // 熔断中：secret 已连续被服务端拒绝（需重登），不再白打换新 HTTP；
-        // 直接按「登录已失效」返回，条目继续显示既有引导文案
-        return Err(CredentialTokenFailure::Rejected);
-    }
-    match refresh_credential_token(oauth_host, secret) {
-        Ok(fresh) => {
-            let token = fresh.access_token.clone();
-            credential_token_cache()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(credential_id.to_string(), Scoped(key, fresh));
-            credential_circuit_after_refresh(
-                credential_id,
-                credential_hash,
-                RefreshOutcome::Success,
-            );
-            Ok(token)
-        }
-        Err(failure) => {
-            // Rejected 天然就是「需重登」类；Network 不计数（可能是抖动）
-            let outcome = match &failure {
-                CredentialTokenFailure::Rejected => RefreshOutcome::RequiresRelogin,
-                CredentialTokenFailure::Network(_) => RefreshOutcome::NetworkFailure,
-            };
-            let just_tripped =
-                credential_circuit_after_refresh(credential_id, credential_hash, outcome);
-            if just_tripped {
-                eprintln!(
-                    "[agenthud-kimi] 凭证 {credential_id} 的 OAuth 续期连续 {MAX_REFRESH_FAILURES} 次失败（refresh_token 已失效），已停止自动重试；请删除该凭证后重新添加（支持网页登录）"
-                );
-            }
-            Err(failure)
-        }
-    }
 }
 
 /// GET {api_base}/usages 单凭证查询（展平为 (HTTP 状态码, 响应体)；
@@ -2703,15 +2499,14 @@ pub(crate) fn fetch_quota_entries(
     for cred in snapshots {
         // 域名组随凭证 region（None/空 = 大陆 .com，语义与 CLI region 文件一致）
         let endpoints = endpoints_for_region(cred.region.as_deref().unwrap_or(""));
-        let entry = match resolve_credential_token(&cred.id, &cred.kind, &cred.secret, endpoints.oauth_host)
-        {
+        let entry = match resolve_credential_token(cred) {
             Ok(token) => {
                 let raw = fetch_credential_usages_raw(endpoints.api_base, &token);
                 let entry = quota_entry_from_raw(&cred.id, &cred.label, &raw);
                 // 换新后的 access_token 仍被服务端拒绝：清该凭证缓存，下一轮
                 // 查询重新换新（token 可能已被吊销，避免缓存有效期内反复 401）
                 if entry.status == "expired" {
-                    clear_credential_token_cache(&cred.id, login::digest(&[&cred.id, &cred.kind, endpoints.oauth_host, cred.secret.trim()]));
+                    web_login::invalidate(cred, &token);
                 }
                 entry
             }
@@ -2768,13 +2563,10 @@ pub(crate) fn local_translation_bearer() -> Result<(String, Option<String>), Str
 /// apiKey 直接作 Bearer；token 型 secret 是 refresh_token，复用既有换新/缓存/
 /// 熔断链路。失败返回中文原因（不含 secret）。
 pub(crate) fn translation_bearer_for_credential(
-    credential_id: &str,
-    kind: &str,
-    secret: &str,
-    region: Option<&str>,
+    credential: &crate::provider_credentials::CredentialQuerySnapshot,
 ) -> Result<(String, &'static str), String> {
-    let endpoints = endpoints_for_region(region.unwrap_or(""));
-    let token = resolve_credential_token(credential_id, kind, secret, endpoints.oauth_host)
+    let endpoints = endpoints_for_region(credential.region.as_deref().unwrap_or(""));
+    let token = resolve_credential_token(credential)
         .map_err(|failure| match failure {
             CredentialTokenFailure::Rejected => {
                 "Kimi 登录已失效，请删除该凭证后重新添加（支持网页登录）".to_string()
@@ -4064,8 +3856,6 @@ mod tests {
         }
         assert!(!saved_grant_rejected(400, "not json"));
         assert!(!saved_grant_rejected(400, r#"{"error":"invalid_request"}"#));
-        let api_key = resolve_credential_token("demo", "apiKey", " demo ", "unused").unwrap();
-        assert_eq!(api_key, "demo");
     }
 
     /// 便捷：走一遍「进入刷新前」记录指纹，得到可回写结果的初始状态

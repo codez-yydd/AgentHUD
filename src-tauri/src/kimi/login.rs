@@ -45,6 +45,7 @@ impl Login for Account {
                 &s.kind,
                 s.region.as_deref(),
                 &s.secret,
+                s.auth_period.as_deref(),
             ),
         }
     }
@@ -164,6 +165,7 @@ mod tests {
 
     fn saved(id: &str, region: &str, secret: &str) -> CredentialQuerySnapshot {
         CredentialQuerySnapshot {
+            auth_period: None,
             id: id.into(),
             label: "Demo".into(),
             region: Some(region.into()),
@@ -185,6 +187,39 @@ mod tests {
             plan_type: Some(plan.into()),
             ..Default::default()
         }))
+    }
+
+    #[test]
+    fn web_rotation_keeps_the_quota_period_but_manual_replacement_does_not() {
+        let cache = LiveCache::<Account>::default();
+        let account = |period: &str, secret: &str| {
+            let mut snapshot = saved("one", "cn", secret);
+            snapshot.auth_period = Some(period.into());
+            Account::Saved(snapshot)
+        };
+        let rotated = std::cell::Cell::new(false);
+        let load = || Ok(account("first", if rotated.get() { "new" } else { "old" }));
+        let (reading, fresh) = cache
+            .get(load, |_| {
+                rotated.set(true);
+                usage(73., "demo")
+            })
+            .ok()
+            .unwrap();
+        assert!(fresh);
+        let first = reading.unwrap().login_period;
+        assert!(first.is_some());
+        assert_eq!(cache.checked_period(load), first);
+        assert!(
+            !cache
+                .get(load, |_| panic!("rotating a token invalidated the cache"))
+                .ok()
+                .unwrap()
+                .1
+        );
+        assert!(cache
+            .checked_period(|| Ok(account("replacement", "new")))
+            .is_none());
     }
 
     #[test]

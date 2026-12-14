@@ -633,6 +633,7 @@ mod tests {
     fn non_cookie_credentials_are_skipped() {
         let snapshots = [
             CredentialQuerySnapshot {
+                auth_period: None,
                 id: "a".into(),
                 label: "apiKey 条目".into(),
                 kind: "apiKey".into(),
@@ -640,6 +641,7 @@ mod tests {
                 region: None,
             },
             CredentialQuerySnapshot {
+                auth_period: None,
                 id: "b".into(),
                 label: "cookie 条目".into(),
                 kind: "cookie".into(),

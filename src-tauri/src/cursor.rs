@@ -1751,6 +1751,7 @@ mod tests {
 
     fn snap(id: &str, kind: &str, secret: &str) -> crate::provider_credentials::CredentialQuerySnapshot {
         crate::provider_credentials::CredentialQuerySnapshot {
+            auth_period: None,
             id: id.into(),
             label: id.into(),
             kind: kind.into(),

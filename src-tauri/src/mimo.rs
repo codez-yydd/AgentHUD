@@ -823,6 +823,7 @@ mod tests {
     fn other_kind_credentials_are_skipped_and_cookie_region_ignored() {
         let snapshots = [
             CredentialQuerySnapshot {
+                auth_period: None,
                 id: "a".into(),
                 label: "token 条目".into(),
                 kind: "token".into(),
@@ -830,6 +831,7 @@ mod tests {
                 region: Some("global".into()),
             },
             CredentialQuerySnapshot {
+                auth_period: None,
                 id: "b".into(),
                 label: "cookie 条目".into(),
                 kind: "cookie".into(),

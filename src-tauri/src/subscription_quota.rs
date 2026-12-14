@@ -282,6 +282,7 @@ mod tests {
 
     fn credential() -> CredentialQuerySnapshot {
         CredentialQuerySnapshot {
+            auth_period: None,
             id: "c1".into(),
             label: "Personal".into(),
             kind: "apiKey".into(),

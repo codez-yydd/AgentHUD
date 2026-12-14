@@ -20,7 +20,7 @@
 
 mod vault;
 mod kimi_login;
-pub(crate) use kimi_login::{active_kimi_key, kimi_key};
+pub(crate) use kimi_login::{active_kimi_key, kimi_key, current_kimi_secret, rotate_kimi_secret};
 
 use crate::pricing::config_dir;
 use serde::{Deserialize, Serialize};
@@ -305,7 +305,13 @@ fn save_credential_change(provider: &str, file: &mut ProviderFile) -> Result<(),
     if crate::provider_quota_history::is_sync_source(provider) {
         prepare_quota_labels(file);
     }
+    if provider == "kimi" {
+        kimi_login::prepare_web_logins(file);
+    }
     save_provider(provider, file)?;
+    if provider == "kimi" {
+        kimi_login::prune(file);
+    }
     if !file.entries.is_empty() {
         crate::provider_login::forget_fallback(provider);
     }
@@ -614,6 +620,8 @@ fn remove_entry(provider: &str, id: &str) -> Result<(), String> {
 /// 模块构造鉴权头，永不下发前端、不进任何日志与错误消息）。
 #[derive(Debug, Clone)]
 pub(crate) struct CredentialQuerySnapshot {
+    // Encrypted login generation. Only Kimi web sign-in keeps it across token rotations.
+    pub auth_period: Option<String>,
     pub id: String,
     pub label: String,
     /// "apiKey" | "cookie" | "token"（kimi 凭证链路按类型分支：apiKey 直接
@@ -627,6 +635,7 @@ pub(crate) struct CredentialQuerySnapshot {
 
 fn into_queries(file: ProviderFile) -> Vec<CredentialQuerySnapshot> {
     file.entries.into_iter().map(|e| CredentialQuerySnapshot {
+        auth_period: e.quota_period,
         id: e.id,
         label: e.label,
         kind: e.kind,
@@ -641,6 +650,9 @@ fn into_queries(file: ProviderFile) -> Vec<CredentialQuerySnapshot> {
 pub(crate) fn load_query_snapshots(
     provider: &str,
 ) -> Result<Vec<CredentialQuerySnapshot>, String> {
+    if provider == "kimi" {
+        return begin_quota_query(provider).map(|(snapshots, _)| snapshots);
+    }
     let _guard = provider_lock().lock().unwrap_or_else(|e| e.into_inner());
     Ok(into_queries(load_provider(provider)?))
 }
@@ -673,7 +685,16 @@ pub(crate) fn begin_quota_query(provider: &str) -> Result<(Vec<CredentialQuerySn
     let _guard = provider_lock().lock().unwrap_or_else(|e| e.into_inner());
     let mut file = load_provider(provider)?;
     let mut periods = QueryPeriods::new();
-    if crate::provider_quota_history::is_provider_snapshot_source(provider) {
+    if provider == "kimi" {
+        if kimi_login::prepare_web_logins(&mut file) {
+            save_provider(provider, &file)?;
+        }
+        for entry in &file.entries {
+            if let Some(period) = &entry.quota_period {
+                periods.insert(entry.id.clone(), period.clone());
+            }
+        }
+    } else if crate::provider_quota_history::is_provider_snapshot_source(provider) {
         let periods_changed = prepare_periods(&mut file, &mut periods);
         let labels_changed = crate::provider_quota_history::is_sync_source(provider)
             && prepare_quota_labels(&mut file);
@@ -703,6 +724,7 @@ fn prepare_periods(file: &mut ProviderFile, periods: &mut QueryPeriods) -> bool 
 }
 
 fn apply_quota_checks(
+    provider: &str,
     file: &mut ProviderFile,
     snapshots: &[CredentialQuerySnapshot],
     periods: &QueryPeriods,
@@ -719,7 +741,8 @@ fn apply_quota_checks(
         let Some(current) = file.entries.iter_mut().find(|e| e.id == before.id) else {
             return false;
         };
-        if current.secret != before.secret || current.kind != before.kind
+        let same_web_login = provider == "kimi" && kimi_login::same_login(current, before);
+        if (!same_web_login && current.secret != before.secret) || current.kind != before.kind
             || current.region != before.region || current.quota_period.as_ref() != periods.get(&before.id)
         {
             return false;
@@ -753,7 +776,7 @@ pub(crate) fn finish_quota_query(
     if matches!(provider, "minimax" | "deepseek") && !file.entries.is_empty() {
         entries.retain(|e| e.credential_id != "local");
     }
-    if apply_quota_checks(&mut file, snapshots, periods, entries) {
+    if apply_quota_checks(provider, &mut file, snapshots, periods, entries) {
         if let Err(e) = save_provider(provider, &file) {
             eprintln!("[agenthud-quota] 回写 {provider} 校验状态失败: {e}");
         }
