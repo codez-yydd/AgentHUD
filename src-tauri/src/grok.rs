@@ -12,7 +12,7 @@
 //! 不主动刷新）。
 //!
 //! 查询端点（grok CLI 自带的 cli-chat-proxy）：
-//! - `GET /v1/billing?format=credits`：金额为 `{"val": <美分整数>}` 结构，
+//! - `GET /v1/billing?format=credits`：优先使用 config 内的积分用量。旧版金额为 `{"val": <美分整数>}` 结构，
 //!   usedPercent = totalUsed.val / monthlyLimit.val * 100（limit 为 0/null 时
 //!   只显示已用金额不算百分比），resets_at = billingPeriodEnd；
 //! - `GET /v1/settings`（3s 超时，失败静默）：subscription_tier_display 作
@@ -154,6 +154,56 @@ fn epoch_to_ms(n: f64) -> Option<i64> {
     }
 }
 
+fn nonnegative(value: &serde_json::Value) -> Option<f64> {
+    parse_flexible_f64(value).filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+// The proxy reports percentages in points. A period alone says nothing about
+// usage. Never infer a weekly plan from the remaining time until reset.
+fn billing_window(billing: &serde_json::Value, now: i64) -> Option<ProviderQuotaWindow> {
+    let config = billing.get("config").filter(|v| v.is_object()).unwrap_or(billing);
+    if !["creditUsagePercent", "currentPeriod", "onDemandCap"]
+        .iter()
+        .any(|key| config.get(*key).is_some())
+        && billing.get("onDemandCap").is_none()
+    {
+        return build_monthly_window(billing);
+    }
+    let pct = match config.get("creditUsagePercent").filter(|v| !v.is_null()) {
+        Some(value) => nonnegative(value)?,
+        None => {
+            let used = config.pointer("/onDemandUsed/val")
+                .or_else(|| billing.pointer("/usage/onDemandUsed/val"))
+                .or_else(|| billing.pointer("/onDemandUsed/val"))?;
+            let cap = config.pointer("/onDemandCap/val")
+                .or_else(|| billing.pointer("/onDemandCap/val"))?;
+            nonnegative(used)? / nonnegative(cap).filter(|cap| *cap > 0.0)? * 100.0
+        }
+    };
+    let time = |path| config.pointer(path).and_then(parse_time_ms).filter(|t| *t > 0);
+    let (start, resets_at) = match time("/currentPeriod/end") {
+        Some(end) => (time("/currentPeriod/start"), Some(end)),
+        None => (time("/billingPeriodStart"), time("/billingPeriodEnd")),
+    };
+    const DAY: i64 = 86_400_000;
+    const HOUR: i64 = 3_600_000;
+    let duration = start.filter(|s| *s <= now).zip(resets_at).map(|(s, e)| e - s);
+    let (key, title) = match duration {
+        Some(d) if (7 * DAY - HOUR..=7 * DAY + HOUR).contains(&d) => ("weekly", "周额度"),
+        Some(d) if (28 * DAY - HOUR..=31 * DAY + HOUR).contains(&d) => ("monthly", "本月额度"),
+        _ => ("credits", "积分"),
+    };
+    Some(ProviderQuotaWindow {
+        key: key.into(),
+        title: title.into(),
+        used_percent: Some(pct.min(100.0)),
+        used: None,
+        total: None,
+        unit: None,
+        resets_at,
+    })
+}
+
 /// billing 响应 → 月度窗口（纯函数）：
 /// - used = totalUsed 美元；total = monthlyLimit 美元（limit 为 0/缺失 → None）；
 /// - usedPercent = totalUsed / monthlyLimit * 100（clamp 0-100；limit 无效时
@@ -165,11 +215,11 @@ fn build_monthly_window(billing: &serde_json::Value) -> Option<ProviderQuotaWind
     let used_cents = usage
         .get("totalUsed")
         .and_then(|u| u.get("val"))
-        .and_then(parse_flexible_f64)?;
+        .and_then(nonnegative)?;
     let limit_cents = billing
         .get("monthlyLimit")
         .and_then(|l| l.get("val"))
-        .and_then(parse_flexible_f64);
+        .and_then(nonnegative);
     let used_percent = limit_cents
         .filter(|l| *l > 0.0)
         .map(|l| (used_cents / l * 100.0).clamp(0.0, 100.0));
@@ -201,7 +251,7 @@ fn parse_tier_name(settings: &str) -> Option<String> {
 
 /// 单条凭证的查询结果 → 展示条目（纯函数，单测直接构造输入）。
 /// 分支：网络失败(error) > 401/403(expired) > 非 200(error) > 解析失败
-/// (error) > 成功(ok + 月度窗口)。
+/// (error) > 成功(ok + 额度窗口)。
 fn entry_from_billing_raw(
     cred_id: &str,
     label: &str,
@@ -232,8 +282,18 @@ fn entry_from_billing_raw(
     else {
         return fail("error", "Grok 额度响应解析失败".to_string());
     };
-    let Some(window) = build_monthly_window(&v) else {
-        return fail("error", "Grok 额度响应缺少用量数据".to_string());
+    let plan = plan_name.clone().or_else(|| {
+        let tier = v.pointer("/config/subscriptionTier").or_else(|| v.get("subscriptionTier"))?;
+        match tier.as_str()?.trim().to_ascii_lowercase().as_str() {
+            "supergrok" | "super_grok" => Some("SuperGrok".into()),
+            "supergrok heavy" | "supergrok_heavy" | "super_grok_heavy" => Some("SuperGrok Heavy".into()),
+            _ => None,
+        }
+    });
+    let Some(window) = billing_window(&v, now_ms()) else {
+        let mut entry = fail("error", "Grok 额度响应缺少用量数据".to_string());
+        entry.plan_name = plan;
+        return entry;
     };
     ProviderQuotaEntry {
         credential_id: cred_id.to_string(),
@@ -241,7 +301,7 @@ fn entry_from_billing_raw(
         status: "ok".to_string(),
         windows: vec![window],
         balance: None,
-        plan_name,
+        plan_name: plan,
         message: None,
         updated_at: now_ms(),
     }
@@ -343,6 +403,19 @@ fn local_expired_entry(cred_id: &str, label: &str) -> ProviderQuotaEntry {
     }
 }
 
+fn read_auth(home: &std::path::Path) -> Option<LocalAuth> {
+    select_local_auth(&std::fs::read_to_string(home.join("auth.json")).ok()?)
+}
+
+fn login_key(auth: &LocalAuth) -> Option<crate::login_cache::Key> {
+    (!is_expired(auth.expires_at_ms, now_ms()))
+        .then(|| crate::login_cache::digest(&[&auth.key, auth.email.as_deref().unwrap_or_default()]))
+}
+
+pub(crate) fn local_key() -> Option<crate::login_cache::Key> {
+    read_auth(&grok_home()).as_ref().and_then(login_key)
+}
+
 /// 查询 Grok 额度：本地 auth.json 条目 + 手动凭证条目合并（串行；单条失败
 /// 产出 error/expired 条目，不阻塞其他条目）。home 注入版，单测可指向临时
 /// 目录；有效登录态会发起网络请求，单测只覆盖离线分支（本地过期/无数据）。
@@ -351,6 +424,7 @@ fn local_expired_entry(cred_id: &str, label: &str) -> ProviderQuotaEntry {
 ///   有效性由服务端 401/403 判定。
 fn fetch_entries_from(
     home: &std::path::Path,
+    local: Option<LocalAuth>,
     snapshots: &[CredentialQuerySnapshot],
 ) -> Vec<ProviderQuotaEntry> {
     let agent = quota_http_agent();
@@ -362,10 +436,7 @@ fn fetch_entries_from(
     // pending 提示重跑 grok login，与 presence 口径一致）
     let auth_path = home.join("auth.json");
     if auth_path.exists() {
-        match std::fs::read_to_string(&auth_path)
-            .ok()
-            .and_then(|content| select_local_auth(&content))
-        {
+        match local {
             Some(local) => {
                 local_key = Some(local.key.clone());
                 let label = local_label(local.email.as_deref());
@@ -409,8 +480,12 @@ fn fetch_entries_from(
 /// 查询入口（provider_quota 的 "grok" match 分支调用）：以 ~/.grok 为根。
 pub(crate) fn fetch_quota_entries(
     snapshots: &[CredentialQuerySnapshot],
+    period: &mut Option<String>,
 ) -> Vec<ProviderQuotaEntry> {
-    fetch_entries_from(&grok_home(), snapshots)
+    let home = grok_home();
+    let auth = read_auth(&home);
+    *period = crate::provider_login::capture("grok", auth.as_ref().and_then(login_key));
+    fetch_entries_from(&home, auth, snapshots)
 }
 
 // ============================================================
@@ -422,6 +497,58 @@ mod tests {
     use super::*;
 
     const NOW: i64 = 1_700_000_000_000;
+
+    #[test]
+    fn community_quota_samples() {
+        for case in crate::quota_samples::cases(include_str!("../fixtures/quota/grok.json")) {
+            case.check(&[billing_window(&case.input, 1_893_455_999_000).unwrap()], None);
+        }
+    }
+
+    #[test]
+    fn unknown_or_invalid_usage_never_appears_as_zero() {
+        use serde_json::json;
+        for data in [
+            json!({"config":{"currentPeriod":{"end":1893456000}}, "usage":{"totalUsed":{"val":0}}}),
+            json!({"config":{"creditUsagePercent":-1}}),
+            json!({"config":{"creditUsagePercent":"NaN"}}),
+            json!({"config":{"onDemandCap":{"val":0},"onDemandUsed":{"val":0}}}),
+            json!({"usage":{"totalUsed":{"val":-1}}}),
+        ] {
+            let raw = Ok((200, Some(data.to_string())));
+            let entry = entry_from_billing_raw("local", "Grok", &raw, Some("SuperGrok Heavy".into()));
+            assert_eq!(entry.status, "error");
+            assert!(entry.windows.is_empty());
+            assert_eq!(entry.plan_name.as_deref(), Some("SuperGrok Heavy"));
+        }
+    }
+
+    #[test]
+    fn future_credit_period_and_tier_fallback() {
+        let data = serde_json::json!({"config":{
+            "subscriptionTier":"SuperGrok Heavy", "creditUsagePercent":0,
+            "currentPeriod":{"start":"2029-12-25T00:00:00Z", "end":"2030-01-01T00:00:00Z"}
+        }});
+        assert_eq!(billing_window(&data, NOW).unwrap().key, "credits");
+        let raw = Ok((200, Some(data.to_string())));
+        let entry = entry_from_billing_raw("local", "Grok", &raw, None);
+        assert_eq!(entry.plan_name.as_deref(), Some("SuperGrok Heavy"));
+        let settings = entry_from_billing_raw("local", "Grok", &raw, Some("SuperGrok".into()));
+        assert_eq!(settings.plan_name.as_deref(), Some("SuperGrok"));
+    }
+
+    #[test]
+    fn do_not_mix_start_and_end_from_different_periods() {
+        let data = serde_json::json!({"config":{
+            "creditUsagePercent":"12.5", "billingPeriodStart":"2029-12-25T00:00:00Z",
+            "currentPeriod":{"end":1893456000000i64}
+        }});
+        let w = billing_window(&data, 1_893_455_999_000).unwrap();
+        assert_eq!(w.key, "credits");
+        assert_eq!(w.used_percent, Some(12.5));
+        assert_eq!(w.resets_at, Some(1893456000000));
+        assert!(w.used.is_none() && w.total.is_none() && w.unit.is_none());
+    }
 
     /// 美分换算与百分比：totalUsed/monthlyLimit → used/total 美元 + 百分比，
     /// resets_at 秒/毫秒自适应。
@@ -633,7 +760,7 @@ mod tests {
         let auth = tmp.join("auth.json");
 
         // 无数据 → 空数组
-        assert!(fetch_entries_from(&tmp, &[]).is_empty());
+        assert!(fetch_entries_from(&tmp, read_auth(&tmp), &[]).is_empty());
 
         // 本地已过期（expires_at=1100000000 秒 → 2004-11，早于现在且能被
         // parse_time_ms 按秒解析；注意不能用 1000 / 946684800 这类过小数值
@@ -646,7 +773,7 @@ mod tests {
                 "email": "a@x.com", "expires_at": 1100000000}}"#,
         )
         .unwrap();
-        let entries = fetch_entries_from(&tmp, &[]);
+        let entries = fetch_entries_from(&tmp, read_auth(&tmp), &[]);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].credential_id, "local");
         assert_eq!(entries[0].label, "Grok CLI 账号（a@x.com）");
@@ -661,11 +788,11 @@ mod tests {
             secret: "k-expired".into(),
             region: None,
         }];
-        assert_eq!(fetch_entries_from(&tmp, &dup).len(), 1);
+        assert_eq!(fetch_entries_from(&tmp, read_auth(&tmp), &dup).len(), 1);
 
         // auth.json 存在但无可用条目 → pending 提示
         std::fs::write(&auth, r#"{"https://auth.x.ai::c1": {"key": " "}}"#).unwrap();
-        let entries = fetch_entries_from(&tmp, &[]);
+        let entries = fetch_entries_from(&tmp, read_auth(&tmp), &[]);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].status, "pending");
         assert!(entries[0].message.as_deref().unwrap().contains("grok login"));

@@ -229,6 +229,8 @@ export interface SyncConfig {
   /** Agent 额度快照已上传到的时间戳游标 */
   last_uploaded_agent_quota_snapshot_ts: number;
   last_uploaded_extended_quota_ts?: number;
+  last_uploaded_provider_quota_ts?: number;
+  last_uploaded_grok_quota_ts?: number;
   last_sync_at: number;
 }
 

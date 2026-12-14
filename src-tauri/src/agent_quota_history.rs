@@ -283,6 +283,8 @@ pub(crate) fn collect_history(
 // Recheck after scanning so a switch cannot publish the old account.
 #[derive(Default, Serialize)]
 pub(crate) struct Periods {
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    providers: std::collections::BTreeMap<String, Option<String>>,
     codex: Option<String>,
     gemini: Option<String>,
     cursor: Option<String>,
@@ -298,12 +300,16 @@ impl Periods {
     // A transient outage preserves history but suspends the forecast. A
     // foreground window must notice both loss and recovery of verification.
     pub(crate) fn dashboard() -> Self {
-        Self::with_codex(crate::codex::verified_live_period())
+        Self {
+            providers: crate::provider_login::periods(),
+            ..Self::with_codex(crate::codex::verified_live_period())
+        }
     }
 
     fn with_codex(codex: Option<String>) -> Self {
         Self {
             codex,
+            providers: Default::default(),
             claude: crate::claude::current_period(),
             kimi: crate::kimi::current_period(),
             gemini: crate::gemini::current_period(),

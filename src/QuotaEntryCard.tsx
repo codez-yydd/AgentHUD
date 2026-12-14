@@ -143,7 +143,7 @@ export function QuotaEntryCard({
       };
     }
     const usedPct =
-      w.usedPercent ?? (w.total ? ((w.used ?? 0) / w.total) * 100 : undefined);
+      w.usedPercent ?? (w.used != null && w.total != null && w.total > 0 ? (w.used / w.total) * 100 : undefined);
     const hasBar = usedPct != null && isFinite(usedPct);
     const absText =
       w.used != null && w.total != null

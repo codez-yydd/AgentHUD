@@ -155,6 +155,9 @@ pub struct SyncConfig {
     /// 仅在服务端 proto >= 7 时推进，旧服务端丢弃新 source 后不会丢数据）。
     #[serde(default)]
     pub last_uploaded_provider_quota_ts: i64,
+    /// Independent so a newer monthly reading cannot skip credits after upgrade.
+    #[serde(default)]
+    pub last_uploaded_grok_quota_ts: i64,
     /// 上次成功同步的毫秒时间戳。
     #[serde(default)]
     pub last_sync_at: i64,
@@ -195,6 +198,7 @@ impl Default for SyncConfig {
             last_uploaded_agent_quota_snapshot_ts: 0,
             last_uploaded_extended_quota_ts: 0,
             last_uploaded_provider_quota_ts: 0,
+            last_uploaded_grok_quota_ts: 0,
             last_sync_at: 0,
         }
     }
@@ -579,6 +583,7 @@ fn provider_quota_cursor_after(
 }
 
 const EXTENDED_QUOTA_PROTO: u32 = 12;
+const GROK_QUOTA_PROTO: u32 = 13;
 
 #[derive(Default)]
 struct QuotaBatch {
@@ -678,14 +683,21 @@ pub fn upload_incremental() -> Result<SyncOutcome, String> {
     // 附带发送一次并按响应更新缓存；确认不支持期间跳过附加（零冗余流量），
     // 服务端升级后最长 30 分钟自动恢复上传。
     let mut pending_provider_quota_snapshots = Vec::new();
-    let provider_quota_max_ts;
     if should_attach_provider_snapshots() {
         pending_provider_quota_snapshots =
-            crate::provider_quota_history::load_after(cfg.last_uploaded_provider_quota_ts)
-                .unwrap_or_default();
+            crate::provider_quota_history::load_after(
+                cfg.last_uploaded_provider_quota_ts,
+                (zcode_proto >= GROK_QUOTA_PROTO).then_some(cfg.last_uploaded_grok_quota_ts),
+            ).unwrap_or_default();
     }
-    provider_quota_max_ts = pending_provider_quota_snapshots
+    let grok_max_ts = pending_provider_quota_snapshots
         .iter()
+        .filter(|s| crate::provider_quota_history::needs_grok_credits(s))
+        .map(|s| s.ts)
+        .max();
+    let provider_quota_max_ts = pending_provider_quota_snapshots
+        .iter()
+        .filter(|s| !crate::provider_quota_history::needs_grok_credits(s))
         .map(|snapshot| snapshot.ts)
         .max();
 
@@ -787,6 +799,9 @@ pub fn upload_incremental() -> Result<SyncOutcome, String> {
         }
         if first_batch {
             agent_batch.confirm_extended(&mut cfg, resp.proto);
+            if let Some(ts) = grok_max_ts.filter(|_| resp.proto >= GROK_QUOTA_PROTO) {
+                cfg.last_uploaded_grok_quota_ts = ts;
+            }
         }
         // Agent 额度快照只有 proto >= 3 的服务端真正接收；旧服务端会忽略
         // 新字段，此时保留本地游标，升级服务端后自动补传。
@@ -938,6 +953,7 @@ fn merge_config_for_save(
     merged.last_uploaded_agent_quota_snapshot_ts = ran.last_uploaded_agent_quota_snapshot_ts;
     merged.last_uploaded_provider_quota_ts = ran.last_uploaded_provider_quota_ts;
     merged.last_uploaded_extended_quota_ts = ran.last_uploaded_extended_quota_ts;
+    merged.last_uploaded_grok_quota_ts = ran.last_uploaded_grok_quota_ts;
     merged.last_sync_at = latest.last_sync_at.max(ran.last_sync_at);
     Some(merged)
 }
@@ -3011,6 +3027,7 @@ mod tests {
         ran.last_uploaded_agent_quota_snapshot_ts = 15;
         ran.last_uploaded_provider_quota_ts = 16;
         ran.last_uploaded_extended_quota_ts = 17;
+        ran.last_uploaded_grok_quota_ts = 18;
         ran.last_sync_at = 123_456;
         ran.speed_evidence_version = 1;
         ran.timing_fields_version = 1;
@@ -3050,6 +3067,7 @@ mod tests {
         assert_eq!(merged.last_uploaded_agent_quota_snapshot_ts, 15);
         assert_eq!(merged.last_uploaded_provider_quota_ts, 16);
         assert_eq!(merged.last_uploaded_extended_quota_ts, 17);
+        assert_eq!(merged.last_uploaded_grok_quota_ts, 18);
         assert_eq!(merged.last_sync_at, 123_456);
         // 本轮运行结果携带的能力标记也取本轮值（盘上旧值 0 不覆盖）
         assert_eq!(merged.speed_evidence_version, 1);
@@ -3088,11 +3106,12 @@ mod tests {
             "timing_fields_version 应随断开归零（重连旧服务端升级后仍能触发一次）"
         );
         // 额度快照通道的游标不属于「来源明细」，reset_source_cursors 刻意不动
-        const SNAPSHOT_CURSORS: [&str; 4] = [
+        const SNAPSHOT_CURSORS: [&str; 5] = [
             "last_uploaded_snapshot_ts",
             "last_uploaded_agent_quota_snapshot_ts",
             "last_uploaded_provider_quota_ts",
             "last_uploaded_extended_quota_ts",
+            "last_uploaded_grok_quota_ts",
         ];
         let mut checked = 0usize;
         for (key, value) in after.iter() {

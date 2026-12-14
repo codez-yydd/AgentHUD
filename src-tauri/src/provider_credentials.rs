@@ -304,6 +304,9 @@ fn save_credential_change(provider: &str, file: &mut ProviderFile) -> Result<(),
         prepare_quota_labels(file);
     }
     save_provider(provider, file)?;
+    if !file.entries.is_empty() {
+        crate::provider_login::forget_fallback(provider);
+    }
     crate::hud_bar::credentials_changed(provider);
     Ok(())
 }
@@ -399,7 +402,9 @@ fn has_credentials(provider: &str) -> Result<bool, String> {
     //   也算有数据——只跑过 MiniMax Code、从没填过 `sk-cp-` Key 的用户同样能看到
     //   该页签（页签内额区块在无 Key 时自然不渲染）。凭证体系本身保持可选：
     //   下面那条通用判断仍然生效，两者是 OR 关系。
-    if provider == "minimax" && crate::minimaxcode::has_local_data() {
+    if provider == "minimax"
+        && (crate::minimaxcode::has_local_data() || crate::minimax::local_key().is_some())
+    {
         return Ok(true);
     }
     if provider == "grok" && crate::grok::has_local_data() {

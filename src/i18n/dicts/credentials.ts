@@ -210,7 +210,7 @@ export const credentials = {
   "credentials.guide.gemini":
     "使用 Google 账号通过 OAuth 登录 Gemini CLI 后可查看官方额度。查看本机用量无需登录。",
   "credentials.guide.grok":
-    "安装 Grok CLI 并运行 grok login 后自动读取本地登录态展示本月额度；也可从 ~/.grok/auth.json 复制 key 作为 Token 手动添加。",
+    "运行 grok login 后可自动查询积分或月账单。周期明确时显示周额度或月额度。也可将 ~/.grok/auth.json 中的 key 手动添加为 Token。",
   "credentials.guide.qoder":
     "登录 Qoder（国际站 qoder.com / 中国站 qoder.com.cn，区域需与所添凭证一致）→ 进入控制台/账户用量页 → F12 Network 面板复制任意请求的 Cookie 请求头（或整段 Copy as cURL）→ 粘贴保存，将自动展示大模型积分用量。",
   "credentials.guide.opencodego":

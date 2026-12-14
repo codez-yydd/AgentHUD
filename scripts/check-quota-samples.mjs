@@ -41,7 +41,21 @@ const miniModels = list(fields({
   current_weekly_total_count: optional(amount), current_weekly_usage_count: optional(amount),
   current_weekly_remaining_percent: optional(pct),
 }));
+const grokAmount = fields({ val: amount });
+const grokStart = oneOf("2029-12-25T00:00:00Z", "2029-12-01T00:00:00Z");
 const providers = {
+  grok: {
+    windows: ["weekly", "monthly", "credits"],
+    input: fields({
+      config: fields({
+        creditUsagePercent: pct, currentPeriod: fields({ start: grokStart, end: timestamp }),
+        billingPeriodStart: grokStart, billingPeriodEnd: timestamp,
+        onDemandUsed: grokAmount, onDemandCap: grokAmount,
+      }),
+      monthlyLimit: grokAmount, billingCycle: fields({ billingPeriodEnd: timestamp }),
+      usage: fields({ totalUsed: grokAmount, onDemandUsed: grokAmount }),
+    }),
+  },
   opencodego: {
     windows: ["hour5", "weekly", "monthly"],
     input: fields({ usage: fields({ rolling: goWindow, weekly: goWindow, monthly: goWindow }) }),
@@ -164,6 +178,8 @@ for (const [name, provider] of Object.entries(providers)) {
 
 // Test the guard independently of the checked-in examples.
 for (const [provider, input] of [
+  [providers.grok, { config: { creditUsagePercent: -1 } }],
+  [providers.grok, { config: { currentPeriod: { email: "example" } } }],
   [providers.opencodego, { usage: { weekly: { percent: "example" } } }],
   [providers.opencodego, { usage: { monthly: { token: 0 } } }],
   [providers.minimax, { model_remains: [{ current_weekly_remaining_percent: -1 }] }],

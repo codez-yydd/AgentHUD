@@ -43,9 +43,6 @@ static LAST_CLEANUP: OnceLock<Mutex<Option<SystemTime>>> = OnceLock::new();
 static APPEND_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 type Readings = HashMap<(String, String), AgentQuotaSnapshot>;
 static LAST_BY_PERIOD: OnceLock<Mutex<Readings>> = OnceLock::new();
-/// Fallback CLI entries never share the period of a saved credential.
-static LOCAL_PERIODS: OnceLock<Mutex<HashMap<String, (String, String)>>> = OnceLock::new();
-
 /// 允许同步的 provider 来源（与 server/db.py 的 AGENT_QUOTA_WINDOWS
 /// proto 7 扩展清单保持一致；kimi 走 CLI 通道不在此列）。
 const SYNC_SOURCES: [&str; 11] = [
@@ -91,27 +88,13 @@ pub(crate) fn record_entries(
     entries: &[ProviderQuotaEntry],
     periods: &crate::provider_credentials::QueryPeriods,
     labels: &HashMap<String, String>,
+    local_period: Option<&String>,
 ) {
     if !is_provider_snapshot_source(provider) {
         return;
     }
-    let local = entries.iter().find(|entry| entry.credential_id == "local");
-    let local_period = {
-        let mut active = LOCAL_PERIODS.get_or_init(Default::default).lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = local {
-            let slot = active.entry(provider.to_owned()).or_default();
-            if slot.0 != entry.label || slot.1.is_empty() {
-                *slot = (entry.label.clone(), uuid::Uuid::new_v4().to_string());
-            }
-            Some(slot.1.clone())
-        } else {
-            active.remove(provider);
-            None
-        }
-    };
     for entry in entries {
-        if let Some(snapshot) = scoped_snapshot(provider, entry, periods, labels, local_period.as_ref()) {
+        if let Some(snapshot) = scoped_snapshot(provider, entry, periods, labels, local_period) {
             append_snapshot(&snapshot);
         }
     }
@@ -126,7 +109,8 @@ fn scoped_snapshot(
 ) -> Option<AgentQuotaSnapshot> {
     let mut snapshot = entry_to_snapshot(provider, entry);
     let (period, label) = if entry.credential_id == "local" {
-        (local_period?, local_sync_label(&entry.label, labels))
+        let name = if provider == "grok" { "Grok CLI 账号" } else { &entry.label };
+        (local_period?, local_sync_label(name, labels))
     } else {
         let id = &entry.credential_id;
         (periods.get(id)?, labels.get(id)?.clone())
@@ -394,15 +378,12 @@ fn load_matching(path: &std::path::Path, keep: impl Fn(i64) -> bool) -> Result<V
 pub fn load_range(from_ms: i64, to_ms: i64) -> Result<Vec<AgentQuotaSnapshot>, String> {
     let mut rows = load_matching(&history_path()?, |ts| (from_ms..to_ms).contains(&ts))?;
     let mut active = crate::provider_credentials::active_quota_periods();
-    let local = LOCAL_PERIODS.get_or_init(Default::default).lock()
-        .unwrap_or_else(|e| e.into_inner());
-    for (source, (label, period)) in local.iter() {
+    for (source, label, period) in crate::provider_login::active() {
         let labels = active.entry(source.clone()).or_default();
         if labels.is_empty() || !matches!(source.as_str(), "minimax" | "deepseek") {
-            labels.insert(period.clone(), local_sync_label(label, labels));
+            labels.insert(period, local_sync_label(&label, labels));
         }
     }
-    drop(local);
     retain_active(&mut rows, &active);
     Ok(rows)
 }
@@ -419,16 +400,32 @@ fn retain_active(rows: &mut Vec<AgentQuotaSnapshot>, active: &HashMap<String, Ha
     });
 }
 
-pub fn load_after(cursor: i64) -> Result<Vec<AgentQuotaSnapshot>, String> {
-    load_for_sync(&history_path()?, cursor)
+pub(crate) fn needs_grok_credits(row: &AgentQuotaSnapshot) -> bool {
+    row.source == "grok" && row.windows.iter().any(|w| matches!(w.key.as_str(), "weekly" | "credits"))
 }
 
-fn load_for_sync(path: &std::path::Path, cursor: i64) -> Result<Vec<AgentQuotaSnapshot>, String> {
+pub fn load_after(cursor: i64, grok_cursor: Option<i64>) -> Result<Vec<AgentQuotaSnapshot>, String> {
+    load_for_sync(&history_path()?, cursor, grok_cursor)
+}
+
+fn load_for_sync(
+    path: &std::path::Path,
+    cursor: i64,
+    grok_cursor: Option<i64>,
+) -> Result<Vec<AgentQuotaSnapshot>, String> {
     // 旧服务端不接受未知 source，不能让单个新来源阻塞整批上传。
     let mut rows = crate::agent_quota_history::collect_history(path, |s| {
-        s.ts > cursor && is_sync_source(&s.source)
+        if needs_grok_credits(s) {
+            grok_cursor.is_some_and(|last| s.ts > last)
+        } else {
+            s.ts > cursor && is_sync_source(&s.source)
+        }
     })?;
     for row in &mut rows {
+        // Also redact unsent rows written by older desktop versions.
+        if row.source == "grok" && row.label.as_deref().is_some_and(|s| s.starts_with("Grok CLI 账号（")) {
+            row.label = Some("Grok CLI 账号".into());
+        }
         row.login_period = None;
     }
     Ok(rows)
@@ -622,7 +619,7 @@ mod tests {
         assert!(scoped_snapshot("minimax", &result, &periods, &labels, None).is_none());
         let path = std::env::temp_dir().join(format!("quota-{}.jsonl", uuid::Uuid::new_v4()));
         fs::write(&path, lines.join("\n")).unwrap();
-        let upload = load_for_sync(&path, 0).unwrap();
+        let upload = load_for_sync(&path, 0, None).unwrap();
         fs::remove_file(path).unwrap();
         let names: Vec<_> = upload.iter().filter_map(|s| s.label.as_deref()).collect();
         assert_eq!(names, ["工作", "工作 (2)"]);
@@ -643,6 +640,46 @@ mod tests {
     }
 
     #[test]
+    fn grok_local_reading_keeps_email_off_disk_and_separates_manual_label() {
+        let mut result = entry("ok");
+        result.credential_id = "local".into();
+        result.label = "Grok CLI 账号（sample@example.invalid）".into();
+        let labels = HashMap::from([("manual".into(), "Grok CLI 账号".into())]);
+        let periods = HashMap::new();
+        let id = uuid::Uuid::new_v4().to_string();
+        assert!(scoped_snapshot("grok", &result, &periods, &labels, None).is_none());
+        let row = scoped_snapshot("grok", &result, &periods, &labels, Some(&id)).unwrap();
+        assert_eq!(row.label.as_deref(), Some("Grok CLI 账号 (2)"));
+        assert!(!serde_json::to_string(&row).unwrap().contains("example.invalid"));
+        let mut history = vec![row];
+        let switched = HashMap::from([("grok".into(), HashMap::from([("other".into(), result.label)]))]);
+        retain_active(&mut history, &switched);
+        assert!(history.is_empty());
+    }
+
+    #[test]
+    fn grok_upgrade_replays_credits_independently_of_monthly_cursor() {
+        let path = std::env::temp_dir().join(format!("grok-{}.jsonl", uuid::Uuid::new_v4()));
+        let lines = [(1, "weekly"), (2, "credits"), (3, "monthly")].map(|(ts, key)| {
+            let mut result = entry("ok");
+            result.windows = vec![window(key, Some(0.0))];
+            result.label = "Grok CLI 账号（sample@example.invalid）".into();
+            let mut row = entry_to_snapshot("grok", &result);
+            row.ts = ts;
+            serde_json::to_string(&row).unwrap()
+        });
+        fs::write(&path, lines.join("\n")).unwrap();
+        let before = load_for_sync(&path, 0, None).unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].ts, 3);
+        assert_eq!(before[0].label.as_deref(), Some("Grok CLI 账号"));
+        let after = load_for_sync(&path, 3, Some(0)).unwrap();
+        assert_eq!(after.iter().map(|r| r.ts).collect::<Vec<_>>(), [1, 2]);
+        assert!(load_for_sync(&path, 3, Some(2)).unwrap().is_empty());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn local_subscriptions_stay_out_of_sync_batches() {
         let path = std::env::temp_dir().join(format!("provider-history-{}.jsonl", uuid::Uuid::new_v4()));
         let lines = ["kilo", "deepseek", "synthetic"].map(|source| {
@@ -652,7 +689,7 @@ mod tests {
         });
         fs::write(&path, lines.join("\n")).unwrap();
         let local = load_matching(&path, |_| true).unwrap();
-        let upload = load_for_sync(&path, 0).unwrap();
+        let upload = load_for_sync(&path, 0, None).unwrap();
         fs::remove_file(path).unwrap();
         assert_eq!(local.len(), 3);
         assert_eq!(upload.len(), 1);

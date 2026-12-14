@@ -1324,7 +1324,7 @@ export const en: typeof zh = {
     "credentials.guide.gemini":
       "Sign in to Gemini CLI with Google via OAuth to see account quotas. Local usage is available without OAuth.",
     "credentials.guide.grok":
-      "Install the Grok CLI and run grok login to read your monthly quota from the local login state automatically; you can also copy the key from ~/.grok/auth.json and add it as a Token.",
+      "Run grok login to check credits or monthly billing. Weekly and monthly labels appear when the period is known. You can also add the key from ~/.grok/auth.json as a Token.",
     "credentials.guide.qoder":
       "Sign in to Qoder (global: qoder.com / China: qoder.com.cn — pick the region matching your credential) → open the console/account usage page → copy the Cookie request header of any request (or the whole \"Copy as cURL\") from the F12 Network panel → paste it here; big-model credit usage will appear automatically.",
     "credentials.guide.opencodego":

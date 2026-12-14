@@ -1627,6 +1627,7 @@ fn feed_loop(app: AppHandle) {
         // ---- 数据拍 ----
         let forced = FORCE_PUSH.swap(false, Ordering::AcqRel);
         if forced || last_tick.elapsed() >= Duration::from_millis(FEED_TICK_MS) {
+            crate::provider_login::periods();
             let current = provider_versions();
             for (i, cache) in [&mut ocg_cache, &mut mmx_cache, &mut dsh_cache].into_iter().enumerate() {
                 if versions[i] != current[i] {
@@ -2318,6 +2319,7 @@ pub fn latest_usage() -> Option<HudBarUsage> {
         return None;
     }
     hide_changed_logins(&mut cached.usage.agents, &cached.periods, &current_periods());
+    crate::provider_login::periods();
     remove_changed_providers(&mut cached.usage.agents, cached.provider_versions, provider_versions());
     Some(cached.usage)
 }

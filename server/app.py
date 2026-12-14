@@ -53,6 +53,13 @@ def _extended_quota_available():
             and "cursor_total" in windows.get("cursor", ()))
 
 
+def _quota_protocol():
+    if not _extended_quota_available():
+        return 11
+    grok = db.AGENT_QUOTA_WINDOWS.get("grok", ())
+    return 13 if {"weekly", "monthly", "credits"}.issubset(grok) else 12
+
+
 def _agent_quota_storage_available():
     """判断当前加载的 db.py 是否完整支持 Agent 额度快照。
 
@@ -311,6 +318,7 @@ def sync():
         "max_snapshot_ts": max_snapshot_ts,
         "accepted_agent_quota_snapshots": accepted_agent_quota_snapshots,
         "max_agent_quota_snapshot_ts": max_agent_quota_snapshot_ts,
+        # 13 adds Grok weekly and unspecified-period credit windows.
         # 12 adds Codex fixed 30-day and Cursor total quota windows.
         # 11 adds service tiers. 10 = 明细带请求状态字段（status / error_code /
         # retry_count / timing_estimated，服务端逐字段清洗后落库并随
@@ -331,7 +339,7 @@ def sync():
         # (device_id, local_rowid) 撞键静默丢弃，客户端发现 proto < 2 时
         # 不会推进 codex 游标，升级服务端后自动恢复，数据不丢。
         "proto": (
-            ((12 if _extended_quota_available() else 11)
+            (_quota_protocol()
              if callable(getattr(db, "_migrate_usage_records_service_tier", None))
              else (10 if _timing_fields_available() else (9 if hasattr(db, "_speed_evidence") else 8)))
             if _speed_fields_available()

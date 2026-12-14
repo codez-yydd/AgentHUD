@@ -92,19 +92,19 @@ pub(crate) fn has_local_data() -> bool {
 
 /// 登录检测：auth.json 顶层 "opencode-go" 内层 "key" 非空（文件缺失/
 /// 解析失败/键缺失一律视为未登录，不阻断主流程）。
+fn login_key(root: &Path) -> Option<crate::login_cache::Key> {
+    let data = std::fs::read(root.join("auth.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&data).ok()?;
+    let key = v.get("opencode-go")?.get("key")?.as_str()?.trim();
+    (!key.is_empty()).then(|| crate::login_cache::digest(&[key]))
+}
+
+pub(crate) fn local_key() -> Option<crate::login_cache::Key> {
+    login_key(&opencode_root())
+}
+
 fn has_go_login(root: &Path) -> bool {
-    let path = root.join("auth.json");
-    let Ok(data) = std::fs::read_to_string(&path) else {
-        return false;
-    };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&data) else {
-        return false;
-    };
-    v.get("opencode-go")
-        .and_then(|go| go.get("key"))
-        .and_then(|k| k.as_str())
-        .map(|k| !k.trim().is_empty())
-        .unwrap_or(false)
+    login_key(root).is_some()
 }
 
 // ============================================================
@@ -266,6 +266,7 @@ fn build_entry(now: i64, records: &[(i64, f64)]) -> ProviderQuotaEntry {
     // 5h 窗内最老一条（重置时间锚点）
     let mut oldest_in_5h: Option<i64> = None;
     for (ts, cost) in records {
+        if *ts > now || *ts <= 0 { continue; }
         if *ts >= bounds.h5_start {
             used5h += cost;
             oldest_in_5h = Some(oldest_in_5h.map_or(*ts, |old| old.min(*ts)));
@@ -303,7 +304,7 @@ fn build_entry(now: i64, records: &[(i64, f64)]) -> ProviderQuotaEntry {
         balance: None,
         plan_name: None,
         // 本地推算非官方口径，message 注明避免误导
-        message: Some("本地用量估算，非官方额度数据".to_string()),
+        message: Some("本机所有 OpenCode Go 会话的估算，可能包含其他账号的用量".to_string()),
         updated_at: now_ms(),
     }
 }
@@ -327,23 +328,20 @@ fn local_entry(status: &str, message: Option<String>) -> ProviderQuotaEntry {
 /// 决定提示还是走 API：
 /// - 打开/查询失败 → 单条 error（中文原因）；
 /// - 成功 → ok 条目（5h/周/月三窗估算）。
-fn fetch_local_entries() -> Option<Vec<ProviderQuotaEntry>> {
-    let root = opencode_root();
+fn fetch_local_entries(require_fresh: bool) -> Option<Vec<ProviderQuotaEntry>> {
     let db = db_path();
     if !db.exists() {
         return None;
     }
-    // 未登录 Go 计划：本地无法判断套餐用量。这里不产生条目——有 API Key 时
-    // 应由官方接口出数据（「装了 CLI 但没登录、只用 Key」是真实场景），
-    // 无 Key 时由 fetch_quota_entries 补一条 pending 提示。
-    if !has_go_login(&root) {
-        return None;
-    }
     let records = match open_readonly(&db).and_then(|conn| query_records(&conn)) {
         Ok(records) => records,
+        Err(_) if require_fresh => return None,
         Err(e) => return Some(vec![local_entry("error", Some(e))]),
     };
     let now = now_ms();
+    if require_fresh && !local_is_fresh(now, &records) {
+        return None;
+    }
     Some(vec![build_entry(now, &records)])
 }
 
@@ -353,6 +351,7 @@ pub(crate) fn local_is_fresh(now: i64, records: &[(i64, f64)]) -> bool {
     records
         .iter()
         .map(|(ts, _)| *ts)
+        .filter(|ts| *ts > 0 && *ts <= now)
         .max()
         .map(|latest| now.saturating_sub(latest) < LOCAL_FRESH_MS)
         .unwrap_or(false)
@@ -472,32 +471,19 @@ fn fetch_api_entry(agent: &ureq::Agent, cred: &CredentialQuerySnapshot) -> Provi
 ///    （credential_id="local"，含 5h 窗重置倒计时与金额估算，官方接口只给
 ///    百分比）；陈旧则丢弃，避免旧值覆盖官方口径；
 /// 3. 有 Key 但本地库不存在 → 只出官方条目（正是「不装 CLI 只用 Key」的主场景）。
-pub(crate) fn fetch_quota_entries(snapshots: &[CredentialQuerySnapshot]) -> Vec<ProviderQuotaEntry> {
-    // 无 API Key：本地是唯一来源。库存在但未登录 Go 计划 → pending 提示，
-    // 否则保持历史行为（库不存在 = 空 Vec，前端 tab 不出现）
-    if snapshots.is_empty() {
-        return match fetch_local_entries() {
-            Some(entries) => entries,
-            None if db_path().exists() => {
-                vec![local_entry(
-                    "pending",
-                    Some("未检测到 OpenCode Go 订阅登录".to_string()),
-                )]
-            }
-            None => vec![],
-        };
-    }
-    let mut entries = Vec::new();
-    // 本地估算仅在新鲜时保留：陈旧本地库（CLI 已弃用）不得覆盖官方数据
-    if let Some(local) = fetch_local_entries() {
-        let fresh = open_readonly(&db_path())
-            .and_then(|conn| query_records(&conn))
-            .map(|records| local_is_fresh(now_ms(), &records))
-            .unwrap_or(false);
-        if fresh {
-            entries.extend(local);
-        }
-    }
+pub(crate) fn fetch_quota_entries(
+    snapshots: &[CredentialQuerySnapshot],
+    period: &mut Option<String>,
+) -> Vec<ProviderQuotaEntry> {
+    *period = crate::provider_login::capture("opencodego", local_key());
+    let mut entries = if period.is_some() {
+        fetch_local_entries(!snapshots.is_empty()).unwrap_or_default()
+    } else if snapshots.is_empty() && db_path().exists() {
+        vec![local_entry("pending", Some("未检测到 OpenCode Go 订阅登录".to_string()))]
+    } else {
+        vec![]
+    };
+    if snapshots.is_empty() { return entries; }
     let agent = crate::provider_quota::quota_http_agent();
     entries.extend(snapshots.iter().map(|cred| fetch_api_entry(&agent, cred)));
     entries
@@ -610,7 +596,7 @@ mod tests {
         // 估算口径声明
         assert_eq!(
             entry.message.as_deref(),
-            Some("本地用量估算，非官方额度数据")
+            Some("本机所有 OpenCode Go 会话的估算，可能包含其他账号的用量")
         );
     }
 
@@ -804,6 +790,9 @@ mod tests {
         // 非空 key → true
         std::fs::write(&auth, r#"{"opencode-go":{"key":"sk-abc"}}"#).unwrap();
         assert!(has_go_login(&tmp));
+        let first = login_key(&tmp);
+        std::fs::write(&auth, r#"{"opencode-go":{"key":"other"}}"#).unwrap();
+        assert_ne!(login_key(&tmp), first);
 
         // 空 key / 键缺失 / 顶层无 opencode-go / 坏 JSON → false
         std::fs::write(&auth, r#"{"opencode-go":{"key":"  "}}"#).unwrap();
@@ -968,5 +957,8 @@ mod tests {
         ));
         // 库空 / 无记录 → 不新鲜（让位 API）
         assert!(!local_is_fresh(now, &[]));
+        assert!(!local_is_fresh(now, &[(now + 1, 5.0)]));
+        let entry = build_entry(now, &[(i64::MAX, 12.0), (now - 1, 1.0)]);
+        assert!(entry.windows.iter().all(|w| w.used == Some(1.0)));
     }
 }

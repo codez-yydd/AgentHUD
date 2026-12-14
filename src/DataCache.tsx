@@ -1213,13 +1213,15 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
         });
         setProviderQuota(prev => ({ ...prev, [provider]: { entries: [], refreshing: true, ts: 0 } }));
       }
-      // 单轮查询（去重检查在外层）：inflight 标记 → 查询 → 回写/保旧
+      // A CLI may switch accounts outside the app. Keep only saved credentials
+      // while rechecking the current login, including on IPC failure.
+      let hadLocal = providerQuotaRef.current[provider]?.entries.some(e => e.credentialId === "local");
       const runRound = (): Promise<void> => {
         providerQuotaInflight.current.add(provider);
         setProviderQuota((prev) => ({
           ...prev,
           [provider]: {
-            entries: provider === "gemini" ? [] : prev[provider]?.entries ?? [],
+            entries: provider === "gemini" ? [] : prev[provider]?.entries.filter(e => e.credentialId !== "local") ?? [],
             refreshing: true,
             ts: prev[provider]?.ts ?? 0,
           },
@@ -1227,6 +1229,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
         return fetchProviderQuota(provider)
           .then((entries) => {
             if (providerQuotaPendingForce.current.has(provider)) return;
+            hadLocal ||= entries.some(e => e.credentialId === "local");
             // 成功即清除整体失败记录：空数组是后端的正常结论（凭证被清空
             // / 未接入），不是查询失败，同样要清错
             setProviderQuotaErrors((prev) => {
@@ -1242,7 +1245,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
           })
           .catch((e) => {
             if (providerQuotaPendingForce.current.has(provider)) return;
-            // command 整体失败（读不到任何条目）：旧 entries 照常保留展示
+            // 整体失败时保留手动条目
             // （保旧不丢数据），同时记录错误让面板叠加 ⚠ 提示。ts 记最近
             // 一次失败时刻，连续失败时时间随之更新，用户可判断故障是否持续
             setProviderQuotaErrors((prev) => ({
@@ -1252,7 +1255,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
             setProviderQuota((prev) => ({
               ...prev,
               [provider]: {
-                entries: provider === "gemini" ? [] : prev[provider]?.entries ?? [],
+                entries: provider === "gemini" ? [] : prev[provider]?.entries.filter(e => e.credentialId !== "local") ?? [],
                 refreshing: false,
                 ts: prev[provider]?.ts ?? 0,
               },
@@ -1281,7 +1284,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
         } finally {
           providerQuotaInflight.current.delete(provider);
         }
-        if (notify) void emit(PROVIDER_HISTORY_UPDATED, { provider }).catch(() => {});
+        if (notify || hadLocal) void emit(PROVIDER_HISTORY_UPDATED, { provider }).catch(() => {});
       })();
     },
     [refreshCredentials]
@@ -1291,7 +1294,8 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
   // 首条凭证）时立即查一轮，不等下一个 120s tick
   useEffect(() => {
     for (const [provider, has] of Object.entries(credentialPresence)) {
-      if (provider === "gemini" && !has && providerQuotaRef.current.gemini?.entries.length) {
+      const entries = providerQuotaRef.current[provider]?.entries;
+      if (!has && (provider === "gemini" ? entries?.length : entries?.some(e => e.credentialId === "local"))) {
         void refreshProviderQuota(provider, { force: true });
       } else if (has && !providerQuotaRef.current[provider]) {
         void refreshProviderQuota(provider);
@@ -2679,8 +2683,10 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     refreshOpencodeRange(deviceFilter, zKey, f, t, trendBucket);
     refreshMinimaxcodeRange(deviceFilter, zKey, f, t, trendBucket);
     refreshCursorRange(rangeKey(preset, custom), f, t);
-    if (credentialPresenceRef.current.gemini || providerQuotaRef.current.gemini) {
-      void refreshProviderQuota("gemini", { force: true });
+    for (const provider of ["gemini", "minimax", "deepseek", "opencodego", "grok"]) {
+      if (credentialPresenceRef.current[provider] || providerQuotaRef.current[provider]?.entries.length) {
+        void refreshProviderQuota(provider, { force: provider === "gemini" });
+      }
     }
     // 额度采样由上述后台命令写入，稍后读取以覆盖本次手动刷新产生的快照。
     window.setTimeout(loadAgentQuotaDeltas, 1_000);

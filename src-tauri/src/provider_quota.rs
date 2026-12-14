@@ -219,6 +219,7 @@ pub(crate) fn query_provider_quota(
         return Ok(vec![]);
     }
     // 2. 按 provider 分发（其余 provider 尚未接入：空数组，前端显示接入提示）
+    let mut local_period = None;
     let mut entries = match provider {
         "moonshot" => crate::moonshot::fetch_quota_entries(&snapshots),
         // DeepSeek 混合型：配了 API Key 凭证时按凭证查（官方口径，与原来完全
@@ -228,7 +229,7 @@ pub(crate) fn query_provider_quota(
         "deepseek" => {
             let mut entries = crate::deepseek::fetch_quota_entries(&snapshots);
             if entries.is_empty() {
-                entries.extend(crate::deepseek::fetch_local_login_entry());
+                entries.extend(crate::deepseek::fetch_local_login_entry(&mut local_period));
             }
             entries
         }
@@ -239,14 +240,14 @@ pub(crate) fn query_provider_quota(
         "minimax" => {
             let mut entries = crate::minimax::fetch_quota_entries(&snapshots);
             if entries.is_empty() {
-                entries.extend(crate::minimax::fetch_local_login_entry());
+                entries.extend(crate::minimax::fetch_local_login_entry(&mut local_period));
             }
             entries
         }
-        "grok" => crate::grok::fetch_quota_entries(&snapshots),
+        "grok" => crate::grok::fetch_quota_entries(&snapshots, &mut local_period),
         // OpenCode Go 混合型：无 Key 走本地 SQLite 估算，有 Key 走官方
         // /zen/go/v1/usage（官方口径优先，本地估算仅在新鲜时附带）
-        "opencodego" => crate::opencodego::fetch_quota_entries(&snapshots),
+        "opencodego" => crate::opencodego::fetch_quota_entries(&snapshots, &mut local_period),
         // Claude 订阅手动凭证（kind=token，sk-ant-oat OAuth access token）：
         // 每条凭证调同一 OAuth usage 端点，解析复用 claude 模块函数。本地
         // 登录态不并入本链路——本地路径继续走 get_claude_usage 的
@@ -289,7 +290,8 @@ pub(crate) fn query_provider_quota(
     };
     let labels =
         provider_credentials::finish_quota_query(provider, &snapshots, &periods, &mut entries)?;
-    crate::provider_quota_history::record_entries(provider, &entries, &periods, &labels);
+    crate::provider_login::confirm(provider, local_period.as_deref(), &mut entries);
+    crate::provider_quota_history::record_entries(provider, &entries, &periods, &labels, local_period.as_ref());
     Ok(entries)
 }
 

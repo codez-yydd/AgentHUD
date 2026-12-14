@@ -49,6 +49,7 @@ mod pricing;
 mod pricing_sync;
 mod projects;
 mod provider_credentials;
+mod provider_login;
 mod provider_quota;
 mod subscription_quota;
 mod provider_quota_history;

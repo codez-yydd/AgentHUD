@@ -393,8 +393,10 @@ fn fetch_local_grant_raw(
 /// 无 grant token / 网络失败 / 非成功非过期响应一律 None（静默）——本地登录是
 /// 补充来源，不该在面板上刷错误条目。由 provider_quota 在 deepseek 一条凭证
 /// 条目都没有时调用。
-pub(crate) fn fetch_local_login_entry() -> Option<ProviderQuotaEntry> {
-    let token = crate::dsh::read_platform_grant()?;
+pub(crate) fn fetch_local_login_entry(period: &mut Option<String>) -> Option<ProviderQuotaEntry> {
+    let token = crate::dsh::read_platform_grant();
+    *period = crate::provider_login::capture("deepseek", token.as_ref().map(|v| crate::login_cache::digest(&[v])));
+    let token = token?;
     let raw = fetch_local_grant_raw(&quota_http_agent(), &token, local_version());
     entry_from_local_raw(&raw)
 }

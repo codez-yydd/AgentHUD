@@ -38,7 +38,21 @@ class QuotaWindows(unittest.TestCase):
         for source, key in (("codex", "codex_30d"), ("cursor", "cursor_total")):
             with patch.dict(db.AGENT_QUOTA_WINDOWS, {source: db.AGENT_QUOTA_WINDOWS[source] - {key}}):
                 self.assertEqual(self.send()["proto"], 11)
-        self.assertEqual(self.send()["proto"], 12)
+        for key in ("weekly", "credits", "monthly"):
+            with patch.dict(db.AGENT_QUOTA_WINDOWS, {"grok": db.AGENT_QUOTA_WINDOWS["grok"] - {key}}):
+                self.assertEqual(self.send()["proto"], 12)
+        self.assertEqual(self.send()["proto"], 13)
+
+    def test_grok_credits_and_weekly_retry(self):
+        rows = [{"source": "grok", "ts": ts, "label": "Grok CLI",
+                 "windows": [{"key": key, "used_pct": pct, "reset_at": 1893456000000}]}
+                for ts, key, pct in [(1, "weekly", 0.5), (2, "credits", 0), (3, "monthly", 40)]]
+        self.assertEqual(self.send(*rows)["accepted_agent_quota_snapshots"], 3)
+        self.assertEqual(self.send(*rows)["accepted_agent_quota_snapshots"], 0)
+        snapshots = self.client.get("/agent-quota-snapshots?source=grok",
+                                    headers=self.headers).json["snapshots"]
+        self.assertEqual({s["ts"]: s["windows"] for s in snapshots},
+                         {s["ts"]: s["windows"] for s in rows})
 
     def test_retry_and_upgrade_preserve_individual_windows(self):
         codex = {"source": "codex", "ts": 1, "windows": [

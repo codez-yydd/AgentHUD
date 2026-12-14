@@ -1,0 +1,26 @@
+[
+  {
+    "input": {"config": {"creditUsagePercent": 0.5, "currentPeriod": {"start": "2029-12-25T00:00:00Z", "end": "2030-01-01T00:00:00Z"}, "onDemandUsed": {"val": 9}, "onDemandCap": {"val": 10}}},
+    "usedPercent": {"weekly": 0.5},
+    "resetMs": {"weekly": 1893456000000}
+  },
+  {
+    "input": {"config": {"creditUsagePercent": 0, "currentPeriod": {"end": "2030-01-01T00:00:00Z"}}},
+    "usedPercent": {"credits": 0},
+    "resetMs": {"credits": 1893456000000}
+  },
+  {
+    "input": {"config": {"billingPeriodStart": "2029-12-01T00:00:00Z", "billingPeriodEnd": "2030-01-01T00:00:00Z", "onDemandUsed": {"val": 5}, "onDemandCap": {"val": 20}}},
+    "usedPercent": {"monthly": 25},
+    "resetMs": {"monthly": 1893456000000}
+  },
+  {
+    "input": {"config": {"onDemandCap": {"val": 10}}, "usage": {"onDemandUsed": {"val": 6}}},
+    "usedPercent": {"credits": 60}
+  },
+  {
+    "input": {"monthlyLimit": {"val": 2000}, "usage": {"totalUsed": {"val": 800}}, "billingCycle": {"billingPeriodEnd": "2030-01-01T00:00:00Z"}},
+    "usedPercent": {"monthly": 40},
+    "resetMs": {"monthly": 1893456000000}
+  }
+]

@@ -446,6 +446,7 @@ fn auth_path_components(auth_root: &Path, auth_file: &Path) -> Vec<String> {
 fn local_auth_files(auth_root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     collect_auth_files(auth_root, LOCAL_AUTH_MAX_DEPTH, &mut files);
+    files.sort();
     files
 }
 
@@ -553,14 +554,24 @@ fn fetch_local_remains_raw(
     flatten_response(resp).map_err(|e| format!("MiniMax Code 登录态额度{e}"))
 }
 
+fn login_key(login: &LocalLogin) -> crate::login_cache::Key {
+    crate::login_cache::digest(&[&login.access_token, &login.client_id, host_for_region(login.region.as_deref())])
+}
+
+pub(crate) fn local_key() -> Option<crate::login_cache::Key> {
+    load_local_login(&crate::minimaxcode::data_root().join("auth"), now_ms()).as_ref().map(login_key)
+}
+
 /// 零凭证回退入口：MiniMax Code 本地登录态 → 订阅额度条目（不可用则 None）。
 /// 任何一步不可用（无 auth.json / 记录不可解析 / token 已过期 / 网络失败 /
 /// 非 200 / body 不可解析 / 其他业务码）都静默返回 None——本地登录是补充来源，
 /// 不该在面板上刷错误条目。唯一有产出的是业务码 0（ok 双窗口）与 2062（pending
 /// 说明）。由 provider_quota 在 minimax 一条凭证条目都没有时调用。
-pub(crate) fn fetch_local_login_entry() -> Option<ProviderQuotaEntry> {
+pub(crate) fn fetch_local_login_entry(period: &mut Option<String>) -> Option<ProviderQuotaEntry> {
     let auth_root = crate::minimaxcode::data_root().join("auth");
-    let login = load_local_login(&auth_root, now_ms())?;
+    let login = load_local_login(&auth_root, now_ms());
+    *period = crate::provider_login::capture("minimax", login.as_ref().map(login_key));
+    let login = login?;
     let host = host_for_region(login.region.as_deref());
     let raw = fetch_local_remains_raw(&quota_http_agent(), host, &login.access_token);
     entry_from_local_raw(&raw, login.region.as_deref())
@@ -1062,6 +1073,7 @@ mod tests {
             "cn 走国内站端点"
         );
 
+        let cn_key = login_key(&login);
         // 同一目录树里多份登录态（不同 clientId）→ 取最晚过期的一条
         let other = root.join("auth").join("prod").join("en").join("mcode-public");
         std::fs::create_dir_all(&other).expect("建第二份 auth 目录失败");
@@ -1069,6 +1081,7 @@ mod tests {
         std::fs::write(other.join("auth.json"), newer).expect("写第二份 auth.json 失败");
         let login = load_local_login(&root.join("auth"), 1_700_000_000_000).expect("应有可用登录态");
         assert_eq!(login.region.as_deref(), Some("en"));
+        assert_ne!(cn_key, login_key(&login));
         assert_eq!(host_for_region(login.region.as_deref()), "api.minimax.io");
 
         let _ = std::fs::remove_dir_all(&root);

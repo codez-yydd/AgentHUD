@@ -274,7 +274,11 @@ Backup: just copy the `zbar-data/` directory.
 
 - **HTTP warning**: when using HTTP or bare IP, tokens and usage data travel in plaintext over the network. Recommended for intranet use, or set up HTTPS via an Nginx reverse proxy.
 - **Auth**: Master Token for registration admission, Device Token for daily auth (server stores only hashes).
-- **Privacy**: synced data contains only model names, token counts, and timestamps — **no code or conversation content**.
+- **Privacy**: usage records can include model names, token counts, timestamps, project and session identifiers. Quota snapshots can include display labels, plans, usage, balances and status messages. Keep sensitive information out of labels.
+
+## Protocol 13 Grok credits
+
+Update both `app.py` and `db.py` and restart the server. The existing table stores Grok weekly usage as `weekly` and credits with an unknown period as `credits`. Older servers with Grok support still receive monthly usage. After the upgrade, the next successful desktop sync uploads retained samples for the two new windows.
 
 ## Protocol 12 quota windows
 

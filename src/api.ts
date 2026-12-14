@@ -294,7 +294,9 @@ export async function remoteSnapshots(
 }
 
 export function getAgentQuotaPeriods() {
-  return invoke<Record<AgentQuotaSnapshot["source"], string | null>>("get_agent_quota_periods");
+  return invoke<Record<AgentQuotaSnapshot["source"], string | null> & {
+    providers?: Record<string, string | null>;
+  }>("get_agent_quota_periods");
 }
 
 /** 读取当前登录的本机额度快照。 */

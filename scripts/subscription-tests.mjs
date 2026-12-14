@@ -323,6 +323,17 @@ try {
       },
     }))
   );
+  const renderCredits = used => renderToStaticMarkup(
+    createElement(I18nProvider, null, createElement(QuotaEntryCard, {
+      accent: "#1d9bf0",
+      entry: {
+        label: "Grok", status: "ok", updatedAt: 1000,
+        windows: [{ key: "credits", used, total: 50 }],
+      },
+    }))
+  );
+  assert.doesNotMatch(renderCredits(null), /100%|p-qcard__ringnum/);
+  assert.match(renderCredits(0), /100%/);
   const creditOnly = renderClaude(25, 100);
   assert.match(creditOnly, /75%/);
   assert.match(creditOnly, /\$25\.00/);
@@ -383,7 +394,7 @@ try {
   const sample = (source, ts, key, pct, label = "A") => ({
     source, ts, label, login_period: "sample-" + label, windows: key ? [{ key, used_pct: pct, reset_at: null }] : [],
   });
-  for (const [source, key] of [["minimax", "interval"], ["opencodego", "monthly"]]) {
+  for (const [source, key] of [["minimax", "interval"], ["opencodego", "monthly"], ["grok", "credits"], ["grok", "weekly"]]) {
     const provider = [
       sample(source, 2, key, 0), sample(source, 1, "weekly", 90),
       sample(source, 1, "weekly", 30, "B"),
@@ -396,6 +407,12 @@ try {
     for (const lang of [zh, en]) assert.notEqual(windowLabel(k => lang[k], key), key);
   }
   const providerSeries = provider => model.buildCockpitSeries({ zai: [], agent: [], accounts: null, provider });
+  const grok = providerSeries([
+    { ...sample("grok", 1, "weekly", 90), login_period: "old" },
+    { ...sample("grok", 2, "weekly", 0.5), login_period: "new" },
+  ]);
+  assert.equal(grok.length, 2);
+  assert.deepEqual(grok.map(s => s.windows[0].samples.map(r => r.usedPct)).sort(), [[0.5], [90]]);
   const sameName = (ts, login_period, pct, label = "Team | A") => ({
     ...sample("minimax", ts, "weekly", pct, label), login_period,
   });
