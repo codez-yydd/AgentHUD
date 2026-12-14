@@ -27,7 +27,7 @@
  *  - 跨页面只复用同日同区间的本机 Token 汇总。账号额度与 Cursor 明细每次重读。
  *    generation 序号守卫：筛选变化 / 刷新 / 卸载后的旧结果一律丢弃。
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AccountMeta,
   AgentQuotaSnapshot,
@@ -38,7 +38,6 @@ import type {
   SyncConfig,
 } from "../../types";
 import {
-  getAgentQuotaHistory,
   getCompareTokensForAgent,
   getQuotaHistory,
   getSyncConfig,
@@ -47,7 +46,8 @@ import {
   remoteSnapshots,
   remoteUsage,
 } from "../../api";
-import { loadAgentVisibility } from "../../agentVisibility";
+import type { AgentVisibility } from "../../agentVisibility";
+import { useGeminiHistory } from "../useGeminiHistory";
 import { useLoginChange } from "../useLoginChange";
 import { mergeAgentQuotaSnapshots } from "../../agentQuota";
 import { useI18n } from "../../i18n";
@@ -214,7 +214,8 @@ export async function loadLocalTokenTotals(
  */
 export function useCompareData(
   range: ComparePresetRange,
-  custom: CustomRangeValue | null
+  custom: CustomRangeValue | null,
+  visibility: AgentVisibility
 ): CompareDataState {
   const { t } = useI18n();
   const [data, setData] = useState<CompareRaw | null>(null);
@@ -229,6 +230,8 @@ export function useCompareData(
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
   const [deviceFilter, setDeviceFilter] = useState<string>("all");
   const [nonce, setNonce] = useState(0);
+  const local = deviceFilter === "all" || deviceFilter === "local";
+  const gemini = useGeminiHistory(local && visibility.gemini, historyStartMs, "all");
   // 自定义区间键（""=未选自定义）：作为代际依赖与缓存复用判定，避免对象字面量
   // 每次渲染都变导致代际重建
   const customKey = customKeyOf(custom);
@@ -372,7 +375,6 @@ export function useCompareData(
       // 本次代际覆盖的窗口：预设档 + 当前自定义区间（从 ref 取渲染期最新值）
       const custom = customRef.current;
       const windows = compareWindows(custom, nowMs);
-      const visibility = loadAgentVisibility();
       const enabledAgents = COMPARE_AGENTS.filter((agent) => visibility[agent]);
       const wantLocal = deviceFilter === "all" || deviceFilter === "local";
       const hasZai = enabledAgents.includes("zai");
@@ -447,7 +449,7 @@ export function useCompareData(
           })
         );
         localTasks.push(
-          getAgentQuotaHistory(historyFromMs, now + 1)
+          gemini.readHistory(historyFromMs, now + 1)
             .then((history) => {
               g.agentHistory = history;
             })
@@ -561,7 +563,7 @@ export function useCompareData(
       setRemotePending(false);
       setLastUpdatedAt(Date.now());
     },
-    [customKey, deviceFilter, ensureRemoteWindow, publish, t]
+    [customKey, deviceFilter, ensureRemoteWindow, publish, t, visibility, gemini.readHistory]
   );
 
   useEffect(() => {
@@ -589,10 +591,20 @@ export function useCompareData(
     setNonce((n) => n + 1);
   }, []);
 
-  useLoginChange(reload);
+  useLoginChange(changed => {
+    if (!changed || changed.has("gemini")) gemini.invalidate();
+    if (!changed || [...changed].some(id => id !== "gemini")) reload();
+    else if (changed.has("gemini")) gemini.refresh();
+  }, true, "quota", gemini.displayed);
+
+  const display = useMemo(() => {
+    if (!data || !local || !visibility.gemini || !gemini.rows.length) return data;
+    const timelines = buildQuotaTimelines([], mergeAgentQuotaSnapshots(gemini.rows), ["gemini"], null);
+    return { ...data, timelines: [...data.timelines, ...timelines] };
+  }, [data, local, visibility.gemini, gemini.rows]);
 
   return {
-    data,
+    data: display,
     loading,
     quotaPending,
     tokensPending,

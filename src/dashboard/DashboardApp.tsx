@@ -467,7 +467,7 @@ export function DashboardApp() {
               ) : view === "speed" ? (
                 <SpeedPage />
               ) : view === "compare" ? (
-                <ComparePage />
+                <ComparePage agentVisibility={agentVisibility} />
               ) : view === "quota" ? (
                 <QuotaPage onOpenTask={openRoute} agentVisibility={agentVisibility} />
               ) : view === "report" ? (

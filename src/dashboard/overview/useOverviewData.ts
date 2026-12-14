@@ -45,6 +45,7 @@
  */
 import type { AgentVisibility } from "../../agentVisibility";
 import { useAccountQuota } from "./useAccountQuota";
+import { useGeminiHistory } from "../useGeminiHistory";
 import { useLoginChange } from "../useLoginChange";
 import { currentQuotaKey, dashboardQuotaKind, type DashboardQuotaKind } from "../../agentQuota";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -568,6 +569,10 @@ export function codexQuotaFromRate(rate: CodexRateLimits): QuotaInfo | null {
 
 // ===== 取数主流程 =====
 
+function quotaStart(now: number) {
+  return startOfLocalDay(addLocalDays(now, -QUOTA_LOOKBACK_DAYS));
+}
+
 /**
  * 拉取全部数据并按发布节奏分两种：
  *
@@ -587,7 +592,9 @@ export async function loadOverview(
   publish: (payload: OverviewPublish) => void,
   eager: boolean,
   quotaSources: ReadonlySet<UsageAgentId>,
-  reusable?: OverviewRaw
+  reusable?: OverviewRaw,
+  readHistory: (fromMs: number, toMs: number) => Promise<AgentQuotaSnapshot[]> =
+    (fromMs, toMs) => getAgentQuotaHistory(fromMs, toMs, "latestPerSource")
 ): Promise<void> {
   const now = Date.now();
   const toMs = now;
@@ -609,7 +616,7 @@ export async function loadOverview(
   const pricingPromise = fetchPricing().catch(() => null as PricingConfig | null);
 
   // CLI 额度快照在用量查询之后读取。
-  const quotaFromMs = startOfLocalDay(addLocalDays(now, -QUOTA_LOOKBACK_DAYS));
+  const quotaFromMs = quotaStart(now);
   // 各 Agent 独立容错：先并发取回结果，再按 USAGE_AGENT_IDS 的固定顺序消费——
   // 直接在并发回调里 push（失败时才 push）会让 failures 顺序随完成先后漂移，
   // 提示条里的 Agent 名单每次刷新都不一样。
@@ -650,7 +657,7 @@ export async function loadOverview(
   // 额度快照：失败静默，单元格回落 "--"
   // Read after the usage calls so new login periods and first samples are visible.
   const history = quotaSources.size
-    ? await getAgentQuotaHistory(quotaFromMs, Date.now() + 1, "latestPerSource").catch(() => [])
+    ? await readHistory(quotaFromMs, Date.now() + 1).catch(() => [])
     : [];
   const quotas = agentQuotasFrom(history.filter(row => quotaSources.has(row.source)));
 
@@ -758,6 +765,7 @@ export function overviewQuotaSources(visibility: AgentVisibility, showQuota: boo
 export function useOverviewData(visibility: AgentVisibility, showQuota: boolean): OverviewDataState {
   const cliSources = useMemo(() => overviewQuotaSources(visibility, showQuota), [visibility, showQuota]);
   const requested = useRef(cliSources);
+  const gemini = useGeminiHistory(cliSources.has("gemini"), quotaStart, "latestPerSource");
   const zai = useAccountQuota("zai", showQuota && visibility.zai);
   const go = useAccountQuota("opencodego", showQuota && visibility.opencodego);
   const mini = useAccountQuota("minimax", showQuota && visibility.minimax);
@@ -889,7 +897,7 @@ export function useOverviewData(visibility: AgentVisibility, showQuota: boolean)
           }
           setRemotePending(false);
           setLoading(false);
-        }, !hasVisible, requested.current, reusable?.data);
+        }, !hasVisible, requested.current, reusable?.data, gemini.readHistory);
       } catch (e) {
         if (isCurrent()) {
           setError(shortError(e));
@@ -902,7 +910,7 @@ export function useOverviewData(visibility: AgentVisibility, showQuota: boolean)
     return () => {
       cancelled = true;
     };
-  }, [nonce]);
+  }, [nonce, gemini.readHistory]);
 
   const reloadUsage = useCallback(() => {
     reqIdRef.current++;
@@ -913,13 +921,15 @@ export function useOverviewData(visibility: AgentVisibility, showQuota: boolean)
   // Closing a card never starts a new request. Reopening it must verify the login
   // before any previously hidden reading can be shown again.
   useLayoutEffect(() => {
-    const added = [...cliSources].some(id => !requested.current.has(id));
+    const added = [...cliSources].filter(id => !requested.current.has(id));
     requested.current = cliSources;
-    if (added) {
+    if (added.some(id => id !== "gemini")) {
       setData(previous => previous && { ...previous, quotas: new Map() });
       reloadUsage();
+    } else if (added.includes("gemini")) {
+      gemini.refresh();
     }
-  }, [cliSources, reloadUsage]);
+  }, [cliSources, reloadUsage, gemini.refresh]);
 
   const reload = useCallback(() => {
     reloadUsage();
@@ -929,12 +939,17 @@ export function useOverviewData(visibility: AgentVisibility, showQuota: boolean)
   }, [reloadUsage, zai.refresh, go.refresh, mini.refresh]);
 
   useLoginChange(changed => {
+    if (!changed || changed.has("gemini")) gemini.invalidate();
     if (!changed) return reload();
     if (changed.has("opencodego")) go.refresh();
     if (changed.has("minimax")) mini.refresh();
     // Cursor totals are tied to the signed-in account even when its quota is hidden.
-    if (changed.has("cursor_usage") || [...cliSources].some(id => changed.has(id))) reloadUsage();
-  }, true, "overview");
+    if (changed.has("cursor_usage") || [...cliSources].some(id => id !== "gemini" && changed.has(id))) {
+      reloadUsage();
+    } else if (changed.has("gemini")) {
+      gemini.refresh();
+    }
+  }, true, "overview", gemini.displayed);
 
   // Overlay only for rendering. Neither the module cache nor localStorage receives these values.
   const display = useMemo(() => {
@@ -944,12 +959,16 @@ export function useOverviewData(visibility: AgentVisibility, showQuota: boolean)
       for (const [source, reading] of data.quotas) {
         if (visibility[source]) quotas.set(source, reading);
       }
+      if (visibility.gemini) {
+        const reading = agentQuotasFrom(gemini.rows).get("gemini");
+        if (reading) quotas.set("gemini", reading);
+      }
       if (zai.quota) quotas.set("zai", zai.quota);
       if (go.quota) quotas.set("opencodego", go.quota);
       if (mini.quota) quotas.set("minimax", mini.quota);
     }
     return { ...data, quotas };
-  }, [data, showQuota, visibility, zai.quota, go.quota, mini.quota]);
+  }, [data, showQuota, visibility, zai.quota, go.quota, mini.quota, gemini.rows]);
 
   // 数据范围切换是纯视图选择（远端数据随加载一并取回），只持久化偏好
   const setScope = useCallback((next: OverviewScope) => {

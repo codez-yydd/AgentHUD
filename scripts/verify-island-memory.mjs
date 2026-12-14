@@ -33,7 +33,7 @@ try {
   writeFileSync(file,'<!doctype html><meta charset="utf-8"><style>'+css+'</style><div id="root"></div><pre id="report"></pre><script>'+js.replaceAll('</script','<\\/script')+'</script>');
   const result=spawnSync(browser,["--headless","--no-first-run","--disable-background-networking","--dump-dom",
     "--user-data-dir="+join(dir,"profile"),"--enable-precise-memory-info","--window-size=900,800",
-    "--virtual-time-budget="+(1500*ticks+12000),pathToFileURL(file).href],
+    "--virtual-time-budget="+(surface === "dashboard" ? 36000 : 1500*ticks+12000),pathToFileURL(file).href],
     {windowsHide:true,encoding:"utf8",maxBuffer:16*1024*1024,timeout:soak?600000:60000});
   const report=result.stdout?.match(/<pre id="report">([\s\S]*?)<\/pre>/)?.[1];
   if(!report) throw Error(String(result.error || result.stderr?.slice(-450) || "No result"));

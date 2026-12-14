@@ -344,6 +344,61 @@ pub fn load_range(from_ms: i64, to_ms: i64) -> Result<Vec<AgentQuotaSnapshot>, S
     Ok(rows)
 }
 
+/// A panel event concerns one CLI. Avoid opening other profiles and sending
+/// their entire history back to the dashboard.
+pub(crate) fn load_source(
+    path: &std::path::Path,
+    source: &str,
+    range: std::ops::Range<i64>,
+    latest_only: bool,
+) -> Result<Vec<AgentQuotaSnapshot>, String> {
+    let current: fn() -> Option<String> = match source {
+        "codex" => crate::codex::current_period,
+        "claude" => crate::claude::current_period,
+        "kimi" => crate::kimi::current_period,
+        "cursor" => crate::cursor::current_period,
+        "gemini" => crate::gemini::current_period,
+        _ => return Err("未知的额度来源".into()),
+    };
+    read_login_history(path, source, range, latest_only, current)
+}
+
+fn read_login_history(
+    path: &std::path::Path,
+    source: &str,
+    range: std::ops::Range<i64>,
+    latest_only: bool,
+    current: impl Fn() -> Option<String>,
+) -> Result<Vec<AgentQuotaSnapshot>, String> {
+    let Some(period) = current() else {
+        return Ok(vec![]);
+    };
+    let mut rows = Vec::new();
+    visit_history(path, |row| {
+        if row.source != source
+            || row.login_period.as_ref() != Some(&period)
+            || !range.contains(&row.ts)
+        {
+            return;
+        }
+        if latest_only {
+            if rows
+                .first()
+                .is_some_and(|last: &AgentQuotaSnapshot| last.ts >= row.ts)
+            {
+                return;
+            }
+            rows.clear();
+        }
+        rows.push(row);
+    })?;
+    if current().as_ref() != Some(&period) {
+        return Ok(vec![]);
+    }
+    rows.sort_by_key(|row| row.ts);
+    Ok(rows)
+}
+
 /// 总览只显示各来源最新快照。乱序补录不能覆盖较新的采样，同毫秒沿用文件首条。
 pub(crate) fn latest_by_source(
     path: &std::path::Path,
@@ -581,6 +636,51 @@ mod tests {
             balance: None,
             message: None,
         }
+    }
+
+    #[test]
+    fn source_read_checks_ownership_twice_and_preserves_history_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let row = |ts, source: &str, login: &str, used| {
+            let mut s = cursor_sample(ts, "pro", used, None);
+            s.source = source.into();
+            s.login_period = Some(login.into());
+            s
+        };
+        let newer = row(20, "gemini", "a", 45.);
+        let older = row(10, "gemini", "a", 10.);
+        let lines = [
+            newer.clone(),
+            row(20, "gemini", "a", 95.),
+            older.clone(),
+            row(27, "cursor", "a", 70.),
+            row(28, "gemini", "b", 80.),
+            row(30, "gemini", "a", 90.),
+        ]
+        .map(|s| serde_json::to_string(&s).unwrap())
+        .join("\n");
+        fs::write(&path, lines).unwrap();
+        let login = || Some("a".to_owned());
+        let rows = read_login_history(&path, "gemini", 10..30, false, login).unwrap();
+        assert_eq!(rows, [older, newer.clone(), row(20, "gemini", "a", 95.)]);
+        assert_eq!(
+            read_login_history(&path, "gemini", 10..30, true, login).unwrap(),
+            [newer]
+        );
+        for latest in [false, true] {
+            let first = std::cell::Cell::new(true);
+            let switch = || Some(if first.replace(false) { "a" } else { "b" }.to_owned());
+            assert!(read_login_history(&path, "gemini", 10..30, latest, switch)
+                .unwrap()
+                .is_empty());
+            assert!(
+                read_login_history(dir.path(), "gemini", 10..30, latest, || None)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert!(load_source(&path, "unknown", 10..30, true).is_err());
     }
 
     #[test]

@@ -6,6 +6,10 @@ const dashboard = TEST_SURFACE === "dashboard";
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const ranges = [];
 const historyModes = [];
+const scopedHistory = [];
+let delayNextHistory = 0;
+let failNextHistory = false;
+let usageReads = 0;
 const cursorQueries = [];
 const cliQueries = [];
 const cliPeriods = {};
@@ -31,6 +35,16 @@ function assert(ok, message) {
 }
 mockWindows(dashboard ? "main-window" : "panel");
 mockIPC(async (cmd, args) => {
+  if (cmd === "get_cursor_usage_period") return null;
+  if (cmd.endsWith("_usage") || cmd === "get_compare_tokens_for_agent") usageReads++;
+  if (dashboard && cmd === "get_compare_tokens_for_agent") {
+    return args.periods.map(([reset_at, end_at]) => ({ reset_at, end_at, total_tokens: 731, requests: 3 }));
+  }
+  if (dashboard && cmd === "get_gemini_usage") {
+    const today = new Date();
+    const label = [today.getMonth() + 1, today.getDate()].map(n => String(n).padStart(2, "0")).join("-");
+    return { trend: [{ label, total_tokens: 731, requests: 3, cost_usd: 1, cost_cny: 7 }] };
+  }
   if (cmd === "get_codex_usage") ranges.push(args.req.to_ms - args.req.from_ms);
   if (/^get_(codex|claude|kimi)_usage$/.test(cmd)) cliQueries.push(cmd);
   if (cmd === "get_provider_quota" && args.provider === "gemini") {
@@ -48,6 +62,11 @@ mockIPC(async (cmd, args) => {
   }
   if (cmd === "get_agent_quota_history") {
     historyModes.push(args.req.latest_per_source);
+    if (args.req.source) scopedHistory.push(args.req);
+    if (failNextHistory) {
+      failNextHistory = false;
+      throw Error("history unavailable");
+    }
     const cli = Object.entries(cliPeriods).map(([source, login_period]) => ({
       source, login_period, ts: Date.now() - 10, plan_type: "pro",
       windows: [{
@@ -57,6 +76,10 @@ mockIPC(async (cmd, args) => {
       }],
     }));
     if (geminiRow) cli.push(geminiRow);
+    const delay = delayNextHistory;
+    delayNextHistory = 0;
+    if (delay) await pause(delay);
+    if (args.req.source) return cli.filter(row => row.source === args.req.source);
     return cursorPeriod ? [{
       source: "cursor", ts: Date.now() - 10, login_period: cursorPeriod, plan_type: "pro",
       windows: [{ key: "cursor_total", used_pct: 25, reset_at: Date.now() + 86400000 }],
@@ -185,6 +208,79 @@ async function checkCliRefresh(shell) {
   assert(!cliQueries.length, "Gemini focus or history event triggered live queries");
 }
 
+async function checkGeminiReports(shell, page) {
+  const overview = page === "overview";
+  const gauge = () => shell.querySelector(overview ? ".db-quota__pct" : ".db-qcell__pct")?.textContent;
+  const update = (login_period, used_pct) => {
+    geminiRow = {
+      source: "gemini", ts: Date.now() - 10, login_period, plan_type: "Workspace",
+      windows: [{ key: "flash", used_pct, reset_at: null }],
+    };
+    return emit("zbar://provider-history-updated", { provider: "gemini" });
+  };
+  await emit("zbar://dashboard-navigate", page);
+  await pause(1000);
+  const usage = usageReads;
+  const live = cliQueries.length;
+  const start = historyModes.length;
+  const scoped = scopedHistory.length;
+  await update("a", 23);
+  await pause(400);
+  assert(gauge() === "77%", page + " missed Gemini panel update: " + shell.textContent.slice(-260));
+  await update("a", 24);
+  await pause(400);
+  assert(gauge() === "76%", page + " missed same-login reading");
+  delayNextHistory = 850;
+  await update("old", 70);
+  await pause(250);
+  await update("new", 16);
+  await pause(1050);
+  assert(gauge() === "84%", page + " accepted stale response");
+  // The focus probe last observed null before any panel updates.
+  geminiRow = null;
+  delayNextHistory = 500;
+  window.dispatchEvent(new Event("focus"));
+  await pause(200);
+  assert(!gauge(), page + " displayed the prior account while rechecking after sign-out");
+  await pause(400);
+  assert(!gauge(), page + " missed external sign-out");
+  await update("back", 33);
+  await pause(400);
+  assert(gauge() === "67%", page + " failed to restore");
+  failNextHistory = true;
+  await update("changed", 70);
+  await pause(400);
+  assert(!gauge(), page + " kept a stale reading after failed local read");
+  assert(usageReads === usage && cliQueries.length === live, page + " queried usage or live quotas");
+  const reads = scopedHistory.slice(scoped);
+  assert(reads.length === 7 && historyModes.length === start + 7 &&
+    reads.every(req => req.source === "gemini" && req.latest_per_source === overview),
+    page + " did not limit history reads to Gemini");
+  const tokens = overview ? ".db-main" : ".db-tokencmp";
+  assert(document.querySelector(tokens)?.textContent.includes("731"), page + " lost token totals");
+  const { loadAgentVisibility, saveAgentVisibility, AGENT_VISIBILITY_EVENT } = await import("../src/agentVisibility");
+  const toggle = async gemini => {
+    saveAgentVisibility({ ...loadAgentVisibility(), gemini });
+    window.dispatchEvent(new Event(AGENT_VISIBILITY_EVENT));
+    await pause(350);
+  };
+  delayNextHistory = 850;
+  await update("before-hide", 11);
+  await pause(150);
+  await toggle(false);
+  const hidden = historyModes.length;
+  await update("while-hidden", 12);
+  await pause(450);
+  assert(!gauge() && historyModes.length === hidden, page + " accepted hidden update");
+  await toggle(true);
+  assert(gauge() === "88%", page + " did not recheck on enable");
+  await emit("zbar://provider-history-updated", { provider: "minimax" });
+  window.dispatchEvent(new Event("focus"));
+  await pause(300);
+  assert(gauge() === "88%" && cliQueries.length === live, page + " unrelated event changed Gemini");
+  geminiRow = null;
+}
+
 async function run() {
   if (dashboard) await import("../src/dashboard-main");
   else await import("../src/main");
@@ -201,6 +297,8 @@ async function run() {
     assert(historyModes.length === 1 && historyModes[0], "Overview requested full quota history");
     await checkCursorRefresh(shell);
     await checkCliRefresh(shell);
+    await checkGeminiReports(shell, "overview");
+    await checkGeminiReports(shell, "compare");
   } else {
     assert(shell.querySelector(".p-tabs") && ranges.length === 1, "Unexpected first request count");
     show(false);

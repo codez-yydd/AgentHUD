@@ -13,6 +13,7 @@
  * Token 到达后补全；Token 对比卡的远端部分按当前范围懒取。三张卡各自带
  * 骨架，页面不再整页转圈（见 useCompareData 头部注释）。
  */
+import type { AgentVisibility } from "../agentVisibility";
 import { useMemo, useState } from "react";
 import { useI18n, type MessageKey } from "../i18n";
 import { AlertBanner, EmptyState } from "../layout";
@@ -53,7 +54,7 @@ function timeText(ms: number): string {
   return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
-export function ComparePage() {
+export function ComparePage({ agentVisibility }: { agentVisibility: AgentVisibility }) {
   const { locale, t } = useI18n();
   const [range, setRange] = useState<ComparePresetRange>("30d");
   /** 自定义区间（非空 = 自定义模式，优先于预设档；选预设即清空） */
@@ -72,7 +73,7 @@ export function ComparePage() {
     deviceFilter,
     setDeviceFilter,
     reload,
-  } = useCompareData(range, customRange);
+  } = useCompareData(range, customRange, agentVisibility);
 
   const syncEnabled = !!syncConfig?.enabled && !!syncConfig.device_token;
   // 设备筛选项：全部 + 本机（带设备名）+ 其他设备（名称 + 指纹前 6 位）。

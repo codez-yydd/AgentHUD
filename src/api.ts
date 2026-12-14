@@ -311,10 +311,11 @@ export function getAgentQuotaPeriods() {
 export async function getAgentQuotaHistory(
   fromMs: number,
   toMs: number,
-  mode: "all" | "latestPerSource" = "all"
+  mode: "all" | "latestPerSource" = "all",
+  source?: AgentQuotaSnapshot["source"]
 ): Promise<AgentQuotaSnapshot[]> {
   return invoke<AgentQuotaSnapshot[]>("get_agent_quota_history", {
-    req: { from_ms: fromMs, to_ms: toMs, latest_per_source: mode === "latestPerSource" },
+    req: { from_ms: fromMs, to_ms: toMs, latest_per_source: mode === "latestPerSource", source },
   });
 }
 

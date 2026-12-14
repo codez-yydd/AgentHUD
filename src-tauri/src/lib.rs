@@ -695,13 +695,14 @@ async fn get_today_delta() -> Result<(u32, u32), String> {
     .map_err(|e| format!("今日增量任务失败: {e}"))?
 }
 
-/// 读取 Codex / Claude / Cursor 的 Agent 额度快照历史。
+/// 读取本机额度快照。可选来源用于其他窗口更新单个订阅后的局部刷新。
 #[derive(Debug, Deserialize)]
 struct AgentQuotaHistoryRequest {
     from_ms: i64,
     to_ms: i64,
     #[serde(default)]
     latest_per_source: bool,
+    source: Option<String>,
 }
 
 /// Opaque markers only. A dashboard returning to the foreground can check
@@ -718,6 +719,14 @@ async fn get_agent_quota_history(
     req: AgentQuotaHistoryRequest,
 ) -> Result<Vec<agent_quota_history::AgentQuotaSnapshot>, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        if let Some(source) = req.source {
+            return agent_quota_history::load_source(
+                &agent_quota_history::history_path()?,
+                &source,
+                req.from_ms..req.to_ms,
+                req.latest_per_source,
+            );
+        }
         if req.latest_per_source {
             return agent_quota_history::latest_by_source(
                 &agent_quota_history::history_path()?,
