@@ -28,10 +28,12 @@ try {
   const { cursorTotalOnly, claudeModelWindows, claudeSpending } = await server.ssrLoadModule("/src/agentQuota.ts");
   const { mergeAgentQuotaSnapshots, calculateAgentQuotaDeltas, currentLoginDeltas } = await server.ssrLoadModule("/src/agentQuota.ts");
   const [
-    { agentQuotasFrom, overviewLedger, codexQuotaFromRate, providerQuotaFrom },
+    { agentQuotasFrom, overviewLedger, codexQuotaFromRate },
+    { providerQuotaFrom, zaiQuotaFrom }, { changedLoginSources }, { buildAgentRows, scopeView },
     { reusableLocalTotals }, { matchingCodexAnalysis, providerRefreshFailed, providerRefreshTargets }, { codexSampleInfo },
   ] = await Promise.all([
-    "/src/dashboard/overview/useOverviewData.ts", "/src/dashboard/compare/useCompareData.ts",
+    "/src/dashboard/overview/useOverviewData.ts", "/src/dashboard/overview/useAccountQuota.ts",
+    "/src/dashboard/useLoginChange.ts", "/src/dashboard/overview/derive.ts", "/src/dashboard/compare/useCompareData.ts",
     "/src/dashboard/quota/useQuotaData.ts", "/src/agentQuota.ts",
   ].map(path => server.ssrLoadModule(path)));
 
@@ -53,6 +55,28 @@ try {
   const local = new Map([["cursor", day(91)], ["codex", day(5)]]);
   assert.deepEqual([...reusableLocalTotals(local).keys()], ["codex"]);
   assert.equal(local.size, 2);
+
+  const marker = { codex: "A", claude: null, providers: { minimax: "M", opencodego: "G" } };
+  assert.equal(changedLoginSources(marker, null), undefined);
+  assert.equal(changedLoginSources(null, marker), undefined);
+  assert.deepEqual([...changedLoginSources(marker, {
+    ...marker, providers: { opencodego: "G", minimax: "M" },
+  })], []);
+  assert.deepEqual([...changedLoginSources(marker, {
+    ...marker, providers: { minimax: "N", opencodego: "G" },
+  })], ["minimax"]);
+  assert.deepEqual([...changedLoginSources(marker, {
+    codex: "B", claude: null, providers: { minimax: "M" },
+  })], ["codex", "opencodego"]);
+
+  const owned = { account: "current", ts: 1000, weekly_pct: 45, hour5_pct: 100 };
+  const unscoped = { ts: 2000, weekly_pct: 10 };
+  assert.equal(zaiQuotaFrom([unscoped]), null);
+  assert.equal(zaiQuotaFrom([owned, unscoped]).remainingPct, 55);
+  assert.equal(zaiQuotaFrom([unscoped, owned]).hour5.remainingPct, 0);
+  assert.equal(zaiQuotaFrom([owned, { ...owned, ts: 1100, weekly_pct: 101 }]), null);
+  assert.equal(zaiQuotaFrom([{ ...owned, hour5_pct: -1 }]).hour5, null);
+  assert.equal(zaiQuotaFrom([{ ...owned, weekly_pct: 0 }]).remainingPct, 100);
 
   const forecast = { login_period: "first", plan: "pro" };
   assert.equal(matchingCodexAnalysis(forecast, { login_period: "first", plan_type: "pro" }), forecast);
@@ -126,6 +150,25 @@ try {
   assert.equal(providerQuotaFrom("opencodego", [plan("a", { weekly: 40 }, "pending")]), null);
   assert.equal(providerQuotaFrom("minimax", [expired, plan("b", { weekly: NaN })]), null);
   const mini = providerQuotaFrom("minimax", [expired, plan("local", { interval: 0 })]);
+  // Quota-only accounts remain visible even when local session import fails.
+  // Adding a row must not add usage, create a duplicate or populate the cache.
+  const planOnly = {
+    ...ledger, perAgent: [], dayKeys: ["12-14"], merged: new Map(),
+    quotas: new Map([["minimax", mini]]),
+    remotePerAgent: [{ id: "minimax", days: new Map() }],
+  };
+  for (const scope of ["local", "all"]) {
+    const view = scopeView(planOnly, scope);
+    const rows = buildAgentRows(view, "today");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].quota.remainingPct, 100);
+    assert.equal(rows[0].rangeTokens, 0);
+    assert.equal(rows[0].rangeRequests, 0);
+    assert.equal(view.merged.size, 0);
+    assert.equal(view.perAgent.length, scope === "all" ? 1 : 0);
+  }
+  assert.equal(overviewLedger(planOnly).quotas.size, 0);
+  assert.equal(planOnly.perAgent.length, 0);
   assert.equal(mini.window, "hour5");
   assert.equal(mini.localEstimate, false);
   assert.equal(mini.hour5.remainingPct, 100);

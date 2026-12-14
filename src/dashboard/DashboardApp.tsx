@@ -455,7 +455,7 @@ export function DashboardApp() {
           {navigationReady && (
             <Suspense fallback={<div role="status" className="db-page">{t("common.loading")}</div>}>
               {view === "overview" ? (
-                <OverviewPage />
+                <OverviewPage agentVisibility={agentVisibility} />
               ) : view === "logs" ? (
                 <LogsPage />
               ) : view === "sessions" ? (

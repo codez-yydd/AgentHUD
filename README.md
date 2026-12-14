@@ -55,6 +55,8 @@ Expand **7-day backtest** to compare estimated and observed quota drops for the 
 
 Filter **Overview** by date and agent. Switch between tokens, requests and estimated cost, then compare cache rates and output shares in the model table. Open **Request logs** to check the model, Codex mode, timings, retries and errors. The `≈` symbol marks approximations. See [how speed and usage are measured](doc/token-speed-accounting.md) (Chinese).
 
+Overview keeps usage totals across all sources, including those hidden in Settings. The quota column shows enabled sources only. Overview skips the separate OpenCode Go and MiniMax quota requests when the source or the quota table is hidden. A valid quota can appear before the first local session. Changing a saved credential refreshes that source without reloading usage history.
+
 | 30-day trends and activity heatmap | Cache hits, latency, speed and status by request |
 | --- | --- |
 | ![Usage overview](doc/img/en/dashboard-overview.png) | ![Request logs](doc/img/en/dashboard-logs.png) |

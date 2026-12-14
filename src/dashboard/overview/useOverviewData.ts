@@ -1,13 +1,12 @@
 /**
- * 用量总览页取数 hook：并发拉取全部 Agent 的按日用量与额度快照（本地额度
- * 快照体系 + provider quota 通道），同步开启时再合并「其他设备」的用量
+ * 用量总览页取数 hook：并发拉取全部 Agent 的按日用量和 CLI 额度快照，同步开启时再合并「其他设备」的用量
  * （数据范围见 OverviewScope）。
  *
  * 设计要点：
  *  - 本地 SQLite 型来源一次取满 365 天（热力图要铺满 52 周）；指标卡 /
  *    趋势图 / Agent 表仍按 90 天口径切片，Cursor 与远端合并维持 90 天窗口
  *    （见 model.ts 的窗口常量）——切换页头时间范围只重新聚合、不重新取数；
- *  - 与菜单栏标题同口径：不按 loadAgentVisibility 过滤（未安装的 CLI 静默
+ *  - 用量与菜单栏标题同口径，不按展示开关过滤（未安装的 CLI 静默
  *    回落 0，不占表行），本机 = 全部 USAGE_AGENT_IDS；「全部设备」再叠加
  *    远端其他设备（排除本机 device_id），成本一律按本机价格表折算；
  *  - 远端取数按 source 逐源请求（服务端 by_model 带 source、趋势桶不带，
@@ -20,8 +19,8 @@
  *    （弱提示条），不清空本机数据、不报错；
  *  - 额度快照固定近 8 天窗口（get_quota_history 是文件全量读，不该随页面
  *    范围放大），只取「当前」额度剩余，取不到则单元格回落 "--"；额度不合并
- *    远端（额度对比属于对比页的口径）。额度快照体系之外的 Agent（OpenCode
- *    Go / MiniMax Code）另走 provider quota 通道，映射为同一 QuotaInfo；
+ *    远端（额度对比属于对比页的口径）。智谱、OpenCode Go 和 MiniMax 额度由独立 hook 读取，
+ *    仅在表格和对应来源开启时更新，不进入用量缓存。
  *  - 缓存只恢复按来源统计的用量。账号额度、Cursor 明细和包含它的合计
  *    在每次进入页面时重新核对，避免其他登录的额度或用量短暂上屏。
  *  - 模型用量表的数据来源：各 Agent 日聚合的 by_model（本机 + 远端逐日已合并
@@ -29,7 +28,7 @@
  *    （cursorByModelByDay）与本机价格表（pricing，统一折算模型成本，与远端
  *    合并共用）；时间范围切换同样是纯切片，不重新取数；
  *  - 发布节奏分两种：已有可显示数据（快照命中 / 手动刷新）时一次性发布——
- *    本机数据、provider 额度与远端合并**全部就绪后才发布**，不再先出「仅
+ *    本机数据、远端合并**全部就绪后才发布**，不再先出「仅
  *    本机」的较小数值、等远端到了再翻倍（用户可感知的数字从少到多跳变）；
  *    当天首载无任何可显示数据时，本机阶段先发布一次仅本机中间态（partial，
  *    只上屏、不缓存、不记更新时间，remotePending 保持 true）缩短骨架时间，
@@ -43,10 +42,11 @@
  *    一并取回，切范围不重新取数、不进入加载态（loading 只在首载与手动刷新
  *    出现）。
  */
-import { CREDENTIALS_CHANGED_EVENT } from "../../agentVisibility";
+import type { AgentVisibility } from "../../agentVisibility";
+import { useAccountQuota } from "./useAccountQuota";
 import { useLoginChange } from "../useLoginChange";
-import { currentQuotaKey, dashboardQuotaKind, preferredPlanEntry, type DashboardQuotaKind } from "../../agentQuota";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { currentQuotaKey, dashboardQuotaKind, type DashboardQuotaKind } from "../../agentQuota";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import type {
   AgentQuotaSource,
@@ -54,8 +54,6 @@ import type {
   AgentQuotaSnapshot,
   CodexRateLimits,
   PricingConfig,
-  ProviderQuotaEntry,
-  QuotaSnapshot,
   SyncConfig,
   TrendBucket,
 } from "../../types";
@@ -70,11 +68,9 @@ import {
   fetchMinimaxcodeUsage,
   fetchOpencodeUsage,
   fetchPricing,
-  fetchProviderQuota,
   fetchTrend,
   getAgentQuotaHistory,
   getCursorConfig,
-  getQuotaHistory,
   remoteUsage,
 } from "../../api";
 import { remoteSourceOf } from "../compare/model";
@@ -294,12 +290,12 @@ export interface OverviewRaw {
   remoteDegraded: boolean;
 }
 
-/** 一次完整发布的载荷：本机 + 远端 + provider 额度全部就绪后才发布 */
+/** 一次完整发布的载荷：本机 + 远端全部就绪后才发布 */
 interface OverviewPublish {
   data: OverviewRaw;
   /** 全部 Agent 失败时的错误串（随唯一一次发布给出，否则 null） */
   fatalError: string | null;
-  /** true = 仅本机口径的中间态（远端未合并、provider 额度未并入）：只在
+  /** true = 仅本机口径的中间态（远端未合并）：只在
    *  当前没有任何可显示数据的首载时先行发布，消费方只上屏（骨架 → 内容），
    *  不写缓存、不记更新时间；false = 完整口径（含全失败的错误态发布） */
   partial: boolean;
@@ -491,27 +487,6 @@ function clampPct(v: number): number {
   return Math.min(100, Math.max(0, v));
 }
 
-/** 本机 ZCode 额度快照 → 最新一条有效周额度 + 5 小时窗口（仅当前账号视角） */
-function zaiQuotaFrom(history: QuotaSnapshot[]): QuotaInfo | null {
-  let latest: QuotaSnapshot | null = null;
-  for (const snapshot of history) {
-    if (!Number.isFinite(snapshot.weekly_pct)) continue;
-    if (!latest || snapshot.ts > latest.ts) latest = snapshot;
-  }
-  if (!latest) return null;
-  return {
-    remainingPct: clampPct(100 - latest.weekly_pct),
-    resetAt: latest.weekly_reset ?? null,
-    window: "weekly",
-    // 5 小时窗口顺带记录在快照里（hour5_pct），无重置时刻字段
-    hour5: Number.isFinite(latest.hour5_pct)
-      ? { remainingPct: clampPct(100 - latest.hour5_pct), resetAt: null }
-      : null,
-    // 快照体系没有月窗口
-    monthly: null,
-  };
-}
-
 /** 各来源的默认窗口。当前读数优先，缺失时不推断额度。 */
 const AGENT_QUOTA_WINDOW: Record<AgentQuotaSource, AgentQuotaWindowKey> = {
   codex: "weekly",
@@ -583,61 +558,6 @@ export function codexQuotaFromRate(rate: CodexRateLimits): QuotaInfo | null {
   };
 }
 
-// ===== provider quota 通道（额度不在快照体系内的 Agent）=====
-
-/**
- * 需要走 get_provider_quota 取额度的 Agent → provider id。
- *
- * 与窄窗各面板逐一对齐：
- *  - opencodego：OpencodePanel 的 Go 套餐额度走 providerQuota["opencodego"]；
- *  - minimax：MinimaxPanel 的 MiniMax Code 套餐额度走 providerQuota["minimax"]；
- *  - kimi：快照体系已有 weekly（agent_quota_history），按「快照优先」不接
- *    provider 通道（provider 通道只覆盖「其他账号」，与主面板额度的本地
- *    登录态不是同一份）；
- *  - dsh：DSH 没有订阅额度窗口（DeepSeek 平台余额是另一条凭证链路，且只有
- *    金额没有剩余百分比），额度列保持 "--"。
- */
-const PLAN_PROVIDERS = ["opencodego", "minimax"] as const;
-
-/** Keep the 5h column independent. Only weekly readings can have a second monthly line. */
-export function providerQuotaFrom(provider: typeof PLAN_PROVIDERS[number], entries: ProviderQuotaEntry[]): QuotaInfo | null {
-  const entry = preferredPlanEntry(provider, entries);
-  if (!entry) return null;
-  const allowance = (key: string) => {
-    const w = entry.windows.find(w => w.key === key);
-    return w ? { remainingPct: 100 - w.usedPercent, resetAt: w.resetsAt ?? null } : null;
-  };
-  const weekly = allowance("weekly");
-  const monthly = allowance("monthly");
-  const hour5 = allowance(provider === "minimax" ? "interval" : "hour5");
-  const main = weekly ?? monthly ?? hour5;
-  if (!main) return null;
-  return {
-    ...main,
-    window: weekly ? "weekly" : monthly ? "monthly" : "hour5",
-    localEstimate: provider === "opencodego" && entry.credentialId === "local",
-    hour5,
-    monthly: weekly ? monthly : null,
-  };
-}
-
-/** 拉取全部 provider 额度通道的结果（单 provider 失败静默：额度列回落 "--"） */
-async function loadProviderQuotas(): Promise<Map<UsageAgentId, QuotaInfo>> {
-  const out = new Map<UsageAgentId, QuotaInfo>();
-  const results = await Promise.all(
-    PLAN_PROVIDERS.map(async (id) => ({
-      id,
-      ...(await settle(() => fetchProviderQuota(id))),
-    }))
-  );
-  for (const { id, value } of results) {
-    if (!value) continue;
-    const quota = providerQuotaFrom(id, value);
-    if (quota) out.set(id, quota);
-  }
-  return out;
-}
-
 // ===== 取数主流程 =====
 
 /**
@@ -645,13 +565,11 @@ async function loadProviderQuotas(): Promise<Map<UsageAgentId, QuotaInfo>> {
  *
  * - 本机阶段：SQLite 日桶 + 额度快照 + 汇率并行取回；任一 Agent 失败只登记
  *   failures，全部失败时通过 fatalError 交给页面展示错误态；
- * - 并行补充：provider 额度通道（本地库 / 官方接口，可能慢）与远端其他设备
- *   用量合并（需要同步配置）；
+ * - 启用同步时，合并其他设备的用量；
  * - 已有可显示数据（快照命中 / 手动刷新）时维持一次性发布——两者都结束后
  *   才 publish 完整口径，不发布「仅本机」中间态，避免指标卡 / 额度从少到多
  *   跳一次；当天首载无任何可显示数据（eager = true）时，本机阶段一到就先
- *   发布一次仅本机中间态（partial: true），骨架尽快换成内容，远端 /
- *   provider 额度到了再发布完整口径整份替换——中间态不写缓存、不记更新
+ *   发布一次仅本机中间态（partial: true），骨架尽快换成内容，远端数据到了再发布完整口径整份替换——中间态不写缓存、不记更新
  *   时间（消费侧见 hook 的 publish 回调）；
  * - 首屏速度由调用方的持久化快照兜底：有上次完整结果时先上屏旧值，这里只做
  *   后台刷新；没有快照时靠 eager 中间态缩短骨架时间。
@@ -683,11 +601,8 @@ async function loadOverview(
   // 成本列回落 0，token 照常统计）。读取是本地文件命令，与前述请求并行发起。
   const pricingPromise = fetchPricing().catch(() => null as PricingConfig | null);
 
-  // 额度快照（Z.ai 与 Codex/Claude/Kimi/Cursor）与用量取数互相独立，同时发起
+  // CLI 额度快照在用量查询之后读取。
   const quotaFromMs = startOfLocalDay(addLocalDays(now, -QUOTA_LOOKBACK_DAYS));
-  const zaiQuotaPromise = settle(() => getQuotaHistory(false, quotaFromMs));
-  const providerQuotaPromise = loadProviderQuotas();
-
   // 各 Agent 独立容错：先并发取回结果，再按 USAGE_AGENT_IDS 的固定顺序消费——
   // 直接在并发回调里 push（失败时才 push）会让 failures 顺序随完成先后漂移，
   // 提示条里的 Agent 名单每次刷新都不一样。
@@ -726,16 +641,10 @@ async function loadOverview(
   }
 
   // 额度快照：失败静默，单元格回落 "--"
-  const [zaiHistory, agentHistory] = await Promise.all([
-    zaiQuotaPromise,
-    // Read after the usage calls so new login periods and first samples are visible.
-    settle(() => getAgentQuotaHistory(quotaFromMs, Date.now() + 1, "latestPerSource")),
-  ]);
+  // Read after the usage calls so new login periods and first samples are visible.
+  const agentHistory = await settle(() =>
+    getAgentQuotaHistory(quotaFromMs, Date.now() + 1, "latestPerSource"));
   const quotas = new Map<UsageAgentId, QuotaInfo>();
-  if (zaiHistory.value) {
-    const zaiQuota = zaiQuotaFrom(zaiHistory.value);
-    if (zaiQuota) quotas.set("zai", zaiQuota);
-  }
   if (agentHistory.value) {
     for (const [id, quota] of agentQuotasFrom(agentHistory.value)) {
       quotas.set(id, quota);
@@ -762,7 +671,7 @@ async function loadOverview(
       ? firstError ?? "数据加载失败"
       : null;
 
-  // 累加状态：provider / 远端两个任务各自增补字段，全部结束后只发布一次
+  // 远端完成后替换远端用量字段，不改动本机中间态。
   const state: OverviewRaw = {
     dayKeys,
     windowStartMs,
@@ -784,29 +693,13 @@ async function loadOverview(
   }
 
   // 无任何可显示数据的首载：先发布仅本机中间态（remotePerAgent 为空、quotas
-  // 只含快照体系），让骨架尽快换成内容；provider 额度与远端继续在后台合并，
+  // 只含快照体系），让骨架尽快换成内容；远端继续在后台合并，
   // 结束后下面的完整发布整份替换。state 的被增补字段此后都是整体替换
-  // （quotas 换新 Map、remotePerAgent / remoteDegraded 直接赋值），这里的
+  // （remotePerAgent / remoteDegraded 直接赋值），这里的
   // 浅拷贝快照不受影响。
   if (eager) {
     publish({ data: { ...state }, fatalError: null, partial: true });
   }
-
-  // provider 额度与远端合并并行；两者都结束后才发布完整口径
-  const providerTask = (async () => {
-    const providerQuotas = await providerQuotaPromise;
-    if (providerQuotas.size === 0) return;
-    const next = new Map(state.quotas);
-    let changed = false;
-    for (const [id, quota] of providerQuotas) {
-      // 快照体系已有该 Agent（Kimi）时快照优先，provider 通道不覆盖
-      if (next.has(id)) continue;
-      next.set(id, quota);
-      changed = true;
-    }
-    if (!changed) return;
-    state.quotas = next;
-  })();
 
   const remoteTask = (async () => {
     const config = await syncPromise;
@@ -847,11 +740,14 @@ async function loadOverview(
     state.remoteDegraded = remoteDegraded;
   })();
 
-  await Promise.allSettled([providerTask, remoteTask]);
+  await remoteTask.catch(() => { state.remoteDegraded = true; });
   publish({ data: { ...state }, fatalError: null, partial: false });
 }
 
-export function useOverviewData(): OverviewDataState {
+export function useOverviewData(visibility: AgentVisibility, showQuota: boolean): OverviewDataState {
+  const zai = useAccountQuota("zai", showQuota && visibility.zai);
+  const go = useAccountQuota("opencodego", showQuota && visibility.opencodego);
+  const mini = useAccountQuota("minimax", showQuota && visibility.minimax);
   // 首帧仅恢复按来源汇总的用量。账号相关字段须等本次查询完成。
   // 模块缓存还在时直接复用、不重复解析 localStorage；跨天 / 结构不符时
   // loadPersistedOverview 返回 null，退回正常首载流程
@@ -995,22 +891,40 @@ export function useOverviewData(): OverviewDataState {
     };
   }, [nonce]);
 
-  const reload = useCallback(() => {
+  const reloadUsage = useCallback(() => {
+    reqIdRef.current++;
     manualRef.current = true;
-    setNonce((n) => n + 1);
+    setNonce(n => n + 1);
   }, []);
 
-  useLoginChange(reload);
-  useEffect(() => {
-    const onChange = (event: Event) => {
-      const provider = (event as CustomEvent).detail?.provider;
-      if (!PLAN_PROVIDERS.includes(provider)) return;
-      reqIdRef.current++;
-      setNonce(n => n + 1);
-    };
-    window.addEventListener(CREDENTIALS_CHANGED_EVENT, onChange);
-    return () => window.removeEventListener(CREDENTIALS_CHANGED_EVENT, onChange);
-  }, []);
+  const reload = useCallback(() => {
+    reloadUsage();
+    zai.refresh();
+    go.refresh();
+    mini.refresh();
+  }, [reloadUsage, zai.refresh, go.refresh, mini.refresh]);
+
+  useLoginChange(changed => {
+    if (!changed) return reload();
+    if (changed.has("opencodego")) go.refresh();
+    if (changed.has("minimax")) mini.refresh();
+    if (["codex", "claude", "cursor", "kimi", "gemini"].some(id => changed.has(id))) reloadUsage();
+  });
+
+  // Overlay only for rendering. Neither the module cache nor localStorage receives these values.
+  const display = useMemo(() => {
+    if (!data) return null;
+    const quotas = new Map<UsageAgentId, QuotaInfo>();
+    if (showQuota) {
+      for (const [source, reading] of data.quotas) {
+        if (visibility[source]) quotas.set(source, reading);
+      }
+      if (zai.quota) quotas.set("zai", zai.quota);
+      if (go.quota) quotas.set("opencodego", go.quota);
+      if (mini.quota) quotas.set("minimax", mini.quota);
+    }
+    return { ...data, quotas };
+  }, [data, showQuota, visibility, zai.quota, go.quota, mini.quota]);
 
   // 数据范围切换是纯视图选择（远端数据随加载一并取回），只持久化偏好
   const setScope = useCallback((next: OverviewScope) => {
@@ -1019,8 +933,8 @@ export function useOverviewData(): OverviewDataState {
   }, []);
 
   return {
-    data,
-    loading,
+    data: display,
+    loading: loading || zai.pending || go.pending || mini.pending,
     error,
     lastUpdatedAt,
     reload,

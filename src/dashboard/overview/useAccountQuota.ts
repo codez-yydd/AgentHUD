@@ -1,0 +1,113 @@
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { CREDENTIALS_CHANGED_EVENT } from "../../agentVisibility";
+import { preferredPlanEntry } from "../../agentQuota";
+import { fetchProviderQuota, getQuotaHistory, hasProviderCredentials } from "../../api";
+import type { ProviderQuotaEntry, QuotaSnapshot } from "../../types";
+import { addLocalDays, QUOTA_LOOKBACK_DAYS, startOfLocalDay } from "./model";
+import type { QuotaInfo } from "./useOverviewData";
+
+function validPct(value: number) {
+  return Number.isFinite(value) && value >= 0 && value <= 100;
+}
+
+/** 本机 ZCode 额度快照 → 最新一条有效周额度 + 5 小时窗口（仅当前账号视角） */
+export function zaiQuotaFrom(history: QuotaSnapshot[]): QuotaInfo | null {
+  let latest: QuotaSnapshot | null = null;
+  for (const snapshot of history) {
+    // getQuotaHistory(false) also includes legacy snapshots with no account.
+    if (!snapshot.account?.trim() || !Number.isFinite(snapshot.ts)) continue;
+    if (!latest || snapshot.ts >= latest.ts) latest = snapshot;
+  }
+  if (!latest || !validPct(latest.weekly_pct)) return null;
+  return {
+    remainingPct: 100 - latest.weekly_pct,
+    resetAt: latest.weekly_reset ?? null,
+    window: "weekly",
+    // 5 小时窗口顺带记录在快照里（hour5_pct），无重置时刻字段
+    hour5: validPct(latest.hour5_pct)
+      ? { remainingPct: 100 - latest.hour5_pct, resetAt: null }
+      : null,
+    // 快照体系没有月窗口
+    monthly: null,
+  };
+}
+
+type PlanProvider = "opencodego" | "minimax";
+
+/** Keep the 5h column independent. Only weekly readings can have a second monthly line. */
+export function providerQuotaFrom(provider: PlanProvider, entries: ProviderQuotaEntry[]): QuotaInfo | null {
+  const entry = preferredPlanEntry(provider, entries);
+  if (!entry) return null;
+  const allowance = (key: string) => {
+    const w = entry.windows.find(w => w.key === key);
+    return w ? { remainingPct: 100 - w.usedPercent, resetAt: w.resetsAt ?? null } : null;
+  };
+  const weekly = allowance("weekly");
+  const monthly = allowance("monthly");
+  const hour5 = allowance(provider === "minimax" ? "interval" : "hour5");
+  const main = weekly ?? monthly ?? hour5;
+  if (!main) return null;
+  return {
+    ...main,
+    window: weekly ? "weekly" : monthly ? "monthly" : "hour5",
+    localEstimate: provider === "opencodego" && entry.credentialId === "local",
+    hour5,
+    monthly: weekly ? monthly : null,
+  };
+}
+
+// Separate account readings from the usage ledger. Replacing a key should
+// neither reload a year of usage nor invalidate an unrelated account.
+export function useAccountQuota(source: PlanProvider | "zai", enabled: boolean) {
+  const [quota, setQuota] = useState<QuotaInfo | null>(null);
+  const [pending, setPending] = useState(false);
+  const generation = useRef(0);
+  const refresh = useCallback(() => {
+    const request = ++generation.current;
+    const current = () => request === generation.current;
+    setQuota(null);
+    setPending(enabled);
+    if (!enabled) return;
+
+    void (async () => {
+      // Skip superseded effects, including React's development remount.
+      await Promise.resolve();
+      if (!current()) return;
+      if (source === "zai") {
+        const from = startOfLocalDay(addLocalDays(Date.now(), -QUOTA_LOOKBACK_DAYS));
+        const history = await getQuotaHistory(false, from);
+        if (current()) setQuota(zaiQuotaFrom(history));
+      } else {
+        if (!(await hasProviderCredentials(source)) || !current()) return;
+        const entries = await fetchProviderQuota(source);
+        if (current()) setQuota(providerQuotaFrom(source, entries));
+      }
+    })().catch(() => {
+      // A missing or failed reading leaves the cell blank. Never restore an old login.
+    }).finally(() => {
+      if (current()) setPending(false);
+    });
+  }, [source, enabled]);
+
+  useLayoutEffect(() => {
+    refresh();
+    if (!enabled) return;
+    let disposed = false;
+    const onChange = (event: Event) => {
+      if ((event as CustomEvent).detail?.provider === source) refresh();
+    };
+    const subscription = source === "zai"
+      ? listen("zbar://account-changed", () => { if (!disposed) refresh(); })
+      : null;
+    if (!subscription) window.addEventListener(CREDENTIALS_CHANGED_EVENT, onChange);
+    return () => {
+      disposed = true;
+      generation.current++;
+      window.removeEventListener(CREDENTIALS_CHANGED_EVENT, onChange);
+      void subscription?.then(stop => stop()).catch(() => {});
+    };
+  }, [enabled, refresh, source]);
+
+  return { quota: enabled ? quota : null, pending: enabled && pending, refresh };
+}

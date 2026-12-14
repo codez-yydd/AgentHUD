@@ -420,7 +420,13 @@ export function buildAgentRows(
 ): AgentRow[] {
   const keys = rangeKeys(raw, range, custom);
   const rows: AgentRow[] = [];
-  for (const { id, days, remoteDays } of raw.perAgent) {
+  // A valid subscription can exist before the first session on this device.
+  // Supply an empty row only to this table, never to metrics or the usage cache.
+  const entries = [...raw.perAgent];
+  for (const id of raw.quotas.keys()) {
+    if (!entries.some(row => row.id === id)) entries.push({ id, days: new Map(), remoteDays: null });
+  }
+  for (const { id, days, remoteDays } of entries) {
     const rangeSum = sumDays(days, keys);
     const todayKey = raw.dayKeys[raw.dayKeys.length - 1];
     const todayTokens = todayKey ? days.get(todayKey)?.total ?? 0 : 0;

@@ -15,6 +15,7 @@
  * 对比口径不跟随；空态 / 硬错误判定也用未过滤口径，不受筛选影响。
  */
 import { useMemo, useState } from "react";
+import type { AgentVisibility } from "../agentVisibility";
 import { useI18n, type MessageKey } from "../i18n";
 import { AlertBanner, EmptyState } from "../layout";
 import {
@@ -131,7 +132,7 @@ export function metricsInlineInTrend(
   );
 }
 
-export function OverviewPage() {
+export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibility }) {
   const { locale, t } = useI18n();
   const editor = usePageLayoutEditor("dashboard", "overview");
   const [exportOpen, setExportOpen] = useState(false);
@@ -146,7 +147,7 @@ export function OverviewPage() {
     syncEnabled,
     syncReady,
     remotePending,
-  } = useOverviewData();
+  } = useOverviewData(agentVisibility, !editor.layout.cards["overview.quota"]?.hidden);
   const [range, setRange] = useState<OverviewRange>("today");
   /** 自定义区间（非空 = 自定义模式，优先于预设档；选预设即清空） */
   const [customRange, setCustomRange] = useState<CustomRangeValue | null>(null);
@@ -461,6 +462,8 @@ export function OverviewPage() {
             }
           />
         )
+      ) : isEmpty && loading ? (
+        <OverviewSkeleton />
       ) : isEmpty ? (
         <EmptyState
           title={t("dashboard.overview.emptyTitle")}
