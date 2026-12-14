@@ -10,6 +10,7 @@ import type { QuotaRisk } from "./model";
  *  其余未知键原样展示 */
 export function windowLabel(t: TFn, key: string): string {
   switch (key) {
+    case "interval":
     case "pro":
     case "flash":
     case "flash_lite":

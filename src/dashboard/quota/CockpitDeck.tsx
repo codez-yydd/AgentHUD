@@ -12,6 +12,7 @@
  * 列间竖向发丝线；只有带状态含义的数值（最紧张窗口的剩余）上状态色，
  * 其余数值用主文字色。
  */
+import { quotaPercentText } from "../../format";
 import type { CSSProperties } from "react";
 import type { TFn } from "../../i18n";
 import { countdownCore, riskLabel, windowLabel } from "./format";
@@ -122,7 +123,7 @@ function SegmentRing({
         )}
       </svg>
       <span className="db-qc-ring__value num">
-        {averagePct == null ? "—" : Math.round(averagePct)}
+        {averagePct == null ? "—" : quotaPercentText(averagePct)}
         {averagePct != null && <small>%</small>}
       </span>
     </div>
@@ -139,7 +140,7 @@ export function CockpitDeck({
   t: TFn;
 }) {
   const average = summary.averageRemaining;
-  const averageRounded = average == null ? null : Math.round(average);
+  const averageRounded = average == null ? null : quotaPercentText(average);
   // 主状态按「最严重的窗口」而不是平均值：平均 89% 也可能藏着 1 个告急窗口，
   // 控制台必须先说最危险的那件事（圆环本身仍显示平均值）
   const statusKey =
@@ -215,7 +216,7 @@ export function CockpitDeck({
           <div className="db-qc-stat__value" style={{ color: worstTone }}>
             {worst ? (
               <>
-                {Math.round(worst.remainingPct)}
+                {quotaPercentText(worst.remainingPct)}
                 <small>%</small>
               </>
             ) : (

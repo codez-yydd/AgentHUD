@@ -862,7 +862,7 @@ function buildQuotaSeries(
     const windowKey = currentQuotaKey(snapshots, fallback);
     if (snapshots.length === 0) continue; // 无采样的 Agent 不建空系列
     // This chart reports weekly peaks. Fixed 30-day quotas have their own history.
-    if (windowKey === "codex_30d" || windowKey === "monthly") continue;
+    if (windowKey === "hour5" || windowKey === "codex_30d" || windowKey === "monthly") continue;
     initSeries({ id: agent, agent, account: null, label: AGENT_META[agent].label });
     for (const snapshot of snapshots) {
       const window = snapshot.windows.find((item) => item.key === windowKey);

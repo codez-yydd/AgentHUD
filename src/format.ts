@@ -54,6 +54,15 @@ export function formatCost(n: number, currency: Currency): string {
   return `${symbol}${n.toFixed(2)}`;
 }
 
+/** Percentage points without the % sign. Reserve 0 and 100 for actual limits. */
+export function quotaPercentText(pct: number): string {
+  if (!Number.isFinite(pct) || pct < 0 || pct > 100) return "—";
+  if (pct > 0 && pct < 0.1) return "<0.1";
+  if (pct > 99.9 && pct < 100) return ">99.9";
+  if (pct < 1 || pct > 99) return String(Math.round(pct * 10) / 10);
+  return String(Math.round(pct));
+}
+
 /** 格式化百分比 */
 export function formatPct(n: number): string {
   if (!isFinite(n)) return "—";

@@ -1,0 +1,20 @@
+[
+  {
+    "input": { "usage": { "rolling": { "percent": 0.5, "resetsAt": "2030-01-01T00:00:00Z" } } },
+    "usedPercent": { "hour5": 0.5 },
+    "resetMs": { "hour5": 1893456000000 }
+  },
+  {
+    "input": { "usage": { "weekly": null, "monthly": { "percent": "37.5", "resets_at": "2030-01-01T00:00:00Z" } } },
+    "usedPercent": { "monthly": 37.5 },
+    "resetMs": { "monthly": 1893456000000 }
+  },
+  {
+    "input": { "usage": { "rolling": { "percent": null }, "weekly": { "percent": 0 }, "monthly": {} } },
+    "usedPercent": { "weekly": 0 }
+  },
+  {
+    "input": { "usage": { "rolling": { "percent": 1 }, "weekly": { "percent": 100 }, "monthly": { "percent": 15 } } },
+    "usedPercent": { "hour5": 1, "weekly": 100, "monthly": 15 }
+  }
+]

@@ -370,7 +370,7 @@ pub(crate) fn parse_rfc3339_ms(s: &str) -> Option<i64> {
 /// 官方 usage 响应 → 三窗口条目（纯函数，便于单测）。
 /// 缺 `usage` 对象 → None（调用方按响应解析失败处理）；单窗缺 `percent`
 /// 则跳过该窗（周/月窗允许缺失，与 CodexBar 口径一致）；`percent` 兼容
-/// 数值与字符串数字两种形态并 clamp 0-100。
+/// 数值与字符串数字，跳过负数和非有限值，超过 100 时按 100 显示。
 pub(crate) fn entry_from_api_usage(
     cred_id: &str,
     cred_label: &str,
@@ -392,7 +392,8 @@ pub(crate) fn entry_from_api_usage(
         // percent 是唯一必填项；缺则视为该窗未接入（跳过而非报错）
         let Some(percent) = crate::provider_quota::parse_flexible_f64(
             win.get("percent").unwrap_or(&serde_json::Value::Null),
-        ) else {
+        )
+        .filter(|p| p.is_finite() && *p >= 0.0) else {
             continue;
         };
         windows.push(ProviderQuotaWindow {
@@ -873,6 +874,20 @@ mod tests {
         // resetsAt → 毫秒 epoch（2026-10-19T00:00:00Z = 1792368000000）
         assert_eq!(e.windows[1].resets_at, parse_rfc3339_ms("2026-10-19T00:00:00.000Z"));
         assert_eq!(e.windows[1].resets_at, Some(1_792_368_000_000));
+    }
+
+    #[test]
+    fn community_quota_samples_opencodego() {
+        for case in crate::quota_samples::cases(include_str!("../fixtures/quota/opencodego.json")) {
+            let entry = entry_from_api_usage("demo", "Go", &case.input.to_string()).unwrap();
+            case.check(&entry.windows, None);
+        }
+    }
+
+    #[test]
+    fn invalid_percentages_do_not_create_windows() {
+        let raw = r#"{"usage":{"rolling":{"percent":"NaN"},"weekly":{"percent":-1},"monthly":{"percent":"inf"}}}"#;
+        assert!(entry_from_api_usage("demo", "Go", raw).is_none());
     }
 
     /// 官方百分比：数值/字符串双形态、越界 clamp、缺窗跳过、缺 usage 判失败。

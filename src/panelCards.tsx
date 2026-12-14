@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { JSX } from "react";
 import type { AgentQuotaDelta, OverallStat } from "./types";
 import {
+  quotaPercentText,
   dateStr,
   formatCountdownCore,
   formatResetStamp,
@@ -242,9 +243,9 @@ export function QuotaLine({
           <span
             className="p-qrow__pct num"
             style={{ color: quotaTextColor(pct) }}
-            title={t("common.remaining", { pct: Math.round(pct) })}
+            title={t("common.remaining", { pct: quotaPercentText(pct) })}
           >
-            {Math.round(pct)}%
+            {quotaPercentText(pct)}%
           </span>
         </span>
       </div>
@@ -407,7 +408,7 @@ export function QuotaCard({
               className="p-qcard__ringnum num"
               style={{ color: quotaTextColor(primary.remaining ?? 0) }}
             >
-              {Math.round(primary.remaining ?? 0)}%
+              {quotaPercentText(primary.remaining ?? 0)}%
             </b>
           </div>
           <div className="p-qcard__main">

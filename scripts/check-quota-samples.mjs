@@ -31,7 +31,25 @@ const counter = fields({
   requests: amount, used: amount, limit: amount, remaining: amount,
   percentRemaining: pct, percentUsed: pct, nextRegenAt: timestamp, renewsAt: timestamp,
 });
+const goWindow = optional(fields({
+  percent: optional(v => pct(v) || v === "37.5"),
+  resetsAt: optional(timestamp), resets_at: optional(timestamp),
+}));
+const miniModels = list(fields({
+  current_interval_total_count: optional(amount), current_interval_usage_count: optional(amount),
+  current_interval_remaining_percent: optional(pct), end_time: oneOf(1893456000, 1893456000000),
+  current_weekly_total_count: optional(amount), current_weekly_usage_count: optional(amount),
+  current_weekly_remaining_percent: optional(pct),
+}));
 const providers = {
+  opencodego: {
+    windows: ["hour5", "weekly", "monthly"],
+    input: fields({ usage: fields({ rolling: goWindow, weekly: goWindow, monthly: goWindow }) }),
+  },
+  minimax: {
+    windows: ["interval", "weekly"],
+    input: fields({ data: fields({ model_remains: miniModels }), model_remains: miniModels }),
+  },
   kimi: {
     windows: ["hour5", "weekly", "monthly"],
     input: fields({
@@ -145,6 +163,12 @@ for (const [name, provider] of Object.entries(providers)) {
 }
 
 // Test the guard independently of the checked-in examples.
+for (const [provider, input] of [
+  [providers.opencodego, { usage: { weekly: { percent: "example" } } }],
+  [providers.opencodego, { usage: { monthly: { token: 0 } } }],
+  [providers.minimax, { model_remains: [{ current_weekly_remaining_percent: -1 }] }],
+  [providers.minimax, { data: { model_remains: [{ email: "example" }] } }],
+]) assert(!accepts(provider, JSON.stringify([{ input, usedPercent: {} }])));
 for (const input of [
   { usages: { limit_week: { used_ratio: 0.5 } } },
   { usages: { limit_5h: { used_ratio: 25 } } },

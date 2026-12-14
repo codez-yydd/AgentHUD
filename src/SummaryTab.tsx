@@ -1,4 +1,4 @@
-import { claudeModelWindows, claudeSpending, codexSampleInfo, cursorTotalOnly } from "./agentQuota";
+import { claudeModelWindows, claudeSpending, codexSampleInfo, cursorTotalOnly, preferredPlanEntry } from "./agentQuota";
 import type {
   AccountQuotaEntry,
   AgentQuotaDelta,
@@ -1036,51 +1036,19 @@ export function SummaryTab({
   // 用量快照（minimaxcode，见上方 minimaxcodeCostRaw/minimaxcodeTokens），
   // 两条链路不混算。
   const geminiQuota = providerQuota.gemini?.entries.find((e) => e.status === "ok");
-  const minimaxQuotaEntry = providerQuota["minimax"]?.entries?.[0];
-  const minimaxMetrics: AgentSummary["metrics"] =
-    minimaxQuotaEntry?.status === "ok"
-      ? minimaxQuotaEntry.windows.map((w) => {
-          const label =
-            w.key === "hour5"
-              ? t("common.hour5")
-              : w.key === "weekly"
-                ? t("common.weekly")
-                : w.title;
-          return {
-            label,
-            usedPct: w.usedPercent ?? 0,
-            resetAt: w.resetsAt ?? null,
-          };
-        })
-      : [];
-
-  // OpenCode Go 额度（双数据源：有 API Key 时官方口径，否则本地库估算）。
-  // 数据来自 providerQuota 通用缓存（后端 get_provider_quota 分发），窗口
-  // key 复用 kimi 词表：hour5 / weekly / monthly。
-  // 注意与其余 Agent 的差异：官方接口只给百分比 + 重置时间，**不含金额与
-  // token**，故这里只喂额度监控区的 metrics；花费表与趋势图走的是并列的
-  // 本地用量快照（opencode，见上方 opencodeCostRaw/opencodeTokens），
-  // 两条链路不混算。
-  const opencodeQuotaEntry = providerQuota["opencodego"]?.entries?.[0];
-  const opencodeMetrics: AgentSummary["metrics"] =
-    opencodeQuotaEntry?.status === "ok"
-      ? opencodeQuotaEntry.windows.map((w) => {
-          // 5小时/本周 复用公共词表（与 kimi 等一致）；月度没有对应公共键
-          // （"stats.kimiMonthlyQuota" 是「月总额度」语义，专指 Kimi），
-          // 故沿用后端窗口标题（"本月"，后端本就返回中文标题，见 kimi.rs 同款）
-          const label =
-            w.key === "hour5"
-              ? t("common.hour5")
-              : w.key === "weekly"
-                ? t("common.weekly")
-                : w.title;
-          return {
-            label,
-            usedPct: w.usedPercent ?? 0,
-            resetAt: w.resetsAt ?? null,
-          };
-        })
-      : [];
+  const minimaxQuotaEntry = preferredPlanEntry("minimax", providerQuota.minimax?.entries);
+  const opencodeQuotaEntry = preferredPlanEntry("opencodego", providerQuota.opencodego?.entries);
+  const planMetrics = (entry: ReturnType<typeof preferredPlanEntry>): AgentSummary["metrics"] =>
+    entry?.windows.map(w => ({
+      label: w.key === "hour5" ? t("common.hour5")
+        : w.key === "weekly" ? t("common.weekly")
+        : w.key === "monthly" ? t("dashboard.quota.win.monthly")
+        : t("credentials.windowTitle.interval"),
+      usedPct: w.usedPercent,
+      resetAt: w.resetsAt ?? null,
+    })) ?? [];
+  const minimaxMetrics = planMetrics(minimaxQuotaEntry);
+  const opencodeMetrics = planMetrics(opencodeQuotaEntry);
 
   // 按 agent 组装。新增来源时在此追加，总览占比条 / 花费表 / 额度列表会一起跟上。
   const allAgents: AgentSummary[] = [

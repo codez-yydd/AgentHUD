@@ -126,6 +126,7 @@ export function sourceColorOf(source: QuotaCockpitSource): string {
 const WINDOW_ORDER: readonly string[] = [
   "weekly",
   "hour5",
+  "interval",
   "opus_weekly",
   "sonnet_weekly",
   "claude_budget",
@@ -329,14 +330,13 @@ export function buildCockpitSeries(input: CockpitBuildInput): CockpitSeries[] {
       const sep = key.indexOf("|");
       const source = key.slice(0, sep) as QuotaCockpitSource;
       const label = sep >= 0 ? key.slice(sep + 1) : "";
-      let seriesWindows = windowsFromAgentSnaps(snaps);
-      // Kilo Pass 可取消，Synthetic 可切换套餐。保留当前窗口的历史曲线，
-      // 不把已撤销的窗口或查询失败前的旧值当作当前可用额度。
-      if (source === "kilo" || source === "synthetic") {
-        const latest = snaps.reduce((a, b) => (a.ts > b.ts ? a : b));
-        const active = new Set(latest.windows.map((w) => w.key));
-        seriesWindows = seriesWindows.filter((w) => active.has(w.key));
-      }
+      // Only the latest reading can establish which windows still apply to this account.
+      const latest = snaps.reduce((a, b) => (a.ts > b.ts ? a : b));
+      if (latest.message || !latest.windows.length) continue;
+      const active = new Set(latest.windows
+        .filter(w => Number.isFinite(w.used_pct) && w.used_pct >= 0 && w.used_pct <= 100)
+        .map(w => w.key));
+      const seriesWindows = windowsFromAgentSnaps(snaps).filter(w => active.has(w.key));
       if (seriesWindows.length === 0) continue;
       const name = label || null;
       series.push({
@@ -418,7 +418,7 @@ function latestPlanOf(
 ): string | null {
   let latest: (AgentQuotaSnapshot | ProviderQuotaHistorySnapshot) | null = null;
   for (const snap of snaps) {
-    if (!latest || snap.ts > latest.ts) latest = snap;
+    if (!latest || snap.ts >= latest.ts) latest = snap;
   }
   if (!latest) return null;
   return (

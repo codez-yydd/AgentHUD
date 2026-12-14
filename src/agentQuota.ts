@@ -10,6 +10,8 @@ import type {
   ClaudeRateLimits,
   CodexRateLimits,
   CursorPlanInfo,
+  ProviderQuotaEntry,
+  ProviderQuotaWindow,
 } from "./types";
 
 /** A cached response keeps the original sample time. Missing metadata must
@@ -27,6 +29,22 @@ export function codexSampleInfo(
     label: time ? t("stats.codexLocalSample", { time }) : t("stats.codexLocalOnly"),
     warning: time ? t("stats.codexFallback", { time }) : t("stats.codexFallbackUnknown"),
   };
+}
+
+/** OpenCode may return local estimates before the official Go reading.
+ * Keep the selected account's windows together, even if another has more. */
+export function preferredPlanEntry(provider: "opencodego" | "minimax", entries: ProviderQuotaEntry[] = []) {
+  const keys = provider === "opencodego" ? ["hour5", "weekly", "monthly"] : ["interval", "weekly"];
+  let local;
+  for (const entry of entries) {
+    if (entry.status !== "ok") continue;
+    const windows = entry.windows.filter((w): w is ProviderQuotaWindow & { usedPercent: number } =>
+      keys.includes(w.key) && w.usedPercent != null && isValidUsedPct(w.usedPercent));
+    if (!windows.length) continue;
+    if (entry.credentialId !== "local") return { ...entry, windows };
+    local ??= { ...entry, windows };
+  }
+  return local;
 }
 
 /** Never combine a plan-wide reading with the Auto or API pool. */
@@ -85,7 +103,7 @@ const AGENT_QUOTA_WINDOWS: Record<AgentQuotaSource, ReadonlySet<AgentQuotaWindow
 export function currentQuotaKey(snapshots: AgentQuotaSnapshot[], fallback: AgentQuotaWindowKey) {
   if (snapshots.length === 0) return fallback;
   const latest = snapshots.reduce((a, b) => a.ts > b.ts ? a : b);
-  const has = (key: AgentQuotaWindowKey) => latest.windows.some((w) => w.key === key);
+  const has = (key: AgentQuotaWindowKey) => latest.windows.some((w) => w.key === key && isValidWindow(latest.source, w));
   if (latest.source === "gemini") {
     const models = ["pro", "flash", "flash_lite"] as const;
     return models.find(key => latest.windows.some(w => w.key === key && w.used_pct === 100))
@@ -97,13 +115,14 @@ export function currentQuotaKey(snapshots: AgentQuotaSnapshot[], fallback: Agent
   }
   if (latest.source === "codex" && has("codex_30d") && !has("weekly")) return "codex_30d";
   if (latest.source === "kimi" && has("monthly") && !has("weekly")) return "monthly";
+  if (!has("weekly") && has("hour5")) return "hour5";
   return fallback;
 }
 
 /** Keep model quotas distinct from time-based windows throughout the dashboard. */
 export function dashboardQuotaKind(key?: AgentQuotaWindowKey) {
   switch (key) {
-    case "pro": case "flash": case "flash_lite": case "codex_30d": case "monthly":
+    case "pro": case "flash": case "flash_lite": case "codex_30d": case "monthly": case "hour5":
       return key;
     case "cursor_total": case "cursor_auto": case "cursor_api":
       return "billing";

@@ -10,7 +10,7 @@ import { usesLoginPeriod } from "../../agentQuota";
 import { useMemo } from "react";
 import type { CSSProperties } from "react";
 import { BrandIcon } from "../../BrandIcon";
-import { formatCodexPlan, formatResetStamp, levelLabel } from "../../format";
+import { quotaPercentText, formatCodexPlan, formatResetStamp, levelLabel } from "../../format";
 import type { TFn } from "../../i18n";
 import { useResetDisplay } from "../../resetDisplay";
 import { QuotaDial } from "./QuotaDial";
@@ -184,9 +184,7 @@ export function InstrumentCard({
                 pct={row.remainingPct}
                 size={size}
                 tone={tone}
-                label={`${series.label} · ${windowLabel(t, row.windowKey)} · ${Math.round(
-                  row.remainingPct
-                )}%`}
+                label={`${series.label} · ${windowLabel(t, row.windowKey)} · ${quotaPercentText(row.remainingPct)}%`}
               />
               <span className="db-qc-gauge__label">
                 <span className="db-qc-gauge__window">

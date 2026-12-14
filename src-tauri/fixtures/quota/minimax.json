@@ -1,0 +1,31 @@
+[
+  {
+    "input": { "model_remains": [
+      { "current_interval_total_count": 40, "current_interval_usage_count": 10, "end_time": 1893456000 }
+    ] },
+    "usedPercent": { "interval": 75 },
+    "resetMs": { "interval": 1893456000000 }
+  },
+  {
+    "input": { "data": { "model_remains": [
+      { "current_interval_total_count": 100 },
+      { "current_weekly_remaining_percent": 80 },
+      { "current_interval_remaining_percent": null, "current_weekly_total_count": 20, "current_weekly_usage_count": 2 }
+    ] } },
+    "usedPercent": { "weekly": 90 }
+  },
+  {
+    "input": { "model_remains": [
+      { "current_weekly_remaining_percent": 1 },
+      { "current_interval_remaining_percent": 100, "current_weekly_remaining_percent": 0 }
+    ] },
+    "usedPercent": { "interval": 0, "weekly": 100 }
+  },
+  {
+    "input": { "data": { "model_remains": [
+      { "current_interval_remaining_percent": 25 },
+      { "current_interval_remaining_percent": 40, "current_weekly_remaining_percent": 60 }
+    ] } },
+    "usedPercent": { "interval": 75 }
+  }
+]

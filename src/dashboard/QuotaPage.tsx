@@ -1,3 +1,4 @@
+import { quotaPercentText } from "../format";
 import { usesLoginPeriod } from "../agentQuota";
 /**
  * 额度驾驶舱页（主窗口第五页）：额度专页——当前额度全景 + 90 天历史趋势 +
@@ -368,7 +369,7 @@ export function QuotaPage({ onOpenTask }: { onOpenTask: (target: TaskReminder) =
                             className="db-qc-trend-stat__value num"
                             style={{ color: quotaTone(stats.current) }}
                           >
-                            {Math.round(stats.current)}%
+                            {quotaPercentText(stats.current)}%
                           </span>
                         </div>
                         <div className="db-qc-trend-stat">
@@ -379,7 +380,7 @@ export function QuotaPage({ onOpenTask }: { onOpenTask: (target: TaskReminder) =
                             className="db-qc-trend-stat__value num"
                             style={{ color: quotaTone(stats.low) }}
                           >
-                            {Math.round(stats.low)}%
+                            {quotaPercentText(stats.low)}%
                           </span>
                         </div>
                         <div className="db-qc-trend-stat">
@@ -390,7 +391,7 @@ export function QuotaPage({ onOpenTask }: { onOpenTask: (target: TaskReminder) =
                             className="db-qc-trend-stat__value num"
                             style={{ color: quotaTone(stats.high) }}
                           >
-                            {Math.round(stats.high)}%
+                            {quotaPercentText(stats.high)}%
                           </span>
                         </div>
                         <div className="db-qc-trend-stat">

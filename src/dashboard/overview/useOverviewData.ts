@@ -44,7 +44,7 @@
  *    出现）。
  */
 import { useLoginChange } from "../useLoginChange";
-import { currentQuotaKey, dashboardQuotaKind, type DashboardQuotaKind } from "../../agentQuota";
+import { currentQuotaKey, dashboardQuotaKind, preferredPlanEntry, type DashboardQuotaKind } from "../../agentQuota";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import type {
@@ -54,7 +54,6 @@ import type {
   CodexRateLimits,
   PricingConfig,
   ProviderQuotaEntry,
-  ProviderQuotaWindow,
   QuotaSnapshot,
   SyncConfig,
   TrendBucket,
@@ -228,6 +227,7 @@ export interface QuotaInfo {
   resetAt: number | null;
   /** 窗口语义：weekly = 周额度；billing = 账单周期（Cursor） */
   window: DashboardQuotaKind;
+  localEstimate?: boolean;
   codexSample?: Pick<CodexRateLimits, "origin" | "observed_at">;
   /** 5 小时窗口剩余（快照 / provider quota 有该窗口时给出，否则 null） */
   hour5?: Hour5Info | null;
@@ -537,7 +537,7 @@ export function agentQuotasFrom(
   const latestBySource = new Map<AgentQuotaSource, AgentQuotaSnapshot>();
   for (const snapshot of snapshots) {
     const previous = latestBySource.get(snapshot.source);
-    if (!previous || snapshot.ts > previous.ts) latestBySource.set(snapshot.source, snapshot);
+    if (!previous || snapshot.ts >= previous.ts) latestBySource.set(snapshot.source, snapshot);
   }
   const out = new Map<UsageAgentId, QuotaInfo>();
   for (const [source, snapshot] of latestBySource) {
@@ -564,19 +564,19 @@ export function agentQuotasFrom(
 
 /** Project the current reading without recording a fallback as a new sample. */
 export function codexQuotaFromRate(rate: CodexRateLimits): QuotaInfo | null {
-  const fixed = rate.secondary_pct == null;
-  const pct = fixed ? rate.thirty_day_pct : rate.secondary_pct;
-  if (pct == null || !Number.isFinite(pct)) return null;
+  const allowance = (pct?: number | null, reset?: number | null) =>
+    pct != null && Number.isFinite(pct) && pct >= 0 && pct <= 100
+      ? { remainingPct: 100 - pct, resetAt: reset ?? null } : null;
+  const weekly = allowance(rate.secondary_pct, rate.secondary_reset_at);
+  const fixed = allowance(rate.thirty_day_pct, rate.thirty_day_reset_at);
+  const hour5 = allowance(rate.primary_pct, rate.primary_reset_at);
+  const main = weekly ?? fixed ?? hour5;
+  if (!main) return null;
   return {
-    window: fixed ? "codex_30d" : "weekly",
-    remainingPct: clampPct(100 - pct),
-    resetAt: (fixed ? rate.thirty_day_reset_at : rate.secondary_reset_at) ?? null,
-    hour5: rate.primary_pct == null ? null : {
-      remainingPct: clampPct(100 - rate.primary_pct), resetAt: rate.primary_reset_at,
-    },
-    fixed30: fixed || rate.thirty_day_pct == null ? null : {
-      remainingPct: clampPct(100 - rate.thirty_day_pct), resetAt: rate.thirty_day_reset_at ?? null,
-    },
+    ...main,
+    window: weekly ? "weekly" : fixed ? "codex_30d" : "hour5",
+    hour5,
+    fixed30: weekly ? fixed : null,
     monthly: null,
     codexSample: { origin: rate.origin, observed_at: rate.observed_at },
   };
@@ -596,81 +596,42 @@ export function codexQuotaFromRate(rate: CodexRateLimits): QuotaInfo | null {
  *  - dsh：DSH 没有订阅额度窗口（DeepSeek 平台余额是另一条凭证链路，且只有
  *    金额没有剩余百分比），额度列保持 "--"。
  */
-const PROVIDER_QUOTA_OF: Partial<Record<UsageAgentId, string>> = {
-  opencodego: "opencodego",
-  minimax: "minimax",
-};
+const PLAN_PROVIDERS = ["opencodego", "minimax"] as const;
 
-/** provider 额度主窗口的键优先级：额度列是「周额度剩余」，优先取周窗口 */
-const PROVIDER_WINDOW_PRIORITY = ["weekly", "monthly"] as const;
-
-/** provider 窗口 → 统一剩余结构（百分比非法为 null）；5 小时与月窗口共用 */
-function providerWindowInfo(
-  window: ProviderQuotaWindow | undefined
-): Hour5Info | null {
-  if (!window || window.usedPercent == null || !Number.isFinite(window.usedPercent)) {
-    return null;
-  }
-  return {
-    remainingPct: clampPct(100 - window.usedPercent),
-    resetAt: window.resetsAt ?? null,
-  };
-}
-
-/**
- * provider 额度条目 → 统一 QuotaInfo（窄窗 QuotaEntryCard 的展示取舍的
- * 单值版本）：只消费正常态条目（error / expired 条目没有可用数值），
- * 主窗口优先取 weekly（本列语义）→ monthly → 首个带重置时刻 → 首个有百分比的
- * 窗口；5 小时窗口按 key 取（opencodego 的 "hour5"；minimax 的 "interval"
- * 就是 5 小时会话窗口，见 minimax.rs 的窗口映射注释）；月窗口按 key="monthly"
- * 取（opencodego 三窗口之一），无该窗口为 null。
- */
-function providerQuotaFrom(entries: ProviderQuotaEntry[]): QuotaInfo | null {
-  const withPercent = (entry: ProviderQuotaEntry): ProviderQuotaWindow[] =>
-    entry.windows.filter(
-      (w) => w.usedPercent != null && Number.isFinite(w.usedPercent)
-    );
-  const entry = entries.find(
-    (item) =>
-      item.status !== "error" && item.status !== "expired" && withPercent(item).length > 0
-  );
+/** Keep the 5h column independent. Only weekly readings can have a second monthly line. */
+export function providerQuotaFrom(provider: typeof PLAN_PROVIDERS[number], entries: ProviderQuotaEntry[]): QuotaInfo | null {
+  const entry = preferredPlanEntry(provider, entries);
   if (!entry) return null;
-  const windows = withPercent(entry);
-  let main: ProviderQuotaWindow | undefined;
-  for (const key of PROVIDER_WINDOW_PRIORITY) {
-    main = windows.find((w) => w.key === key);
-    if (main) break;
-  }
-  main ??= windows.find((w) => w.resetsAt != null) ?? windows[0];
-  if (!main || main.usedPercent == null) return null;
-  const hour5Window =
-    entry.windows.find((w) => w.key === "hour5") ??
-    entry.windows.find((w) => w.key === "interval");
+  const allowance = (key: string) => {
+    const w = entry.windows.find(w => w.key === key);
+    return w ? { remainingPct: 100 - w.usedPercent, resetAt: w.resetsAt ?? null } : null;
+  };
+  const weekly = allowance("weekly");
+  const monthly = allowance("monthly");
+  const hour5 = allowance(provider === "minimax" ? "interval" : "hour5");
+  const main = weekly ?? monthly ?? hour5;
+  if (!main) return null;
   return {
-    remainingPct: clampPct(100 - main.usedPercent),
-    resetAt: main.resetsAt ?? null,
-    window: "weekly",
-    hour5: providerWindowInfo(hour5Window),
-    // 月窗口（opencodego 的 key="monthly"）：额度列第二行展示；无该窗口为 null
-    monthly: providerWindowInfo(
-      entry.windows.find((w) => w.key === "monthly")
-    ),
+    ...main,
+    window: weekly ? "weekly" : monthly ? "monthly" : "hour5",
+    localEstimate: provider === "opencodego" && entry.credentialId === "local",
+    hour5,
+    monthly: weekly ? monthly : null,
   };
 }
 
 /** 拉取全部 provider 额度通道的结果（单 provider 失败静默：额度列回落 "--"） */
 async function loadProviderQuotas(): Promise<Map<UsageAgentId, QuotaInfo>> {
   const out = new Map<UsageAgentId, QuotaInfo>();
-  const providers = Object.entries(PROVIDER_QUOTA_OF) as [UsageAgentId, string][];
   const results = await Promise.all(
-    providers.map(async ([id, provider]) => ({
+    PLAN_PROVIDERS.map(async (id) => ({
       id,
-      ...(await settle(() => fetchProviderQuota(provider))),
+      ...(await settle(() => fetchProviderQuota(id))),
     }))
   );
   for (const { id, value } of results) {
     if (!value) continue;
-    const quota = providerQuotaFrom(value);
+    const quota = providerQuotaFrom(id, value);
     if (quota) out.set(id, quota);
   }
   return out;

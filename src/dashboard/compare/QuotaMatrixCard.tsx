@@ -21,7 +21,7 @@ import { isGeminiModel } from "../../agentQuota";
 import { useEffect, useRef, useState } from "react";
 import { BrandIcon } from "../../BrandIcon";
 import type { BrandIconName } from "../../BrandIcon";
-import { formatResetStamp } from "../../format";
+import { quotaPercentText, formatResetStamp } from "../../format";
 import { useI18n } from "../../i18n";
 import { Card, Skeleton } from "../primitives";
 import { quotaTone } from "../quota/tone";
@@ -169,7 +169,8 @@ function QuotaCellView({
         </span>
         <span className="db-qcell__value">
           <span className="db-qcell__kind">
-            {cell.windowKind === "codex_30d" ? t("stats.codex30d")
+            {cell.windowKind === "hour5" ? t("common.hour5")
+              : cell.windowKind === "codex_30d" ? t("stats.codex30d")
               : cell.windowKind === "monthly" ? t("stats.kimiMonthlyQuota")
               : isGeminiModel(cell.windowKind) ? t(`credentials.windowTitle.${cell.windowKind}`)
               : cell.windowKind === "billing" ? t("dashboard.overview.billingCycle")
@@ -179,7 +180,7 @@ function QuotaCellView({
             className="db-qcell__pct num"
             style={{ color: quotaTone(remaining) }}
           >
-            {Math.round(remaining)}%
+            {quotaPercentText(remaining)}%
           </span>
         </span>
       </div>
@@ -211,7 +212,7 @@ function QuotaCellView({
               style={{ color: quotaTone(cell.hour5RemainingPct) }}
             >
               {t("common.remaining", {
-                pct: Math.round(cell.hour5RemainingPct),
+                pct: quotaPercentText(cell.hour5RemainingPct),
               })}
             </span>
           </span>

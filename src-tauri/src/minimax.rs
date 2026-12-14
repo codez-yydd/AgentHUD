@@ -161,98 +161,74 @@ fn epoch_to_ms(raw: f64) -> i64 {
     }
 }
 
-/// 从单条 model_remains 中取「剩余百分比」：优先 remaining_percent 字段，
-/// 缺失时按计数回退 (usage_count)/total（usage_count 语义是剩余量）；
-/// 两者皆缺 → None（选主时视为最不紧急）。
-fn remaining_pct_of(model: &serde_json::Value) -> Option<f64> {
-    if let Some(pct) = model
-        .get("current_interval_remaining_percent")
-        .and_then(parse_flexible_f64)
-    {
-        return Some(pct);
-    }
-    let total = model
-        .get("current_interval_total_count")
-        .and_then(parse_flexible_f64)?;
-    let remaining = model
-        .get("current_interval_usage_count")
-        .and_then(parse_flexible_f64)?;
-    if total <= 0.0 {
-        return None;
-    }
-    Some(remaining / total * 100.0)
-}
-
-/// model_remains 多条时选「剩余百分比最低」的一条做主窗口（最接近耗尽的
-/// 模型最值得关注）；百分比拿不到的条目视为 +∞（最不紧急）；全拿不到回退
-/// 第一条。空数组返回 None（由调用方报 error）。
-fn pick_primary_model(models: &[serde_json::Value]) -> Option<&serde_json::Value> {
-    let first = models.first()?;
-    Some(
-        models
-            .iter()
-            .min_by(|a, b| {
-                let pa = remaining_pct_of(a).unwrap_or(f64::INFINITY);
-                let pb = remaining_pct_of(b).unwrap_or(f64::INFINITY);
-                pa.partial_cmp(&pb).unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .unwrap_or(first),
-    )
-}
-
-/// 已用百分比（纯函数）：优先 100 - remaining_percent；百分比缺失时按
-/// (total - usage_count)/total 计数回退（usage_count 语义是剩余量）；
-/// 两者都拿不到 → None（前端只展示 used/total）。结果 clamp 到 0-100。
-fn used_percent(
-    remaining_percent: Option<f64>,
-    total: Option<f64>,
-    remaining_count: Option<f64>,
-) -> Option<f64> {
-    if let Some(pct) = remaining_percent {
-        return Some((100.0 - pct).clamp(0.0, 100.0));
-    }
-    let total = total?;
-    let remaining = remaining_count?;
-    if total <= 0.0 {
-        return None;
-    }
-    Some(((total - remaining) / total * 100.0).clamp(0.0, 100.0))
-}
-
-/// 构造单个用量窗口：任一核心字段缺失超过半数时由调用方决定是否跳过；
-/// 此处只做「已用量 = total - 剩余量」的换算与 clamp，unit 统一「次」。
-fn build_window(
-    key: &str,
-    title: &str,
-    total: Option<f64>,
-    remaining_count: Option<f64>,
-    remaining_percent: Option<f64>,
-    resets_at: Option<i64>,
-) -> ProviderQuotaWindow {
-    let used = match (total, remaining_count) {
-        (Some(total), Some(remaining)) => Some((total - remaining).max(0.0)),
-        _ => None,
+/// 只接受可换算的读数。usage_count 在这两个窗口都表示剩余次数。
+fn model_window(model: &serde_json::Value, key: &str, title: &str) -> Option<ProviderQuotaWindow> {
+    let read = |suffix: &str| {
+        model
+            .get(format!("current_{key}_{suffix}"))
+            .and_then(parse_flexible_f64)
+            .filter(|n| n.is_finite() && *n >= 0.0)
     };
-    ProviderQuotaWindow {
+    let total = read("total_count").filter(|n| *n > 0.0);
+    let used = total
+        .zip(read("usage_count"))
+        .filter(|(limit, remaining)| remaining <= limit)
+        .map(|(limit, remaining)| limit - remaining);
+    let pct = read("remaining_percent")
+        .filter(|n| *n <= 100.0)
+        .map(|remaining| 100.0 - remaining)
+        .or_else(|| Some(used? / total? * 100.0))?;
+    Some(ProviderQuotaWindow {
         key: key.to_string(),
         title: title.to_string(),
-        used_percent: used_percent(remaining_percent, total, remaining_count),
+        used_percent: Some(pct),
         used,
         total,
         unit: Some("次".to_string()),
-        resets_at,
-    }
+        resets_at: None,
+    })
 }
 
-/// 字段是否有值（窗口裁剪用）：JSON null / 缺失都算无值。
-fn has_field(model: &serde_json::Value, key: &str) -> bool {
-    model.get(key).map(|v| !v.is_null()).unwrap_or(false)
+/// 优先选当前窗口剩余最少的模型。只有周额度时按周额度选择，始终保留同一模型的窗口。
+fn primary_windows(models: &[serde_json::Value]) -> Vec<ProviderQuotaWindow> {
+    let selected = models
+        .iter()
+        .filter_map(|model| {
+            let interval = model_window(model, "interval", "当前窗口");
+            let weekly = model_window(model, "weekly", "本周");
+            let used = interval.as_ref().or(weekly.as_ref())?.used_percent?;
+            Some((model, interval, weekly, used))
+        })
+        .min_by(|a, b| {
+            b.1.is_some()
+                .cmp(&a.1.is_some())
+                .then_with(|| b.3.total_cmp(&a.3))
+        });
+    let Some((model, mut interval, mut weekly, _)) = selected else {
+        return vec![];
+    };
+    let time_ms = |key: &str| {
+        model
+            .get(key)
+            .and_then(parse_flexible_f64)
+            .filter(|n| n.is_finite() && *n > 0.0)
+            .map(epoch_to_ms)
+            .filter(|ms| *ms > 0 && *ms < 8_640_000_000_000_000)
+    };
+    if let Some(win) = &mut interval {
+        win.resets_at =
+            time_ms("end_time").or_else(|| now_ms().checked_add(time_ms("remains_time")?));
+    }
+    if let Some(win) = &mut weekly {
+        win.resets_at = time_ms("weekly_start_time").and_then(|ms| ms.checked_add(7 * 86_400_000));
+    }
+    interval.into_iter().chain(weekly).collect()
 }
 
 /// 解析单凭证查询结果 → 展示条目（纯函数，网络无关，单测直接构造输入）。
 /// 分支优先级：网络失败(error) > 401/403(expired) > 非 200(error) >
 /// body 解析失败(error) > base_resp.status_code != 0（1004/含 cookie|login
-/// → expired，其余 → error）> 缺 model_remains(error) > 成功(ok + 双窗口)。
+/// → expired，其余 → error）> 缺有效读数(error) > 成功(ok + 一个或两个窗口)。
 fn entry_from_raw(
     cred_id: &str,
     label: &str,
@@ -319,72 +295,15 @@ fn entry_from_raw(
     let Some(models) = v
         .get("data")
         .and_then(|d| d.get("model_remains"))
+        .or_else(|| v.get("model_remains"))
         .and_then(|m| m.as_array())
         .filter(|m| !m.is_empty())
     else {
         return fail("error", "MiniMax 额度响应缺少 model_remains".to_string());
     };
-    let Some(model) = pick_primary_model(models) else {
-        return fail("error", "MiniMax 额度响应缺少 model_remains".to_string());
-    };
-
-    // 窗口重置时间：end_time 优先；缺失时 now + remains_time 兜底
-    // （remains_time 同样秒/毫秒自适应）。周窗按 weekly_start_time + 7 天估算。
-    let interval_reset = model
-        .get("end_time")
-        .and_then(parse_flexible_f64)
-        .map(epoch_to_ms)
-        .or_else(|| {
-            model
-                .get("remains_time")
-                .and_then(parse_flexible_f64)
-                .map(|rt| now_ms() + epoch_to_ms(rt))
-        });
-    let weekly_reset = model
-        .get("weekly_start_time")
-        .and_then(parse_flexible_f64)
-        .map(|ws| epoch_to_ms(ws) + 7 * 86_400_000);
-
-    let mut windows = Vec::new();
-    // 会话窗口（主窗）：interval 字段任一有值才产出
-    if has_field(model, "current_interval_total_count")
-        || has_field(model, "current_interval_usage_count")
-        || has_field(model, "current_interval_remaining_percent")
-    {
-        windows.push(build_window(
-            "interval",
-            "当前窗口",
-            model
-                .get("current_interval_total_count")
-                .and_then(parse_flexible_f64),
-            model
-                .get("current_interval_usage_count")
-                .and_then(parse_flexible_f64),
-            model
-                .get("current_interval_remaining_percent")
-                .and_then(parse_flexible_f64),
-            interval_reset,
-        ));
-    }
-    // 周窗（副窗）：weekly 字段任一有值才产出
-    if has_field(model, "current_weekly_total_count")
-        || has_field(model, "current_weekly_usage_count")
-        || has_field(model, "current_weekly_remaining_percent")
-    {
-        windows.push(build_window(
-            "weekly",
-            "本周",
-            model
-                .get("current_weekly_total_count")
-                .and_then(parse_flexible_f64),
-            model
-                .get("current_weekly_usage_count")
-                .and_then(parse_flexible_f64),
-            model
-                .get("current_weekly_remaining_percent")
-                .and_then(parse_flexible_f64),
-            weekly_reset,
-        ));
+    let windows = primary_windows(models);
+    if windows.is_empty() {
+        return fail("error", "MiniMax 未返回有效的额度读数".to_string());
     }
 
     ProviderQuotaEntry {
@@ -568,27 +487,6 @@ fn load_local_login(auth_root: &Path, now: i64) -> Option<LocalLogin> {
     pick_login_record(&records, now)
 }
 
-/// 补齐开放平台端点的信封：该端点把 `model_remains` 放在**顶层**（实测 2062
-/// 响应体就是 `{"model_remains":null,"base_resp":{...}}`，没有 token_plan 端点
-/// 的 data 信封），而 `entry_from_raw` 按 `data.model_remains` 取。这里在解析前
-/// 把顶层的 `model_remains` 搬进 `data`（已有 data 信封时原样返回），让两条路径
-/// 共用同一个解析器，而不是写第二个解析器。
-fn hoist_model_remains(mut v: serde_json::Value) -> serde_json::Value {
-    if v.get("data").is_some_and(|d| !d.is_null()) {
-        return v;
-    }
-    let Some(models) = v.get("model_remains").cloned() else {
-        return v;
-    };
-    if let Some(obj) = v.as_object_mut() {
-        obj.insert(
-            "data".to_string(),
-            serde_json::json!({ "model_remains": models }),
-        );
-    }
-    v
-}
-
 /// 本地登录条目的骨架（credential_id 固定 "local"：provider_quota 的校验回写
 /// 按此跳过，前端按此渲染「本地」徽章）。
 fn local_entry(status: &str, message: Option<String>) -> ProviderQuotaEntry {
@@ -608,9 +506,7 @@ fn local_entry(status: &str, message: Option<String>) -> ProviderQuotaEntry {
 /// 可解释形态，其余一律 None（静默，见模块头纪律）：
 /// - 业务码 2062（no active token plan subscription）→ 一条 pending 中性条目
 ///   说明已登录但无生效订阅（与 gemini/opencodego 的 pending 同口径）；
-/// - 业务码 0 → 交给凭证路径的 `entry_from_raw` 解析（先按 hoist_model_remains
-///   补齐开放平台端点的顶层 model_remains），解析结果非 ok（缺 model_remains
-///   等）也不产条目；
+/// - 业务码 0 → 共用凭证路径的解析器，兼容顶层和 data 内的 model_remains。
 /// - 其余业务码（含 1004 登录失败）、非 200、坏 JSON → None。
 fn entry_from_local_raw(
     raw: &Result<(u16, Option<String>), String>,
@@ -636,8 +532,7 @@ fn entry_from_local_raw(
     if status_code != 0.0 {
         return None;
     }
-    let normalized = Ok((200u16, Some(hoist_model_remains(v).to_string())));
-    let entry = entry_from_raw(LOCAL_CREDENTIAL_ID, LOCAL_LABEL, region, &normalized);
+    let entry = entry_from_raw(LOCAL_CREDENTIAL_ID, LOCAL_LABEL, region, raw);
     (entry.status == "ok").then_some(entry)
 }
 
@@ -936,8 +831,28 @@ mod tests {
         assert_eq!(entry.windows[0].total, Some(100.0));
     }
 
-    /// 全部字段缺失（model_remains 为空对象）→ 无窗口产出，状态仍 ok；
-    /// model_remains 缺失 / 空 → error。
+    #[test]
+    fn community_quota_samples_minimax() {
+        for case in crate::quota_samples::cases(include_str!("../fixtures/quota/minimax.json")) {
+            let raw = ok_raw(&case.input.to_string());
+            let entry = entry_from_raw(CRED_ID, LABEL, None, &raw);
+            assert_eq!(entry.status, "ok");
+            case.check(&entry.windows, None);
+            case.check(&entry_from_local_raw(&raw, None).unwrap().windows, None);
+        }
+    }
+
+    #[test]
+    fn invalid_readings_are_not_full_allowances() {
+        let raw = ok_raw(
+            r#"{"model_remains":[{"current_interval_remaining_percent":"NaN",
+           "current_weekly_remaining_percent":-1,"current_interval_total_count":5,
+           "current_interval_usage_count":6}]}"#,
+        );
+        assert_eq!(entry_from_raw(CRED_ID, LABEL, None, &raw).status, "error");
+        assert!(entry_from_local_raw(&raw, None).is_none());
+    }
+
     #[test]
     fn empty_or_missing_model_remains() {
         let raw = ok_raw(
@@ -951,7 +866,7 @@ mod tests {
             r#"{"base_resp":{"status_code":0,"status_msg":""},"data":{"model_remains":[{}]}}"#,
         );
         let entry = entry_from_raw(CRED_ID, LABEL, None, &raw);
-        assert_eq!(entry.status, "ok");
+        assert_eq!(entry.status, "error");
         assert!(entry.windows.is_empty());
     }
 
@@ -1093,7 +1008,7 @@ mod tests {
         let entry = entry_from_local_raw(&ok_raw(ok_body), Some("cn")).expect("业务码 0 应产出条目");
         assert_eq!(entry.status, "ok");
         assert_eq!(entry.credential_id, "local");
-        assert_eq!(entry.windows.len(), 2, "顶层 model_remains 要能补齐信封后被解析");
+        assert_eq!(entry.windows.len(), 2, "顶层 model_remains 应能直接解析");
         assert_eq!(entry.windows[0].key, "interval");
 
         // 1004（主路径才认 sk-cp Key）/ 其它业务码 / 非 200 / 坏 JSON / 网络失败 → None

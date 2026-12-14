@@ -23,7 +23,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import type { AccountMeta, AgentQuotaSnapshot, CodexQuotaAnalysis } from "../../types";
+import type { AccountMeta, AgentQuotaSnapshot, CodexQuotaAnalysis, ProviderQuotaEntry } from "../../types";
 import {
   fetchClaudeUsage,
   fetchCodexUsage,
@@ -57,6 +57,12 @@ const PROVIDER_LIVE_SOURCES: readonly QuotaCockpitSource[] =
   QUOTA_COCKPIT_SOURCES.filter(
     (s) => s !== "zai" && !["codex", "claude", "cursor", "kimi", "gemini"].includes(s)
   );
+
+/** Commands can succeed while one credential fails. Report only the service name. */
+export function providerRefreshFailed(entries: ProviderQuotaEntry[], expected: boolean) {
+  return entries.some(e => e.status === "error" || e.status === "expired")
+    || (expected && !entries.some(e => e.status === "ok"));
+}
 
 /** N 天前（含今天共 N 天）的本地自然日 0 点（与对比页 startOfDaysAgo 同口径） */
 function startOfDaysAgo(days: number, nowMs: number): number {
@@ -195,7 +201,13 @@ export function useQuotaData(): QuotaCockpitState {
 
     const series = buildCockpitSeries({ zai, agent, provider, accounts });
     const sourcesWithData = new Set<QuotaCockpitSource>(series.map((s) => s.source));
-    historySourcesRef.current = sourcesWithData;
+    // A failed last sample hides the gauge, but must not prevent the next retry.
+    historySourcesRef.current = new Set(sourcesWithData);
+    for (const row of provider) {
+      if (PROVIDER_LIVE_SOURCES.includes(row.source as QuotaCockpitSource)) {
+        historySourcesRef.current.add(row.source as QuotaCockpitSource);
+      }
+    }
     let latestSampleAt: number | null = null;
     for (const item of series) {
       for (const win of item.windows) {
@@ -224,10 +236,13 @@ export function useQuotaData(): QuotaCockpitState {
     const from = now - 3_600_000; // live 命令的统计窗口给最近 1 小时（轻量）
     const visibility = loadAgentVisibility();
 
-    const tasks: { name: string; run: () => Promise<unknown> }[] = [];
+    const tasks: { name: string; run: () => Promise<boolean> }[] = [];
+    const hadReading = (source: QuotaCockpitSource) => historySourcesRef.current.has(source);
+    const queryProvider = async (source: QuotaCockpitSource, expected: boolean) =>
+      !providerRefreshFailed(await fetchProviderQuota(source), expected);
     const enabled = (id: AgentId) => visibility[id] !== false;
     if (enabled("zai")) {
-      tasks.push({ name: sourceLabelOf("zai"), run: () => fetchQuota() });
+      tasks.push({ name: sourceLabelOf("zai"), run: async () => { await fetchQuota(); return true; } });
     }
     if (enabled("codex")) {
       tasks.push({
@@ -235,32 +250,41 @@ export function useQuotaData(): QuotaCockpitState {
         run: async () => {
           const reading = await fetchCodexUsage(from, now, "day");
           // Local fallback and an empty result do not refresh historical samples.
-          if (reading.rate_limits?.origin !== "live") failures.push(sourceLabelOf("codex"));
+          return reading.rate_limits?.origin === "live";
         },
       });
     }
     if (enabled("claude")) {
       tasks.push({
         name: sourceLabelOf("claude"),
-        run: () => fetchClaudeUsage(from, now, "day"),
+        run: async () => {
+          const reading = await fetchClaudeUsage(from, now, "day");
+          return !!reading.rate_limits || !hadReading("claude");
+        },
       });
     }
     if (enabled("cursor")) {
       tasks.push({
         name: sourceLabelOf("cursor"),
-        run: () => fetchCursorUsage(from, now),
+        run: async () => {
+          const reading = await fetchCursorUsage(from, now);
+          return !!reading.plan || !hadReading("cursor");
+        },
       });
     }
     if (enabled("gemini")) {
       tasks.push({
         name: sourceLabelOf("gemini"),
-        run: () => fetchProviderQuota("gemini"),
+        run: () => queryProvider("gemini", hadReading("gemini")),
       });
     }
     if (enabled("kimi")) {
       tasks.push({
         name: sourceLabelOf("kimi"),
-        run: () => fetchKimiUsage(from, now, "day"),
+        run: async () => {
+          const reading = await fetchKimiUsage(from, now, "day");
+          return !!reading.rate_limits || !hadReading("kimi");
+        },
       });
     }
     // provider 目标 = 历史出现过的源 ∪ 本机有凭证的源（本地文件探测）
@@ -279,10 +303,10 @@ export function useQuotaData(): QuotaCockpitState {
       return;
     }
     for (const { source, has } of withCredentials) {
-      if (has || historySourcesRef.current.has(source)) {
+      if (has || hadReading(source)) {
         tasks.push({
           name: sourceLabelOf(source),
-          run: () => fetchProviderQuota(source),
+          run: () => queryProvider(source, true),
         });
       }
     }
@@ -290,7 +314,7 @@ export function useQuotaData(): QuotaCockpitState {
     await Promise.all(
       tasks.map(async ({ name, run }) => {
         try {
-          await run();
+          if (!await run()) failures.push(name);
         } catch {
           failures.push(name); // 单源失败不阻塞其他源
         }

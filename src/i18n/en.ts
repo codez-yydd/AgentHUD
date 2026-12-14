@@ -1713,7 +1713,7 @@ export const en: typeof zh = {
       "Query every source live and record fresh samples (everything else on this page reads local data only, no network requests)",
     "dashboard.quota.refreshing": "Querying…",
     "dashboard.quota.refreshFailed":
-      "Live queries failed for some sources (local history unaffected): {names}",
+      "Some quotas for {names} could not be refreshed. Check the local sample time.",
     // Freshness pill in the header
     "dashboard.quota.liveLabel": "Local samples",
 

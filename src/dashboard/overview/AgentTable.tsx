@@ -16,7 +16,7 @@ import { codexSampleInfo, isGeminiModel } from "../../agentQuota";
  */
 import { Fragment, useId, useState } from "react";
 import { BrandIcon } from "../../BrandIcon";
-import { formatCost, formatResetStamp, formatTokensLocale } from "../../format";
+import { quotaPercentText, formatCost, formatResetStamp, formatTokensLocale } from "../../format";
 import { useI18n } from "../../i18n";
 import { remainingGradient, remainingTextColor } from "../../widgets";
 import type { Currency } from "../../types";
@@ -162,6 +162,12 @@ export function AgentTable({
                           <QuotaCell row={row} />
                         </td>
                         <td className="db-table__quota--compact">
+                          {row.quota?.window === "hour5" && row.quota.localEstimate && (
+                            <div className="db-quota__label">{t("summary.opencodeEstimated")}</div>
+                          )}
+                          {row.quota?.window === "hour5" && row.quota.codexSample?.origin === "rollout" && (
+                            <div className="db-quota__label">{codexSampleInfo(row.quota.codexSample, t)?.label}</div>
+                          )}
                           <Hour5Cell hour5={row.quota?.hour5 ?? null} />
                         </td>
                       </tr>
@@ -251,7 +257,7 @@ function costCellText(
 
 function QuotaCell({ row }: { row: AgentRow }) {
   const { t } = useI18n();
-  if (!row.quota) {
+  if (!row.quota || row.quota.window === "hour5") {
     return <span className="db-table__dash num">--</span>;
   }
   const { remainingPct, resetAt, window, fixed30 } = row.quota;
@@ -262,13 +268,14 @@ function QuotaCell({ row }: { row: AgentRow }) {
   const showMonthlyReset = monthlyResetAt != null && monthlyResetAt > Date.now();
   return (
     <div className="db-quota" title={sample?.warning ?? sample?.label}>
+      {row.quota.localEstimate && <div className="db-quota__label">{t("summary.opencodeEstimated")}</div>}
       {sample?.warning && <div className="db-quota__label">{sample.label}</div>}
       <div className="db-quota__row">
         <span
           className="db-quota__pct num"
           style={{ color: remainingTextColor(remainingPct) }}
         >
-          {Math.round(remainingPct)}%
+          {quotaPercentText(remainingPct)}%
         </span>
         <span className="db-quota__label">
           {window === "billing"
@@ -298,7 +305,7 @@ function QuotaCell({ row }: { row: AgentRow }) {
               className="db-quota__pct num"
               style={{ color: remainingTextColor(monthly.remainingPct) }}
             >
-              {Math.round(monthly.remainingPct)}%
+              {quotaPercentText(monthly.remainingPct)}%
             </span>
             <span className="db-quota__label">
               {fixed30 ? t("stats.codex30d") : t("dashboard.overview.monthlyShort")}
@@ -353,7 +360,7 @@ function Hour5Cell({ hour5 }: { hour5: Hour5Info | null }) {
           className="db-quota__pct num"
           style={{ color: remainingTextColor(remaining) }}
         >
-          {Math.round(remaining)}%
+          {quotaPercentText(remaining)}%
         </span>
         {showReset && resetAt != null && (
           <span className="db-quota__reset num">

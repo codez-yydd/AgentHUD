@@ -402,7 +402,9 @@ export function buildQuotaTimelines(
       (snapshot) => snapshot.source === agent
     );
     const windowKey = currentQuotaKey(snapshots, fallback);
-    if (snapshots.length === 0) continue; // 无采样的 Agent 不建空系列
+    if (!snapshots.length) continue;
+    const latest = snapshots.reduce((a, b) => a.ts > b.ts ? a : b);
+    if (!latest.windows.some(w => w.key === windowKey && clampUsedPct(w.used_pct) != null)) continue;
     const timeline: QuotaTimeline = {
       windowKey,
       series: { id: agent, agent, account: null, label: AGENT_META[agent].label },
@@ -413,7 +415,7 @@ export function buildQuotaTimelines(
       if (!window) continue;
       const usedPct = clampUsedPct(window.used_pct);
       if (usedPct == null) continue;
-      const hour5 = snapshot.windows.find((item) => item.key === "hour5");
+      const hour5 = windowKey === "hour5" ? null : snapshot.windows.find((item) => item.key === "hour5");
       timeline.samples.push({
         ts: snapshot.ts,
         usedPct,

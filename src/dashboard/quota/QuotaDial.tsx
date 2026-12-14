@@ -9,6 +9,7 @@
  * （控制台旧 150px 刻度表盘的 hero 形态已随深色控制台一并移除——顶栏
  * 改用 CockpitDeck 内的中性分段圆环。）
  */
+import { quotaPercentText } from "../../format";
 import type { CSSProperties } from "react";
 
 const CX = 60;
@@ -70,7 +71,7 @@ export function QuotaDial({ pct, size, tone, label }: QuotaDialProps) {
 
       <div className="db-qc-dial__center">
         <span className="db-qc-dial__value num">
-          {Math.round(clamped)}
+          {quotaPercentText(clamped)}
           <small>%</small>
         </span>
       </div>

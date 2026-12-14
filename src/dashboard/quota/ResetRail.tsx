@@ -7,7 +7,7 @@
  * 右侧数量元信息），下方是卡片本体（条目列表）。
  */
 import type { CSSProperties } from "react";
-import { formatResetStamp } from "../../format";
+import { quotaPercentText, formatResetStamp } from "../../format";
 import type { TFn } from "../../i18n";
 import {
   formatDateTime,
@@ -97,7 +97,7 @@ export function ResetRail({
                       className="db-qc-reset__pct num"
                       style={{ color: tone }}
                     >
-                      {Math.round(item.remainingPct)}%
+                      {quotaPercentText(item.remainingPct)}%
                     </span>
                   </div>
                 </li>

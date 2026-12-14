@@ -13,7 +13,7 @@
  * 两点之间沿用上一次读数才是真实含义，不做线性插值），与对比页一致。
  */
 import { useId, useMemo, useState } from "react";
-import { formatResetStamp } from "../../format";
+import { quotaPercentText, formatResetStamp } from "../../format";
 import { useI18n } from "../../i18n";
 import { Skeleton } from "../primitives";
 import { dateLabel } from "../compare/model";
@@ -290,7 +290,7 @@ export function RemainingTrendCard({
               <span className="num">
                 {hoverPoint == null
                   ? t("dashboard.sync.noData")
-                  : `${Math.round(hoverPoint.remaining)}%`}
+                  : `${quotaPercentText(hoverPoint.remaining)}%`}
               </span>
             </div>
           </div>

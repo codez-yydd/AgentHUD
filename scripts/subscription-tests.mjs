@@ -28,8 +28,8 @@ try {
   const { cursorTotalOnly, claudeModelWindows, claudeSpending } = await server.ssrLoadModule("/src/agentQuota.ts");
   const { mergeAgentQuotaSnapshots, calculateAgentQuotaDeltas, currentLoginDeltas } = await server.ssrLoadModule("/src/agentQuota.ts");
   const [
-    { agentQuotasFrom, overviewLedger, codexQuotaFromRate },
-    { reusableLocalTotals }, { matchingCodexAnalysis }, { codexSampleInfo },
+    { agentQuotasFrom, overviewLedger, codexQuotaFromRate, providerQuotaFrom },
+    { reusableLocalTotals }, { matchingCodexAnalysis, providerRefreshFailed }, { codexSampleInfo },
   ] = await Promise.all([
     "/src/dashboard/overview/useOverviewData.ts", "/src/dashboard/compare/useCompareData.ts",
     "/src/dashboard/quota/useQuotaData.ts", "/src/agentQuota.ts",
@@ -68,7 +68,11 @@ try {
   assert.equal(info.remainingPct, 100);
   assert.equal(info.codexSample.observed_at, observed_at);
   assert.equal(codexQuotaFromRate({ ...offline, secondary_pct: 80 }).fixed30.remainingPct, 100);
-  assert.equal(codexQuotaFromRate({ primary_pct: 55 }), null);
+  const shortLog = codexQuotaFromRate({ origin: "rollout", observed_at, primary_pct: 55 });
+  assert.equal(shortLog.window, "hour5");
+  assert.equal(shortLog.hour5.remainingPct, 45);
+  assert.equal(shortLog.codexSample.observed_at, observed_at);
+  assert.equal(codexQuotaFromRate({ primary_pct: NaN }), null);
   for (const lang of [zh, en]) {
     const translate = (key, values) => lang[key].replace("{time}", values?.time ?? "");
     const log = codexSampleInfo(info.codexSample, translate);
@@ -82,10 +86,54 @@ try {
     assert.equal(codexSampleInfo({ origin: "rollout", observed_at: NaN }, translate).warning,
       lang["stats.codexFallbackUnknown"]);
   }
+  const { quotaPercentText } = await server.ssrLoadModule("/src/format.ts");
+  assert.deepEqual([0, 0.01, 0.5, 1, 32.3, 99.5, 99.99, 100].map(quotaPercentText),
+    ["0", "<0.1", "0.5", "1", "32", "99.5", ">99.9", "100"]);
   const { windowLabel } = await server.ssrLoadModule("/src/dashboard/quota/format.ts");
   const snapshot = (source, ts, key, used_pct) => ({
     source, ts, plan_type: null, windows: [{ key, used_pct, reset_at: 90000 }],
   });
+  for (const source of ["codex", "kimi", "claude"]) {
+    const rows = [
+      { ...snapshot(source, 1000, "weekly", 95), login_period: "same" },
+      { ...snapshot(source, 3000, "hour5", 0), login_period: "same" },
+    ];
+    const short = agentQuotasFrom(rows).get(source);
+    assert.equal(short.window, "hour5");
+    assert.equal(short.hour5.remainingPct, 100);
+    const timeline = compare.buildQuotaTimelines([], rows, [source], null);
+    assert.equal(timeline[0].windowKey, "hour5");
+    assert.deepEqual(timeline[0].samples.map(s => s.usedPct), [0]);
+    assert.equal(timeline[0].samples[0].hour5UsedPct, null);
+    assert.equal(compare.buildQuotaMatrix(timeline)[0].cells[0].windowKind, "hour5");
+  }
+  const plan = (credentialId, values, status = "ok") => ({
+    credentialId, status, windows: Object.entries(values).map(([key, usedPercent]) => ({ key, usedPercent })),
+  });
+  const estimate = plan("local", { hour5: 45, weekly: 40, monthly: 15 });
+  const official = plan("official", { monthly: 25 });
+  const expired = plan("expired", { weekly: 40 }, "expired");
+  const monthlyGo = providerQuotaFrom("opencodego", [estimate, expired, official]);
+  assert.equal(monthlyGo.window, "monthly");
+  assert.equal(monthlyGo.remainingPct, 75);
+  assert.equal(monthlyGo.localEstimate, false);
+  assert.equal(monthlyGo.monthly, null);
+  assert.equal(monthlyGo.hour5, null);
+  const localGo = providerQuotaFrom("opencodego", [estimate, expired]);
+  assert(localGo.localEstimate);
+  assert.equal(localGo.monthly.remainingPct, 85);
+  assert.equal(providerQuotaFrom("opencodego", [plan("a", { hour5: 0.5 })]).hour5.remainingPct, 99.5);
+  assert.equal(providerQuotaFrom("opencodego", [plan("a", { weekly: 40 }, "pending")]), null);
+  assert.equal(providerQuotaFrom("minimax", [expired, plan("b", { weekly: NaN })]), null);
+  const mini = providerQuotaFrom("minimax", [expired, plan("local", { interval: 0 })]);
+  assert.equal(mini.window, "hour5");
+  assert.equal(mini.localEstimate, false);
+  assert.equal(mini.hour5.remainingPct, 100);
+  assert(providerRefreshFailed([estimate, expired], true));
+  assert(providerRefreshFailed([plan("b", {}, "error")], false));
+  assert(providerRefreshFailed([], true));
+  assert(!providerRefreshFailed([], false));
+  assert(!providerRefreshFailed([official], true));
   const mixed = mergeAgentQuotaSnapshots([
     { ...snapshot("codex", 1000, "weekly", 98), login_period: "x" },
     { ...snapshot("codex", 2000, "codex_30d", 0), login_period: "x" },
@@ -335,6 +383,18 @@ try {
   const sample = (source, ts, key, pct, label = "A") => ({
     source, ts, label, windows: key ? [{ key, used_pct: pct, reset_at: null }] : [],
   });
+  for (const [source, key] of [["minimax", "interval"], ["opencodego", "monthly"]]) {
+    const provider = [
+      sample(source, 2, key, 0), sample(source, 1, "weekly", 90),
+      sample(source, 1, "weekly", 30, "B"),
+      { ...sample(source, 2, null, null, "B"), message: "expired" },
+    ];
+    const active = model.buildCockpitSeries({ zai: [], agent: [], accounts: null, provider });
+    assert.equal(active.length, 1);
+    assert.deepEqual(active[0].windows.map(w => w.key), [key]);
+    assert.equal(model.worstRemainingOf(active[0]), 100);
+    for (const lang of [zh, en]) assert.notEqual(windowLabel(k => lang[k], key), key);
+  }
   const series = model.buildCockpitSeries({
     zai: [], agent: [], accounts: null,
     provider: [
