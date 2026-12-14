@@ -1,3 +1,4 @@
+import { CopilotUsageLink } from "../../CopilotUsageLink";
 import { copilotQuotaNote, copilotQuotaRows, useCopilotQuota } from "../../copilotQuota";
 import { quotaPercentText } from "../../format";
 import { useI18n } from "../../i18n";
@@ -33,7 +34,7 @@ export function CopilotQuotaMeters({ snapshot }: { snapshot: CopilotQuota }) {
           </div>
         ))}
       </div>
-      <p>{copilotQuotaNote(snapshot, t)}</p>
+      <p>{copilotQuotaNote(snapshot, t)} <CopilotUsageLink className="db-linkbtn" /></p>
     </>
   );
 }
@@ -55,7 +56,9 @@ export function CopilotQuotaCard() {
       action={<button type="button" className="db-btn" disabled={loading} onClick={check}>{button}</button>}
     >
       <div role="status" aria-busy={loading}>
-        {snapshot ? <CopilotQuotaMeters snapshot={snapshot} /> : message}
+        {snapshot ? <CopilotQuotaMeters snapshot={snapshot} /> : (
+          <>{message} {!loading && <CopilotUsageLink className="db-linkbtn" />}</>
+        )}
       </div>
     </Card>
   );

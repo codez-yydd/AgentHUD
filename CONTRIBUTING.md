@@ -30,6 +30,7 @@
 | `usedPercent` | 所有预期出现的窗口和已用百分比，范围 0 到 100。没有窗口用 `{}`，确定为零则写 0 |
 | `resetMs` | 可选。仅列出有完整重置时间的窗口。统一使用 2030-01-01 UTC 零点，对应秒值 1893456000、毫秒值 1893456000000 |
 | `balanceUsd` | 可选。预期美元余额。零余额写 0，未知则省略 |
+| `creditsUsed` | 仅 Copilot 可选。账号快照明确返回的本期已用 AI 积分。没有读数就省略，不从请求数或百分比推算 |
 
 先运行下面第一条命令。它只需要 Node.js，按服务检查文件、字段、字符串和数字范围。检查无法判断数字是否真实，请在提交前自行检查改动。第二条命令调用实际解析器，无需账号。完整构建环境见[中文说明](README.zh-CN.md#从源码构建)。
 
@@ -61,6 +62,7 @@ Append a hand-written object to one of the [sample arrays](src-tauri/fixtures/qu
 - `usedPercent` lists every expected window with its used percentage from 0 to 100. Use `{}` for no windows and 0 for measured zero.
 - Optional `resetMs` maps windows to full resets. Use midnight UTC on January 1, 2030 (1893456000 seconds or 1893456000000 milliseconds).
 - Optional `balanceUsd` is the expected dollar balance. Omit it for unknown and use 0 for zero.
+- Optional `creditsUsed` applies only to Copilot. Use an explicit account credit count and omit it when unavailable. Never derive it from requests or percentages.
 
 Run the two commands above before submitting. The first needs only Node.js and checks file names, fields and allowed values. Review the diff yourself since a program cannot tell whether a number is fictional. The second uses the actual parsers without account access. See [build prerequisites](README.md#build-from-source).
 

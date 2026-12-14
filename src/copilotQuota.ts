@@ -13,10 +13,13 @@ export function copilotErrorCode(error: unknown) {
 }
 
 export function copilotQuotaRows(snapshot: CopilotQuota, t: TFn) {
-  return snapshot.meters.map((meter) => {
+  const rows = snapshot.meters.map((meter) => {
     const remaining = meter.unlimited ? null : meter.remainingPct;
     const details = [];
-    if (meter.unlimited) details.push(t("stats.copilotQuota.unlimited"));
+    if (meter.unlimited) {
+      details.push(t(meter.key === "premium_interactions" && snapshot.usageBased
+        ? "stats.copilotQuota.noRequestCap" : "stats.copilotQuota.unlimited"));
+    }
     if (meter.used != null) {
       const n = meter.total == null ? String(meter.used) : `${meter.used} / ${meter.total}`;
       details.push(t("stats.copilotQuota.used", { n }));
@@ -43,11 +46,20 @@ export function copilotQuotaRows(snapshot: CopilotQuota, t: TFn) {
       below: details.join(" · "),
     };
   });
+  if (snapshot.creditsUsed == null) return rows;
+  return [{
+    key: "credits",
+    label: t("stats.copilotQuota.credits"),
+    remaining: null,
+    resetAt: null,
+    below: t("stats.copilotQuota.used", { n: String(snapshot.creditsUsed) }),
+  }, ...rows];
 }
 
 export function copilotQuotaNote(snapshot: CopilotQuota, t: TFn) {
   const messages = [];
-  if (snapshot.usageBased) messages.push(t("stats.copilotQuota.usageBased"));
+  if (snapshot.creditsUsed != null) messages.push(t("stats.copilotQuota.creditSource"));
+  else if (snapshot.usageBased) messages.push(t("stats.copilotQuota.usageBased"));
   if (snapshot.plan === "business" || snapshot.plan === "enterprise") {
     messages.push(t("stats.copilotQuota.seat"));
   }

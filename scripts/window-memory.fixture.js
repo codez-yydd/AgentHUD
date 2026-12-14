@@ -26,6 +26,7 @@ let signedIn = false;
 let copilotPeriod = "first";
 let copilotCalls = 0;
 let copilotReads = 0;
+const openedUrls = [];
 let delayCopilotRead = false;
 let error;
 window.isTauri = true;
@@ -44,10 +45,15 @@ function assert(ok, message) {
 }
 mockWindows(dashboard ? "main-window" : "panel");
 mockIPC(async (cmd, args) => {
+  if (cmd === "plugin:opener|open_url") {
+    openedUrls.push(args.url);
+    return;
+  }
   if (cmd === "get_copilot_quota") {
     copilotCalls++;
     return {
       sampledAt: Date.now(), loginPeriod: copilotPeriod ?? undefined, plan: "enterprise",
+      creditsUsed: 17.25, usageBased: true,
       meters: [{ key: "chat", unlimited: false, remainingPct: 37 }],
     };
   }
@@ -74,7 +80,7 @@ mockIPC(async (cmd, args) => {
     return;
   }
   if (cmd === "poll_kimi_device_auth") {
-    polls.push([args.sessionId, Date.now()]);
+    polls.push([args.sessionId, performance.now()]);
     if (args.sessionId === "2") {
       await pause(500);
       return { status: "success" };
@@ -411,8 +417,10 @@ async function checkDeviceLogin(shell) {
   assert(!shell.querySelector(".db-confirm__actions"), "Manual save still enabled during OAuth");
   await pause(30300);
   const times = polls.filter(([id]) => id === "3").map(([, time]) => time);
-  assert(times.length === 4 && times[1] - times[0] >= 9000 && times[2] - times[1] >= 7000 &&
-    times[3] - times[2] >= 12000, "Backoff did not persist across polls");
+  // Use monotonic elapsed time and allow for browser clock quantization.
+  const gaps = times.slice(1).map((time, index) => time - times[index]);
+  assert(times.length === 4 && [9000, 7000, 12000].every((ms, i) => gaps[i] >= ms - 1),
+    "Backoff did not persist across polls, observed gaps (ms) " + gaps.join(", "));
   assert(!shell.querySelector(".db-cred") && shell.textContent.includes("Kimi test account"),
     "Successful login did not refresh saved accounts");
   assert(cancelledLogins.join(",") === "1,2", "Completed login was cancelled");
@@ -460,7 +468,7 @@ async function checkCopilotLogin(shell) {
     assert(button(), "No Copilot query button");
     button().click();
     await pause(100);
-    assert(content().includes("37%") && content().includes("Enterprise"), "Missing Copilot quota " + copilotCalls + " " + content().slice(0, 190));
+    assert(content().includes("37%") && content().includes("17.25") && content().includes("Enterprise"), "Missing Copilot quota " + copilotCalls + " " + content().slice(0, 190));
   };
   const focus = () => window.dispatchEvent(new Event("focus"));
   focus();
@@ -475,7 +483,7 @@ async function checkCopilotLogin(shell) {
   await pause(100);
   show(true);
   await pause(150);
-  assert(!content().includes("37%") && !content().includes("Enterprise"), "Old account survived return");
+  assert(!content().includes("37%") && !content().includes("17.25") && !content().includes("Enterprise"), "Old account survived return");
   await query();
   delayCopilotRead = true;
   copilotPeriod = null;
@@ -496,6 +504,12 @@ async function checkCopilotLogin(shell) {
   await pause(100);
   assert(!content().includes("37%"), "Unverifiable reading survived focus");
   assert(copilotCalls === 4, "Local rechecks launched the Copilot CLI");
+  assert(!openedUrls.length, "Opened a URL without a click");
+  const link = [...shell.querySelectorAll("button")].find(b => b.textContent.includes("GitHub.com"));
+  assert(link, "Missing usage link after a CLI lookup without credits");
+  link.click();
+  await pause(100);
+  assert(openedUrls.join() === "https://github.com/settings/copilot", "Unexpected Copilot link");
 }
 
 async function run() {

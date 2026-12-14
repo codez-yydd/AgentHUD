@@ -43,5 +43,44 @@
       "quotaSnapshots": {"chat": {"remainingPercentage": 0, "usageAllowedWithExhaustedQuota": false}, "completions": {"isUnlimitedEntitlement": true}}
     },
     "usedPercent": {"chat": 100}
+  },
+  {
+    "input": {
+      "copilotUser": {"copilot_plan": "enterprise", "token_based_billing": true, "quota_snapshots": {
+        "premium_interactions": {"credits_used": "37.25"},
+        "chat": {"credits_used": 37.25}, "completions": {"credits_used": 37.25}
+      }},
+      "quotaSnapshots": {"premium_interactions": {"isUnlimitedEntitlement": true}, "chat": {"remainingPercentage": 25}}
+    },
+    "usedPercent": {"chat": 75},
+    "creditsUsed": 37.25
+  },
+  {
+    "input": {
+      "copilotUser": {"copilot_plan": "business", "token_based_billing": true, "quota_snapshots": {
+        "premium_interactions": {"credits_used": 0}
+      }},
+      "quotaSnapshots": {}
+    },
+    "usedPercent": {},
+    "creditsUsed": 0
+  },
+  {
+    "input": {
+      "copilotUser": {"copilot_plan": "individual", "token_based_billing": true, "quota_snapshots": {
+        "premium_interactions": {"credits_used": 0, "overage_count": 3}
+      }},
+      "quotaSnapshots": {"premium_interactions": {"usedRequests": 203, "entitlementRequests": 200, "overage": 3}}
+    },
+    "usedPercent": {"premium_interactions": 100}
+  },
+  {
+    "input": {
+      "copilotUser": {"copilot_plan": "free", "token_based_billing": false, "quota_snapshots": {
+        "premium_interactions": {"credits_used": 0}, "chat": {"credits_used": 15}
+      }},
+      "quotaSnapshots": {"chat": {"usedRequests": 2, "entitlementRequests": 10}}
+    },
+    "usedPercent": {"chat": 20}
   }
 ]

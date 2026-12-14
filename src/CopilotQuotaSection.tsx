@@ -1,3 +1,4 @@
+import { CopilotUsageLink } from "./CopilotUsageLink";
 import { AGENT_COLOR } from "./agentVisibility";
 import { copilotQuotaNote, copilotQuotaRows, useCopilotQuota } from "./copilotQuota";
 import { formatResetStamp } from "./format";
@@ -15,7 +16,7 @@ export function CopilotQuotaReading({ snapshot }: { snapshot: CopilotQuota }) {
       meta={t("stats.copilotQuota.sample", { time: formatResetStamp(snapshot.sampledAt) })}
       tag={snapshot.plan && t(`stats.copilotQuota.${snapshot.plan}`)}
       rows={copilotQuotaRows(snapshot, t)}
-      foot={copilotQuotaNote(snapshot, t)}
+      foot={<>{copilotQuotaNote(snapshot, t)} <CopilotUsageLink className="p-link" /></>}
     />
   );
 }
@@ -40,6 +41,7 @@ export function CopilotQuotaSection() {
       ) : (
         <div className="p-card--frame p-crednote" role="status">
           <p>{message}</p>
+          {!loading && <CopilotUsageLink className="p-link" />}
         </div>
       )}
     </>

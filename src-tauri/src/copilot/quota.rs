@@ -37,6 +37,8 @@ pub(crate) struct Snapshot {
     plan: Option<Plan>,
     #[serde(skip_serializing_if = "Option::is_none")]
     usage_based: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    credits_used: Option<f64>,
     meters: Vec<Meter>,
 }
 
@@ -116,14 +118,14 @@ fn parse(result: &Value) -> Result<Snapshot, QuotaError> {
         .into_iter()
         .filter_map(|key| meter(key, snapshots.get(key)?))
         .collect();
-    if meters.is_empty() {
-        return Err(QuotaError::Unavailable);
-    }
+    // A verified seat can have an explicit credit count without request meters.
+    // Check for an empty result only after the optional account metadata.
     Ok(Snapshot {
         sampled_at: crate::provider_quota::now_ms(),
         login_period: None,
         plan: None,
         usage_based: None,
+        credits_used: None,
         meters,
     })
 }
@@ -139,7 +141,69 @@ enum Plan {
     Enterprise,
 }
 
+// The raw user snapshot may contain numeric strings. Never coerce a blank,
+// a boolean or an invalid counter into a zero usage report.
+fn counter(value: &Value) -> Option<f64> {
+    let value = value.as_f64().or_else(|| {
+        let raw = value.as_str()?.trim();
+        if raw.len() > 32 || !raw.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            return None;
+        }
+        raw.parse::<f64>().ok()
+    })?;
+    (0.0..=9_007_199_254_740_991.0)
+        .contains(&value)
+        .then_some(value)
+}
+
 impl Snapshot {
+    fn require_usage(self) -> Result<Self, QuotaError> {
+        if self.meters.is_empty() && self.credits_used.is_none() {
+            return Err(QuotaError::Unavailable);
+        }
+        Ok(self)
+    }
+
+    // Only accept an explicit account counter from the same authenticated
+    // identity. Multiple buckets can describe one pool. The SDK's request
+    // entitlement, session cost and overage are never a credit denominator.
+    // An explicit false from either billing flag suppresses the counter while
+    // usage_based retains account-level priority in apply_user.
+    fn seat_credits(
+        &self,
+        premium: &Value,
+        account_billing: Option<bool>,
+        premium_billing: Option<bool>,
+    ) -> Option<f64> {
+        let used = counter(&premium["credits_used"])?;
+        let billed = account_billing.or(premium_billing);
+        if account_billing == Some(false)
+            || premium_billing == Some(false)
+            || (billed.is_none() && used == 0.0)
+        {
+            return None;
+        }
+        let live = self.meters.iter().find(|m| m.key == "premium_interactions");
+        if used == 0.0
+            && (counter(&premium["overage_count"]).is_some_and(|n| n > 0.0)
+                || live.is_some_and(|m| m.overage.is_some()))
+        {
+            return None;
+        }
+        // The optional auth metadata can lag behind the live quota RPC.
+        if !premium["quota_reset_at"].is_null() && premium["quota_reset_at"] != 0 {
+            let reset = premium["quota_reset_at"].as_i64()?;
+            if reset <= self.sampled_at / 1000
+                || live
+                    .and_then(|m| m.resets_at)
+                    .is_some_and(|ms| ms / 1000 != reset)
+            {
+                return None;
+            }
+        }
+        Some(used)
+    }
+
     fn apply_user(&mut self, user: &Value) {
         self.plan = match user["copilot_plan"].as_str() {
             Some("free") => Some(Plan::Free),
@@ -148,7 +212,11 @@ impl Snapshot {
             Some("enterprise") => Some(Plan::Enterprise),
             _ => None,
         };
-        self.usage_based = user["token_based_billing"].as_bool();
+        let premium = &user["quota_snapshots"]["premium_interactions"];
+        let account_billing = user["token_based_billing"].as_bool();
+        let premium_billing = premium["token_based_billing"].as_bool();
+        self.usage_based = account_billing.or(premium_billing);
+        self.credits_used = self.seat_credits(premium, account_billing, premium_billing);
     }
 
     fn attach_identity(&mut self, status: &Value, identity: &Value) -> Result<(), QuotaError> {
@@ -392,7 +460,7 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
             .as_str()
             .zip(auth["login"].as_str())
             .and_then(|(host, name)| login::account(host, name));
-        Ok((snapshot, account))
+        Ok((snapshot.require_usage()?, account))
     }
 }
 
@@ -494,6 +562,8 @@ mod tests {
                 );
                 assert_eq!(snap.usage_based, user["token_based_billing"].as_bool());
             }
+            let snap = snap.require_usage().unwrap();
+            assert_eq!(snap.credits_used, case.credits_used);
             case.check_values(
                 snap.meters
                     .iter()
@@ -501,6 +571,124 @@ mod tests {
                 None,
             );
         }
+    }
+
+    #[test]
+    fn credit_counters_are_scoped_to_one_verified_premium_snapshot() {
+        let auth = json!({"host":"github.com","login":"demo"});
+        let mut snapshot = parse(&json!({"quotaSnapshots":{"premium_interactions":{
+            "remainingPercentage":60, "entitlementRequests":100, "usedRequests":40,
+            "resetDate":"2030-01-01T00:00:00Z"
+        }}}))
+        .unwrap();
+        snapshot.sampled_at = 1893455990000;
+        let user = json!({"quota_snapshots":{
+            "premium_interactions":{"credits_used":"12.75","token_based_billing":true,"quota_reset_at":1893456000},
+            "chat":{"credits_used":12.75},"completions":{"credits_used":12.75}
+        }});
+        let mut info = json!({"host":"github.com","copilotUser":user});
+        snapshot.attach_identity(&auth, &info).unwrap();
+        assert_eq!(snapshot.credits_used, None);
+        info["login"] = json!("demo");
+        snapshot.attach_identity(&auth, &info).unwrap();
+        assert_eq!(snapshot.credits_used, Some(12.75));
+        assert_eq!(snapshot.usage_based, Some(true));
+        assert_eq!(snapshot.meters[0].remaining_pct, Some(60.0));
+        assert_eq!(snapshot.meters[0].used, Some(40.0));
+        assert_eq!(snapshot.meters[0].total, Some(100.0));
+        for reset in [1893455980, 1893457000] {
+            info["copilotUser"]["quota_snapshots"]["premium_interactions"]["quota_reset_at"] =
+                json!(reset);
+            snapshot.attach_identity(&auth, &info).unwrap();
+            assert_eq!(snapshot.credits_used, None);
+        }
+        info["copilotUser"]["quota_snapshots"]["premium_interactions"] =
+            json!({"token_based_billing":false,"credits_used":12});
+        snapshot.attach_identity(&auth, &info).unwrap();
+        assert_eq!(snapshot.credits_used, None);
+    }
+
+    #[test]
+    fn conflicting_billing_flags_hide_credits_and_keep_account_priority() {
+        let mut snapshot = parse(&json!({"quotaSnapshots":{
+            "premium_interactions":{
+                "remainingPercentage":60, "entitlementRequests":100, "usedRequests":40,
+                "resetDate":"2030-01-01T00:00:00Z"
+            },
+            "chat":{"remainingPercentage":48}
+        }}))
+        .unwrap();
+        let meters = serde_json::to_value(&snapshot.meters).unwrap();
+
+        for (account, detail, expected_usage_based) in
+            [(true, false, Some(true)), (false, true, Some(false))]
+        {
+            for used in [0.0, 12.75] {
+                snapshot.apply_user(&json!({
+                    "token_based_billing":account,
+                    "quota_snapshots":{"premium_interactions":{
+                        "token_based_billing":detail, "credits_used":used
+                    }}
+                }));
+                assert_eq!(snapshot.usage_based, expected_usage_based);
+                assert_eq!(snapshot.credits_used, None);
+                let wire = serde_json::to_value(&snapshot).unwrap();
+                assert!(wire.get("creditsUsed").is_none());
+                assert_eq!(wire["meters"], meters);
+            }
+        }
+
+        for (account, detail) in [(Some(true), None), (None, Some(true))] {
+            for (used, expected) in [(0.0, Some(0.0)), (7.5, Some(7.5))] {
+                let mut premium = json!({"credits_used":used});
+                if let Some(flag) = detail {
+                    premium["token_based_billing"] = json!(flag);
+                }
+                let mut user = json!({"quota_snapshots":{"premium_interactions":premium}});
+                if let Some(flag) = account {
+                    user["token_based_billing"] = json!(flag);
+                }
+                snapshot.apply_user(&user);
+                assert_eq!(snapshot.usage_based, Some(true));
+                assert_eq!(snapshot.credits_used, expected);
+                let wire = serde_json::to_value(&snapshot).unwrap();
+                assert_eq!(wire["creditsUsed"], json!(expected.unwrap()));
+                assert_eq!(wire["meters"], meters);
+            }
+        }
+    }
+
+    #[test]
+    fn missing_or_invalid_credits_never_create_a_zero_or_hide_request_meters() {
+        let mut snapshot =
+            parse(&json!({"quotaSnapshots":{"chat":{"remainingPercentage":48}}})).unwrap();
+        for value in [
+            json!(-1),
+            json!(true),
+            json!(null),
+            json!(""),
+            json!(" "),
+            json!("NaN"),
+            json!("1e8"),
+            json!("$12"),
+            json!(9007199254740992u64),
+        ] {
+            snapshot.apply_user(&json!({"token_based_billing":true,"quota_snapshots":{
+                "premium_interactions":{"credits_used":value},
+                "chat":{"credits_used":25}
+            }}));
+            assert_eq!(snapshot.credits_used, None);
+            assert_eq!(snapshot.meters[0].remaining_pct, Some(48.0));
+        }
+        snapshot.apply_user(&json!({"token_based_billing":true,"quota_snapshots":{
+            "premium_interactions":{"entitlement":100,"quota_remaining":80},
+            "completions":{"credits_used":20}
+        }}));
+        assert!(snapshot.credits_used.is_none());
+        assert!(serde_json::to_value(&snapshot)
+            .unwrap()
+            .get("creditsUsed")
+            .is_none());
     }
 
     #[test]
@@ -522,7 +710,7 @@ mod tests {
         assert_eq!(snap.meters[2].used, Some(12.0));
         let sentinel = meter("chat", &json!({"entitlementRequests":-1})).unwrap();
         assert!(sentinel.unlimited);
-        assert_eq!(parse(&json!({"quotaSnapshots":{"chat":{"remainingPercentage":101,"usedRequests":-1},"unknown":{}}})).unwrap_err(),QuotaError::Unavailable);
+        assert_eq!(parse(&json!({"quotaSnapshots":{"chat":{"remainingPercentage":101,"usedRequests":-1},"unknown":{}}})).unwrap().require_usage().unwrap_err(),QuotaError::Unavailable);
         assert_eq!(parse(&json!({})).unwrap_err(), QuotaError::Unsupported);
     }
 
@@ -678,6 +866,42 @@ mod tests {
             )
             .unwrap();
         assert_eq!(snapshot.plan, None);
+    }
+
+    #[test]
+    fn credits_without_request_meters_require_verified_metadata() {
+        let auth = json!({"isAuthenticated":true,"login":"demo","host":"github.com"});
+        for (login, expected) in [("demo", Ok(0.25)), ("different", Err(QuotaError::Changed))] {
+            let mut rpc = script(vec![
+                reply(1, json!({})),
+                reply(2, auth.clone()),
+                reply(3, json!({"quotaSnapshots":{}})),
+                reply(4, auth.clone()),
+                reply(
+                    5,
+                    json!({"authInfo":{"host":"github.com","login":login,"copilotUser":{
+                        "token_based_billing":true,
+                        "quota_snapshots":{"premium_interactions":{"credits_used":0.25,"unrelated":"secret"}}
+                    }}}),
+                ),
+            ]);
+            let result = run(rpc.quota()).map(|(snapshot, _)| {
+                let wire = serde_json::to_value(&snapshot).unwrap();
+                assert_eq!(wire["creditsUsed"], 0.25);
+                assert!(!wire.to_string().contains("secret"));
+                assert!(snapshot.meters.is_empty());
+                snapshot.credits_used.unwrap()
+            });
+            assert_eq!(result, expected);
+        }
+        let mut rpc = script(vec![
+            reply(1, json!({})),
+            reply(2, auth.clone()),
+            reply(3, json!({"quotaSnapshots":{}})),
+            reply(4, auth),
+            json!({"id":5,"error":{"code":-32601}}),
+        ]);
+        assert_eq!(run(rpc.quota()).unwrap_err(), QuotaError::Unavailable);
     }
 
     #[test]

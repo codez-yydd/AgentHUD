@@ -70,6 +70,11 @@ const copilotMeter = fields({
   resetDate: value => timestamp(value) || value === "2030-01-01",
   usageAllowedWithExhaustedQuota: oneOf(true, false), overageAllowedWithExhaustedQuota: oneOf(true, false),
 });
+const copilotCredits = fields({
+  credits_used: value => amount(value) || value === "37.25",
+  token_based_billing: oneOf(true, false), overage_count: amount,
+  quota_reset_at: oneOf(1893456000),
+});
 const providers = {
   copilot: {
     windows: ["premium_interactions", "chat", "completions"],
@@ -80,6 +85,9 @@ const providers = {
       copilotUser: fields({
         copilot_plan: oneOf("free", "individual", "business", "enterprise"),
         token_based_billing: oneOf(true, false),
+        quota_snapshots: fields({
+          premium_interactions: copilotCredits, chat: copilotCredits, completions: copilotCredits,
+        }),
       }),
     }),
   },
@@ -261,6 +269,7 @@ function accepts(provider, raw) {
     const validate = fields({
       input: provider.input, usedPercent: byWindow(pct), resetMs: byWindow(oneOf(1893456000000)),
       balanceUsd: amount,
+      ...(provider === providers.copilot ? { creditsUsed: amount } : {}),
     });
     return list((v) => validate(v) && object(v.input) && object(v.usedPercent)
       && Object.keys(v.resetMs ?? {}).every((key) => Object.hasOwn(v.usedPercent, key))
@@ -289,6 +298,9 @@ for (const [name, provider] of Object.entries(providers)) {
 
 // Test the guard independently of the checked-in examples.
 for (const [provider, input] of [
+  [providers.copilot, { copilotUser: { quota_snapshots: { premium_interactions: { credits_used: "private" } } } }],
+  [providers.copilot, { copilotUser: { quota_snapshots: { chat: { credits_used: -1 } } } }],
+  [providers.copilot, { copilotUser: { quota_snapshots: { premium_interactions: { login: "private" } } } }],
   [providers.copilot, { copilotUser: { organization_list: [] } }],
   [providers.copilot, { copilotUser: { copilot_plan: "custom" } }],
   [providers.copilot, { copilotUser: { token_based_billing: 1 } }],

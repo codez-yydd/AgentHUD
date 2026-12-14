@@ -581,6 +581,25 @@ try {
     });
     assert.doesNotMatch(personal, /组织共享预算|shared budgets|AI 积分|AI credit/);
   }
+  for (const component of [CopilotQuotaReading, CopilotQuotaMeters]) {
+    for (const creditsUsed of [0, 37.25]) {
+      const html = renderCopilotView(component, { snapshot: { ...seat, creditsUsed, meters: [] } });
+      assert.match(html, /本期 AI 积分|AI credits this cycle/);
+      assert.ok(html.includes("已用 " + creditsUsed) || html.includes("Used " + creditsUsed));
+      assert.doesNotMatch(html, /%|p-qbar|db-copilot-meter__track|stats\.copilotQuota/);
+    }
+    const html = renderCopilotView(component, { snapshot: {
+      ...seat, creditsUsed: 37.25, meters: [
+        { key: "premium_interactions", unlimited: true, remainingPct: null },
+        { key: "chat", used: 3, total: 4, remainingPct: 25 },
+      ],
+    } });
+    assert.equal(html.split("37.25").length, 2);
+    assert.match(html, /未设个人请求上限|No individual request cap/);
+    assert.match(html, /3 \/ 4/);
+    assert.match(html, /25%/);
+    assert.doesNotMatch(html, /37\.25%|37\.25 \/|100%/);
+  }
   assert.match(renderCopilotView(CopilotQuotaReading, { snapshot: seat }), /Enterprise/);
   assert.equal(renderCopilotView(CopilotQuotaMeters, { snapshot: seat })
     .match(/db-copilot-meter__track/g)?.length, 2);

@@ -1055,6 +1055,8 @@ export interface CopilotQuota {
   loginPeriod?: string;
   plan?: "free" | "individual" | "business" | "enterprise";
   usageBased?: boolean;
+  /** Explicit CLI account counter. No credit limit or remaining balance is inferred. */
+  creditsUsed?: number;
   meters: CopilotQuotaMeter[];
 }
 
