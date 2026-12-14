@@ -3,7 +3,7 @@
  *
  * 零自动 HTTP 铁律：页面加载只读三张本地历史表（zai / CLI 通道 / provider
  * 通道，最新快照即「当前值」，快照时间随行标注让用户知道新鲜度），
- * 不发任何网络请求；只有页头「刷新」按钮才触发各源 live 查询
+ * 不发任何网络请求；页头「刷新」按钮触发历史源 live 查询，Copilot 由独立卡片管理
  * （fetchQuota / fetch*Usage / fetchProviderQuota，Rust 侧均有 TTL 缓存，
  * 直接调安全），live 成功自然写入历史采样，完成后重读本地历史刷新整页。
  *

@@ -5646,6 +5646,50 @@ html.dark .db-shell-lights--blur .db-shell-light {
 
 /* 页头吸顶已由 .db-page__header 统一承担，本页不再做间距微调。 */
 
+.db-copilot-quota .db-card__head,
+.db-copilot-quota .db-card__headline {
+  flex-wrap: wrap;
+}
+
+.db-copilot-quota .db-card__body {
+  padding-top: 8px;
+  font-size: 12px;
+  color: var(--db-text-dim);
+}
+
+.db-copilot-meters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 16px 24px;
+  padding: 8px 0 14px;
+}
+
+.db-copilot-meter {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.db-copilot-meter__label {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  color: var(--db-text);
+}
+
+.db-copilot-meter__track {
+  height: 5px;
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--db-track);
+  margin: 3px 0;
+}
+
+.db-copilot-meter__track > div {
+  height: 100%;
+  border-radius: inherit;
+}
+
 /* 页头：宽窗内标题/说明占弹性列、操作区固定贴右，说明过长时只在左列
    换行而不是把操作区整体挤到第二行；≤1080px 恢复换行，避免左列过窄 */
 .db-qc-header {

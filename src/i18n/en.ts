@@ -199,6 +199,14 @@ export const en: typeof zh = {
     "stats.copilotQuota.refresh": "Refresh quota",
     "stats.copilotQuota.loading": "Checking…",
     "stats.copilotQuota.intro": "Check the account signed in to Copilot CLI on this device. No session history is needed.",
+    "stats.copilotQuota.free": "Free",
+    "stats.copilotQuota.individual": "Individual",
+    "stats.copilotQuota.business": "Business",
+    "stats.copilotQuota.enterprise": "Enterprise",
+    "stats.copilotQuota.usageBased": "Usage-based billing. Request limits do not show your AI credit balance.",
+    "stats.copilotQuota.seat": "These limits apply to your seat. Ask your admin about shared budgets.",
+    "stats.copilotQuota.scope": "Check separately. Results stay on this page and are excluded from totals and history.",
+    "stats.copilotQuota.left": "{pct}% left",
     "stats.copilotQuota.account": "Local CLI account",
     "stats.copilotQuota.sample": "Checked {time}",
     "stats.copilotQuota.note": "Refresh quota after switching accounts.",
@@ -1737,18 +1745,18 @@ export const en: typeof zh = {
     "dashboard.quota.errorTitle": "Failed to load",
     "dashboard.quota.errorReason": "Reason: {error}",
     "dashboard.quota.retry": "Reload",
-    "dashboard.quota.emptyTitle": "No quota records yet",
+    "dashboard.quota.emptyTitle": "No quota history yet",
     "dashboard.quota.emptyHint":
-      "Keep the app running to accumulate quota history, or hit Refresh to check every source's current quota.",
+      "Choose Refresh to update sources that support history.",
     // Local history channel names (joined in the partial-failure banner)
     "dashboard.quota.channelZai": "Z.ai",
     "dashboard.quota.channelAgent": "Codex / Claude / Cursor / Kimi",
     "dashboard.quota.channelProvider": "credential-based providers",
     "dashboard.quota.partialFailures":
       "Some history channels failed to load and are shown as no data: {names}",
-    // Header refresh button (the only entry allowed to trigger live queries)
+    // Header refresh button (history sources only)
     "dashboard.quota.refreshHint":
-      "Query every source live and record fresh samples (everything else on this page reads local data only, no network requests)",
+      "Update sources that support history and save local samples. Check Copilot separately.",
     "dashboard.quota.refreshing": "Querying…",
     "dashboard.quota.refreshFailed":
       "Some quotas for {names} could not be refreshed. Check the time on each account card.",

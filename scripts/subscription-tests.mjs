@@ -321,8 +321,11 @@ try {
     server.ssrLoadModule("/src/i18n/index.tsx"),
     server.ssrLoadModule("/src/QuotaEntryCard.tsx"),
   ]);
-  const { CopilotQuotaSection, CopilotQuotaReading, copilotErrorCode } =
-    await server.ssrLoadModule("/src/CopilotQuotaSection.tsx");
+  const [{ CopilotQuotaSection, CopilotQuotaReading }, { copilotErrorCode }, { CopilotQuotaCard, CopilotQuotaMeters }] = await Promise.all([
+    server.ssrLoadModule("/src/CopilotQuotaSection.tsx"),
+    server.ssrLoadModule("/src/copilotQuota.ts"),
+    server.ssrLoadModule("/src/dashboard/quota/CopilotQuotaCard.tsx"),
+  ]);
   const renderCopilot = (meters) => renderToStaticMarkup(
     createElement(I18nProvider, null, meters
       ? createElement(CopilotQuotaReading, { snapshot: { sampledAt: 1000, meters } })
@@ -353,6 +356,35 @@ try {
   assert.match(cpQuiet, /不限量|Unlimited/);
   assert.match(cpQuiet, /已用 20|Used 20/);
   assert.doesNotMatch(cpQuiet, /p-qbar|100%|stats\.copilotQuota/);
+  // Only the Copilot button is live. It has no series in the historical dashboard.
+  assert(!model.QUOTA_COCKPIT_SOURCES.includes("copilot"));
+  const renderCopilotView = (component, props) => renderToStaticMarkup(
+    createElement(I18nProvider, null, createElement(component, props))
+  );
+  assert.match(renderCopilotView(CopilotQuotaCard), /查询额度|Check quota/);
+  const seat = {
+    sampledAt: 1000, plan: "enterprise", usageBased: true,
+    meters: [
+      { key: "premium_interactions", remainingPct: 0, used: 20, total: 20, usageAfterLimit: false },
+      { key: "chat", unlimited: true, remainingPct: 100 },
+      { key: "completions", remainingPct: 99.5, resetsAt: 1893456000000 },
+    ],
+  };
+  for (const component of [CopilotQuotaReading, CopilotQuotaMeters]) {
+    const html = renderCopilotView(component, { snapshot: seat });
+    assert.match(html, /AI 积分|AI credit/);
+    assert.match(html, /组织共享预算|shared budgets/);
+    assert.match(html, /99\.5%/);
+    assert.match(html, /暂停使用|Usage paused/);
+    assert.doesNotMatch(html, /100%|stats\.copilotQuota/);
+    const personal = renderCopilotView(component, {
+      snapshot: { ...seat, plan: "individual", usageBased: false },
+    });
+    assert.doesNotMatch(personal, /组织共享预算|shared budgets|AI 积分|AI credit/);
+  }
+  assert.match(renderCopilotView(CopilotQuotaReading, { snapshot: seat }), /Enterprise/);
+  assert.equal(renderCopilotView(CopilotQuotaMeters, { snapshot: seat })
+    .match(/db-copilot-meter__track/g)?.length, 2);
   const renderClaude = (used, total, other = []) => renderToStaticMarkup(
     createElement(I18nProvider, null, createElement(QuotaEntryCard, {
       accent: "#d97948",

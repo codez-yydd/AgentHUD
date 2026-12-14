@@ -29,6 +29,10 @@ pub(crate) enum QuotaError {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Snapshot {
     sampled_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan: Option<Plan>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage_based: Option<bool>,
     meters: Vec<Meter>,
 }
 
@@ -113,8 +117,67 @@ fn parse(result: &Value) -> Result<Snapshot, QuotaError> {
     }
     Ok(Snapshot {
         sampled_at: crate::provider_quota::now_ms(),
+        plan: None,
+        usage_based: None,
         meters,
     })
+}
+
+// account.getCurrentAuth may include a credential-free CopilotUserResponse.
+// Do not export raw plan strings, organization names, analytics IDs, or cached balances.
+#[derive(Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+enum Plan {
+    Free,
+    Individual,
+    Business,
+    Enterprise,
+}
+
+impl Snapshot {
+    fn apply_user(&mut self, user: &Value) {
+        self.plan = match user["copilot_plan"].as_str() {
+            Some("free") => Some(Plan::Free),
+            Some("individual" | "individual_pro") => Some(Plan::Individual),
+            Some("business") => Some(Plan::Business),
+            Some("enterprise") => Some(Plan::Enterprise),
+            _ => None,
+        };
+        self.usage_based = user["token_based_billing"].as_bool();
+    }
+
+    fn attach_identity(&mut self, status: &Value, identity: &Value) -> Result<(), QuotaError> {
+        let (Some(login), Some(host)) = (status["login"].as_str(), status["host"].as_str()) else {
+            return Ok(());
+        };
+        let user = &identity["copilotUser"];
+        let Some(other_host) = identity["host"].as_str() else {
+            return Ok(());
+        };
+        // Some CLI versions return a base URL, others a bare host.
+        let normalize = |s: &str| {
+            s.trim_end_matches('/')
+                .trim_start_matches("https://")
+                .to_ascii_lowercase()
+        };
+        if normalize(host) != normalize(other_host) {
+            return Err(QuotaError::Changed);
+        }
+        let mut matched = false;
+        for name in [identity["login"].as_str(), user["login"].as_str()]
+            .into_iter()
+            .flatten()
+        {
+            if !name.eq_ignore_ascii_case(login) {
+                return Err(QuotaError::Changed);
+            }
+            matched = true;
+        }
+        if matched && !login.trim().is_empty() && !host.trim().is_empty() {
+            self.apply_user(user);
+        }
+        Ok(())
+    }
 }
 
 fn executable(path: &Path) -> bool {
@@ -278,7 +341,7 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
         Err(QuotaError::Unavailable)
     }
 
-    async fn quota(&mut self) -> Result<Snapshot, QuotaError> {
+    async fn verified_quota(&mut self) -> Result<(Snapshot, Value), QuotaError> {
         match self.call("connect").await {
             Err(QuotaError::Unsupported) => {
                 self.call("ping").await?;
@@ -303,7 +366,29 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
         {
             return Err(QuotaError::Changed);
         }
-        parse(&result)
+        Ok((parse(&result)?, auth))
+    }
+
+    async fn quota(&mut self) -> Result<Snapshot, QuotaError> {
+        let (mut snapshot, auth) =
+            tokio::time::timeout(Duration::from_secs(15), self.verified_quota())
+                .await
+                .map_err(|_| QuotaError::Timeout)??;
+        // This optional SDK method is absent on older CLIs. Run it last so a
+        // timeout cannot leave a partial frame before the mandatory identity check.
+        if auth["host"].is_string() && auth["login"].is_string() {
+            match tokio::time::timeout(
+                Duration::from_millis(1200),
+                self.call("account.getCurrentAuth"),
+            )
+            .await
+            {
+                Ok(Ok(info)) => snapshot.attach_identity(&auth, &info["authInfo"])?,
+                Ok(Err(QuotaError::Changed)) => return Err(QuotaError::Changed),
+                _ => {}
+            }
+        }
+        Ok(snapshot)
     }
 }
 
@@ -336,7 +421,7 @@ async fn query(mut command: Command) -> Result<Snapshot, QuotaError> {
         sequence: 0,
         watching_account: false,
     };
-    let result = tokio::time::timeout(Duration::from_secs(15), rpc.quota()).await;
+    let result = rpc.quota().await;
     drop(rpc);
     if tokio::time::timeout(Duration::from_millis(500), child.wait())
         .await
@@ -344,7 +429,7 @@ async fn query(mut command: Command) -> Result<Snapshot, QuotaError> {
     {
         let _ = child.kill().await;
     }
-    result.map_err(|_| QuotaError::Timeout)?
+    result
 }
 
 #[tauri::command]
@@ -362,7 +447,19 @@ mod tests {
     #[test]
     fn community_quota_samples() {
         for case in crate::quota_samples::cases(include_str!("../../fixtures/quota/copilot.json")) {
-            let snap = parse(&case.input).unwrap();
+            let mut snap = parse(&case.input).unwrap();
+            if let Some(user) = case.input.get("copilotUser") {
+                snap.attach_identity(
+                    &json!({"host":"github.com","login":"demo"}),
+                    &json!({"host":"github.com","login":"demo","copilotUser":user}),
+                )
+                .unwrap();
+                assert_eq!(
+                    serde_json::to_value(&snap.plan).unwrap(),
+                    user["copilot_plan"]
+                );
+                assert_eq!(snap.usage_based, user["token_based_billing"].as_bool());
+            }
             case.check_values(
                 snap.meters
                     .iter()
@@ -470,6 +567,13 @@ mod tests {
                 json!({"quotaSnapshots":{"chat":{"remainingPercentage":30,"secret":"hidden"}}}),
             ),
             reply(4, auth),
+            reply(
+                5,
+                json!({"authInfo":{"host":"private","login":"隐藏","copilotUser":{
+                    "copilot_plan":"business","token_based_billing":true,"analytics_tracking_id":"secret",
+                    "organization_login_list":["secret"],"quota_snapshots":{"chat":{"percent_remaining":99}}
+                }}}),
+            ),
         ]);
         let snap = serde_json::to_value(run(rpc.quota()).unwrap()).unwrap();
         assert!(snap["sampledAt"].as_i64().unwrap() > 0);
@@ -477,13 +581,16 @@ mod tests {
             snap["meters"],
             json!([{"key":"chat","unlimited":false,"remainingPct":30.0,"used":null,"total":null,"overage":null,"usageAfterLimit":null,"overageAllowed":null,"resetsAt":null,"resetDate":null}])
         );
-        assert_eq!(snap.as_object().unwrap().len(), 2);
+        assert_eq!(snap["plan"], "business");
+        assert_eq!(snap["usageBased"], true);
+        assert_eq!(snap.as_object().unwrap().len(), 4);
         let mut wire = rpc.output.as_slice();
         for (i, method) in [
             "connect",
             "auth.getStatus",
             "account.getQuota",
             "auth.getStatus",
+            "account.getCurrentAuth",
         ]
         .iter()
         .enumerate()
@@ -494,6 +601,98 @@ mod tests {
             );
         }
         assert!(wire.is_empty());
+    }
+
+    #[test]
+    fn scopes_plan_to_verified_identity() {
+        let mut snapshot =
+            parse(&json!({"quotaSnapshots":{"chat":{"remainingPercentage":42}}})).unwrap();
+        let status = json!({"host":"https://team.example/","login":"alice"});
+        let mut identity =
+            json!({"host":"team.example","login":"ALICE","copilotUser":{"login":"alice"}});
+        for (plan, expected) in [
+            ("individual", Some(Plan::Individual)),
+            ("individual_pro", Some(Plan::Individual)),
+            ("free", Some(Plan::Free)),
+            ("enterprise", Some(Plan::Enterprise)),
+            ("business", Some(Plan::Business)),
+            ("private-label", None),
+        ] {
+            identity["copilotUser"]["copilot_plan"] = json!(plan);
+            snapshot.attach_identity(&status, &identity).unwrap();
+            assert_eq!(snapshot.plan, expected);
+        }
+        assert!(!serde_json::to_string(&snapshot)
+            .unwrap()
+            .contains("private-label"));
+        for other in [
+            json!({"host":"other.example","login":"alice"}),
+            json!({"host":"team.example","login":"bob"}),
+            json!({"host":"team.example","login":"alice","copilotUser":{"login":"bob"}}),
+        ] {
+            assert_eq!(
+                snapshot.attach_identity(&status, &other),
+                Err(QuotaError::Changed)
+            );
+        }
+        snapshot
+            .attach_identity(
+                &status,
+                &json!({"host":"team.example","copilotUser":{"copilot_plan":"business"}}),
+            )
+            .unwrap();
+        assert_eq!(snapshot.plan, None);
+    }
+
+    #[test]
+    fn optional_metadata_does_not_replace_live_quota() {
+        let auth = json!({"isAuthenticated":true,"login":"alice","host":"github.com"});
+        for last in [
+            json!({"id":5,"error":{"code":-32601}}),
+            reply(5, json!({"authInfo":null})),
+            reply(
+                5,
+                json!({"authInfo":{"host":"github.com","login":"alice","copilotUser":{
+                    "copilot_plan":"private-label","token_based_billing":"invalid","organization_list":[{"name":"private"}]
+                }}}),
+            ),
+        ] {
+            let mut rpc = script(vec![
+                reply(1, json!({})),
+                reply(2, auth.clone()),
+                reply(
+                    3,
+                    json!({"quotaSnapshots":{"chat":{"remainingPercentage":70}}}),
+                ),
+                reply(4, auth.clone()),
+                last,
+            ]);
+            let snapshot = run(rpc.quota()).unwrap();
+            assert_eq!(snapshot.meters[0].remaining_pct, Some(70.0));
+            assert_eq!(snapshot.plan, None);
+            assert_eq!(snapshot.usage_based, None);
+        }
+    }
+
+    #[test]
+    fn rejects_account_change_during_optional_lookup() {
+        let auth = json!({"isAuthenticated":true,"login":"alice","host":"github.com"});
+        for last in [
+            json!({"method":"account.authChanged"}),
+            reply(5, json!({"authInfo":{"host":"github.com","login":"bob"}})),
+        ] {
+            let mut rpc = script(vec![
+                reply(1, json!({})),
+                reply(2, auth.clone()),
+                reply(
+                    3,
+                    json!({"quotaSnapshots":{"chat":{"remainingPercentage":70}}}),
+                ),
+                reply(4, auth.clone()),
+                last,
+            ]);
+            assert_eq!(run(rpc.quota()).unwrap_err(), QuotaError::Changed);
+        }
     }
 
     #[test]

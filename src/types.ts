@@ -1037,6 +1037,8 @@ export interface CopilotQuotaMeter {
 
 export interface CopilotQuota {
   sampledAt: number;
+  plan?: "free" | "individual" | "business" | "enterprise";
+  usageBased?: boolean;
   meters: CopilotQuotaMeter[];
 }
 

@@ -347,18 +347,18 @@ export const dashboard = {
   "dashboard.quota.errorTitle": "加载失败",
   "dashboard.quota.errorReason": "原因：{error}",
   "dashboard.quota.retry": "重新加载",
-  "dashboard.quota.emptyTitle": "还没有任何额度记录",
+  "dashboard.quota.emptyTitle": "暂无额度历史",
   "dashboard.quota.emptyHint":
-    "保持应用运行会自动积累额度历史，也可以点「刷新」立即查询各源当前额度",
+    "点击「刷新」可更新支持历史记录的来源。",
   // 本地历史读取通道名（单通道失败的弱提示拼接用）
   "dashboard.quota.channelZai": "智谱（Z.ai）",
   "dashboard.quota.channelAgent": "Codex / Claude / Cursor / Kimi",
   "dashboard.quota.channelProvider": "凭证型 Provider",
   "dashboard.quota.partialFailures":
     "部分通道历史读取失败，已按暂无历史数据展示：{names}",
-  // 页头刷新按钮（唯一允许触发 live 查询的入口）
+  // 页头刷新按钮（仅更新历史来源）
   "dashboard.quota.refreshHint":
-    "实时查询各源额度并写入本地历史采样（本页其余展示只读本地数据，不发网络请求）",
+    "查询支持历史记录的来源并写入本机采样。Copilot 需单独查询。",
   "dashboard.quota.refreshing": "查询中…",
   "dashboard.quota.refreshFailed":
     "{names} 的部分额度未能刷新。请查看各账号卡片上的采样时间。",

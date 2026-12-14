@@ -22,5 +22,26 @@
   {
     "input": {"quotaSnapshots": {"chat": {"usedRequests": 3}, "premium_interactions": {"entitlementRequests": 0, "remainingPercentage": 100, "overage": 2}}},
     "usedPercent": {}
+  },
+  {
+    "input": {
+      "copilotUser": {"copilot_plan": "individual", "token_based_billing": false},
+      "quotaSnapshots": {"premium_interactions": {"remainingPercentage": 30}}
+    },
+    "usedPercent": {"premium_interactions": 70}
+  },
+  {
+    "input": {
+      "copilotUser": {"copilot_plan": "business", "token_based_billing": true},
+      "quotaSnapshots": {"premium_interactions": {"entitlementRequests": -1, "isUnlimitedEntitlement": true}, "chat": {"remainingPercentage": 50}}
+    },
+    "usedPercent": {"chat": 50}
+  },
+  {
+    "input": {
+      "copilotUser": {"copilot_plan": "enterprise"},
+      "quotaSnapshots": {"chat": {"remainingPercentage": 0, "usageAllowedWithExhaustedQuota": false}, "completions": {"isUnlimitedEntitlement": true}}
+    },
+    "usedPercent": {"chat": 100}
   }
 ]

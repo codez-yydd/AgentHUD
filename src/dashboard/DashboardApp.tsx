@@ -469,7 +469,7 @@ export function DashboardApp() {
               ) : view === "compare" ? (
                 <ComparePage />
               ) : view === "quota" ? (
-                <QuotaPage onOpenTask={openRoute} />
+                <QuotaPage onOpenTask={openRoute} showCopilot={agentVisibility.copilot} />
               ) : view === "report" ? (
                 <ReportPage agentVisibility={agentVisibility} />
               ) : view === "sync" ? (

@@ -73,9 +73,15 @@ const copilotMeter = fields({
 const providers = {
   copilot: {
     windows: ["premium_interactions", "chat", "completions"],
-    input: fields({ quotaSnapshots: fields({
-      premium_interactions: copilotMeter, chat: copilotMeter, completions: copilotMeter,
-    }) }),
+    input: fields({
+      quotaSnapshots: fields({
+        premium_interactions: copilotMeter, chat: copilotMeter, completions: copilotMeter,
+      }),
+      copilotUser: fields({
+        copilot_plan: oneOf("free", "individual", "business", "enterprise"),
+        token_based_billing: oneOf(true, false),
+      }),
+    }),
   },
   longcat: {
     windows: ["quota", "fuel"],
@@ -283,6 +289,9 @@ for (const [name, provider] of Object.entries(providers)) {
 
 // Test the guard independently of the checked-in examples.
 for (const [provider, input] of [
+  [providers.copilot, { copilotUser: { organization_list: [] } }],
+  [providers.copilot, { copilotUser: { copilot_plan: "custom" } }],
+  [providers.copilot, { copilotUser: { token_based_billing: 1 } }],
   [providers.copilot, { login: "example", quotaSnapshots: {} }],
   [providers.copilot, { quotaSnapshots: { chat: { remainingPercentage: 101 } } }],
   [providers.copilot, { quotaSnapshots: { premium_interactions: { gitHubToken: "example" } } }],

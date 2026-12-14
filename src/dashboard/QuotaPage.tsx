@@ -19,7 +19,8 @@ import { usesLoginPeriod } from "../agentQuota";
  * 窄窗（≤1080px）时右栏落到阵列与趋势之间，仪表阵列保持两列。
  *
  * 数据获取（零自动 HTTP 铁律）：页面加载纯读三张本地历史表（最新快照即
- * 「当前值」，逐行标注快照时间让用户知道新鲜度）；只有页头「刷新」按钮
+ * 「当前值」，逐行标注快照时间让用户知道新鲜度）。Copilot 另有独立按钮，
+ * 不进入历史、汇总或重置时间线。历史来源由页头「刷新」按钮
  * 触发各源 live 查询（Rust 侧有 TTL 缓存），live 成功自然写入历史采样后
  * 重读本地刷新整页。见 quota/useQuotaData.ts 头注释。
  *
@@ -36,6 +37,7 @@ import { RemainingTrendCard } from "./quota/RemainingTrendCard";
 import { CockpitDeck } from "./quota/CockpitDeck";
 import type { TaskReminder } from "../types";
 import { CodexChanges } from "./quota/CodexChanges";
+import { CopilotQuotaCard } from "./quota/CopilotQuotaCard";
 import { CodexQuotaCard } from "./quota/CodexQuotaCard";
 import { InstrumentCard } from "./quota/InstrumentCard";
 import { ResetRail } from "./quota/ResetRail";
@@ -98,7 +100,10 @@ function startOfTrendWindow(nowMs: number): number {
   return d.getTime();
 }
 
-export function QuotaPage({ onOpenTask }: { onOpenTask: (target: TaskReminder) => void }) {
+export function QuotaPage({ onOpenTask, showCopilot }: {
+  onOpenTask: (target: TaskReminder) => void;
+  showCopilot: boolean;
+}) {
   const { t } = useI18n();
   const state = useQuotaData();
   const nowMs = useNow(30_000);
@@ -184,6 +189,8 @@ export function QuotaPage({ onOpenTask }: { onOpenTask: (target: TaskReminder) =
           </button>
         </div>
       </header>
+
+      {showCopilot && <CopilotQuotaCard />}
 
       {state.codexAnalysisStatus !== "hidden" && (
         <CodexQuotaCard
