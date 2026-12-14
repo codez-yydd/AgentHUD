@@ -249,6 +249,7 @@ export function NotifyPage({ draft }: PageProps) {
           <Row
             key={row.key}
             title={row.label}
+            desc={row.key === "notify.open.wechat" ? "仅唤起已运行的微信，路径用于优先选择窗口。" : undefined}
             tag={<UnsupportedTag draft={draft} keyName={row.key} />}
             rowKey={row.key}
           >

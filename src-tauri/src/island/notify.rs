@@ -20,7 +20,7 @@
 //! 一个贴在工作区右下角的小浮窗（无边框 + 置顶 + 工具窗口）。这里每秒
 //! `EnumWindows` 找一次这种窗口，发送人 / 正文用 UI Automation 读（读不到
 //! 就只提醒「新消息」），条目同样进消息列表。`island_notify_open` 供消息页
-//! 点按：优先聚焦已运行的来源应用，没运行才按常见安装路径启动。
+//! 点按。微信仅唤起已运行窗口，其他来源沿用配置路径和内置启动逻辑。
 //!
 //! 任务栏闪烁（B 路）：独立线程建一个**隐藏的顶层窗口**，用
 //! `RegisterShellHookWindow` + `RegisterWindowMessageW("SHELLHOOK")` 接收
@@ -39,6 +39,8 @@ use tauri::{AppHandle, Emitter};
 
 mod deepseek;
 mod tasks;
+#[cfg(any(target_os = "windows", test))]
+mod wechat;
 pub(super) mod mail;
 
 pub const NOTIFY_EVENT: &str = "zbar://island-notify";
@@ -852,7 +854,7 @@ fn mark_kind_read(kind: &str) {
 
 #[cfg(target_os = "windows")]
 fn open_message_app(kind: &str, exe: Option<&str>) -> Result<(), String> {
-    win::open_app(kind, exe)
+    wechat::open_source(kind, || win::focus_wechat(exe), || win::open_app(kind, exe))
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -979,7 +981,7 @@ pub(super) fn detect_open_path(kind: &str) -> Option<String> {
 mod win {
     //! 飞书 / 钉钉通知浮窗的识别、正文读取，以及「点消息打开应用」。
 
-    use super::{emit, flash_allowed, push_item, running, NotifyItem, NotifyPrefs, SYNTH_ID};
+    use super::{emit, flash_allowed, push_item, running, wechat, NotifyItem, NotifyPrefs, SYNTH_ID};
     use std::collections::HashMap;
     use std::ffi::c_void;
     use std::mem::size_of;
@@ -1012,12 +1014,12 @@ mod win {
     use windows::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, CreateWindowExW, DefWindowProcW, DeregisterShellHookWindow,
         DestroyWindow, DispatchMessageW, EnumWindows, GetClassNameW, GetForegroundWindow,
-        GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, IsWindowVisible, PostMessageW, PostQuitMessage, RegisterClassW,
+        GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, PostQuitMessage, RegisterClassW,
         RegisterShellHookWindow, RegisterWindowMessageW, SetForegroundWindow, ShowWindow,
         TranslateMessage, GWL_EXSTYLE, GWL_STYLE, HCURSOR, HICON, MSG, SW_RESTORE, WINDOW_EX_STYLE,
         WM_CLOSE, WM_DESTROY, WNDCLASSW, WNDCLASS_STYLES, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_POPUP,
+        GW_OWNER, SW_SHOW, WS_EX_NOACTIVATE, WS_POPUP,
     };
 
     /// 只有这些 Electron 应用会把新消息画成右下角浮窗；QQ / 微信仍走 toast / 任务栏闪烁。
@@ -1164,8 +1166,7 @@ mod win {
         hwnd.0 as isize
     }
 
-    /// 窗口句柄 → 小写 exe 文件名（失败返回 None）。
-    unsafe fn exe_of_hwnd(hwnd: HWND) -> Option<String> {
+    unsafe fn image_of_hwnd(hwnd: HWND) -> Option<PathBuf> {
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         if pid == 0 {
@@ -1185,8 +1186,12 @@ mod win {
         if len == 0 || len as usize > buf.len() {
             return None;
         }
-        let path = String::from_utf16_lossy(&buf[..len as usize]);
-        Path::new(&path)
+        Some(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+    }
+
+    /// 窗口句柄 → 小写 exe 文件名（失败返回 None）。
+    unsafe fn exe_of_hwnd(hwnd: HWND) -> Option<String> {
+        image_of_hwnd(hwnd)?
             .file_name()
             .and_then(|name| name.to_str())
             .map(|name| name.to_ascii_lowercase())
@@ -1855,6 +1860,59 @@ mod win {
         state.hwnds
     }
 
+    // The configured path is only a preference among running clients. Never
+    // execute it, even if the window vanishes or Windows denies activation.
+    pub(super) fn focus_wechat(hint: Option<&str>) -> Result<(), String> {
+        let configured = super::configured_open_app("wechat");
+        let mut best: Option<(HWND, wechat::Rank)> = None;
+        for hwnd in all_windows() {
+            unsafe {
+                let Some(path) = image_of_hwnd(hwnd) else { continue };
+                let Some(exe) = path.file_name().and_then(|s| s.to_str()) else { continue };
+                if !wechat::is_client(exe) {
+                    continue;
+                }
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                if ex & WS_EX_NOACTIVATE.0 != 0 {
+                    continue;
+                }
+                let mut title = [0u16; 128];
+                let mut class = [0u16; 128];
+                let title_len = GetWindowTextW(hwnd, &mut title).max(0) as usize;
+                let class_len = GetClassNameW(hwnd, &mut class).max(0) as usize;
+                let mut rect = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut rect);
+                let window = wechat::Window {
+                    title: &String::from_utf16_lossy(&title[..title_len]),
+                    class: &String::from_utf16_lossy(&class[..class_len]),
+                    visible: IsWindowVisible(hwnd).as_bool(),
+                    minimized: IsIconic(hwnd).as_bool(),
+                    auxiliary: ex & WS_EX_TOOLWINDOW.0 != 0 || GetWindow(hwnd, GW_OWNER).is_ok(),
+                    width: i64::from(rect.right) - i64::from(rect.left),
+                    height: i64::from(rect.bottom) - i64::from(rect.top),
+                };
+                let preferred = configured.as_ref().map_or_else(
+                    || hint.is_some_and(|name| exe.eq_ignore_ascii_case(name)),
+                    |target| path.to_string_lossy().eq_ignore_ascii_case(target),
+                );
+                if let Some(rank) = window.rank(preferred) {
+                    if best.as_ref().is_none_or(|(_, score)| rank > *score) {
+                        best = Some((hwnd, rank));
+                    }
+                }
+            }
+        }
+        let Some((hwnd, _)) = best else {
+            return Err("未找到已运行的微信窗口，请先打开微信".into());
+        };
+        unsafe {
+            if exe_of_hwnd(hwnd).as_deref().is_some_and(wechat::is_client) && activate(hwnd) {
+                return Ok(());
+            }
+        }
+        Err("未能切换到微信，请从任务栏或托盘打开".into())
+    }
+
     pub(super) fn focus_running(candidates: &[String]) -> bool {
         let mut best: Option<(HWND, i64)> = None;
         let mut fallback: Option<HWND> = None;
@@ -1904,8 +1962,12 @@ mod win {
             })
     }
 
-    unsafe fn activate(hwnd: HWND) {
-        let _ = ShowWindow(hwnd, SW_RESTORE);
+    unsafe fn activate(hwnd: HWND) -> bool {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else if !IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
         let _ = BringWindowToTop(hwnd);
         // 从非前台进程调 SetForegroundWindow 常被系统拒绝，先把自己挂到
         // 当前前台线程的输入队列上再切。
@@ -1915,10 +1977,11 @@ mod win {
         let attached = foreground_thread != 0
             && foreground_thread != current_thread
             && AttachThreadInput(current_thread, foreground_thread, true).as_bool();
-        let _ = SetForegroundWindow(hwnd);
+        let activated = SetForegroundWindow(hwnd).as_bool();
         if attached {
             let _ = AttachThreadInput(current_thread, foreground_thread, false);
         }
+        activated || GetForegroundWindow() == hwnd
     }
 
     #[cfg(test)]

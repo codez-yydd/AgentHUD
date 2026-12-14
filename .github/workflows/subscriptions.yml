@@ -49,7 +49,7 @@ jobs:
         run: |
           cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- \
             copilot:: gemini_usage:: local_agents:: model_speed:: session_inspect:: \
-            island::notify::tasks:: island::notify::tests::reminder_targets_are_private \
+            island::notify::tasks:: island::notify::wechat:: island::notify::tests::reminder_targets_are_private \
             island::tests::notify_module_lists_are_normalized main_window::tests:: \
             request_logs::tests::pre_query_import request_logs::tests::only_registered_sync_sources \
             codex::login:: cli_usage_only cli_quota:: codex_quota_without_logs fixed_30d_live_and_scoped_cache \

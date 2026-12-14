@@ -851,7 +851,8 @@ export function MessagesPage({
   const openModule = (kind: string) => {
     const latest = visibleItems.find((item) => item.kind === kind);
     onOpenModule(kind, latest?.exe);
-    onMarkReadKind(kind);
+    // 微信由后端在成功唤起已有窗口后标记已读。
+    if (kind !== "wechat") onMarkReadKind(kind);
   };
 
   return (
