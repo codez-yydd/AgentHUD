@@ -1,0 +1,32 @@
+[
+  {
+    "input": {"data": {"codingPlanInstanceInfos": [
+      {"status": "EXPIRED", "codingPlanQuotaInfo": {"perWeekUsedQuota": 99, "perWeekTotalQuota": 100}},
+      {"status": "ACTIVE", "codingPlanQuotaInfo": {
+        "per5HourUsedQuota": 0, "per5HourTotalQuota": 10,
+        "perWeekUsedQuota": 1, "perWeekTotalQuota": 200, "perWeekQuotaNextRefreshTime": "2030-01-01T00:00:00Z",
+        "perBillMonthUsedQuota": 200, "perBillMonthTotalQuota": 1000
+      }}
+    ]}},
+    "usedPercent": {"hour5": 0, "weekly": 0.5, "monthly": 20},
+    "resetMs": {"weekly": 1893456000000}
+  },
+  {
+    "input": {"data": {"perMonthUsedQuota": 25, "perMonthTotalQuota": 100}},
+    "usedPercent": {"monthly": 25}
+  },
+  {
+    "input": {"data": {"coding_plan_quota_info": {
+      "perFiveHourUsedQuota": 5, "perFiveHourTotalQuota": 5,
+      "perWeekTotalQuota": 100
+    }}},
+    "usedPercent": {"hour5": 100}
+  },
+  {
+    "input": {"data": {
+      "codingPlanInstanceInfos": [{"status": "VALID"}],
+      "codingPlanQuotaInfo": {"perWeekUsedQuota": 10, "perWeekTotalQuota": 50}
+    }},
+    "usedPercent": {"weekly": 20}
+  }
+]

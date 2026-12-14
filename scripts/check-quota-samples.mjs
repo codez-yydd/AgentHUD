@@ -43,7 +43,43 @@ const miniModels = list(fields({
 }));
 const grokAmount = fields({ val: amount });
 const grokStart = oneOf("2029-12-25T00:00:00Z", "2029-12-01T00:00:00Z");
+const qoderSummary = fields({
+  usedValue: amount, limitValue: amount, remainingValue: amount, usagePercentage: pct,
+  used_value: amount, limit_value: amount, remaining_value: amount, usage_percentage: pct,
+});
+const qoderPool = fields({ quotaSummary: qoderSummary, quota_summary: qoderSummary });
+const aliWindows = Object.fromEntries(
+  ["per5Hour", "perFiveHour", "perWeek", "perMonth", "perBillMonth"].flatMap(prefix => [
+    [prefix + "UsedQuota", amount], [prefix + "TotalQuota", amount],
+    [prefix + "QuotaNextRefreshTime", timestamp],
+  ])
+);
+const aliQuota = fields(aliWindows);
+const aliFields = { ...aliWindows, codingPlanQuotaInfo: aliQuota, coding_plan_quota_info: aliQuota };
+const aliInstances = list(fields({
+  ...aliFields, status: oneOf("ACTIVE", "VALID", "EXPIRED", "STOPPED"),
+}));
 const providers = {
+  alibaba: {
+    windows: ["hour5", "weekly", "monthly"],
+    input: fields({ data: fields({
+      ...aliFields, codingPlanInstanceInfos: aliInstances, coding_plan_instance_infos: aliInstances,
+    }) }),
+  },
+  qoder: {
+    windows: ["credits", "qoder_org"],
+    input: fields({
+      member: fields({
+        totalQuota: qoderPool, sharedQuota: qoderPool, total_quota: qoderPool, shared_quota: qoderPool,
+        nextResetAt: timestamp, next_reset_at: timestamp,
+      }),
+      team: fields({ displayMode: oneOf("qoder"), qoderUsage: fields({
+        userType: oneOf("teams"), usageType: oneOf("credits"), isQuotaExceeded: oneOf(true, false),
+        orgResourcePackage: fields({ available: oneOf(true, false), cap: amount, remaining: amount, used: amount }),
+        refreshAt: timestamp, expiresAt: timestamp,
+      }) }),
+    }),
+  },
   grok: {
     windows: ["weekly", "monthly", "credits"],
     input: fields({
@@ -178,6 +214,10 @@ for (const [name, provider] of Object.entries(providers)) {
 
 // Test the guard independently of the checked-in examples.
 for (const [provider, input] of [
+  [providers.alibaba, { data: { codingPlanInstanceInfos: [{ accountId: 1 }] } }],
+  [providers.alibaba, { data: { codingPlanQuotaInfo: { perWeekUsedQuota: -1 } } }],
+  [providers.qoder, { member: { totalQuota: { quotaSummary: { usagePercentage: 101 } } } }],
+  [providers.qoder, { team: { qoderUsage: { orgResourcePackage: { name: "example" } } } }],
   [providers.grok, { config: { creditUsagePercent: -1 } }],
   [providers.grok, { config: { currentPeriod: { email: "example" } } }],
   [providers.opencodego, { usage: { weekly: { percent: "example" } } }],

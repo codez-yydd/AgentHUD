@@ -1,0 +1,51 @@
+[
+  {
+    "input": {"member": {
+      "totalQuota": {"quotaSummary": {"usedValue": 20, "limitValue": 100}},
+      "sharedQuota": {"quotaSummary": {"remainingValue": 30, "limitValue": 50}},
+      "nextResetAt": "2030-01-01T00:00:00Z"
+    }},
+    "usedPercent": {"credits": 26.666666666666668},
+    "resetMs": {"credits": 1893456000000}
+  },
+  {
+    "input": {"member": {"total_quota": {"quota_summary": {"usage_percentage": 0.5}}}},
+    "usedPercent": {"credits": 0.5}
+  },
+  {
+    "input": {"member": {"totalQuota": {"quotaSummary": {"limitValue": 10, "usedValue": 0}}}},
+    "usedPercent": {"credits": 0}
+  },
+  {
+    "input": {
+      "member": {"totalQuota": {"quotaSummary": {"usedValue": 0, "limitValue": 0}}},
+      "team": {"displayMode": "qoder", "qoderUsage": {
+        "userType": "teams", "usageType": "credits", "isQuotaExceeded": true,
+        "orgResourcePackage": {"available": true, "cap": 200, "used": 200, "remaining": 150},
+        "refreshAt": "2030-01-01T00:00:00Z"
+      }}
+    },
+    "usedPercent": {"qoder_org": 25},
+    "resetMs": {"qoder_org": 1893456000000}
+  },
+  {
+    "input": {
+      "member": {"totalQuota": {"quotaSummary": {"usedValue": 0, "limitValue": 0}}},
+      "team": {"displayMode": "qoder", "qoderUsage": {
+        "userType": "teams", "orgResourcePackage": {"cap": 100, "used": 10, "remaining": 0},
+        "expiresAt": "2030-01-01T00:00:00Z"
+      }}
+    },
+    "usedPercent": {"qoder_org": 100},
+    "resetMs": {"qoder_org": 1893456000000}
+  },
+  {
+    "input": {
+      "member": {"totalQuota": {"quotaSummary": {"usedValue": 0, "limitValue": 0}}},
+      "team": {"displayMode": "qoder", "qoderUsage": {
+        "userType": "teams", "orgResourcePackage": {"cap": 50, "used": 10}
+      }}
+    },
+    "usedPercent": {"qoder_org": 20}
+  }
+]

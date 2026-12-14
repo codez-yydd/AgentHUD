@@ -251,9 +251,6 @@ pub(crate) fn parse_time_flexible(v: &serde_json::Value) -> Option<i64> {
     if s.is_empty() {
         return None;
     }
-    if let Ok(n) = s.parse::<f64>() {
-        return Some(epoch_to_ms(n));
-    }
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
         return Some(dt.timestamp_millis());
     }
@@ -411,6 +408,8 @@ mod tests {
             Some(1_919_289_600_000)
         );
         assert_eq!(parse_time_flexible(&serde_json::json!("not-a-time")), None);
+        assert_eq!(parse_time_flexible(&serde_json::json!("NaN")), None);
+        assert_eq!(parse_time_flexible(&serde_json::json!("inf")), None);
         assert_eq!(parse_time_flexible(&serde_json::json!(null)), None);
     }
 }

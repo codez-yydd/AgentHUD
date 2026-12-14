@@ -48,6 +48,7 @@ const WINDOW_TITLE_KEYS: Record<string, MessageKey> = {
   mcp: "credentials.windowTitle.mcp",
   interval: "credentials.windowTitle.interval",
   credits: "credentials.windowTitle.credits",
+  qoder_org: "credentials.windowTitle.qoder_org",
   quota: "credentials.windowTitle.quota",
   fuel: "credentials.windowTitle.fuel",
   sub_credits: "credentials.windowTitle.sub_credits",

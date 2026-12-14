@@ -59,7 +59,7 @@ jobs:
             claude::live_cache:: claude::usage:: kimi:: cursor:: kimi_quota_without_logs claude_quota_without_logs \
             sync::tests::claude_upload_never sync::tests::kimi_upload_never sync::tests::gemini_upload_never \
             provider_quota_history:: provider_quota:: credential_overview:: \
-            provider_credentials:: cookie_util:: longcat:: qoder:: mimo:: stepfun:: \
+            provider_credentials:: cookie_util:: alibaba:: longcat:: qoder:: mimo:: stepfun:: \
             alibabatoken:: codex_quota_analysis:: agent_quota_history::
 
   sync:

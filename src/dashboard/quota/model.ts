@@ -518,6 +518,7 @@ export interface CockpitSummary {
   sourceCount: number;
   averageRemaining: number | null;
   worstRow: CockpitCurrentRow | null;
+  earliestSampleAt: number | null;
   latestSampleAt: number | null;
   riskCounts: Record<QuotaRisk, number>;
   resets: CockpitResetItem[];
@@ -537,10 +538,14 @@ export function summarizeCockpit(
     healthy: 0,
   };
   let sum = 0;
+  let earliestSampleAt: number | null = null;
   let latestSampleAt: number | null = null;
   for (const row of rows) {
     sum += row.remainingPct;
     riskCounts[riskOf(row.remainingPct)] += 1;
+    if (earliestSampleAt == null || row.sampledAt < earliestSampleAt) {
+      earliestSampleAt = row.sampledAt;
+    }
     if (latestSampleAt == null || row.sampledAt > latestSampleAt) {
       latestSampleAt = row.sampledAt;
     }
@@ -553,6 +558,7 @@ export function summarizeCockpit(
     sourceCount: new Set(series.map((s) => s.source)).size,
     averageRemaining: rows.length > 0 ? sum / rows.length : null,
     worstRow: rows[0] ?? null,
+    earliestSampleAt,
     latestSampleAt,
     riskCounts,
     resets,

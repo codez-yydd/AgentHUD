@@ -23,7 +23,7 @@
 //!   perBillMonthQuotaNextRefreshTime（兼容 perMonth* 别名）
 //! 重置时间 epoch 秒/毫秒、ISO、`yyyy-MM-dd HH:mm:ss` 均可
 //! （cookie_util::parse_time_flexible 自适应）。多实例取第一个有效实例
-//! （status=VALID/ACTIVE 优先， expired 类状态沉底，对齐 CodexBar
+//! （status=VALID/ACTIVE 优先，剔除明确失效的订阅，参考 CodexBar
 //! findActiveInstanceInfo）。
 //!
 //! 错误映射（对齐 CodexBar parseUsageSnapshot 的判定顺序）：
@@ -159,8 +159,9 @@ fn expand_json_strings(v: serde_json::Value) -> serde_json::Value {
             let trimmed = s.trim();
             if trimmed.starts_with('{') || trimmed.starts_with('[') {
                 match serde_json::from_str::<serde_json::Value>(trimmed) {
-                    Ok(nested @ (serde_json::Value::Object(_)
-                    | serde_json::Value::Array(_))) => expand_json_strings(nested),
+                    Ok(nested @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
+                        expand_json_strings(nested)
+                    }
                     _ => serde_json::Value::String(s),
                 }
             } else {
@@ -234,35 +235,12 @@ fn find_first_arr_with_keys<'a>(
                     }
                 }
             }
-            map.values().find_map(|val| find_first_arr_with_keys(val, keys))
+            map.values()
+                .find_map(|val| find_first_arr_with_keys(val, keys))
         }
-        serde_json::Value::Array(items) => {
-            items.iter().find_map(|it| find_first_arr_with_keys(it, keys))
-        }
-        _ => None,
-    }
-}
-
-/// 深度优先找第一个「对象值且含任一目标键」的值（先本层按键序尝试，再
-/// 递归对象值与数组元素；对齐 CodexBar findFirstDictionary(forKeys:)）。
-fn find_first_obj_with_keys<'a>(
-    v: &'a serde_json::Value,
-    keys: &[&str],
-) -> Option<&'a serde_json::Value> {
-    match v {
-        serde_json::Value::Object(map) => {
-            for key in keys {
-                if let Some(val) = map.get(*key) {
-                    if val.is_object() {
-                        return Some(val);
-                    }
-                }
-            }
-            map.values().find_map(|val| find_first_obj_with_keys(val, keys))
-        }
-        serde_json::Value::Array(items) => {
-            items.iter().find_map(|it| find_first_obj_with_keys(it, keys))
-        }
+        serde_json::Value::Array(items) => items
+            .iter()
+            .find_map(|it| find_first_arr_with_keys(it, keys)),
         _ => None,
     }
 }
@@ -274,7 +252,10 @@ const WINDOW_KEYS: [(&str, [&str; 2], [&str; 2], [&str; 2]); 3] = [
         "hour5",
         ["per5HourUsedQuota", "perFiveHourUsedQuota"],
         ["per5HourTotalQuota", "perFiveHourTotalQuota"],
-        ["per5HourQuotaNextRefreshTime", "perFiveHourQuotaNextRefreshTime"],
+        [
+            "per5HourQuotaNextRefreshTime",
+            "perFiveHourQuotaNextRefreshTime",
+        ],
     ),
     (
         "weekly",
@@ -286,28 +267,19 @@ const WINDOW_KEYS: [(&str, [&str; 2], [&str; 2], [&str; 2]); 3] = [
         "monthly",
         ["perBillMonthUsedQuota", "perMonthUsedQuota"],
         ["perBillMonthTotalQuota", "perMonthTotalQuota"],
-        ["perBillMonthQuotaNextRefreshTime", "perMonthQuotaNextRefreshTime"],
+        [
+            "perBillMonthQuotaNextRefreshTime",
+            "perMonthQuotaNextRefreshTime",
+        ],
     ),
-];
-
-/// 配额对象的识别键（used/total 任一命中即视为配额对象）。
-const QUOTA_MARKER_KEYS: [&str; 8] = [
-    "per5HourUsedQuota",
-    "perFiveHourUsedQuota",
-    "per5HourTotalQuota",
-    "perFiveHourTotalQuota",
-    "perWeekUsedQuota",
-    "perWeekTotalQuota",
-    "perBillMonthUsedQuota",
-    "perBillMonthTotalQuota",
 ];
 
 /// 实例是否「有效」信号分（对齐 CodexBar activeSignalScore）：
 /// status=VALID/ACTIVE 或 isActive=true → 3；expired 类状态 → -1；
 /// endTime/expireTime 等在未来 → 1；其余 0。
 fn active_signal_score(info: &serde_json::Value, now: i64) -> i64 {
-    if let Some(status) = find_first_str(info, &["status", "instanceStatus"]) {
-        let upper = status.to_ascii_uppercase();
+    if let Some(status) = get_any(info, &["status", "instanceStatus"]).and_then(|v| v.as_str()) {
+        let upper = status.trim().to_ascii_uppercase();
         if upper == "VALID" || upper == "ACTIVE" {
             return 3;
         }
@@ -329,45 +301,57 @@ fn active_signal_score(info: &serde_json::Value, now: i64) -> i64 {
             _ => {}
         }
     }
-    if let Some(t) = get_any(info, &["endTime", "periodEndTime", "expireTime", "expirationTime"])
-        .and_then(parse_time_flexible)
+    if let Some(t) = get_any(
+        info,
+        &["endTime", "periodEndTime", "expireTime", "expirationTime"],
+    )
+    .and_then(parse_time_flexible)
     {
-        if t > now {
-            return 1;
+        if t > 0 {
+            return if t > now { 1 } else { -1 };
         }
     }
     0
 }
 
-/// 多实例选主（纯函数）：信号分最高的实例优先（同分保留先出现者）；全部
-/// 无正分时回退第一条（对齐 CodexBar findActiveInstanceInfo）。空数组 None。
-fn pick_instance<'a>(
-    infos: &'a [serde_json::Value],
-    now: i64,
-) -> Option<&'a serde_json::Value> {
-    let first = infos.first()?;
-    let mut best = first;
-    let mut best_score = active_signal_score(first, now);
-    for info in infos.iter().skip(1) {
-        let score = active_signal_score(info, now);
-        if score > best_score {
-            best = info;
-            best_score = score;
-        }
-    }
-    if best_score > 0 {
-        Some(best)
-    } else {
-        Some(first)
-    }
+/// Prefer an active instance. Never revive an explicitly expired plan or
+/// look through its siblings for limits missing from the selected instance.
+fn pick_instance(infos: &[serde_json::Value], now: i64) -> Option<&serde_json::Value> {
+    infos
+        .iter()
+        .rev()
+        .filter(|info| info.is_object())
+        .map(|info| (active_signal_score(info, now), info))
+        .filter(|(score, _)| *score >= 0)
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, info)| info)
 }
 
-/// 查找配额信息对象（对齐 CodexBar findQuotaInfo）：先递归找
-/// codingPlanQuotaInfo / coding_plan_quota_info 键的对象值；找不到回退
-/// 「含任一窗口 used/total 键的对象」。
-fn find_quota_info<'a>(v: &'a serde_json::Value) -> Option<&'a serde_json::Value> {
-    find_first_obj_with_keys(v, &["codingPlanQuotaInfo", "coding_plan_quota_info"])
-        .or_else(|| find_first_obj_with_keys(v, &QUOTA_MARKER_KEYS))
+fn find_quota_info(v: &serde_json::Value) -> Option<&serde_json::Value> {
+    if let Some(map) = v.as_object() {
+        if let Some(quota) =
+            get_any(v, &["codingPlanQuotaInfo", "coding_plan_quota_info"]).filter(|q| q.is_object())
+        {
+            return Some(quota);
+        }
+        if WINDOW_KEYS.iter().any(|(_, used, total, _)| {
+            used.iter()
+                .chain(total.iter())
+                .any(|key| map.contains_key(*key))
+        }) {
+            return Some(v);
+        }
+        map.iter()
+            .filter(|(k, _)| {
+                !matches!(
+                    k.as_str(),
+                    "codingPlanInstanceInfos" | "coding_plan_instance_infos"
+                )
+            })
+            .find_map(|(_, value)| find_quota_info(value))
+    } else {
+        v.as_array()?.iter().find_map(find_quota_info)
+    }
 }
 
 /// 实例内取 plan 名（纯函数）：planName > instanceName > packageName，
@@ -402,10 +386,10 @@ fn plan_name_of(info: Option<&serde_json::Value>, payload: &serde_json::Value) -
 /// 时 None（前端只展示 used/total 不算百分比）。
 fn used_percent(used: Option<f64>, total: Option<f64>) -> Option<f64> {
     let total = total?;
-    if total <= 0.0 {
+    if !total.is_finite() || total <= 0.0 {
         return None;
     }
-    let used = used?;
+    let used = used.filter(|value| value.is_finite() && *value >= 0.0)?;
     Some((used / total * 100.0).clamp(0.0, 100.0))
 }
 
@@ -494,29 +478,40 @@ fn entry_from_raw(
         &v,
         &["codingPlanInstanceInfos", "coding_plan_instance_infos"],
     )
-    .cloned()
+    .map(Vec::as_slice)
     .unwrap_or_default();
-    let instance = pick_instance(&instances, now);
-    // 配额优先取选中实例内；实例外/顶层也兜底（多实例时 CodexBar 会把配额
-    // 限定到选中实例，单实例/顶层结构则直接全局找）
-    let quota = instance
-        .and_then(find_quota_info)
-        .or_else(|| find_quota_info(&v));
+    let instance = pick_instance(instances, now);
+    if !instances.is_empty() && instance.is_none() {
+        return fail("pending", "未找到生效中的阿里 Coding Plan 套餐".into());
+    }
+    let quota = instance.and_then(find_quota_info).or_else(|| {
+        if instances.len() <= 1 {
+            find_quota_info(&v)
+        } else {
+            None
+        }
+    });
     let Some(quota) = quota else {
         return fail("error", "阿里 Coding Plan 响应缺少配额数据".to_string());
     };
     let plan_name = plan_name_of(instance, &v);
 
-    // 三窗口：used/total 任一有值才产出该窗口（unit 统一「次」，CodexBar
+    // 三窗口：缺少有效用量时不绘制窗口（unit 统一「次」，CodexBar
     // 未暴露单位，按配额计数口径展示）
     let mut windows = Vec::new();
     for (key, used_keys, total_keys, reset_keys) in WINDOW_KEYS {
-        let used = get_any(quota, &used_keys).and_then(parse_flexible_f64);
-        let total = get_any(quota, &total_keys).and_then(parse_flexible_f64);
-        let resets_at = get_any(quota, &reset_keys).and_then(parse_time_flexible);
-        if used.is_none() && total.is_none() {
+        let used = get_any(quota, &used_keys)
+            .and_then(parse_flexible_f64)
+            .filter(|u| *u >= 0.0);
+        if used.is_none() {
             continue;
         }
+        let total = get_any(quota, &total_keys)
+            .and_then(parse_flexible_f64)
+            .filter(|t| *t > 0.0);
+        let resets_at = get_any(quota, &reset_keys)
+            .and_then(parse_time_flexible)
+            .filter(|ts| *ts > 0);
         windows.push(ProviderQuotaWindow {
             key: key.to_string(),
             title: match key {
@@ -699,7 +694,7 @@ mod tests {
     }
 
     /// 多实例：取第一个有效实例（status=VALID 的配额），expired 实例沉底；
-    /// 全部无效时回退第一条。
+    /// 全部无效时提示没有生效套餐。
     #[test]
     fn multiple_instances_picks_active_one() {
         // VALID 实例在后 → 仍应选中它（分数优先于出现顺序）
@@ -716,7 +711,7 @@ mod tests {
         assert_eq!(entry.plan_name.as_deref(), Some("Active-Plan"));
         assert_eq!(entry.windows[0].used_percent, Some(20.0));
 
-        // 全部无效 → 回退第一条
+        // 全部无效时不展示旧额度
         let raw = ok_raw(
             r#"{"data":{"codingPlanInstanceInfos":[
                {"planName":"First","status":"EXPIRED",
@@ -725,8 +720,49 @@ mod tests {
                 "codingPlanQuotaInfo":{"per5HourUsedQuota":1,"per5HourTotalQuota":10}}]}}"#,
         );
         let entry = entry_from_raw(CRED_ID, LABEL, &raw);
-        assert_eq!(entry.plan_name.as_deref(), Some("First"));
-        assert_eq!(entry.windows[0].used_percent, Some(90.0));
+        assert_eq!(entry.status, "pending");
+        assert!(entry.windows.is_empty());
+    }
+
+    #[test]
+    fn community_quota_samples() {
+        for case in crate::quota_samples::cases(include_str!("../fixtures/quota/alibaba.json")) {
+            let result = entry_from_raw(CRED_ID, LABEL, &ok_raw(&case.input.to_string()));
+            assert_eq!(result.status, "ok");
+            case.check(&result.windows, None);
+        }
+    }
+
+    #[test]
+    fn inactive_plan_cannot_hide_a_plan_with_unknown_status() {
+        let raw = ok_raw(
+            r#"{"data":{"codingPlanInstanceInfos":[
+            {"isActive":false,"codingPlanQuotaInfo":{"perWeekUsedQuota":90,"perWeekTotalQuota":100}},
+            {"planName":"Lite","perWeekUsedQuota":10,"perWeekTotalQuota":100}]}}"#,
+        );
+        let entry = entry_from_raw(CRED_ID, LABEL, &raw);
+        assert_eq!(entry.plan_name.as_deref(), Some("Lite"));
+        assert_eq!(entry.windows[0].used_percent, Some(10.0));
+    }
+
+    #[test]
+    fn active_instance_never_borrows_an_expired_quota() {
+        let raw = ok_raw(
+            r#"{"data":{"codingPlanInstanceInfos":[
+            {"status":"EXPIRED","codingPlanQuotaInfo":{"perWeekUsedQuota":9,"perWeekTotalQuota":10}},
+            {"status":"ACTIVE","planName":"Lite"}]}}"#,
+        );
+        let result = entry_from_raw(CRED_ID, LABEL, &raw);
+        assert!(result.windows.is_empty());
+        assert_eq!(result.status, "error");
+    }
+
+    #[test]
+    fn inline_monthly_quota_with_no_wrapper_keeps_explicit_zero() {
+        let raw = ok_raw(r#"{"data":{"perMonthUsedQuota":0,"perMonthTotalQuota":100}}"#);
+        let result = entry_from_raw(CRED_ID, LABEL, &raw);
+        assert_eq!(result.status, "ok");
+        assert_eq!(result.windows[0].used_percent, Some(0.0));
     }
 
     /// 时间字段自适应：epoch 毫秒原样、秒 ×1000、ISO、日期串、脏值无重置。
@@ -785,7 +821,10 @@ mod tests {
         let entry = entry_from_raw(CRED_ID, LABEL, &raw);
         assert_eq!(entry.status, "error");
         let message = entry.message.expect("error 条目必须有原因");
-        assert!(message.contains("internal error"), "消息应带 message: {message}");
+        assert!(
+            message.contains("internal error"),
+            "消息应带 message: {message}"
+        );
         assert!(!message.contains("sk-"), "错误消息不得含 secret 片段");
     }
 

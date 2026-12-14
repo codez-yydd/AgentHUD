@@ -149,17 +149,22 @@ export function QuotaPage({ onOpenTask }: { onOpenTask: (target: TaskReminder) =
         <PageTitleWithDesc title={t("dashboard.quota")} desc={t("dashboard.quota.desc")} />
         <div className="db-page__actions">
           {/* 全局新鲜度：全部采样里最近的一次（live 刷新后自然前移） */}
-          {data?.latestSampleAt != null && (
+          {summary.latestSampleAt != null && (
             <span
               className="db-qc-live"
-              title={formatDateTime(data.latestSampleAt)}
+              title={summary.earliestSampleAt != null && summary.latestSampleAt - summary.earliestSampleAt >= 60_000
+                ? t("dashboard.quota.sampleSpan", {
+                    oldest: formatDateTime(summary.earliestSampleAt),
+                    newest: formatDateTime(summary.latestSampleAt),
+                  })
+                : formatDateTime(summary.latestSampleAt)}
             >
               <span className="db-qc-live__dot" aria-hidden />
               <span className="db-qc-live__label">
                 {t("dashboard.quota.liveLabel")}
               </span>
               <span className="db-qc-live__time num">
-                {timeAgo(t, data.latestSampleAt, nowMs)}
+                {timeAgo(t, summary.latestSampleAt, nowMs)}
               </span>
             </span>
           )}

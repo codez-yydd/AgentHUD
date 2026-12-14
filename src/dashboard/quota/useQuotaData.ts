@@ -60,8 +60,14 @@ const PROVIDER_LIVE_SOURCES: readonly QuotaCockpitSource[] =
 
 /** Commands can succeed while one credential fails. Report only the service name. */
 export function providerRefreshFailed(entries: ProviderQuotaEntry[], expected: boolean) {
-  return entries.some(e => e.status === "error" || e.status === "expired")
-    || (expected && !entries.some(e => e.status === "ok"));
+  if (!entries.length) return expected;
+  return entries.some(entry => {
+    if (entry.status !== "ok") return expected || entry.status !== "pending";
+    if (!expected || Number.isFinite(entry.balance?.amount)) return false;
+    return !entry.windows.some(({ usedPercent: pct }) =>
+      pct != null && Number.isFinite(pct) && pct >= 0 && pct <= 100
+    );
+  });
 }
 
 /** N 天前（含今天共 N 天）的本地自然日 0 点（与对比页 startOfDaysAgo 同口径） */
@@ -74,8 +80,6 @@ function startOfDaysAgo(days: number, nowMs: number): number {
 
 export interface QuotaCockpitRaw {
   series: CockpitSeries[];
-  /** 全部采样的最近时刻（页头新鲜度标注用；无任何采样为 null） */
-  latestSampleAt: number | null;
   /** 有历史数据的来源集合（「暂无历史数据」名单 = 全集 − 这份） */
   sourcesWithData: Set<QuotaCockpitSource>;
 }
@@ -208,16 +212,7 @@ export function useQuotaData(): QuotaCockpitState {
         historySourcesRef.current.add(row.source as QuotaCockpitSource);
       }
     }
-    let latestSampleAt: number | null = null;
-    for (const item of series) {
-      for (const win of item.windows) {
-        const ts = win.samples[win.samples.length - 1]?.ts;
-        if (ts != null && (latestSampleAt == null || ts > latestSampleAt)) {
-          latestSampleAt = ts;
-        }
-      }
-    }
-    setData({ series, latestSampleAt, sourcesWithData });
+    setData({ series, sourcesWithData });
     setLoading(false);
   }, [t, loadCodex]);
 
@@ -351,7 +346,7 @@ export function useQuotaData(): QuotaCockpitState {
   });
 
   // Drop the previous credential immediately. The tray notifies us after its
-  // first query and after changes, so the dashboard need only reread local history.
+  // queries and credential changes. The dashboard only rereads local history.
   useEffect(() => {
     let timer: number | undefined;
     const changed = (event: Event) => {

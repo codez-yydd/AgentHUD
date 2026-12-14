@@ -106,6 +106,7 @@ export const credentials = {
   "credentials.windowTitle.mcp": "MCP",
   "credentials.windowTitle.interval": "当前窗口",
   "credentials.windowTitle.credits": "积分",
+  "credentials.windowTitle.qoder_org": "团队积分",
   "credentials.windowTitle.quota": "Token 配额",
   "credentials.windowTitle.fuel": "加油包",
   "credentials.windowTitle.sub_credits": "订阅积分",
@@ -212,7 +213,7 @@ export const credentials = {
   "credentials.guide.grok":
     "运行 grok login 后可自动查询积分或月账单。周期明确时显示周额度或月额度。也可将 ~/.grok/auth.json 中的 key 手动添加为 Token。",
   "credentials.guide.qoder":
-    "登录 Qoder（国际站 qoder.com / 中国站 qoder.com.cn，区域需与所添凭证一致）→ 进入控制台/账户用量页 → F12 Network 面板复制任意请求的 Cookie 请求头（或整段 Copy as cURL）→ 粘贴保存，将自动展示大模型积分用量。",
+    "登录 Qoder，选择与用量页一致的区域（国际站 qoder.com 或中国站 qoder.com.cn）。在浏览器开发者工具的网络面板中，复制该站点用量请求的 Cookie 请求头或 cURL 命令并粘贴保存。成员积分上限和用量均为 0 时，会向同一站点查询团队积分。",
   "credentials.guide.opencodego":
     "两种方式任选：① 安装 OpenCode CLI 并登录 Go 计划，自动从本地库（~/.local/share/opencode/）估算用量，无需凭证；② 在 OpenCode Console（opencode.ai/console）订阅 Go / Go Plus 后复制 API Key 粘贴保存，直连官方接口（/zen/go/v1/usage）读取权威用量——5 小时窗 / 本周 / 本月三档百分比与重置时间，不消耗套餐额度。未安装 CLI 时用 ② 即可。",
   "credentials.guide.minimax":

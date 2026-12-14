@@ -1215,7 +1215,8 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
       }
       // A CLI may switch accounts outside the app. Keep only saved credentials
       // while rechecking the current login, including on IPC failure.
-      let hadLocal = providerQuotaRef.current[provider]?.entries.some(e => e.credentialId === "local");
+      const previous = providerQuotaRef.current[provider];
+      let notify = !previous || !!opts?.force || previous.entries.some(e => e.credentialId === "local");
       const runRound = (): Promise<void> => {
         providerQuotaInflight.current.add(provider);
         setProviderQuota((prev) => ({
@@ -1229,7 +1230,9 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
         return fetchProviderQuota(provider)
           .then((entries) => {
             if (providerQuotaPendingForce.current.has(provider)) return;
-            hadLocal ||= entries.some(e => e.credentialId === "local");
+            // Saved accounts also append history, including failures that
+            // invalidate an older gauge in an already-open dashboard.
+            notify ||= entries.length > 0;
             // 成功即清除整体失败记录：空数组是后端的正常结论（凭证被清空
             // / 未接入），不是查询失败，同样要清错
             setProviderQuotaErrors((prev) => {
@@ -1272,9 +1275,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
         }
         return Promise.resolve();
       }
-      const initial = !providerQuotaRef.current[provider];
       return (async () => {
-        let notify = initial || opts?.force;
         try {
           await runRound();
           while (providerQuotaPendingForce.current.delete(provider)) {
@@ -1284,7 +1285,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
         } finally {
           providerQuotaInflight.current.delete(provider);
         }
-        if (notify || hadLocal) void emit(PROVIDER_HISTORY_UPDATED, { provider }).catch(() => {});
+        if (notify) void emit(PROVIDER_HISTORY_UPDATED, { provider }).catch(() => {});
       })();
     },
     [refreshCredentials]

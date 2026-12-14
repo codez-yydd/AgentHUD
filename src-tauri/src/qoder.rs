@@ -14,11 +14,12 @@
 //! `{"totalQuota":{"quotaSummary":{"usedValue":30,"limitValue":100,
 //!   "remainingValue":70,"usagePercentage":30,"unit":"credits"}},
 //!  "sharedQuota":{...同构...},"nextResetAt":"2030-10-27T00:00:00Z"}`
-//! - 顶层 sharedQuota 存在时与 totalQuota 的 used/limit/remaining 逐项相加；
+//! - 先在各自积分池内补足已用量，再合并同单位的完整读数。
 //!   两项 usage_percentage 不可直接相加，合并池按合并后 used/limit 重算；
 //! - nextResetAt|next_reset_at 支持 ISO-8601 或 epoch 秒/毫秒（自适应）。
 //!
-//! 窗口：单积分窗 key="credits" title="大模型积分"，usedPercent 优先服务端
+//! 成员池明确为零时，额外查询同站点 /sash/api/v2/me/usage 的团队资源包。
+//! 团队积分 qoder_org 仅供本机展示。普通积分 credits 优先服务端
 //! usage_percentage（缺失时 used/limit*100），used/total 原始数值带上。
 //! 401/403 → expired「会话已失效，请重新登录 qoder.com 后更新 Cookie」；
 //! 缺 quotaSummary 结构 → error「响应格式无法解析」。
@@ -30,8 +31,8 @@
 use crate::cookie_util::{chrome_like_headers, normalize_cookie_secret, parse_time_flexible};
 use crate::provider_credentials::CredentialQuerySnapshot;
 use crate::provider_quota::{
-    flatten_response, get_any, now_ms, num_any, quota_http_agent, ProviderQuotaEntry,
-    ProviderQuotaWindow,
+    flatten_response, get_any, now_ms, parse_flexible_f64, quota_http_builder, ProviderQuotaEntry,
+    ProviderQuotaWindow, QUOTA_TIMEOUT_SECS,
 };
 
 /// region → 站点根 URL（纯函数，便于单测）：global 走国际站 qoder.com，
@@ -49,32 +50,82 @@ fn host_for_region(region: Option<&str>) -> &'static str {
 pub(crate) fn fetch_quota_entries(
     snapshots: &[CredentialQuerySnapshot],
 ) -> Vec<ProviderQuotaEntry> {
-    let agent = quota_http_agent();
+    let agent = quota_http_builder(QUOTA_TIMEOUT_SECS).redirects(0).build();
     snapshots
         .iter()
         .filter(|cred| cred.kind == "cookie")
         .map(|cred| {
             // Cookie 内容支持裸串 / 整段 cURL 粘贴，查询时归一（保存原样）
             let cookie = normalize_cookie_secret(&cred.secret);
+            let host = host_for_region(cred.region.as_deref());
             let raw = if cookie.is_empty() {
                 Err("未能从粘贴内容中解析出 Cookie，请重新复制请求头或 cURL 命令".to_string())
+            } else if !matches_site(&cred.secret, host) {
+                Err("请求站点与所选区域不符，请核对 Qoder 区域".into())
             } else {
-                fetch_credits_raw(&agent, host_for_region(cred.region.as_deref()), &cookie)
+                fetch_raw(
+                    &agent,
+                    host,
+                    &cookie,
+                    "/api/v2/me/usages/big_model_credits",
+                    QUOTA_TIMEOUT_SECS,
+                )
             };
-            entry_from_raw(&cred.id, &cred.label, &raw)
+            let member = entry_from_raw(&cred.id, &cred.label, &raw);
+            with_team_credits(member, || {
+                let (200, Some(body)) =
+                    fetch_raw(&agent, host, &cookie, "/sash/api/v2/me/usage", 3).ok()?
+                else {
+                    return None;
+                };
+                serde_json::from_str(&body).ok()
+            })
         })
         .collect()
 }
 
-/// 单凭证查询（网络层）：GET {host}/api/v2/me/usages/big_model_credits，
+// Only use the selected site. For a copied cURL command, check the target
+// before normalizing away the origin. Plain Cookie headers rely on the region.
+fn matches_site(secret: &str, host: &str) -> bool {
+    let mut args = secret.split_whitespace();
+    if !args
+        .next()
+        .is_some_and(|arg| arg.eq_ignore_ascii_case("curl"))
+    {
+        return true;
+    }
+    let mut found = false;
+    for arg in args {
+        let arg = arg.trim_start_matches("--url=").trim_matches(['\'', '"']);
+        if arg.starts_with("http://") || arg.starts_with("https://") {
+            let Ok(url) = tauri::Url::parse(arg) else {
+                return false;
+            };
+            if url.origin().ascii_serialization() != host
+                || !url.username().is_empty()
+                || url.password().is_some()
+            {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
+}
+
+/// 单凭证查询（网络层）：GET 选定站点，
 /// 浏览器仿真头 + XHR 标记。返回展平的 (HTTP 状态码, 响应体)；网络层彻底
 /// 失败返回 Err（中文原因，不含 secret）。解析交给 entry_from_raw 纯函数。
-fn fetch_credits_raw(
+fn fetch_raw(
     agent: &ureq::Agent,
     host: &str,
     cookie: &str,
+    path: &str,
+    timeout: u64,
 ) -> Result<(u16, Option<String>), String> {
-    let mut req = agent.get(&format!("{host}/api/v2/me/usages/big_model_credits"));
+    let mut req = agent
+        .get(&format!("{host}{path}"))
+        .timeout(std::time::Duration::from_secs(timeout));
     for (name, value) in chrome_like_headers(cookie, host, &format!("{host}/account/usage")) {
         req = req.set(&name, &value);
     }
@@ -89,7 +140,6 @@ fn fetch_credits_raw(
 struct SummaryFields {
     used: Option<f64>,
     limit: Option<f64>,
-    remaining: Option<f64>,
     percentage: Option<f64>,
     unit: Option<String>,
 }
@@ -97,27 +147,116 @@ struct SummaryFields {
 /// 从 quota 对象（totalQuota / sharedQuota）取 quotaSummary 字段组
 ///（纯函数）：quotaSummary|quota_summary 缺失或非对象 → None。
 fn summary_fields(quota: &serde_json::Value) -> Option<SummaryFields> {
-    let summary = get_any(quota, &["quotaSummary", "quota_summary"])
-        .filter(|s| s.is_object())?;
+    let summary = get_any(quota, &["quotaSummary", "quota_summary"]).filter(|s| s.is_object())?;
+    let count = |keys: &[&str]| -> Option<Option<f64>> {
+        let Some(v) = get_any(summary, keys) else {
+            return Some(None);
+        };
+        parse_flexible_f64(v).filter(|x| *x >= 0.0).map(Some)
+    };
+    let limit = count(&["limitValue", "limit_value"])?;
+    let remaining = count(&["remainingValue", "remaining_value"])?;
+    let used =
+        count(&["usedValue", "used_value"])?.or_else(|| limit.zip(remaining).map(|(l, r)| l - r));
+    let percentage = count(&["usagePercentage", "usage_percentage"])?.map(|p| p.min(100.0));
+    if remaining.zip(limit).is_some_and(|(r, l)| r > l)
+        || (limit == Some(0.0) && used.is_some_and(|u| u > 0.0))
+        || (used.is_none() && percentage.is_none())
+    {
+        return None;
+    }
     Some(SummaryFields {
-        used: num_any(summary, &["usedValue", "used_value"]),
-        limit: num_any(summary, &["limitValue", "limit_value"]),
-        remaining: num_any(summary, &["remainingValue", "remaining_value"]),
-        percentage: num_any(summary, &["usagePercentage", "usage_percentage"]),
-        unit: get_any(summary, &["unit"])
-            .and_then(|u| u.as_str())
+        used,
+        limit,
+        percentage,
+        unit: summary
+            .get("unit")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
             .map(str::to_string),
     })
 }
 
-/// Option 数值逐项相加（任一侧有值即保留；双侧缺失保持 None）。
-fn add_opt(a: Option<f64>, b: Option<f64>) -> Option<f64> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x + y),
-        (Some(x), None) => Some(x),
-        (None, Some(y)) => Some(y),
-        (None, None) => None,
+impl SummaryFields {
+    fn merge(self, shared: Self) -> Option<Self> {
+        if let (Some(a), Some(b)) = (&self.unit, &shared.unit) {
+            if !a.eq_ignore_ascii_case(b) {
+                return None;
+            }
+        }
+        let used = self.used? + shared.used?;
+        let limit = self.limit? + shared.limit?;
+        if !used.is_finite() || !limit.is_finite() {
+            return None;
+        }
+        Some(Self {
+            used: Some(used),
+            limit: Some(limit),
+            percentage: None,
+            unit: self.unit.or(shared.unit),
+        })
     }
+}
+
+fn reset_time(data: &serde_json::Value, keys: &[&str]) -> Option<i64> {
+    get_any(data, keys)
+        .and_then(parse_time_flexible)
+        .filter(|ts| *ts > 0)
+}
+
+// A separate resource package is available on some Teams accounts. Never
+// substitute its counters into the member's own quota history.
+fn team_window(data: &serde_json::Value) -> Option<ProviderQuotaWindow> {
+    let usage = data.get("qoderUsage")?;
+    let package = usage.get("orgResourcePackage")?;
+    if data.get("displayMode")? != "qoder"
+        || usage.get("userType")? != "teams"
+        || get_any(usage, &["usageType"]).is_some_and(|v| v != "credits")
+        || package.get("available").is_some_and(|v| v != true)
+    {
+        return None;
+    }
+    let cap = package.get("cap")?.as_f64().filter(|n| *n > 0.0)?;
+    let (used, pct) = if let Some(remaining) = get_any(package, &["remaining"]) {
+        let remaining = remaining.as_f64().filter(|n| (0.0..=cap).contains(n))?;
+        (Some(cap - remaining), (cap - remaining) / cap * 100.0)
+    } else if usage.get("isQuotaExceeded").and_then(|v| v.as_bool()) == Some(true) {
+        (None, 100.0)
+    } else {
+        let used = package.get("used")?.as_f64().filter(|n| *n >= 0.0)?;
+        (Some(used), (used / cap * 100.0).min(100.0))
+    };
+    Some(ProviderQuotaWindow {
+        key: "qoder_org".into(),
+        title: "团队积分".into(),
+        used_percent: Some(pct),
+        used,
+        total: Some(cap),
+        unit: Some("credits".into()),
+        // A member's nextResetAt does not establish a team renewal date.
+        resets_at: reset_time(usage, &["refreshAt"]).or_else(|| reset_time(usage, &["expiresAt"])),
+    })
+}
+
+fn with_team_credits(
+    mut entry: ProviderQuotaEntry,
+    fetch: impl FnOnce() -> Option<serde_json::Value>,
+) -> ProviderQuotaEntry {
+    let Some(member) = entry.windows.first() else {
+        return entry;
+    };
+    if entry.status != "ok" || member.total != Some(0.0) || member.used != Some(0.0) {
+        return entry;
+    }
+    if let Some(window) = fetch().and_then(|data| team_window(&data)) {
+        entry.windows = vec![window];
+        entry.plan_name = Some("Qoder Teams".into());
+        entry.updated_at = now_ms();
+    } else {
+        entry.message = Some("成员积分上限为 0，未取得团队积分".into());
+    }
+    entry
 }
 
 /// 已用/总量 → 百分比（纯函数）：total 缺失或 ≤0 → None（前端只展示
@@ -176,40 +315,33 @@ fn entry_from_raw(
     let Some(total) = summary_fields(total_quota) else {
         return fail("error", "响应格式无法解析".to_string());
     };
-    let shared = get_any(&v, &["sharedQuota", "shared_quota"])
-        .filter(|q| q.is_object())
-        .and_then(summary_fields);
-
-    // sharedQuota 存在时逐项相加合并（unit 取主池，缺失回退共享池）
-    let mut used = total.used;
-    let mut limit = total.limit;
-    let mut remaining = total.remaining;
-    let mut unit = total.unit;
-    if let Some(s) = &shared {
-        used = add_opt(used, s.used);
-        limit = add_opt(limit, s.limit);
-        remaining = add_opt(remaining, s.remaining);
-        unit = unit.or_else(|| s.unit.clone());
-    }
-    // usedValue 缺失时按 limit - remaining 回退（合并后同口径）
-    let used = used.or_else(|| match (limit, remaining) {
-        (Some(l), Some(r)) => Some((l - r).max(0.0)),
-        _ => None,
-    });
-    // 百分比：单池优先服务端 usage_percentage（缺失 used/limit 回退）；
-    // 合并池两项百分比不可直接相加，按合并后 used/limit 重算（limit 不可用
-    // 时不给百分比，前端只展示 used/total）
-    let used_percent = if shared.is_some() {
-        pct_of(used, limit)
-    } else {
-        total.percentage.or_else(|| pct_of(used, limit))
+    let total = match get_any(&v, &["sharedQuota", "shared_quota"]) {
+        Some(shared) if get_any(shared, &["quotaSummary", "quota_summary"]).is_some() => {
+            let Some(merged) = summary_fields(shared).and_then(|s| total.merge(s)) else {
+                return fail("error", "Qoder 共享积分数据不完整，无法计算合计".into());
+            };
+            merged
+        }
+        _ => total,
     };
-
-    // 重置时间：顶层优先，totalQuota / quotaSummary 内也容忍（ISO-8601 或
-    // epoch 秒/毫秒自适应）
-    let resets_at = get_any(&v, &["nextResetAt", "next_reset_at"])
-        .or_else(|| get_any(total_quota, &["nextResetAt", "next_reset_at"]))
-        .and_then(parse_time_flexible);
+    let SummaryFields {
+        used,
+        limit,
+        percentage,
+        unit,
+    } = total;
+    let used_percent = percentage
+        .filter(|_| limit != Some(0.0))
+        .or_else(|| pct_of(used, limit));
+    let keys = &["nextResetAt", "next_reset_at"];
+    let resets_at = reset_time(&v, keys)
+        .or_else(|| reset_time(total_quota, keys))
+        .or_else(|| {
+            reset_time(
+                get_any(total_quota, &["quotaSummary", "quota_summary"])?,
+                keys,
+            )
+        });
 
     ProviderQuotaEntry {
         credential_id: cred_id.to_string(),
@@ -240,6 +372,142 @@ mod tests {
 
     fn ok_raw(body: &str) -> Result<(u16, Option<String>), String> {
         Ok((200, Some(body.to_string())))
+    }
+
+    #[test]
+    fn community_quota_samples() {
+        for case in crate::quota_samples::cases(include_str!("../fixtures/quota/qoder.json")) {
+            let member = entry_from_raw(CRED_ID, LABEL, &ok_raw(&case.input["member"].to_string()));
+            let mut called = false;
+            let entry = with_team_credits(member, || {
+                called = true;
+                case.input.get("team").cloned()
+            });
+            assert_eq!(entry.status, "ok");
+            assert_eq!(called, case.input.get("team").is_some());
+            assert_eq!(entry.plan_name.is_some(), called);
+            case.check(&entry.windows, None);
+        }
+    }
+
+    #[test]
+    fn team_lookup_is_bounded_to_empty_members_and_preserves_member_on_failure() {
+        use serde_json::json;
+        for raw in [
+            Err("offline".into()),
+            Ok((403, None)),
+            ok_raw("{}"),
+            ok_raw(r#"{"totalQuota":{"quotaSummary":{"limitValue":50,"usedValue":50}}}"#),
+            ok_raw(r#"{"totalQuota":{"quotaSummary":{"usagePercentage":0}}}"#),
+        ] {
+            let member = entry_from_raw(CRED_ID, LABEL, &raw);
+            with_team_credits(member, || panic!("unexpected second request"));
+        }
+        let raw = ok_raw(
+            r#"{"totalQuota":{"quotaSummary":{"limitValue":0,"usedValue":0,"usagePercentage":0}}}"#,
+        );
+        let member = entry_from_raw(CRED_ID, LABEL, &raw);
+        for bad in [
+            None,
+            Some(json!({})),
+            Some(
+                json!({"displayMode":"qoder","qoderUsage":{"userType":"personal","orgResourcePackage":{"cap":10,"used":5}}}),
+            ),
+            Some(
+                json!({"displayMode":"qoder","qoderUsage":{"userType":"teams","orgResourcePackage":{"available":false,"cap":10,"used":5}}}),
+            ),
+            Some(
+                json!({"displayMode":"qoder","qoderUsage":{"userType":"teams","orgResourcePackage":{"cap":10,"remaining":11}}}),
+            ),
+        ] {
+            let result = with_team_credits(member.clone(), || bad);
+            assert_eq!(result.status, "ok");
+            assert_eq!(result.updated_at, member.updated_at);
+            assert_eq!(result.windows[0].key, "credits");
+            assert_eq!(result.windows[0].used_percent, None);
+            assert!(result.message.is_some());
+        }
+    }
+
+    #[test]
+    fn team_does_not_inherit_the_member_reset_or_invent_used_credits() {
+        let raw = ok_raw(
+            r#"{"totalQuota":{"quotaSummary":{"limitValue":0,"usedValue":0}},
+            "nextResetAt":"2030-01-01T00:00:00Z"}"#,
+        );
+        let result = with_team_credits(entry_from_raw(CRED_ID, LABEL, &raw), || {
+            Some(serde_json::json!({"displayMode":"qoder","qoderUsage":{
+                "userType":"teams","isQuotaExceeded":true,
+                "orgResourcePackage":{"cap":100,"used":15}
+            }}))
+        });
+        let window = &result.windows[0];
+        assert_eq!(window.key, "qoder_org");
+        assert_eq!(window.used_percent, Some(100.0));
+        assert!(window.used.is_none());
+        assert!(window.resets_at.is_none());
+    }
+
+    #[test]
+    fn incomplete_or_mismatched_pools_cannot_dilute_the_percent() {
+        for shared in [
+            serde_json::json!({"limitValue":100}),
+            serde_json::json!({"limitValue":100, "usedValue":1, "unit":"requests"}),
+        ] {
+            let raw = ok_raw(&serde_json::json!({
+                "totalQuota":{"quotaSummary":{"limitValue":100,"usedValue":60,"unit":"credits"}},
+                "sharedQuota":{"quotaSummary":shared}
+            }).to_string());
+            let entry = entry_from_raw(CRED_ID, LABEL, &raw);
+            assert_eq!(entry.status, "error");
+            assert!(entry.windows.is_empty());
+        }
+    }
+
+    #[test]
+    fn copied_request_must_match_the_selected_site() {
+        let cn = host_for_region(Some("cn"));
+        let global = host_for_region(Some("global"));
+        let command = "curl 'https://qoder.com.cn/account/usage' -H 'Cookie: example=1'";
+        assert!(matches_site(command, cn));
+        assert!(!matches_site(command, global));
+        assert!(matches_site("Cookie: example=1", global));
+        assert!(!matches_site(
+            "curl https://qoder.com.example.invalid/",
+            global
+        ));
+        assert!(!matches_site(
+            "curl https://qoder.com@other.invalid/",
+            global
+        ));
+    }
+
+    #[test]
+    fn derive_each_pool_before_combining_counters() {
+        let raw = ok_raw(
+            r#"{"totalQuota":{"quotaSummary":{"usedValue":30,"limitValue":100}},
+            "sharedQuota":{"quotaSummary":{"remainingValue":25,"limitValue":50}}}"#,
+        );
+        let entry = entry_from_raw(CRED_ID, LABEL, &raw);
+        assert_eq!(entry.windows[0].used, Some(55.0));
+        assert_eq!(entry.windows[0].total, Some(150.0));
+    }
+
+    #[test]
+    fn malformed_counters_cannot_create_a_full_gauge() {
+        for summary in [
+            r#"{}"#,
+            r#"{"limitValue":100}"#,
+            r#"{"usedValue":-1,"limitValue":100}"#,
+            r#"{"usedValue":"NaN","limitValue":100}"#,
+            r#"{"remainingValue":20,"limitValue":10}"#,
+            r#"{"usedValue":3,"limitValue":0}"#,
+        ] {
+            let raw = ok_raw(&format!(r#"{{"totalQuota":{{"quotaSummary":{summary}}}}}"#));
+            let entry = entry_from_raw(CRED_ID, LABEL, &raw);
+            assert_eq!(entry.status, "error");
+            assert!(entry.windows.is_empty());
+        }
     }
 
     /// camelCase 样例：成功路径（服务端百分比、unit、ISO-8601 重置时间）。
@@ -381,9 +649,17 @@ mod tests {
             },
         ];
         let entries = fetch_quota_entries(&snapshots);
-        assert_eq!(entries.len(), 1, "apiKey 凭证不应被 cookie 型 provider 消费");
+        assert_eq!(
+            entries.len(),
+            1,
+            "apiKey 凭证不应被 cookie 型 provider 消费"
+        );
         assert_eq!(entries[0].credential_id, "b");
         assert_eq!(entries[0].status, "error");
-        assert!(entries[0].message.as_ref().unwrap().contains("解析出 Cookie"));
+        assert!(entries[0]
+            .message
+            .as_ref()
+            .unwrap()
+            .contains("解析出 Cookie"));
     }
 }

@@ -115,7 +115,7 @@ pub(crate) fn now_ms() -> i64 {
 pub(crate) fn parse_flexible_f64(v: &serde_json::Value) -> Option<f64> {
     match v {
         serde_json::Value::Number(n) => n.as_f64(),
-        serde_json::Value::String(s) => s.trim().parse::<f64>().ok(),
+        serde_json::Value::String(s) => s.trim().parse::<f64>().ok().filter(|n| n.is_finite()),
         _ => None,
     }
 }
@@ -128,8 +128,7 @@ pub(crate) fn get_any<'a>(
     keys: &[&str],
 ) -> Option<&'a serde_json::Value> {
     keys.iter()
-        .find_map(|k| v.get(*k))
-        .filter(|v| !v.is_null())
+        .find_map(|k| v.get(*k).filter(|value| !value.is_null()))
 }
 
 /// 双兼容取数值：get_any + parse_flexible_f64 组合（字段名多形态 + 值
@@ -141,7 +140,7 @@ pub(crate) fn num_any(v: &serde_json::Value, keys: &[&str]) -> Option<f64> {
 /// 构建额度查询共用的 ureq Agent：指定超时 + 复用 codex::resolve_proxy
 /// （环境变量 > 系统代理 > 直连；部分网络下直连不可达）。非关键请求
 /// （如 grok settings 订阅名）可传更短超时。
-pub(crate) fn quota_http_agent_timeout(secs: u64) -> ureq::Agent {
+pub(crate) fn quota_http_builder(secs: u64) -> ureq::AgentBuilder {
     let mut builder = ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs(secs));
     if let Some(url) = crate::codex::resolve_proxy() {
@@ -150,7 +149,11 @@ pub(crate) fn quota_http_agent_timeout(secs: u64) -> ureq::Agent {
             Err(e) => eprintln!("[agenthud-quota] 代理地址无效（改为直连）: {url} ({e})"),
         }
     }
-    builder.build()
+    builder
+}
+
+pub(crate) fn quota_http_agent_timeout(secs: u64) -> ureq::Agent {
+    quota_http_builder(secs).build()
 }
 
 /// 标准额度查询 Agent（15s 超时，绝大多数 provider 用）。
@@ -329,6 +332,11 @@ mod tests {
         assert_eq!(parse_flexible_f64(&serde_json::json!("")), None);
         assert_eq!(parse_flexible_f64(&serde_json::json!(null)), None);
         assert_eq!(parse_flexible_f64(&serde_json::json!(true)), None);
+        for value in ["NaN", "inf", "-inf", "1e999"] {
+            assert_eq!(parse_flexible_f64(&serde_json::json!(value)), None);
+        }
+        let data = serde_json::json!({"first":null,"second":0});
+        assert_eq!(num_any(&data, &["first","second"]), Some(0.0));
     }
 
     #[test]

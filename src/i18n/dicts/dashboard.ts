@@ -361,9 +361,10 @@ export const dashboard = {
     "实时查询各源额度并写入本地历史采样（本页其余展示只读本地数据，不发网络请求）",
   "dashboard.quota.refreshing": "查询中…",
   "dashboard.quota.refreshFailed":
-    "{names} 的部分额度未能刷新。请留意本地采样时间。",
+    "{names} 的部分额度未能刷新。请查看各账号卡片上的采样时间。",
   // 页头新鲜度胶囊
-  "dashboard.quota.liveLabel": "本地采样",
+  "dashboard.quota.liveLabel": "最新采样",
+  "dashboard.quota.sampleSpan": "各项当前读数的采样时间为 {oldest} 至 {newest}。",
 
   // ---- 驾驶舱控制台：整体余量 / 风险分布 / 态势读数 ----
   "dashboard.quota.deckEyebrow": "整体余量",

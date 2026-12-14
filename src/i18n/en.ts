@@ -1214,6 +1214,7 @@ export const en: typeof zh = {
     "credentials.windowTitle.mcp": "MCP",
     "credentials.windowTitle.interval": "Current window",
     "credentials.windowTitle.credits": "Credits",
+    "credentials.windowTitle.qoder_org": "Team credits",
     "credentials.windowTitle.quota": "Token quota",
     "credentials.windowTitle.fuel": "Fuel pack",
     "credentials.windowTitle.sub_credits": "Subscription credits",
@@ -1326,7 +1327,7 @@ export const en: typeof zh = {
     "credentials.guide.grok":
       "Run grok login to check credits or monthly billing. Weekly and monthly labels appear when the period is known. You can also add the key from ~/.grok/auth.json as a Token.",
     "credentials.guide.qoder":
-      "Sign in to Qoder (global: qoder.com / China: qoder.com.cn — pick the region matching your credential) → open the console/account usage page → copy the Cookie request header of any request (or the whole \"Copy as cURL\") from the F12 Network panel → paste it here; big-model credit usage will appear automatically.",
+      "Select the region matching your Qoder usage page (qoder.com or qoder.com.cn). In the Network panel of your browser developer tools, copy the Cookie header or cURL command for that site’s usage request. When both member usage and the limit are zero, AgentHUD also checks team credits on the same site.",
     "credentials.guide.opencodego":
       "Two ways, either is enough: (1) Install the OpenCode CLI and sign in to the Go plan — usage is estimated automatically from the local database (~/.local/share/opencode/) with no credentials; (2) Subscribe to Go / Go Plus in the OpenCode Console (opencode.ai/console) and paste the API key — this queries the official endpoint (/zen/go/v1/usage) for authoritative 5-hour / weekly / monthly percentages and reset times, and does not consume plan quota. Use (2) if you do not have the CLI installed.",
     "credentials.guide.minimax":
@@ -1713,9 +1714,10 @@ export const en: typeof zh = {
       "Query every source live and record fresh samples (everything else on this page reads local data only, no network requests)",
     "dashboard.quota.refreshing": "Querying…",
     "dashboard.quota.refreshFailed":
-      "Some quotas for {names} could not be refreshed. Check the local sample time.",
+      "Some quotas for {names} could not be refreshed. Check the time on each account card.",
     // Freshness pill in the header
-    "dashboard.quota.liveLabel": "Local samples",
+    "dashboard.quota.liveLabel": "Latest sample",
+    "dashboard.quota.sampleSpan": "Current readings were sampled between {oldest} and {newest}.",
 
     // ---- Cockpit deck: overall reserve / risk split / situation readings ----
     "dashboard.quota.deckEyebrow": "Overall reserve",

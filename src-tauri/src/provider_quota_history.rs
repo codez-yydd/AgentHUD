@@ -153,6 +153,10 @@ fn entry_to_snapshot(provider: &str, entry: &ProviderQuotaEntry) -> AgentQuotaSn
             .as_deref()
             .and_then(|message| truncate_non_empty(message, MESSAGE_LIMIT))
             .or_else(|| Some("暂无有效额度读数".into()))
+    } else if windows.is_empty() && entry.balance.is_none() && plan_name.is_none() {
+        // Counts without a denominator still belong on the live card. Store a
+        // marker so a previous percentage cannot become the current reading.
+        Some("本次未取得额度百分比".into())
     } else {
         None
     };
@@ -415,6 +419,10 @@ fn load_for_sync(
 ) -> Result<Vec<AgentQuotaSnapshot>, String> {
     // 旧服务端不接受未知 source，不能让单个新来源阻塞整批上传。
     let mut rows = crate::agent_quota_history::collect_history(path, |s| {
+        // Teams organization usage is local only. Never upload it as a member quota.
+        if s.source == "qoder" && s.windows.iter().any(|w| w.key == "qoder_org") {
+            return false;
+        }
         if needs_grok_credits(s) {
             grok_cursor.is_some_and(|last| s.ts > last)
         } else {
@@ -515,6 +523,22 @@ mod tests {
         assert!(entry_to_snapshot("qoder", &missing).message.is_some());
         let snapshot = entry_to_snapshot("qoder", &entry("error"));
         assert_eq!(snapshot.message.as_deref(), Some("API Key 无效或已过期"));
+    }
+
+    #[test]
+    fn counts_without_a_percentage_replace_the_old_reading() {
+        let mut current = entry("ok");
+        current.windows = vec![window("credits", None)];
+        current.windows[0].used = Some(0.0);
+        current.windows[0].total = Some(0.0);
+        current.plan_name = None;
+        current.balance = None;
+        current.message = None;
+        let row = entry_to_snapshot("qoder", &current);
+        assert!(row.windows.is_empty());
+        assert!(row.message.is_some());
+        assert_eq!(row.ts, current.updated_at);
+        assert_eq!(current.status, "ok");
     }
 
     #[test]
@@ -637,6 +661,22 @@ mod tests {
         ]);
         assert_eq!(local_sync_label("本地估算", &labels), "本地估算 (3)");
         assert_eq!(local_sync_label("其他", &labels), "其他");
+    }
+
+    #[test]
+    fn qoder_team_windows_never_enter_member_uploads() {
+        let path = std::env::temp_dir().join(format!("qoder-{}.jsonl", uuid::Uuid::new_v4()));
+        let lines = ["credits", "qoder_org"].map(|key| {
+            let mut item = entry("ok");
+            item.windows = vec![window(key, Some(25.0))];
+            serde_json::to_string(&entry_to_snapshot("qoder", &item)).unwrap()
+        });
+        fs::write(&path, lines.join("\n")).unwrap();
+        assert_eq!(load_matching(&path, |_| true).unwrap().len(), 2);
+        let upload = load_for_sync(&path, 0, Some(0)).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(upload.len(), 1);
+        assert_eq!(upload[0].windows[0].key, "credits");
     }
 
     #[test]

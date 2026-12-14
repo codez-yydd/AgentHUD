@@ -134,6 +134,10 @@ try {
   assert(providerRefreshFailed([], true));
   assert(!providerRefreshFailed([], false));
   assert(!providerRefreshFailed([official], true));
+  assert(providerRefreshFailed([official, plan("b", {}, "pending")], true));
+  assert(providerRefreshFailed([official, plan("b", { credits: undefined })], true));
+  assert(!providerRefreshFailed([plan("a", { credits: 0 })], true));
+  assert(!providerRefreshFailed([{ ...plan("a", {}), balance: { amount: 0 } }], true));
   const mixed = mergeAgentQuotaSnapshots([
     { ...snapshot("codex", 1000, "weekly", 98), login_period: "x" },
     { ...snapshot("codex", 2000, "codex_30d", 0), login_period: "x" },
@@ -394,7 +398,7 @@ try {
   const sample = (source, ts, key, pct, label = "A") => ({
     source, ts, label, login_period: "sample-" + label, windows: key ? [{ key, used_pct: pct, reset_at: null }] : [],
   });
-  for (const [source, key] of [["minimax", "interval"], ["opencodego", "monthly"], ["grok", "credits"], ["grok", "weekly"]]) {
+  for (const [source, key] of [["minimax", "interval"], ["opencodego", "monthly"], ["grok", "credits"], ["grok", "weekly"], ["qoder", "qoder_org"], ["alibaba", "monthly"]]) {
     const provider = [
       sample(source, 2, key, 0), sample(source, 1, "weekly", 90),
       sample(source, 1, "weekly", 30, "B"),
@@ -407,6 +411,21 @@ try {
     for (const lang of [zh, en]) assert.notEqual(windowLabel(k => lang[k], key), key);
   }
   const providerSeries = provider => model.buildCockpitSeries({ zai: [], agent: [], accounts: null, provider });
+  const teamOnly = providerSeries([
+    sample("qoder", 1, "credits", 98), sample("qoder", 2, "qoder_org", 25),
+  ]);
+  assert.deepEqual(teamOnly[0].windows.map(w => w.key), ["qoder_org"]);
+  assert.equal(model.worstRemainingOf(teamOnly[0]), 75);
+  assert.equal(model.latestSampleAtOf(teamOnly[0]), 2);
+  const mixedAge = model.summarizeCockpit(providerSeries([
+    sample("qoder", 1000, "credits", 40), sample("qoder", 2000, "credits", 30),
+    sample("alibaba", 91000, "weekly", 90), { ...sample("alibaba", 95000, null, null, "B"), message: "error" },
+  ]), 100000);
+  assert.equal(mixedAge.earliestSampleAt, 2000);
+  assert.equal(mixedAge.latestSampleAt, 91000);
+  for (const lang of [zh, en]) {
+    assert.equal(windowLabel(k => lang[k], "qoder_org"), lang["credentials.windowTitle.qoder_org"]);
+  }
   const grok = providerSeries([
     { ...sample("grok", 1, "weekly", 90), login_period: "old" },
     { ...sample("grok", 2, "weekly", 0.5), login_period: "new" },
