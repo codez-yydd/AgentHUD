@@ -121,6 +121,7 @@ Cursor 用量仍需联网读取。用量报告和隐藏 Cursor 额度后的总�
 - **GitHub Copilot CLI** 自动读取 `~/.copilot/session-state/*/events.jsonl`，也支持将 `COPILOT_HOME` 指向配置根目录。使用后在「用量总览」或「请求日志」筛选 Copilot。若托盘中未出现，可在「设置」开启该来源。新版按调用去重，旧版按每次退出的增量归到退出当天，未记录的请求数不会补猜。只在本机保存统计字段、模型、会话标识和项目路径，不读取浏览器登录态、不上传明细。费用按本地价格表估算，不代表 GitHub 账单或订阅余量。不含编辑器内聊天与 OpenTelemetry 日志。
 - **Copilot 订阅额度** 无需本地会话记录。在终端运行 `copilot login` 登录，在 Copilot 页或「额度驾驶舱」的 Copilot 卡片中点击「查询额度」。AgentHUD 通过本机 CLI 调用 [Copilot SDK 额度接口](https://github.com/github/copilot-sdk/blob/main/docs/features/usage-and-billing.md)。请使用 PATH 中支持此功能的 `copilot`，或用 `COPILOT_CLI_PATH` 指定可执行文件的绝对路径。点击查询时 CLI 才会向 GitHub 请求额度。根据当前账号返回的数据，分别展示高级请求、聊天和代码补全，区分不限量、缺少上限和超额用量，不推算组织预算或账单。CLI 提供匹配的账号信息时，卡片会标记套餐类别和按量计费状态。请求额度不能用于推算 AI 积分余额。整页刷新会跳过 Copilot。读数仅在当前页展示，不计入整体余量、历史或同步。
   - **本期 AI 积分** 仅在 CLI 返回与当前账号匹配的有效已用积分时显示。该字段可能缺失或延迟。AgentHUD 只读取一次高级交互的积分，不累加聊天和补全中的重复计数，也不根据请求数推算积分上限或余额。
+  - 套餐标识只取自经本机账号核对的 Copilot CLI 返回字段，并按 [VS Code Copilot 权益映射](https://github.com/microsoft/vscode/blob/main/src/vs/workbench/services/chat/common/chatEntitlementService.ts#L965-L1032) 显示。无法区分的个人 SKU 回退为个人版，无法识别的套餐值不展示。AgentHUD 不根据请求上限、AI 积分、计费方式或额度用量推测套餐。
   - 点击「在 GitHub.com 核对用量」可打开浏览器中的 Copilot 设置。请确认浏览器和 CLI 登录的是同一账号。个人套餐与组织席位的核对方法见 [GitHub AI 积分用量说明](https://docs.github.com/en/copilot/how-tos/manage-and-track-spending/monitor-ai-usage)。
   - 窗口重新显示或获得焦点时，AgentHUD 会用 [Copilot CLI 本机配置](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference) 核对上次查询的账号和主机。复核不会启动 CLI、访问钥匙串或联网。
   - 如果账号已切换、已退出，或本机配置不足以确认同一账号，卡片会隐藏旧额度。点击「查询额度」获取当前读数。

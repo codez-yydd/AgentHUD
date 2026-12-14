@@ -75,6 +75,13 @@ const copilotCredits = fields({
   token_based_billing: oneOf(true, false), overage_count: amount,
   quota_reset_at: oneOf(1893456000),
 });
+const copilotPlan = oneOf(
+  "free", "individual", "pro", "proPlus", "max", "student", "business", "enterprise"
+);
+const copilotSku = oneOf(
+  "free_limited_copilot", "free_educational_quota", "monthly_subscriber_quota",
+  "no_access", "future_sku"
+);
 const providers = {
   copilot: {
     windows: ["premium_interactions", "chat", "completions"],
@@ -83,7 +90,12 @@ const providers = {
         premium_interactions: copilotMeter, chat: copilotMeter, completions: copilotMeter,
       }),
       copilotUser: fields({
-        copilot_plan: oneOf("free", "individual", "business", "enterprise"),
+        copilot_plan: oneOf(
+          "free", "individual", "individual_edu", "individual_pro", "individual_max",
+          "business", "enterprise", "future_plan"
+        ),
+        access_type_sku: copilotSku,
+        can_signup_for_limited: oneOf(true, false),
         token_based_billing: oneOf(true, false),
         quota_snapshots: fields({
           premium_interactions: copilotCredits, chat: copilotCredits, completions: copilotCredits,
@@ -269,7 +281,7 @@ function accepts(provider, raw) {
     const validate = fields({
       input: provider.input, usedPercent: byWindow(pct), resetMs: byWindow(oneOf(1893456000000)),
       balanceUsd: amount,
-      ...(provider === providers.copilot ? { creditsUsed: amount } : {}),
+      ...(provider === providers.copilot ? { plan: copilotPlan, creditsUsed: amount } : {}),
     });
     return list((v) => validate(v) && object(v.input) && object(v.usedPercent)
       && Object.keys(v.resetMs ?? {}).every((key) => Object.hasOwn(v.usedPercent, key))
@@ -303,6 +315,11 @@ for (const [provider, input] of [
   [providers.copilot, { copilotUser: { quota_snapshots: { premium_interactions: { login: "private" } } } }],
   [providers.copilot, { copilotUser: { organization_list: [] } }],
   [providers.copilot, { copilotUser: { copilot_plan: "custom" } }],
+  [providers.copilot, { copilotUser: { copilot_plan: 1 } }],
+  [providers.copilot, { copilotUser: { access_type_sku: "private" } }],
+  [providers.copilot, { copilotUser: { access_type_sku: false } }],
+  [providers.copilot, { copilotUser: { can_signup_for_limited: "true" } }],
+  [providers.copilot, { copilotUser: { can_signup_for_limited: 1 } }],
   [providers.copilot, { copilotUser: { token_based_billing: 1 } }],
   [providers.copilot, { login: "example", quotaSnapshots: {} }],
   [providers.copilot, { quotaSnapshots: { chat: { remainingPercentage: 101 } } }],
@@ -351,4 +368,10 @@ for (const bad of [
   { input: {}, usedPercent: {}, resetMs: { api: 1893456000000 } },
 ]) assert(!accepts(providers.cursor, JSON.stringify([bad])));
 assert(!accepts(providers.cursor, '[{"input":{"cookie":0},"input":{},"usedPercent":{}}]'));
+for (const plan of ["custom", "pro-plus", "PRO", "", null, 1]) {
+  assert(!accepts(providers.copilot, JSON.stringify([{ input: {}, usedPercent: {}, plan }])));
+}
+assert(!accepts(providers.longcat, JSON.stringify([{
+  input: {}, usedPercent: {}, plan: "individual",
+}])));
 console.log(`Checked ${count} synthetic quota samples across ${names.length} services.`);

@@ -13,6 +13,7 @@ pub(crate) struct Sample {
     #[serde(default)]
     reset_ms: BTreeMap<String, i64>,
     balance_usd: Option<f64>,
+    pub plan: Option<String>,
     pub credits_used: Option<f64>,
 }
 

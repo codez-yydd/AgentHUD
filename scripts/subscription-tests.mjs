@@ -520,7 +520,7 @@ try {
     server.ssrLoadModule("/src/i18n/index.tsx"),
     server.ssrLoadModule("/src/QuotaEntryCard.tsx"),
   ]);
-  const [{ CopilotQuotaSection, CopilotQuotaReading }, { copilotErrorCode }, { CopilotQuotaCard, CopilotQuotaMeters }] = await Promise.all([
+  const [{ CopilotQuotaSection, CopilotQuotaReading }, { copilotErrorCode, copilotQuotaNote }, { CopilotQuotaCard, CopilotQuotaMeters }] = await Promise.all([
     server.ssrLoadModule("/src/CopilotQuotaSection.tsx"),
     server.ssrLoadModule("/src/copilotQuota.ts"),
     server.ssrLoadModule("/src/dashboard/quota/CopilotQuotaCard.tsx"),
@@ -557,10 +557,41 @@ try {
   assert.doesNotMatch(cpQuiet, /p-qbar|100%|stats\.copilotQuota/);
   // Only the Copilot button is live. It has no series in the historical dashboard.
   assert(!model.QUOTA_COCKPIT_SOURCES.includes("copilot"));
-  const renderCopilotView = (component, props) => renderToStaticMarkup(
-    createElement(I18nProvider, null, createElement(component, props))
-  );
+  const renderCopilotView = (component, props, locale = "zh") => {
+    const storage = new Map([["zbar-locale", locale]]);
+    const previousStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: key => storage.get(key) ?? null,
+        setItem: (key, value) => { storage.set(String(key), String(value)); },
+        removeItem: key => { storage.delete(key); },
+        clear: () => { storage.clear(); },
+        key: index => [...storage.keys()][index] ?? null,
+        get length() { return storage.size; },
+      },
+    });
+    try {
+      return renderToStaticMarkup(
+        createElement(I18nProvider, null, createElement(component, props))
+      );
+    } finally {
+      if (previousStorage) Object.defineProperty(globalThis, "localStorage", previousStorage);
+      else delete globalThis.localStorage;
+    }
+  };
   assert.match(renderCopilotView(CopilotQuotaCard), /查询额度|Check quota/);
+  const copilotChrome = {
+    zh: { title: "Copilot 订阅额度", query: "查询额度" },
+    en: { title: "Copilot quota", query: "Check quota" },
+  };
+  for (const [locale, chrome] of Object.entries(copilotChrome)) {
+    for (const component of [CopilotQuotaSection, CopilotQuotaCard]) {
+      const html = renderCopilotView(component, {}, locale);
+      assert.ok(html.includes(chrome.title), `${locale} Copilot title missing for ${component.name}`);
+      assert.ok(html.includes(chrome.query), `${locale} Copilot query button missing for ${component.name}`);
+    }
+  }
   const seat = {
     sampledAt: 1000, plan: "enterprise", usageBased: true,
     meters: [
@@ -569,6 +600,47 @@ try {
       { key: "completions", remainingPct: 99.5, resetsAt: 1893456000000 },
     ],
   };
+  const copilotPlans = {
+    free: { zh: "免费版", en: "Free" },
+    individual: { zh: "个人版", en: "Individual" },
+    pro: { zh: "Pro", en: "Pro" },
+    proPlus: { zh: "Pro+", en: "Pro+" },
+    max: { zh: "Max", en: "Max" },
+    student: { zh: "学生版", en: "Student" },
+    business: { zh: "Business", en: "Business" },
+    enterprise: { zh: "Enterprise", en: "Enterprise" },
+  };
+  for (const [plan, labels] of Object.entries(copilotPlans)) {
+    assert.equal(zh[`stats.copilotQuota.${plan}`], labels.zh);
+    assert.equal(en[`stats.copilotQuota.${plan}`], labels.en);
+  }
+  for (const locale of ["zh", "en"]) {
+    const lang = locale === "zh" ? zh : en;
+    for (const [plan, labels] of Object.entries(copilotPlans)) {
+      const snapshot = { ...seat, plan };
+      const reading = renderCopilotView(CopilotQuotaReading, { snapshot }, locale);
+      assert.ok(
+        reading.includes(`<span class="p-chip">${labels[locale]}</span>`),
+        `Floating Copilot card missed the ${locale} label for ${plan}`
+      );
+      const isOrg = plan === "business" || plan === "enterprise";
+      assert.equal(
+        /组织共享预算|shared budgets/.test(copilotQuotaNote(snapshot, key => lang[key])),
+        isOrg,
+        `Shared-budget note mismatch for ${locale} ${plan}`
+      );
+      for (const component of [CopilotQuotaReading, CopilotQuotaMeters]) {
+        const html = renderCopilotView(component, { snapshot }, locale);
+        assert.equal(
+          /组织共享预算|shared budgets/.test(html),
+          isOrg,
+          `Shared-budget hint leaked for ${locale} ${plan} in ${component.name}`
+        );
+      }
+    }
+  }
+  assert.match(renderCopilotView(CopilotQuotaMeters, { snapshot: seat }, "zh"), /高级请求/);
+  assert.match(renderCopilotView(CopilotQuotaMeters, { snapshot: seat }, "en"), /Premium requests/);
   for (const component of [CopilotQuotaReading, CopilotQuotaMeters]) {
     const html = renderCopilotView(component, { snapshot: seat });
     assert.match(html, /AI 积分|AI credit/);

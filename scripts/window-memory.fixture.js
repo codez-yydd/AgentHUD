@@ -26,6 +26,7 @@ let signedIn = false;
 let copilotPeriod = "first";
 let copilotCalls = 0;
 let copilotReads = 0;
+const copilotPlanByPeriod = { first: "enterprise", other: "proPlus", new: "max" };
 const openedUrls = [];
 let delayCopilotRead = false;
 let error;
@@ -52,7 +53,8 @@ mockIPC(async (cmd, args) => {
   if (cmd === "get_copilot_quota") {
     copilotCalls++;
     return {
-      sampledAt: Date.now(), loginPeriod: copilotPeriod ?? undefined, plan: "enterprise",
+      sampledAt: Date.now(), loginPeriod: copilotPeriod ?? undefined,
+      plan: copilotPeriod ? copilotPlanByPeriod[copilotPeriod] : undefined,
       creditsUsed: 17.25, usageBased: true,
       meters: [{ key: "chat", unlimited: false, remainingPct: 37 }],
     };
@@ -464,45 +466,59 @@ async function checkCopilotLogin(shell) {
   const content = () => (dashboard ? shell.querySelector(".db-copilot-quota") : shell)?.textContent ?? "";
   const button = () => dashboard ? shell.querySelector(".db-copilot-quota .db-btn") :
     [...shell.querySelectorAll(".p-mini-btn")].find(b => /查询额度|刷新额度|Check quota|Refresh quota/.test(b.textContent));
-  const query = async () => {
+  const planLabels = ["Enterprise", "Pro+", "Max"];
+  const noPlanLabels = () => planLabels.every(label => !content().includes(label));
+  const query = async (plan) => {
     assert(button(), "No Copilot query button");
     button().click();
     await pause(100);
-    assert(content().includes("37%") && content().includes("17.25") && content().includes("Enterprise"), "Missing Copilot quota " + copilotCalls + " " + content().slice(0, 190));
+    assert(content().includes("37%") && content().includes("17.25"),
+      "Missing Copilot quota " + copilotCalls + " " + content().slice(0, 190));
+    if (plan) {
+      assert(content().includes(plan), "Missing Copilot plan " + plan + ": " + content().slice(0, 190));
+      assert(planLabels.every(label => label === plan || !content().includes(label)),
+        "Stale Copilot plan remained alongside " + plan);
+    } else {
+      assert(noPlanLabels(), "Unverified Copilot reading showed a plan label");
+    }
   };
   const focus = () => window.dispatchEvent(new Event("focus"));
   focus();
   await pause(100);
   assert(!copilotCalls && !copilotReads, "Unopened Copilot account was probed");
-  await query();
+  await query("Enterprise");
   focus();
   await pause(150);
-  assert(copilotReads && content().includes("37%"), "Lost unchanged Copilot account");
+  assert(copilotReads && content().includes("37%") && content().includes("Enterprise"),
+    "Lost unchanged Copilot account");
   copilotPeriod = "other";
   show(false);
   await pause(100);
   show(true);
   await pause(150);
-  assert(!content().includes("37%") && !content().includes("17.25") && !content().includes("Enterprise"), "Old account survived return");
-  await query();
+  assert(!content().includes("37%") && !content().includes("17.25") && noPlanLabels(),
+    "Old account or plan survived return");
+  await query("Pro+");
   delayCopilotRead = true;
   copilotPeriod = null;
   focus();
   await pause(80);
-  assert(!content().includes("37%"), "Stale quota visible during verification");
+  assert(!content().includes("37%") && !content().includes("Pro+"),
+    "Stale quota or plan visible during verification");
   copilotPeriod = "new";
-  await query();
+  await query("Max");
   await pause(400);
-  assert(content().includes("37%"), "Late check discarded a newer query");
+  assert(content().includes("37%") && content().includes("Max") && !content().includes("Pro+"),
+    "Late check discarded a newer query or plan");
   delayCopilotRead = false;
   copilotPeriod = null;
   focus();
   await pause(150);
-  assert(!content().includes("37%"), "Old quota survived sign-out");
+  assert(!content().includes("37%") && noPlanLabels(), "Old quota or plan survived sign-out");
   await query();
   focus();
   await pause(100);
-  assert(!content().includes("37%"), "Unverifiable reading survived focus");
+  assert(!content().includes("37%") && noPlanLabels(), "Unverifiable reading or plan survived focus");
   assert(copilotCalls === 4, "Local rechecks launched the Copilot CLI");
   assert(!openedUrls.length, "Opened a URL without a click");
   const link = [...shell.querySelectorAll("button")].find(b => b.textContent.includes("GitHub.com"));

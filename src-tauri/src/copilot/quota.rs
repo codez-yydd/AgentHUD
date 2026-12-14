@@ -137,8 +137,66 @@ fn parse(result: &Value) -> Result<Snapshot, QuotaError> {
 enum Plan {
     Free,
     Individual,
+    Pro,
+    ProPlus,
+    Max,
+    Student,
     Business,
     Enterprise,
+}
+
+fn parse_plan(user: &Value) -> Option<Plan> {
+    enum PaidSku {
+        Pro,
+        ProPlus,
+        Max,
+        Business,
+        Enterprise,
+    }
+
+    let sku = user["access_type_sku"].as_str();
+    match sku {
+        Some("free_limited_copilot") => return Some(Plan::Free),
+        Some("free_educational_quota") => return Some(Plan::Student),
+        Some("no_access") => return None,
+        _ => {}
+    }
+    if user["can_signup_for_limited"].as_bool() == Some(true) {
+        return None;
+    }
+    // Known paid SKU pairs follow VS Code's SIMULATED_PLANS entitlement table.
+    let paid_sku = match sku {
+        Some("monthly_subscriber_quota") => Some(PaidSku::Pro),
+        Some("plus_monthly_subscriber_quota") => Some(PaidSku::ProPlus),
+        Some("max_monthly_subscriber_quota") => Some(PaidSku::Max),
+        Some("copilot_for_business_seat_quota") => Some(PaidSku::Business),
+        Some("copilot_enterprise_seat_quota") => Some(PaidSku::Enterprise),
+        _ => None,
+    };
+    let plan = user["copilot_plan"].as_str();
+    if matches!(plan, Some("free")) {
+        return Some(Plan::Free);
+    }
+    if matches!(plan, Some("individual_edu")) {
+        return Some(Plan::Student);
+    }
+    match (plan, paid_sku) {
+        (Some("individual"), None) => Some(Plan::Individual),
+        (Some("individual"), Some(PaidSku::Pro)) => Some(Plan::Pro),
+        (Some("individual_pro"), None) => Some(Plan::ProPlus),
+        (Some("individual_pro"), Some(PaidSku::ProPlus)) => Some(Plan::ProPlus),
+        (Some("individual_max"), None) => Some(Plan::Max),
+        (Some("individual_max"), Some(PaidSku::Max)) => Some(Plan::Max),
+        (Some("business"), None) => Some(Plan::Business),
+        (Some("business"), Some(PaidSku::Business)) => Some(Plan::Business),
+        (Some("enterprise"), None) => Some(Plan::Enterprise),
+        (Some("enterprise"), Some(PaidSku::Enterprise)) => Some(Plan::Enterprise),
+        (
+            Some("individual" | "individual_pro" | "individual_max"),
+            Some(PaidSku::Pro | PaidSku::ProPlus | PaidSku::Max),
+        ) => Some(Plan::Individual),
+        _ => None,
+    }
 }
 
 // The raw user snapshot may contain numeric strings. Never coerce a blank,
@@ -205,13 +263,7 @@ impl Snapshot {
     }
 
     fn apply_user(&mut self, user: &Value) {
-        self.plan = match user["copilot_plan"].as_str() {
-            Some("free") => Some(Plan::Free),
-            Some("individual" | "individual_pro") => Some(Plan::Individual),
-            Some("business") => Some(Plan::Business),
-            Some("enterprise") => Some(Plan::Enterprise),
-            _ => None,
-        };
+        self.plan = parse_plan(user);
         let premium = &user["quota_snapshots"]["premium_interactions"];
         let account_billing = user["token_based_billing"].as_bool();
         let premium_billing = premium["token_based_billing"].as_bool();
@@ -556,12 +608,12 @@ mod tests {
                     &json!({"host":"github.com","login":"demo","copilotUser":user}),
                 )
                 .unwrap();
-                assert_eq!(
-                    serde_json::to_value(&snap.plan).unwrap(),
-                    user["copilot_plan"]
-                );
                 assert_eq!(snap.usage_based, user["token_based_billing"].as_bool());
             }
+            assert_eq!(
+                serde_json::to_value(&snap.plan).unwrap().as_str(),
+                case.plan.as_deref()
+            );
             let snap = snap.require_usage().unwrap();
             assert_eq!(snap.credits_used, case.credits_used);
             case.check_values(
@@ -835,11 +887,7 @@ mod tests {
         let mut identity =
             json!({"host":"team.example","login":"ALICE","copilotUser":{"login":"alice"}});
         for (plan, expected) in [
-            ("individual", Some(Plan::Individual)),
-            ("individual_pro", Some(Plan::Individual)),
-            ("free", Some(Plan::Free)),
-            ("enterprise", Some(Plan::Enterprise)),
-            ("business", Some(Plan::Business)),
+            ("individual_pro", Some(Plan::ProPlus)),
             ("private-label", None),
         ] {
             identity["copilotUser"]["copilot_plan"] = json!(plan);
@@ -866,6 +914,233 @@ mod tests {
             )
             .unwrap();
         assert_eq!(snapshot.plan, None);
+    }
+
+    #[test]
+    fn malformed_or_unknown_plan_identifiers_are_not_echoed() {
+        for (user, expected) in [
+            (json!({"copilot_plan":"private-label-secret"}), None),
+            (
+                json!({"copilot_plan":"individual","access_type_sku":"private-sku-secret"}),
+                Some(Plan::Individual),
+            ),
+            (json!({"access_type_sku":"private-sku-secret"}), None),
+            (json!({"copilot_plan":1}), None),
+            (
+                json!({"copilot_plan":"individual","access_type_sku":false}),
+                Some(Plan::Individual),
+            ),
+            (json!({}), None),
+        ] {
+            let mut snapshot =
+                parse(&json!({"quotaSnapshots":{"chat":{"remainingPercentage":42}}})).unwrap();
+            snapshot.apply_user(&user);
+            assert_eq!(snapshot.plan, expected, "input: {user}");
+            let wire = serde_json::to_string(&snapshot).unwrap();
+            assert!(!wire.contains("private-label-secret"));
+            assert!(!wire.contains("private-sku-secret"));
+        }
+    }
+
+    #[test]
+    fn paid_sku_pairs_match_or_conflict_conservatively() {
+        let lookup = |plan: &str, sku: &str| {
+            parse_plan(&json!({"copilot_plan": plan, "access_type_sku": sku}))
+        };
+        let personal_plans = ["individual", "individual_pro", "individual_max"];
+        let personal_skus = [
+            "monthly_subscriber_quota",
+            "plus_monthly_subscriber_quota",
+            "max_monthly_subscriber_quota",
+        ];
+        let expected_personal = [
+            [
+                Some(Plan::Pro),
+                Some(Plan::Individual),
+                Some(Plan::Individual),
+            ],
+            [
+                Some(Plan::Individual),
+                Some(Plan::ProPlus),
+                Some(Plan::Individual),
+            ],
+            [
+                Some(Plan::Individual),
+                Some(Plan::Individual),
+                Some(Plan::Max),
+            ],
+        ];
+        for (plan, expected) in personal_plans.into_iter().zip(expected_personal) {
+            for (sku, expected) in personal_skus.into_iter().zip(expected) {
+                assert_eq!(lookup(plan, sku), expected, "{plan} with {sku}");
+            }
+        }
+
+        for (plan, sku, expected) in [
+            (
+                "business",
+                "copilot_for_business_seat_quota",
+                Some(Plan::Business),
+            ),
+            (
+                "enterprise",
+                "copilot_enterprise_seat_quota",
+                Some(Plan::Enterprise),
+            ),
+        ] {
+            assert_eq!(lookup(plan, sku), expected, "{plan} with {sku}");
+        }
+
+        for plan in personal_plans {
+            for sku in [
+                "copilot_for_business_seat_quota",
+                "copilot_enterprise_seat_quota",
+            ] {
+                assert_eq!(lookup(plan, sku), None, "{plan} with {sku}");
+            }
+        }
+        for plan in ["business", "enterprise"] {
+            for sku in personal_skus {
+                assert_eq!(lookup(plan, sku), None, "{plan} with {sku}");
+            }
+        }
+        for (plan, sku) in [
+            ("business", "copilot_enterprise_seat_quota"),
+            ("enterprise", "copilot_for_business_seat_quota"),
+        ] {
+            assert_eq!(lookup(plan, sku), None, "{plan} with {sku}");
+        }
+        for sku in [
+            "monthly_subscriber_quota",
+            "plus_monthly_subscriber_quota",
+            "max_monthly_subscriber_quota",
+            "copilot_for_business_seat_quota",
+            "copilot_enterprise_seat_quota",
+        ] {
+            let user = json!({"access_type_sku": sku});
+            assert_eq!(parse_plan(&user), None, "missing plan with {sku}");
+        }
+    }
+
+    #[test]
+    fn free_and_signup_markers_take_precedence() {
+        for (user, expected) in [
+            (
+                json!({
+                    "copilot_plan":"individual_pro",
+                    "access_type_sku":"free_limited_copilot",
+                    "can_signup_for_limited":true
+                }),
+                Some(Plan::Free),
+            ),
+            (
+                json!({
+                    "copilot_plan":"individual_max",
+                    "access_type_sku":"free_educational_quota",
+                    "can_signup_for_limited":true
+                }),
+                Some(Plan::Student),
+            ),
+            (
+                json!({
+                    "copilot_plan":"enterprise",
+                    "access_type_sku":"no_access",
+                    "can_signup_for_limited":false
+                }),
+                None,
+            ),
+            (
+                json!({"copilot_plan":"business","can_signup_for_limited":true}),
+                None,
+            ),
+            (
+                json!({
+                    "copilot_plan":"free",
+                    "access_type_sku":"monthly_subscriber_quota"
+                }),
+                Some(Plan::Free),
+            ),
+        ] {
+            let mut snapshot =
+                parse(&json!({"quotaSnapshots":{"chat":{"remainingPercentage":42}}})).unwrap();
+            snapshot.apply_user(&user);
+            assert_eq!(snapshot.plan, expected, "input: {user}");
+        }
+    }
+
+    #[test]
+    fn legacy_fields_do_not_infer_or_override_verified_plan() {
+        for (user, expected) in [
+            (
+                json!({"copilot_plan":"free","chat_enabled":true}),
+                Some(Plan::Free),
+            ),
+            (
+                json!({"copilot_plan":"individual","chat_enabled":false}),
+                Some(Plan::Individual),
+            ),
+            (
+                json!({"copilot_plan":"business","can_upgrade_plan":true}),
+                Some(Plan::Business),
+            ),
+            (
+                json!({
+                    "copilot_plan":"enterprise",
+                    "quota_snapshots":{"premium_interactions":{"unlimited":true}}
+                }),
+                Some(Plan::Enterprise),
+            ),
+            (
+                json!({
+                    "chat_enabled":true,
+                    "can_upgrade_plan":true,
+                    "quota_snapshots":{"chat":{"credits_used":0}},
+                    "token_based_billing":true
+                }),
+                None,
+            ),
+        ] {
+            assert_eq!(parse_plan(&user), expected, "input: {user}");
+        }
+    }
+
+    #[test]
+    fn refreshes_plan_and_rejects_mismatched_identity() {
+        let mut snapshot =
+            parse(&json!({"quotaSnapshots":{"chat":{"remainingPercentage":42}}})).unwrap();
+        let status = json!({"host":"github.com","login":"alice"});
+        let identity = |login: &str, user: Value| json!({"host":"github.com","login":login,"copilotUser":user});
+
+        snapshot
+            .attach_identity(
+                &status,
+                &identity("alice", json!({"copilot_plan":"individual_pro"})),
+            )
+            .unwrap();
+        assert_eq!(snapshot.plan, Some(Plan::ProPlus));
+
+        snapshot
+            .attach_identity(&status, &identity("alice", json!({})))
+            .unwrap();
+        assert_eq!(snapshot.plan, None);
+
+        snapshot
+            .attach_identity(
+                &status,
+                &identity("alice", json!({"copilot_plan":"enterprise"})),
+            )
+            .unwrap();
+        assert_eq!(snapshot.plan, Some(Plan::Enterprise));
+
+        let other_status = json!({"host":"github.com","login":"bob"});
+        assert_eq!(
+            snapshot.attach_identity(
+                &other_status,
+                &identity("alice", json!({"copilot_plan":"individual_max"})),
+            ),
+            Err(QuotaError::Changed)
+        );
+        assert_eq!(snapshot.plan, Some(Plan::Enterprise));
     }
 
     #[test]

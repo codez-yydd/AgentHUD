@@ -28,21 +28,24 @@
       "copilotUser": {"copilot_plan": "individual", "token_based_billing": false},
       "quotaSnapshots": {"premium_interactions": {"remainingPercentage": 30}}
     },
-    "usedPercent": {"premium_interactions": 70}
+    "usedPercent": {"premium_interactions": 70},
+    "plan": "individual"
   },
   {
     "input": {
       "copilotUser": {"copilot_plan": "business", "token_based_billing": true},
       "quotaSnapshots": {"premium_interactions": {"entitlementRequests": -1, "isUnlimitedEntitlement": true}, "chat": {"remainingPercentage": 50}}
     },
-    "usedPercent": {"chat": 50}
+    "usedPercent": {"chat": 50},
+    "plan": "business"
   },
   {
     "input": {
       "copilotUser": {"copilot_plan": "enterprise"},
       "quotaSnapshots": {"chat": {"remainingPercentage": 0, "usageAllowedWithExhaustedQuota": false}, "completions": {"isUnlimitedEntitlement": true}}
     },
-    "usedPercent": {"chat": 100}
+    "usedPercent": {"chat": 100},
+    "plan": "enterprise"
   },
   {
     "input": {
@@ -53,6 +56,7 @@
       "quotaSnapshots": {"premium_interactions": {"isUnlimitedEntitlement": true}, "chat": {"remainingPercentage": 25}}
     },
     "usedPercent": {"chat": 75},
+    "plan": "enterprise",
     "creditsUsed": 37.25
   },
   {
@@ -63,6 +67,7 @@
       "quotaSnapshots": {}
     },
     "usedPercent": {},
+    "plan": "business",
     "creditsUsed": 0
   },
   {
@@ -72,7 +77,8 @@
       }},
       "quotaSnapshots": {"premium_interactions": {"usedRequests": 203, "entitlementRequests": 200, "overage": 3}}
     },
-    "usedPercent": {"premium_interactions": 100}
+    "usedPercent": {"premium_interactions": 100},
+    "plan": "individual"
   },
   {
     "input": {
@@ -81,6 +87,159 @@
       }},
       "quotaSnapshots": {"chat": {"usedRequests": 2, "entitlementRequests": 10}}
     },
-    "usedPercent": {"chat": 20}
+    "usedPercent": {"chat": 20},
+    "plan": "free"
+  },
+  {
+    "input": {
+      "copilotUser": {"copilot_plan": "individual", "access_type_sku": "monthly_subscriber_quota", "token_based_billing": false},
+      "quotaSnapshots": {"chat": {"remainingPercentage": 60}}
+    },
+    "usedPercent": {"chat": 40},
+    "plan": "pro"
+  },
+  {
+    "input": {
+      "copilotUser": {"copilot_plan": "individual", "access_type_sku": "monthly_subscriber_quota", "token_based_billing": true, "quota_snapshots": {
+        "premium_interactions": {"credits_used": 12.5}
+      }},
+      "quotaSnapshots": {"chat": {"remainingPercentage": 75}}
+    },
+    "usedPercent": {"chat": 25},
+    "plan": "pro",
+    "creditsUsed": 12.5
+  },
+  {
+    "input": {
+      "copilotUser": {"copilot_plan": "individual_pro", "token_based_billing": false},
+      "quotaSnapshots": {"premium_interactions": {"remainingPercentage": 20}}
+    },
+    "usedPercent": {"premium_interactions": 80},
+    "plan": "proPlus"
+  },
+  {
+    "input": {
+      "copilotUser": {"copilot_plan": "individual_pro", "token_based_billing": true, "quota_snapshots": {
+        "premium_interactions": {"credits_used": 15.5}
+      }},
+      "quotaSnapshots": {"premium_interactions": {"isUnlimitedEntitlement": true}}
+    },
+    "usedPercent": {},
+    "plan": "proPlus",
+    "creditsUsed": 15.5
+  },
+  {
+    "input": {
+      "copilotUser": {"copilot_plan": "individual_max", "token_based_billing": false},
+      "quotaSnapshots": {"chat": {"remainingPercentage": 50}}
+    },
+    "usedPercent": {"chat": 50},
+    "plan": "max"
+  },
+  {
+    "input": {
+      "copilotUser": {"copilot_plan": "individual_max", "token_based_billing": true, "quota_snapshots": {
+        "premium_interactions": {"credits_used": 21.25}
+      }},
+      "quotaSnapshots": {}
+    },
+    "usedPercent": {},
+    "plan": "max",
+    "creditsUsed": 21.25
+  },
+  {
+    "input": {
+      "copilotUser": {"copilot_plan": "individual_edu", "token_based_billing": false},
+      "quotaSnapshots": {"chat": {"remainingPercentage": 80}}
+    },
+    "usedPercent": {"chat": 20},
+    "plan": "student"
+  },
+  {
+    "input": {
+      "copilotUser": {"copilot_plan": "individual", "access_type_sku": "free_educational_quota", "token_based_billing": true, "quota_snapshots": {
+        "premium_interactions": {"credits_used": 8.25}
+      }},
+      "quotaSnapshots": {"chat": {"remainingPercentage": 50}}
+    },
+    "usedPercent": {"chat": 50},
+    "plan": "student",
+    "creditsUsed": 8.25
+  },
+  {
+    "input": {
+      "copilotUser": {"copilot_plan": "individual", "access_type_sku": "free_limited_copilot", "token_based_billing": false},
+      "quotaSnapshots": {"chat": {"remainingPercentage": 100}}
+    },
+    "usedPercent": {"chat": 0},
+    "plan": "free"
+  },
+  {
+    "input": {
+      "copilotUser": {"copilot_plan": "individual_pro", "can_signup_for_limited": true, "token_based_billing": false},
+      "quotaSnapshots": {"chat": {"remainingPercentage": 90}}
+    },
+    "usedPercent": {"chat": 10}
+  },
+  {
+    "input": {
+      "copilotUser": {"copilot_plan": "individual", "access_type_sku": "no_access", "token_based_billing": true, "quota_snapshots": {
+        "premium_interactions": {"credits_used": 0}
+      }},
+      "quotaSnapshots": {}
+    },
+    "usedPercent": {},
+    "creditsUsed": 0
+  },
+  {
+    "input": {
+      "copilotUser": {"copilot_plan": "business", "can_signup_for_limited": false, "token_based_billing": false},
+      "quotaSnapshots": {"chat": {"remainingPercentage": 35}}
+    },
+    "usedPercent": {"chat": 65},
+    "plan": "business"
+  },
+  {
+    "input": {
+      "copilotUser": {"copilot_plan": "enterprise", "can_signup_for_limited": false, "token_based_billing": true, "quota_snapshots": {
+        "premium_interactions": {"credits_used": 4.5}
+      }},
+      "quotaSnapshots": {}
+    },
+    "usedPercent": {},
+    "plan": "enterprise",
+    "creditsUsed": 4.5
+  },
+  {
+    "input": {
+      "copilotUser": {"token_based_billing": true, "quota_snapshots": {
+        "premium_interactions": {"credits_used": 9.75}
+      }},
+      "quotaSnapshots": {"premium_interactions": {"isUnlimitedEntitlement": true}}
+    },
+    "usedPercent": {},
+    "creditsUsed": 9.75
+  },
+  {
+    "input": {
+      "copilotUser": {"copilot_plan": "individual", "access_type_sku": "future_sku", "token_based_billing": false},
+      "quotaSnapshots": {"chat": {"remainingPercentage": 70}}
+    },
+    "usedPercent": {"chat": 30},
+    "plan": "individual"
+  },
+  {
+    "input": {
+      "copilotUser": {"copilot_plan": "future_plan", "token_based_billing": false},
+      "quotaSnapshots": {"chat": {"remainingPercentage": 70}}
+    },
+    "usedPercent": {"chat": 30}
+  },
+  {
+    "input": {
+      "copilotUser": {"access_type_sku": "monthly_subscriber_quota", "token_based_billing": false},
+      "quotaSnapshots": {"chat": {"remainingPercentage": 65}}
+    },
+    "usedPercent": {"chat": 35}
   }
 ]

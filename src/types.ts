@@ -1053,7 +1053,16 @@ export interface CopilotQuota {
   sampledAt: number;
   /** Random process-local marker, absent when the CLI account cannot be confirmed locally. */
   loginPeriod?: string;
-  plan?: "free" | "individual" | "business" | "enterprise";
+  /** Verified account plan; unknown backend values are omitted rather than passed through. */
+  plan?:
+    | "free"
+    | "individual"
+    | "pro"
+    | "proPlus"
+    | "max"
+    | "student"
+    | "business"
+    | "enterprise";
   usageBased?: boolean;
   /** Explicit CLI account counter. No credit limit or remaining balance is inferred. */
   creditsUsed?: number;
