@@ -12,6 +12,7 @@ const cliPeriods = {};
 let forecastReads = 0;
 let suspended = false;
 let cursorPeriod = null;
+let geminiRow = null;
 let visible = false;
 let error;
 window.isTauri = true;
@@ -32,6 +33,10 @@ mockWindows(dashboard ? "main-window" : "panel");
 mockIPC(async (cmd, args) => {
   if (cmd === "get_codex_usage") ranges.push(args.req.to_ms - args.req.from_ms);
   if (/^get_(codex|claude|kimi)_usage$/.test(cmd)) cliQueries.push(cmd);
+  if (cmd === "get_provider_quota" && args.provider === "gemini") {
+    cliQueries.push(args.provider);
+    return [];
+  }
   if (cmd === "refresh_cli_quota") {
     cliQueries.push(args.source);
     cliPeriods[args.source] = "current-" + args.source;
@@ -51,12 +56,13 @@ mockIPC(async (cmd, args) => {
         reset_at: Date.now() + 86400000,
       }],
     }));
+    if (geminiRow) cli.push(geminiRow);
     return cursorPeriod ? [{
       source: "cursor", ts: Date.now() - 10, login_period: cursorPeriod, plan_type: "pro",
       windows: [{ key: "cursor_total", used_pct: 25, reset_at: Date.now() + 86400000 }],
     }, ...cli] : cli;
   }
-  if (cmd === "get_agent_quota_periods") return { cursor: cursorPeriod, ...cliPeriods, codex_forecast_suspended: suspended };
+  if (cmd === "get_agent_quota_periods") return { cursor: cursorPeriod, gemini: geminiRow?.login_period ?? null, ...cliPeriods, codex_forecast_suspended: suspended };
   if (["refresh_cursor_quota", "get_cursor_usage", "get_cursor_usage_events"].includes(cmd)) {
     cursorQueries.push(cmd);
     if (cmd === "refresh_cursor_quota") {
@@ -153,6 +159,30 @@ async function checkCliRefresh(shell) {
   await pause(500);
   assert(cliQueries.join() === "kimi" && forecastReads === hidden, "Hidden CLI requested");
   assert(cursorQueries.length === 1, "Hidden Cursor requested");
+
+  cliQueries.length = 0;
+  const updateGemini = async (login_period, key, used_pct) => {
+    geminiRow = {
+      source: "gemini", login_period, ts: Date.now() - 10, plan_type: "pro",
+      windows: [{ key, used_pct, reset_at: Date.now() + 86400000 }],
+    };
+    await emit("zbar://provider-history-updated", { provider: "gemini" });
+    await pause(400);
+  };
+  const reads = historyModes.length;
+  await updateGemini("hidden", "flash", 65);
+  assert(historyModes.length === reads, "Hidden Gemini event reloaded the dashboard");
+  geminiRow = null;
+  await enable("gemini");
+  await updateGemini("project-a", "flash_lite", 15);
+  assert(cards().includes("85%"), "Missing Gemini Flash Lite after panel refresh: " + cards());
+  await updateGemini("project-b", "pro", 38);
+  assert(!cards().includes("85%") && cards().includes("62%"), "Stale Gemini project: " + cards());
+  geminiRow = null;
+  window.dispatchEvent(new Event("focus"));
+  await pause(400);
+  assert(!cards().includes("62%"), "Stale Gemini quota after logout");
+  assert(!cliQueries.length, "Gemini focus or history event triggered live queries");
 }
 
 async function run() {

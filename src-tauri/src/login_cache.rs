@@ -108,6 +108,19 @@ impl<L: Login> LiveCache<L> {
         state.period.as_ref().map(|p| p.id.clone())
     }
 
+    /// History and focus checks must notice account changes before the next
+    /// request. Never retire a newer login that completed during local I/O.
+    pub(crate) fn checked_period(&self, read: impl FnOnce() -> Result<L, L::Error>) -> Option<String> {
+        let previous = self.period()?;
+        if let Ok(login) = read() {
+            if let Some(period) = self.period_for(login.key()) {
+                return Some(period);
+            }
+        }
+        self.invalidate_period(&previous);
+        None
+    }
+
     pub(crate) fn get(
         &self,
         load: impl Fn() -> Result<L, L::Error>,

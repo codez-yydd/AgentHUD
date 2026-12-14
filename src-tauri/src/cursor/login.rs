@@ -125,23 +125,7 @@ pub(super) fn with_event_login<T>(
 static CACHE: OnceLock<LiveCache<Session>> = OnceLock::new();
 
 pub(crate) fn current_period() -> Option<String> {
-    checked_period(CACHE.get()?, load)
-}
-
-// History and focus checks must notice account changes before the next HTTP
-// request. Invalidate only the period observed before reading the local login.
-fn checked_period(
-    cache: &LiveCache<Session>,
-    read: impl FnOnce() -> Result<Session, String>,
-) -> Option<String> {
-    let previous = cache.period()?;
-    if let Ok(session) = read() {
-        if let Some(period) = cache.period_for(session.key) {
-            return Some(period);
-        }
-    }
-    cache.invalidate_period(&previous);
-    None
+    CACHE.get()?.checked_period(load)
 }
 
 fn read_summary(
@@ -221,25 +205,25 @@ mod tests {
     #[test]
     fn local_checks_retire_history_after_switch_or_logout_without_a_new_query() {
         let cache = LiveCache::<Session>::default();
-        assert!(checked_period(&cache, || panic!("no prior reading")).is_none());
+        assert!(cache.checked_period(|| panic!("no prior reading")).is_none());
         let read = || read_summary(&cache, || session(1), |_| Ok(UsageSummary::default())).unwrap();
         let first = read().period;
-        assert_eq!(checked_period(&cache, || session(1)), Some(first.clone()));
-        assert_eq!(checked_period(&cache, || session(2)), None);
+        assert_eq!(cache.checked_period(|| session(1)), Some(first.clone()));
+        assert_eq!(cache.checked_period(|| session(2)), None);
         assert!(cache.period().is_none());
         let second = read().period;
         assert_ne!(first, second);
-        assert_eq!(checked_period(&cache, || Err("signed out".into())), None);
+        assert_eq!(cache.checked_period(|| Err("signed out".into())), None);
         assert_ne!(read().period, second);
         // An older check cannot retire the other account's successful refresh.
         assert_eq!(
-            checked_period(&cache, || {
+            cache.checked_period(|| {
                 read_summary(&cache, || session(2), |_| Ok(UsageSummary::default())).unwrap();
                 session(1)
             }),
             None
         );
-        assert!(checked_period(&cache, || session(2)).is_some());
+        assert!(cache.checked_period(|| session(2)).is_some());
     }
 
     #[test]

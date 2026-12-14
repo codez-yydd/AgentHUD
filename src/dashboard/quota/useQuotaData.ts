@@ -357,7 +357,8 @@ export function useQuotaData(scope: QuotaScope): QuotaCockpitState {
     };
     window.addEventListener(CREDENTIALS_CHANGED_EVENT, changed);
     const history = listen<{ provider: QuotaCockpitSource }>(PROVIDER_HISTORY_UPDATED, ({ payload }) => {
-      if (disposed || refreshing || !scope.providers.includes(payload?.provider)) return;
+      // Gemini refreshes through the provider API but writes CLI history.
+      if (disposed || refreshing || !scope.sources.includes(payload?.provider)) return;
       window.clearTimeout(timer);
       const id = loadReqId.current;
       timer = window.setTimeout(() => {

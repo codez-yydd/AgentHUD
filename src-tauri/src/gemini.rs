@@ -14,8 +14,8 @@
 //!    达 MAX_REFRESH_FAILURES 次后熔断，停止自动重试（复用 kimi.rs
 //!    「OAuth 自动续期熔断」状态机，见 GEMINI_REFRESH_CIRCUIT），
 //!    refresh_token 变化（重新运行 gemini 登录）自动恢复；
-//! 3. loadCodeAssist 拿 cloudaicompanionProject；识别当前套餐，其他档位不可用不影响当前套餐；
-//! 4. 无 project → 回退 cloudresourcemanager 项目列表选 gen-lang-client*；
+//! 3. loadCodeAssist 带上环境或当前配置目录中指定的项目，优先使用响应中的项目；
+//! 4. 响应和本机均无 project → 回退 cloudresourcemanager 项目列表选 gen-lang-client*；
 //! 5. retrieveUserQuota 拿 buckets（modelId + remainingFraction + resetTime），
 //!    同模型取最低 remainingFraction，Pro、Flash、Flash Lite 单独显示。
 //!
@@ -26,6 +26,7 @@
 //!   构造鉴权头，永不下发前端、不进日志。
 
 mod login;
+mod project;
 pub(crate) use login::current_period;
 
 use crate::kimi::{
@@ -270,6 +271,18 @@ struct ModelQuota {
     resets_at_ms: Option<i64>,
 }
 
+impl ModelQuota {
+    // For equally constrained buckets keep the latest known reset, so an
+    // earlier reset for another bucket cannot imply the entire group recovers.
+    fn include(&mut self, candidate: &Self) {
+        if candidate.remaining < self.remaining
+            || (candidate.remaining == self.remaining && candidate.resets_at_ms > self.resets_at_ms)
+        {
+            *self = candidate.clone();
+        }
+    }
+}
+
 /// 解析 retrieveUserQuota 响应为「模型 → 最低剩余」映射（纯函数）。
 /// bucket 缺 modelId 或 remainingFraction 非法时跳过该桶。
 fn parse_quota_buckets(body: &serde_json::Value) -> std::collections::BTreeMap<String, ModelQuota> {
@@ -291,16 +304,13 @@ fn parse_quota_buckets(body: &serde_json::Value) -> std::collections::BTreeMap<S
             .get("resetTime")
             .and_then(|t| t.as_str())
             .and_then(parse_iso_ms);
-        let entry = map
-            .entry(model.to_string())
-            .or_insert(ModelQuota {
-                remaining: fraction,
-                resets_at_ms,
-            });
-        if fraction < entry.remaining {
-            entry.remaining = fraction;
-            entry.resets_at_ms = resets_at_ms;
-        }
+        let quota = ModelQuota {
+            remaining: fraction,
+            resets_at_ms,
+        };
+        map.entry(model.to_string())
+            .and_modify(|existing: &mut ModelQuota| existing.include(&quota))
+            .or_insert(quota);
     }
     map
 }
@@ -314,8 +324,8 @@ fn parse_iso_ms(value: &str) -> Option<i64> {
 
 /// 按完整段匹配，避免把 preview 或 experimental 前后缀误读为套餐。
 fn model_group(model_id: &str) -> Option<&'static str> {
-    let lower = model_id.to_ascii_lowercase();
-    let mut parts = lower.split(['-', '_', '/']);
+    let lower = model_id.rsplit('/').next()?.trim().to_ascii_lowercase();
+    let mut parts = lower.split(['-', '_']);
     while let Some(part) = parts.next() {
         match part {
             "pro" => return Some("pro"),
@@ -335,13 +345,10 @@ fn build_windows(quotas: &std::collections::BTreeMap<String, ModelQuota>) -> Vec
         let Some(group) = model_group(model) else {
             continue;
         };
-        match groups.get(group) {
-            // 组内继续取最低（跨模型也用最低剩余，展示最紧张的一档）
-            Some(existing) if quota.remaining >= existing.remaining => {}
-            _ => {
-                groups.insert(group, quota.clone());
-            }
-        }
+        groups
+            .entry(group)
+            .and_modify(|existing| existing.include(quota))
+            .or_insert_with(|| quota.clone());
     }
     [
         ("pro", "Pro 模型"),
@@ -616,19 +623,29 @@ fn refresh_access_token(
     })
 }
 
-/// POST loadCodeAssist（失败静默降级为空状态——项目发现走回退端点）。
+fn assist_request(project: Option<&str>) -> serde_json::Value {
+    let mut body = serde_json::json!({"metadata":{"ideType":"GEMINI_CLI","pluginType":"GEMINI"}});
+    if let Some(id) = project {
+        body["cloudaicompanionProject"] = id.into();
+        body["metadata"]["duetProject"] = id.into();
+    }
+    body
+}
+
+/// POST loadCodeAssist（失败时保留显式配置的项目，未配置时再自动发现）。
 fn fetch_code_assist_status(
     agent: &ureq::Agent,
     access_token: &str,
+    project: Option<&str>,
 ) -> Result<CodeAssistStatus, String> {
     let resp = agent
         .post(LOAD_CODE_ASSIST_ENDPOINT)
         .set("Authorization", &format!("Bearer {access_token}"))
         .set("Content-Type", "application/json")
-        .send_string(r#"{"metadata":{"ideType":"GEMINI_CLI","pluginType":"GEMINI"}}"#);
+        .send_json(assist_request(project));
     let (status, body) = flatten_response(resp)?;
     if status != 200 {
-        // 非致命：项目走回退发现，账号资格由 retrieveUserQuota 的 403 兜底判定
+        // 非致命：优先保留本地项目，账号资格由 retrieveUserQuota 的 403 兜底判定
         return Ok(CodeAssistStatus::default());
     }
     let body = body.unwrap_or_default();
@@ -659,14 +676,14 @@ fn fetch_user_quota_raw(
     project_id: Option<&str>,
 ) -> Result<(u16, Option<String>), String> {
     let body = match project_id {
-        Some(project) => format!(r#"{{"project":"{project}"}}"#),
-        None => "{}".to_string(),
+        Some(project) => serde_json::json!({"project":project}),
+        None => serde_json::json!({}),
     };
     let resp = agent
         .post(RETRIEVE_QUOTA_ENDPOINT)
         .set("Authorization", &format!("Bearer {access_token}"))
         .set("Content-Type", "application/json")
-        .send_string(&body);
+        .send_json(body);
     flatten_response(resp).map_err(|e| format!("Gemini 配额{e}"))
 }
 
@@ -744,6 +761,30 @@ pub(crate) fn fetch_quota_entries() -> Vec<ProviderQuotaEntry> {
 mod tests {
     use super::login::fetch_entries_from;
     use super::*;
+
+    #[test]
+    fn assist_sends_project_only_when_explicitly_configured() {
+        let default = assist_request(None);
+        assert!(default.get("cloudaicompanionProject").is_none());
+        assert!(default["metadata"].get("duetProject").is_none());
+        let selected = assist_request(Some("quota-test"));
+        assert_eq!(selected["cloudaicompanionProject"], "quota-test");
+        assert_eq!(selected["metadata"]["duetProject"], "quota-test");
+    }
+
+    #[test]
+    fn model_path_and_equal_limits_use_the_last_known_reset() {
+        let raw = serde_json::json!({"buckets":[
+            {"modelId":"projects/pro/models/gemini-2.5-flash-lite", "remainingFraction":0.1, "resetTime":"invalid"},
+            {"modelId":"gemini-3-flash-lite", "remainingFraction":0.1, "resetTime":"2030-01-01T08:00:00+08:00"},
+            {"modelId":"gemini-4-flash-lite", "remainingFraction":0.1, "resetTime":"2029-12-31T23:30:00Z"},
+            {"modelId":"gemini-5-flash-lite", "remainingFraction":0.2, "resetTime":"2031-01-01T00:00:00Z"}
+        ]});
+        let windows = build_windows(&parse_quota_buckets(&raw));
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].key, "flash_lite");
+        assert_eq!(windows[0].resets_at, Some(1893456000000));
+    }
 
     #[test]
     fn community_quota_samples_gemini() {

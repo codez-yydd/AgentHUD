@@ -8,6 +8,7 @@ use std::path::Path;
 struct Account {
     key: Key,
     creds: OAuthCreds,
+    project: Option<String>,
 }
 
 #[derive(Clone)]
@@ -44,7 +45,7 @@ impl Login for Account {
         self.key
     }
     fn changed() -> Failure {
-        failure("error", "Gemini 登录已变更，请刷新额度")
+        failure("error", "Gemini 登录或配额项目已变更，请刷新额度")
     }
     fn rejected(e: &Failure) -> bool {
         !matches!(e, Failure::Entry(entry) if entry.status == "error")
@@ -62,6 +63,18 @@ impl Login for Account {
 }
 
 fn load(home: &Path) -> Result<Account, Failure> {
+    load_with_env(
+        home,
+        std::env::var("GOOGLE_CLOUD_PROJECT").ok().as_deref(),
+        std::env::var("GOOGLE_CLOUD_PROJECT_ID").ok().as_deref(),
+    )
+}
+
+fn load_with_env(
+    home: &Path,
+    primary: Option<&str>,
+    alias: Option<&str>,
+) -> Result<Account, Failure> {
     let raw = std::fs::read_to_string(home.join("oauth_creds.json")).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             Failure::Missing
@@ -89,8 +102,19 @@ fn load(home: &Path) -> Result<Account, Failure> {
             "Gemini 登录态已失效，请在终端重新运行 gemini 登录",
         ));
     }
+    let project = project::resolve(home, primary, alias).map_err(|_| {
+        failure(
+            "error",
+            "无法读取 Gemini 配额项目，请检查环境变量或 .gemini/.env 中的项目 ID",
+        )
+    })?;
     Ok(Account {
-        key: digest(&[&home.to_string_lossy(), &raw]),
+        key: digest(&[
+            &home.to_string_lossy(),
+            &raw,
+            project.as_deref().unwrap_or_default(),
+        ]),
+        project,
         creds,
     })
 }
@@ -176,6 +200,19 @@ fn apply_workspace_hint(assist: &mut CodeAssistStatus, id_token: Option<&str>) {
     }
 }
 
+fn quota_project(
+    assist: &CodeAssistStatus,
+    configured: Option<&str>,
+    discover: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    assist
+        .project_id
+        .as_deref()
+        .or(configured)
+        .map(str::to_owned)
+        .or_else(discover)
+}
+
 fn query(account: &Account) -> Result<Option<Reading>, Failure> {
     static RENEWALS: OnceLock<Renewal> = OnceLock::new();
     let agent = quota_http_agent();
@@ -183,12 +220,12 @@ fn query(account: &Account) -> Result<Option<Reading>, Failure> {
     let creds = renewals.resolve(account, |token| refresh(&agent, token))?;
     let access_token = creds.access_token.as_deref().ok_or_else(Account::changed)?;
     let email = decode_jwt_email(creds.id_token.as_deref());
-    let mut assist = fetch_code_assist_status(&agent, access_token).unwrap_or_default();
+    let mut assist = fetch_code_assist_status(&agent, access_token, account.project.as_deref())
+        .unwrap_or_default();
     apply_workspace_hint(&mut assist, creds.id_token.as_deref());
-    let project = assist
-        .project_id
-        .clone()
-        .or_else(|| discover_project(&agent, access_token));
+    let project = quota_project(&assist, account.project.as_deref(), || {
+        discover_project(&agent, access_token)
+    });
     let raw = fetch_user_quota_raw(&agent, access_token, project.as_deref());
     let entry = entry_from_quota_raw(&raw, email.as_deref(), &assist);
     if matches!(raw, Ok((403, _))) {
@@ -235,15 +272,16 @@ fn snapshot(reading: &Reading) -> AgentQuotaSnapshot {
 static CACHE: OnceLock<LiveCache<Account>> = OnceLock::new();
 
 pub(crate) fn current_period() -> Option<String> {
-    CACHE.get().and_then(LiveCache::period)
+    CACHE.get()?.checked_period(|| load(&gemini_home()))
 }
 
 pub(super) fn fetch_entries_from(home: &Path) -> Vec<ProviderQuotaEntry> {
-    match CACHE
-        .get_or_init(Default::default)
-        .get(|| load(home), query)
-    {
+    let cache = CACHE.get_or_init(Default::default);
+    match cache.get(|| load(home), query) {
         Ok((Some(reading), fresh)) => {
+            if cache.checked_period(|| load(home)).as_ref() != Some(&reading.period) {
+                return vec![];
+            }
             if fresh {
                 append_snapshot(&snapshot(&reading));
             }
@@ -293,6 +331,95 @@ mod tests {
     }
 
     #[test]
+    fn discovery_only_runs_without_a_returned_or_configured_project() {
+        let empty = CodeAssistStatus::default();
+        let server = CodeAssistStatus {
+            project_id: Some("server-id".into()),
+            ..Default::default()
+        };
+        let skip = || panic!("unexpected project discovery");
+        assert_eq!(
+            quota_project(&server, Some("profile-id"), skip).as_deref(),
+            Some("server-id")
+        );
+        assert_eq!(
+            quota_project(&empty, Some("profile-id"), skip).as_deref(),
+            Some("profile-id")
+        );
+        assert_eq!(
+            quota_project(&empty, None, || Some("auto-id".into())).as_deref(),
+            Some("auto-id")
+        );
+    }
+
+    #[test]
+    fn local_history_follows_profile_project_login_and_auth_mode() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let file = home.join("oauth_creds.json");
+        let env = home.join(".env");
+        let first = r#"{"access_token":"first"}"#;
+        std::fs::write(&file, first).unwrap();
+        std::fs::write(&env, "GOOGLE_CLOUD_PROJECT=alpha-test").unwrap();
+        let cache = LiveCache::<Account>::default();
+        let load = || load_with_env(home, None, None);
+        let read = || {
+            cache
+                .get(load, |account| {
+                    Ok(Some(sample(account.project.as_deref().unwrap())))
+                })
+                .ok()
+                .unwrap()
+                .0
+                .unwrap()
+        };
+        let alpha = read();
+        std::fs::write(&env, "GOOGLE_CLOUD_PROJECT=alpha-test\nOTHER=new").unwrap();
+        assert_eq!(cache.checked_period(load).as_ref(), Some(&alpha.period));
+        std::fs::write(&env, "GOOGLE_CLOUD_PROJECT=beta-test").unwrap();
+        assert!(cache.checked_period(load).is_none());
+        let beta = read();
+        assert_ne!(alpha.period, beta.period);
+        assert_eq!(beta.project.as_deref(), Some("beta-test"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), first);
+        std::fs::write(&file, r#"{"access_token":"second"}"#).unwrap();
+        assert!(cache.checked_period(load).is_none());
+        assert_ne!(read().period, beta.period);
+        let settings = home.join("settings.json");
+        std::fs::write(
+            &settings,
+            r#"{"security":{"auth":{"selectedType":"gemini-api-key"}}}"#,
+        )
+        .unwrap();
+        assert!(cache.checked_period(load).is_none());
+        std::fs::remove_file(settings).unwrap();
+        read();
+        std::fs::remove_file(file).unwrap();
+        assert!(cache.checked_period(load).is_none());
+    }
+
+    #[test]
+    fn project_switch_during_request_rejects_late_response() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        std::fs::write(home.join("oauth_creds.json"), r#"{"access_token":"first"}"#).unwrap();
+        let cache = LiveCache::<Account>::default();
+        let load = || load_with_env(home, None, None);
+        assert!(cache
+            .get(load, |_| {
+                std::fs::write(home.join(".env"), "GOOGLE_CLOUD_PROJECT=another-project").unwrap();
+                Ok(Some(sample("auto-project")))
+            })
+            .is_err());
+        assert!(cache.period().is_none());
+        std::fs::write(home.join(".env"), "GOOGLE_CLOUD_PROJECT=$secret").unwrap();
+        let Err(Failure::Entry(entry)) = cache.get(load, |_| panic!("invalid project")) else {
+            panic!("expected local error");
+        };
+        assert!(!serde_json::to_string(&entry).unwrap().contains("secret"));
+    }
+
+    #[test]
     fn renewal_is_read_only_and_bound_to_the_file_that_started_it() {
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir_all(&root).unwrap();
@@ -300,7 +427,7 @@ mod tests {
         let a = r#"{"refresh_token":"first","expiry_date":1}"#;
         let b = r#"{"refresh_token":"second","expiry_date":1}"#;
         std::fs::write(&file, a).unwrap();
-        let original = load(&root).ok().unwrap();
+        let original = load_with_env(&root, None, None).ok().unwrap();
         let cache = Renewal::default();
         let result = cache
             .resolve(&original, |_| {
@@ -318,7 +445,7 @@ mod tests {
         assert!(cache
             .resolve(&original, |_| panic!("expected a cache hit"))
             .is_ok());
-        let switched = load(&root).ok().unwrap();
+        let switched = load_with_env(&root, None, None).ok().unwrap();
         assert!(cache.resolve(&switched, |_| Err(Failure::Missing)).is_err());
         cache.invalidate(original.key);
         assert!(cache.resolve(&original, |_| Err(Failure::Missing)).is_err());
@@ -333,6 +460,7 @@ mod tests {
             Ok(Account {
                 key: [key.get(); 32],
                 creds: Default::default(),
+                project: None,
             })
         };
         let read = |project| {
