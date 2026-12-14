@@ -629,16 +629,21 @@ export function getCodexQuotaAnalysis(): Promise<CodexQuotaAnalysis | null> {
   return invoke<CodexQuotaAnalysis | null>("get_codex_quota_analysis");
 }
 
+/** Reports and hidden quota cards can read the local ledger without fetching plan limits. */
+interface CliUsageOptions {
+  usageOnly?: boolean;
+}
+
 /** 拉取 Codex 用量快照（stats + trend + 速率限制）。
  *  没有本地会话时可独立显示已确认的实时订阅额度。 */
 export async function fetchCodexUsage(
   fromMs: number,
   toMs: number,
   bucket: TrendBucket,
-  withModes = false,
+  { withModes = false, usageOnly = false }: CliUsageOptions & { withModes?: boolean } = {},
 ): Promise<CodexSnapshot> {
   return invoke<CodexSnapshot>("get_codex_usage", {
-    req: { from_ms: fromMs, to_ms: toMs, bucket, with_modes: withModes },
+    req: { from_ms: fromMs, to_ms: toMs, bucket, with_modes: withModes, usage_only: usageOnly },
   });
 }
 
@@ -649,10 +654,11 @@ export async function fetchCodexUsage(
 export async function fetchClaudeUsage(
   fromMs: number,
   toMs: number,
-  bucket: TrendBucket
+  bucket: TrendBucket,
+  { usageOnly = false }: CliUsageOptions = {},
 ): Promise<ClaudeSnapshot> {
   return invoke<ClaudeSnapshot>("get_claude_usage", {
-    req: { from_ms: fromMs, to_ms: toMs, bucket },
+    req: { from_ms: fromMs, to_ms: toMs, bucket, usage_only: usageOnly },
   });
 }
 
@@ -740,10 +746,11 @@ export async function fetchMinimaxcodeUsage(
 export async function fetchKimiUsage(
   fromMs: number,
   toMs: number,
-  bucket: TrendBucket
+  bucket: TrendBucket,
+  { usageOnly = false }: CliUsageOptions = {},
 ): Promise<KimiSnapshot> {
   return invoke<KimiSnapshot>("get_kimi_usage", {
-    req: { from_ms: fromMs, to_ms: toMs, bucket },
+    req: { from_ms: fromMs, to_ms: toMs, bucket, usage_only: usageOnly },
   });
 }
 

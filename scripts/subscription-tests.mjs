@@ -28,7 +28,7 @@ try {
   const { cursorTotalOnly, claudeModelWindows, claudeSpending } = await server.ssrLoadModule("/src/agentQuota.ts");
   const { mergeAgentQuotaSnapshots, calculateAgentQuotaDeltas, currentLoginDeltas } = await server.ssrLoadModule("/src/agentQuota.ts");
   const [
-    { agentQuotasFrom, overviewLedger, codexQuotaFromRate },
+    { agentQuotasFrom, overviewLedger, codexQuotaFromRate, overviewQuotaSources, loadOverview },
     { providerQuotaFrom, zaiQuotaFrom }, { changedLoginSources }, { buildAgentRows, scopeView },
     { reusableLocalTotals }, { matchingCodexAnalysis, providerRefreshFailed, providerRefreshTargets }, { codexSampleInfo },
   ] = await Promise.all([
@@ -55,6 +55,53 @@ try {
   const local = new Map([["cursor", day(91)], ["codex", day(5)]]);
   assert.deepEqual([...reusableLocalTotals(local).keys()], ["codex"]);
   assert.equal(local.size, 2);
+
+  // Exercise the real overview and IPC wrappers. Cursor events still require its online API.
+  const previousWindow = globalThis.window;
+  const api = await server.ssrLoadModule("/src/api.ts");
+  const requests = new Map();
+  const cli = ["codex", "claude", "kimi"];
+  try {
+    globalThis.window = { __TAURI_INTERNALS__: { invoke: async (command, args) => {
+      requests.set(command, args?.req);
+      if (command === "get_trend") return [];
+      if (command === "get_cursor_usage") return { daily: [], by_model_daily: [] };
+      if (command === "get_agent_quota_history") return cli.map(source => ({
+        source, login_period: "current", ts: 10, windows: [{ key: "weekly", used_pct: 25 }],
+      }));
+      if (command.endsWith("_usage")) return {
+        trend: [{ label: "12-14", total_tokens: 15, requests: 1, cost_usd: 1, cost_cny: 7 }],
+        rate_limits: { origin: "live", login_period: "current", secondary_pct: 25 },
+      };
+      return {};
+    } } };
+    for (const [show, enabled] of [[false, cli], [true, []], [true, ["claude"]], [true, cli]]) {
+      requests.clear();
+      const selection = overviewQuotaSources(Object.fromEntries(enabled.map(id => [id, true])), show);
+      let result;
+      await loadOverview(Promise.resolve(null), payload => { result = payload.data; }, false, selection);
+      for (const id of cli) {
+        const visible = show && enabled.includes(id);
+        const req = requests.get("get_" + id + "_usage");
+        assert.equal(req.usage_only, !visible);
+        assert.equal(result.quotas.has(id), visible);
+        const day = result.perAgent.find(row => row.id === id).days.get("12-14");
+        assert.deepEqual([day.total, day.requests, day.costUsd], [15, 1, 1]);
+      }
+      assert.equal(requests.get("get_codex_usage").with_modes, true);
+      assert.equal(requests.has("get_agent_quota_history"), selection.size > 0);
+      assert(requests.has("get_cursor_usage"));
+    }
+    for (const [id, fetch] of [["codex", api.fetchCodexUsage], ["claude", api.fetchClaudeUsage], ["kimi", api.fetchKimiUsage]]) {
+      await fetch(1, 2, "hour");
+      assert.equal(requests.get("get_" + id + "_usage").usage_only, false);
+      await fetch(1, 2, "day", { usageOnly: true });
+      assert.equal(requests.get("get_" + id + "_usage").usage_only, true);
+    }
+  } finally {
+    if (previousWindow === undefined) delete globalThis.window;
+    else globalThis.window = previousWindow;
+  }
 
   const marker = { codex: "A", claude: null, providers: { minimax: "M", opencodego: "G" } };
   assert.equal(changedLoginSources(marker, null), undefined);

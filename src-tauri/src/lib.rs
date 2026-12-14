@@ -1265,14 +1265,23 @@ async fn sync_modelsdev_pricing() -> Result<ModelsdevSyncResult, String> {
 
 // ===== Codex 用量统计 =====
 
-/// get_codex_usage 的入参：时间范围 + 分桶粒度（"hour" | "day"）
+/// Shared Codex, Claude and Kimi request. Older callers still get live quota.
 #[derive(Debug, Deserialize)]
-struct CodexUsageRequest {
+struct CliUsageRequest {
     from_ms: i64,
     to_ms: i64,
     bucket: String,
     #[serde(default)]
     with_modes: bool,
+    #[serde(default)]
+    usage_only: bool,
+}
+
+impl CliUsageRequest {
+    // Skip the entire quota path, including account lookup, fallback and sampling.
+    fn start_quota<T>(&self, start: impl FnOnce() -> T) -> Option<T> {
+        (!self.usage_only).then(start)
+    }
 }
 
 /// get_codex_usage 返回的 Codex 快照：
@@ -1310,15 +1319,19 @@ fn codex_snapshot(
 /// async + spawn_blocking：首次导入要解析大量会话文件（文件 IO + SQLite 写入），
 /// 与 get_stats 同款卸载到阻塞线程池，避免阻塞主线程。
 #[tauri::command]
-async fn get_codex_usage(req: CodexUsageRequest) -> Result<CodexSnapshot, String> {
+async fn get_codex_usage(req: CliUsageRequest) -> Result<CodexSnapshot, String> {
     tauri::async_runtime::spawn_blocking(move || {
         // 额度拉取（60s 缓存 / 负缓存 / single-flight，见 codex.rs）与
         // stats/trend/花费折算无数据依赖：先起线程发 HTTP，本线程继续
         // 本地查询，最后 join 取结果——cache miss 时 HTTP（最坏 10s）不再
         // 串行阻塞本地聚合。采样写入只看 freshness，语义不变。
-        let login = codex::current_key();
-        let live_handle = std::thread::spawn(codex::panel_limits);
         let missing_dir = matches!(codex::sessions_dir_path().try_exists(), Ok(false));
+        if req.usage_only && missing_dir {
+            return Err("未找到 Codex 会话目录".into());
+        }
+        let live = req.start_quota(|| {
+            (codex::current_key(), std::thread::spawn(codex::panel_limits))
+        });
         let stats = if missing_dir {
             db::Stats { from_ms: req.from_ms, to_ms: req.to_ms, ..Default::default() }
         } else {
@@ -1330,7 +1343,9 @@ async fn get_codex_usage(req: CodexUsageRequest) -> Result<CodexSnapshot, String
             codex::query_trend_and_modes(req.from_ms, req.to_ms, &req.bucket, req.with_modes)?
         };
         let pricing = load_pricing().unwrap_or_default();
-        let rate_limits = live_handle.join().unwrap_or_default();
+        let (login, rate_limits) = live
+            .map(|(login, handle)| (login, handle.join().unwrap_or_default()))
+            .unwrap_or_default();
         if let Some(live) = rate_limits.as_ref().filter(|r| codex::confirmed(r)) {
             if !missing_dir {
                 if let Err(error) = codex::backfill(live) {
@@ -1381,14 +1396,6 @@ async fn get_codex_debug() -> Result<codex::CodexDebugInfo, String> {
 
 // ===== Claude 用量统计 =====
 
-/// get_claude_usage 的入参：时间范围 + 分桶粒度（"hour" | "day"）
-#[derive(Debug, Deserialize)]
-struct ClaudeUsageRequest {
-    from_ms: i64,
-    to_ms: i64,
-    bucket: String,
-}
-
 /// get_claude_usage 返回的 Claude 快照：
 /// 本地导入库统计 + 趋势（含花费，与 get_trend 同款计算）+ 实时订阅额度。
 #[derive(Debug, Serialize)]
@@ -1405,7 +1412,7 @@ struct ClaudeSnapshot {
 // A new login may have a valid subscription but no projects directory yet.
 // Keep missing logs distinct from a measured zero and from a database error.
 fn claude_quota_only(
-    req: &ClaudeUsageRequest,
+    req: &CliUsageRequest,
     live: Result<(Option<claude::ClaudeRateLimits>, bool), claude::ClaudeUsageFailure>,
 ) -> Result<ClaudeSnapshot, String> {
     let Ok((Some(limits), _)) = live else {
@@ -1427,13 +1434,16 @@ fn claude_quota_only(
 /// 授权类失败（OAuth 条目缺失 / token 失效）经 rate_limits_error 透出
 /// 明确中文提示，供前端在额度卡位置展示。
 #[tauri::command]
-async fn get_claude_usage(req: ClaudeUsageRequest) -> Result<ClaudeSnapshot, String> {
+async fn get_claude_usage(req: CliUsageRequest) -> Result<ClaudeSnapshot, String> {
     tauri::async_runtime::spawn_blocking(move || {
         // 额度拉取与 stats/trend/花费折算无数据依赖：先起线程发 HTTP，
         // 本线程继续本地查询，最后 join 取结果（同 get_codex_usage 模式）。
-        let live_handle = std::thread::spawn(claude::fetch_live_rate_limits_with_freshness);
+        let live_handle = req.start_quota(|| {
+            std::thread::spawn(claude::fetch_live_rate_limits_with_freshness)
+        });
         let finish_live = || {
-            let result = live_handle.join().unwrap_or_else(|_| {
+            let Some(handle) = live_handle else { return Ok((None, false)) };
+            let result = handle.join().unwrap_or_else(|_| {
                 Err(claude::ClaudeUsageFailure::Other("实时额度线程异常退出".into()))
             });
             // The HUD can detect a new login while this command imports logs.
@@ -1445,6 +1455,9 @@ async fn get_claude_usage(req: ClaudeUsageRequest) -> Result<ClaudeSnapshot, Str
             result
         };
         if matches!(claude::projects_dir_path().try_exists(), Ok(false)) {
+            if req.usage_only {
+                return Err("未找到 Claude 会话目录".into());
+            }
             return claude_quota_only(&req, finish_live());
         }
         let stats = claude::query_stats(req.from_ms, req.to_ms)?;
@@ -1502,14 +1515,6 @@ async fn get_claude_debug() -> Result<claude::ClaudeDebugInfo, String> {
 
 // ===== Kimi 用量统计 =====
 
-/// get_kimi_usage 的入参：时间范围 + 分桶粒度（"hour" | "day"）
-#[derive(Debug, Deserialize)]
-struct KimiUsageRequest {
-    from_ms: i64,
-    to_ms: i64,
-    bucket: String,
-}
-
 /// get_kimi_usage 返回的 Kimi 快照：
 /// 本地导入库统计 + 趋势（含花费，与 get_trend 同款计算）+ 实时订阅额度。
 /// 额度失败（未配置凭据/网络不通）不阻断 stats/trend，中文原因单独返回。
@@ -1555,12 +1560,17 @@ fn kimi_snapshot(
 /// 额度只有实时来源（会话文件无 rate_limits）：usages 端点失败（未配置
 /// API Key/未登录 CLI/网络不通）降级为 rate_limits=None + 中文错误说明。
 #[tauri::command]
-async fn get_kimi_usage(req: KimiUsageRequest) -> Result<KimiSnapshot, String> {
+async fn get_kimi_usage(req: CliUsageRequest) -> Result<KimiSnapshot, String> {
     tauri::async_runtime::spawn_blocking(move || {
         // 额度拉取与 stats/trend/花费折算无数据依赖：先起线程发 HTTP，
         // 本线程继续本地查询，最后 join 取结果（同 get_codex_usage 模式）。
-        let live_handle = std::thread::spawn(kimi::fetch_live_rate_limits_with_freshness);
         let missing_dir = matches!(kimi::sessions_dir_path().try_exists(), Ok(false));
+        if req.usage_only && missing_dir {
+            return Err("未找到 Kimi Code 会话目录".into());
+        }
+        let live_handle = req.start_quota(|| {
+            std::thread::spawn(kimi::fetch_live_rate_limits_with_freshness)
+        });
         let stats = if missing_dir {
             db::Stats { from_ms: req.from_ms, to_ms: req.to_ms, ..Default::default() }
         } else {
@@ -1572,8 +1582,10 @@ async fn get_kimi_usage(req: KimiUsageRequest) -> Result<KimiSnapshot, String> {
             kimi::query_trend(req.from_ms, req.to_ms, &req.bucket)?
         };
         let pricing = load_pricing().unwrap_or_default();
-        let live_rate_limits = live_handle.join()
-            .unwrap_or_else(|_| Err("实时额度线程异常退出".to_string()));
+        let live_rate_limits = match live_handle {
+            Some(handle) => handle.join().unwrap_or_else(|_| Err("实时额度线程异常退出".into())),
+            None => Ok((None, false)),
+        };
         // 花费计算与 get_trend 完全同款：桶内按模型聚合后用 cost_for 求和。
         // 只存美元价：人民币花费 = 美元花费 × 当前汇率（实时折算）
         let fx = load_fx_rate();
@@ -1596,7 +1608,8 @@ async fn get_kimi_usage(req: KimiUsageRequest) -> Result<KimiSnapshot, String> {
             })
             .collect();
 
-        kimi_snapshot(stats, trend, missing_dir, live_rate_limits, kimi::current_period())
+        let period = req.start_quota(kimi::current_period).flatten();
+        kimi_snapshot(stats, trend, missing_dir, live_rate_limits, period)
     })
     .await
     .map_err(|e| format!("Kimi 查询任务失败: {e}"))?
@@ -4388,9 +4401,37 @@ pub fn run() {
         });
 }
 
+#[cfg(all(test, unix))]
+mod cli_usage_only_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_usage_only_skips_quota_even_with_codex_modes() {
+        let request: CliUsageRequest = serde_json::from_value(serde_json::json!({
+            "from_ms": 10, "to_ms": 20, "bucket": "day", "with_modes": true, "usage_only": true
+        })).unwrap();
+        assert!(request.with_modes);
+        assert_eq!((request.from_ms, request.to_ms), (10, 20));
+        assert_eq!(request.bucket, "day");
+        let task: Option<()> = request.start_quota(|| panic!("unexpected quota request"));
+        assert!(task.is_none());
+    }
+
+    #[test]
+    fn cli_usage_only_preserves_legacy_and_explicit_live_requests() {
+        let mut payload = serde_json::json!({"from_ms": 1, "to_ms": 2, "bucket": "hour"});
+        for _ in 0..2 {
+            let request: CliUsageRequest = serde_json::from_value(payload.clone()).unwrap();
+            assert!(!request.with_modes);
+            assert_eq!(request.start_quota(|| 42), Some(42));
+            payload["usage_only"] = serde_json::json!(false);
+        }
+        payload["usage_only"] = serde_json::json!("true");
+        assert!(serde_json::from_value::<CliUsageRequest>(payload).is_err());
+    }
 
     #[test]
     fn codex_quota_without_logs_requires_live_confirmation() {
@@ -4433,7 +4474,9 @@ mod tests {
 
     #[test]
     fn claude_quota_without_logs_keeps_only_confirmed_live_readings() {
-        let req = ClaudeUsageRequest { from_ms: 10, to_ms: 20, bucket: "hour".into() };
+        let req = CliUsageRequest {
+            from_ms: 10, to_ms: 20, bucket: "hour".into(), with_modes: false, usage_only: false,
+        };
         let limits = claude::parse_usage_response(
             r#"{"seven_day_sonnet":{"utilization":0},"seven_day":{"utilization":42}}"#,
         ).unwrap();

@@ -17,6 +17,7 @@
  *    失败清单），其余错误只影响该 Agent 自己，其余照常渲染，失败清单在页面
  *    上以提示条列出；远端单源失败只是少了该源的远端贡献 + 置 remoteDegraded
  *    （弱提示条），不清空本机数据、不报错；
+ *  - 不展示额度时，Codex、Claude 和 Kimi 只读取本机用量。Cursor 的用量本身依赖在线事件。
  *  - 额度快照固定近 8 天窗口（get_quota_history 是文件全量读，不该随页面
  *    范围放大），只取「当前」额度剩余，取不到则单元格回落 "--"；额度不合并
  *    远端（额度对比属于对比页的口径）。智谱、OpenCode Go 和 MiniMax 额度由独立 hook 读取，
@@ -46,7 +47,7 @@ import type { AgentVisibility } from "../../agentVisibility";
 import { useAccountQuota } from "./useAccountQuota";
 import { useLoginChange } from "../useLoginChange";
 import { currentQuotaKey, dashboardQuotaKind, type DashboardQuotaKind } from "../../agentQuota";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import type {
   AgentQuotaSource,
@@ -363,7 +364,8 @@ async function settle<T>(task: () => Promise<T>): Promise<{ value: T | null; err
 async function loadAgentDays(
   id: UsageAgentId,
   nowMs: number,
-  fxPromise: Promise<number>
+  fxPromise: Promise<number>,
+  usageOnly: boolean
 ): Promise<AgentLocalLoad> {
   const days = new Map<string, DayAgg>();
   const cursorModelsByDay = new Map<string, Map<string, CursorModelAgg>>();
@@ -377,7 +379,7 @@ async function loadAgentDays(
       break;
     }
     case "codex": {
-      const snapshot = await fetchCodexUsage(fromMs, toMs, TREND_BUCKET, true);
+      const snapshot = await fetchCodexUsage(fromMs, toMs, TREND_BUCKET, { withModes: true, usageOnly });
       addTrendDays(snapshot.trend, days);
       for (const { label, modes } of snapshot.mode_usage ?? []) {
         const day = days.get(label);
@@ -386,11 +388,11 @@ async function loadAgentDays(
       return { days, cursorModelsByDay, codexRate: snapshot.rate_limits };
     }
     case "claude": {
-      addTrendDays((await fetchClaudeUsage(fromMs, toMs, TREND_BUCKET)).trend, days);
+      addTrendDays((await fetchClaudeUsage(fromMs, toMs, TREND_BUCKET, { usageOnly })).trend, days);
       break;
     }
     case "kimi": {
-      addTrendDays((await fetchKimiUsage(fromMs, toMs, TREND_BUCKET)).trend, days);
+      addTrendDays((await fetchKimiUsage(fromMs, toMs, TREND_BUCKET, { usageOnly })).trend, days);
       break;
     }
     case "copilot": {
@@ -574,10 +576,11 @@ export function codexQuotaFromRate(rate: CodexRateLimits): QuotaInfo | null {
  * - 首屏速度由调用方的持久化快照兜底：有上次完整结果时先上屏旧值，这里只做
  *   后台刷新；没有快照时靠 eager 中间态缩短骨架时间。
  */
-async function loadOverview(
+export async function loadOverview(
   syncPromise: Promise<SyncConfig | null>,
   publish: (payload: OverviewPublish) => void,
   eager: boolean,
+  quotaSources: ReadonlySet<UsageAgentId>,
   reusable?: OverviewRaw
 ): Promise<void> {
   const now = Date.now();
@@ -616,7 +619,7 @@ async function loadOverview(
         const cached = !["codex", "claude", "kimi", "cursor"].includes(id)
           ? reusable?.perAgent.find(row => row.id === id) : undefined;
         return cached ? { days: cached.days, cursorModelsByDay: new Map() }
-          : loadAgentDays(id, now, fxPromise);
+          : loadAgentDays(id, now, fxPromise, !quotaSources.has(id));
       })),
     }))
   );
@@ -642,20 +645,17 @@ async function loadOverview(
 
   // 额度快照：失败静默，单元格回落 "--"
   // Read after the usage calls so new login periods and first samples are visible.
-  const agentHistory = await settle(() =>
-    getAgentQuotaHistory(quotaFromMs, Date.now() + 1, "latestPerSource"));
-  const quotas = new Map<UsageAgentId, QuotaInfo>();
-  if (agentHistory.value) {
-    for (const [id, quota] of agentQuotasFrom(agentHistory.value)) {
-      quotas.set(id, quota);
-    }
-  }
+  const history = quotaSources.size
+    ? await getAgentQuotaHistory(quotaFromMs, Date.now() + 1, "latestPerSource").catch(() => [])
+    : [];
+  const quotas = agentQuotasFrom(history.filter(row => quotaSources.has(row.source)));
 
-  const codex = results.find(row => row.id === "codex")?.value?.codexRate;
   // An old historical row cannot stand in for the current login's live response.
   quotas.delete("codex");
-  if (codex?.origin === "rollout" || (codex?.origin === "live" && codex.login_period &&
-    agentHistory.value?.some(row => row.source === "codex" && row.login_period === codex.login_period))) {
+  const codex = results.find(row => row.id === "codex")?.value?.codexRate;
+  if (quotaSources.has("codex") && (codex?.origin === "rollout" ||
+    (codex?.origin === "live" && codex.login_period &&
+      history.some(row => row.source === "codex" && row.login_period === codex.login_period)))) {
     const info = codexQuotaFromRate(codex);
     if (info) quotas.set("codex", info);
   }
@@ -744,7 +744,15 @@ async function loadOverview(
   publish({ data: { ...state }, fatalError: null, partial: false });
 }
 
+const CLI_QUOTA_SOURCES: readonly AgentQuotaSource[] = ["codex", "claude", "kimi", "cursor", "gemini"];
+
+export function overviewQuotaSources(visibility: AgentVisibility, showQuota: boolean) {
+  return new Set<UsageAgentId>(showQuota ? CLI_QUOTA_SOURCES.filter(id => visibility[id]) : []);
+}
+
 export function useOverviewData(visibility: AgentVisibility, showQuota: boolean): OverviewDataState {
+  const cliSources = useMemo(() => overviewQuotaSources(visibility, showQuota), [visibility, showQuota]);
+  const requested = useRef(cliSources);
   const zai = useAccountQuota("zai", showQuota && visibility.zai);
   const go = useAccountQuota("opencodego", showQuota && visibility.opencodego);
   const mini = useAccountQuota("minimax", showQuota && visibility.minimax);
@@ -876,7 +884,7 @@ export function useOverviewData(visibility: AgentVisibility, showQuota: boolean)
           }
           setRemotePending(false);
           setLoading(false);
-        }, !hasVisible, reusable?.data);
+        }, !hasVisible, requested.current, reusable?.data);
       } catch (e) {
         if (isCurrent()) {
           setError(shortError(e));
@@ -897,6 +905,17 @@ export function useOverviewData(visibility: AgentVisibility, showQuota: boolean)
     setNonce(n => n + 1);
   }, []);
 
+  // Closing a card never starts a new request. Reopening it must verify the login
+  // before any previously hidden reading can be shown again.
+  useLayoutEffect(() => {
+    const added = [...cliSources].some(id => !requested.current.has(id));
+    requested.current = cliSources;
+    if (added) {
+      setData(previous => previous && { ...previous, quotas: new Map() });
+      reloadUsage();
+    }
+  }, [cliSources, reloadUsage]);
+
   const reload = useCallback(() => {
     reloadUsage();
     zai.refresh();
@@ -908,7 +927,8 @@ export function useOverviewData(visibility: AgentVisibility, showQuota: boolean)
     if (!changed) return reload();
     if (changed.has("opencodego")) go.refresh();
     if (changed.has("minimax")) mini.refresh();
-    if (["codex", "claude", "cursor", "kimi", "gemini"].some(id => changed.has(id))) reloadUsage();
+    // Cursor totals are tied to the signed-in account even when its quota is hidden.
+    if (changed.has("cursor") || [...cliSources].some(id => changed.has(id))) reloadUsage();
   });
 
   // Overlay only for rendering. Neither the module cache nor localStorage receives these values.

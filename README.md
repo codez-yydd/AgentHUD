@@ -55,7 +55,9 @@ Expand **7-day backtest** to compare estimated and observed quota drops for the 
 
 Filter **Overview** by date and agent. Switch between tokens, requests and estimated cost, then compare cache rates and output shares in the model table. Open **Request logs** to check the model, Codex mode, timings, retries and errors. The `≈` symbol marks approximations. See [how speed and usage are measured](doc/token-speed-accounting.md) (Chinese).
 
-Overview keeps usage totals across all sources, including those hidden in Settings. The quota column shows enabled sources only. Overview skips the separate OpenCode Go and MiniMax quota requests when the source or the quota table is hidden. A valid quota can appear before the first local session. Changing a saved credential refreshes that source without reloading usage history.
+Overview keeps usage totals across all sources, including those hidden in Settings. The quota column shows enabled sources only. A valid quota can appear before the first local session. When you hide a source or the quota table, Overview skips quota lookups for Codex, Claude Code, Kimi Code, OpenCode Go and MiniMax while keeping their local usage totals. Changing a saved OpenCode Go or MiniMax credential refreshes that source without reloading usage history.
+
+Usage reports read Codex, Claude Code and Kimi Code session logs without requesting plan limits. Cursor still needs its online service for usage events. Device sync continues to follow your settings.
 
 | 30-day trends and activity heatmap | Cache hits, latency, speed and status by request |
 | --- | --- |

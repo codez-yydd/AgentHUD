@@ -35,7 +35,6 @@ import {
   fetchStats,
   fetchTrend,
   getCursorConfig,
-  getSyncConfig,
   listRemoteDevices,
   remoteUsage,
   saveReport,
@@ -81,9 +80,12 @@ import { useI18n, type TFn } from "./i18n";
 import { dateLocale, type Locale } from "./i18n/locale";
 import { loadCache, saveCache, removeCache } from "./cache";
 import { DropdownMenu } from "./DropdownMenu";
+import { readSyncConfigCached } from "./dashboard/syncConfig";
+
+const EMPTY_PRICING: PricingConfig = { usd: {} };
 
 interface Props {
-  pricing: PricingConfig;
+  pricing: PricingConfig | null;
   currency: Currency;
   agentVisibility: AgentVisibility;
 }
@@ -1031,10 +1033,11 @@ function monthShortLabel(month: number, locale: Locale): string {
  * 加载为两阶段：本地命令先并发先渲染，远端同步独立异步返回后合并。
  */
 export function ReportContent({
-  pricing,
+  pricing: loadedPricing,
   currency,
   agentVisibility,
 }: Props) {
+  const pricing = loadedPricing ?? EMPTY_PRICING;
   const { locale, t } = useI18n();
   const [report, setReport] = useState<ReportData | null>(null);
   // 分项加载状态：本地命令 / 远端同步分别提示（慢在哪个环节可见）
@@ -1063,23 +1066,25 @@ export function ReportContent({
   // 趋势图图例勾选（隐藏的系列 key）
   const [hiddenSeries, setHiddenSeries] = useState<Set<string>>(new Set());
 
-  const [syncConfig, setSyncConfig] = useState<SyncConfig | null>(null);
+  // undefined = loading, null = local only (including a failed or timed-out read).
+  const [syncConfig, setSyncConfig] = useState<SyncConfig | null>();
   const [remoteDevices, setRemoteDevices] = useState<DeviceInfo[]>([]);
   const [deviceFilter, setDeviceFilter] = useState("all");
   const syncEnabled = !!syncConfig?.enabled && !!syncConfig.device_token;
   const loadReqId = useRef(0);
 
   useEffect(() => {
-    getSyncConfig()
-      .then((config) => {
-        setSyncConfig(config);
-        if (config.enabled && config.device_token) {
-          listRemoteDevices()
-            .then(setRemoteDevices)
-            .catch(() => {});
-        }
-      })
-      .catch(() => {});
+    let disposed = false;
+    void readSyncConfigCached({ refresh: true }).then((config) => {
+      if (disposed) return;
+      setSyncConfig(config);
+      if (config?.enabled && config.device_token) {
+        void listRemoteDevices()
+          .then(devices => { if (!disposed) setRemoteDevices(devices); })
+          .catch(() => {});
+      }
+    });
+    return () => { disposed = true; };
   }, []);
 
   // 口径固定为全量后缓存为单条目（scope 不再携带范围/设备/可见性指纹，
@@ -1142,7 +1147,8 @@ export function ReportContent({
             const snapshot: CodexSnapshot = await fetchCodexUsage(
               fromMs,
               toMs,
-              bucket
+              bucket,
+              { usageOnly: true }
             );
             return { source: { stats: snapshot.stats, trend: snapshot.trend } };
           })
@@ -1153,7 +1159,8 @@ export function ReportContent({
             const snapshot: ClaudeSnapshot = await fetchClaudeUsage(
               fromMs,
               toMs,
-              bucket
+              bucket,
+              { usageOnly: true }
             );
             return { source: { stats: snapshot.stats, trend: snapshot.trend } };
           })
@@ -1170,7 +1177,8 @@ export function ReportContent({
             const snapshot: KimiSnapshot = await fetchKimiUsage(
               fromMs,
               toMs,
-              bucket
+              bucket,
+              { usageOnly: true }
             );
             return { source: { stats: snapshot.stats, trend: snapshot.trend } };
           })
@@ -1370,8 +1378,12 @@ export function ReportContent({
   }, [agentVisibility, deviceFilter, pricing, syncConfig, syncEnabled, t]);
 
   useEffect(() => {
-    load();
-  }, [load]);
+    // Pricing and sync settings arrive independently. Start one 90-day import
+    // after both local reads settle, without waiting for any remote devices.
+    if (loadedPricing == null || syncConfig === undefined) return;
+    void load();
+    return () => { loadReqId.current++; };
+  }, [load, loadedPricing, syncConfig]);
 
   // ===== Agent 筛选（纯前端 useMemo，切换不发请求） =====
   // 筛选胶囊列表：agentVisibility 开启 ∩ 本次加载实际有数据——

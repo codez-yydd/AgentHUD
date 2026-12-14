@@ -37,9 +37,8 @@ export function ReportPage({
   // 全局币种（设置页可手动指定；默认跟随语言）。ReportContent 据此折算
   // 花费口径，切换设置页币种后经 zbar://currency-changed 自动跟随
   const { currency } = useCurrencyPref();
-  // 价格表：ReportContent 按模型单价估算花费。初值给空表（组件内各处
-  // 对缺失单价已按 0 处理），挂载后拉取替换
-  const [pricing, setPricing] = useState<PricingConfig>({ usd: {} });
+  // null 表示仍在读本机价格表，失败后使用空表，避免挂载时重复导入会话。
+  const [pricing, setPricing] = useState<PricingConfig | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -48,7 +47,7 @@ export function ReportPage({
         if (!cancelled) setPricing(config);
       })
       .catch(() => {
-        /* 静默：花费按 0 单价展示，报告主数据不受影响 */
+        if (!cancelled) setPricing({ usd: {} });
       });
     return () => {
       cancelled = true;
