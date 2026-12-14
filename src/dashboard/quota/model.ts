@@ -6,7 +6,7 @@
  *   窗口 = 周额度 weekly / 5 小时窗 hour5 / MCP 月度 mcp）；
  * - codex / claude / cursor / kimi / gemini：agent_quota_history（CLI 登录态通道），
  *   源级粒度（每源一个系列，窗口键 hour5 / weekly / cursor_auto / cursor_api）；
- * - 其余凭证型 provider：provider_quota_history，**凭证 label 维度**
+ * - 其余凭证型 provider：provider_quota_history，**本机凭证周期维度**
  *   （每凭证一个系列，窗口键为各 provider 归一后的稳定键：hour5 / weekly /
  *   monthly / credits 等）。
  *
@@ -182,7 +182,7 @@ export interface CockpitWindowTimeline {
 
 /** 一个额度数据系列：zai 每账号一个、CLI 每源一个、provider 每凭证一个 */
 export interface CockpitSeries {
-  /** 稳定 id：zai:<指纹> | <cli 源名> | <provider 源名>:<label> */
+  /** 稳定 id：zai:<指纹> | <cli 源名> | <provider 源名>:<本机周期> */
   id: string;
   source: QuotaCockpitSource;
   /** 展示名：单系列时为源名；同源多系列时「源名·账号/凭证名」 */
@@ -310,26 +310,20 @@ export function buildCockpitSeries(input: CockpitBuildInput): CockpitSeries[] {
     });
   }
 
-  // ---- provider 通道：凭证 label 维度 ----
+  // The backend has already checked ownership. Labels are editable and not unique.
   {
     const groups = new Map<string, ProviderQuotaHistorySnapshot[]>();
     for (const snap of input.provider) {
       const source = snap.source as QuotaCockpitSource;
-      if (!QUOTA_COCKPIT_SOURCES.includes(source) || CLI_SOURCES.includes(source)) {
-        continue; // 防御：只认已注册的 provider 来源
-      }
-      if (!Number.isFinite(snap.ts)) continue;
-      const key = `${snap.source}|${snap.label ?? ""}`;
+      if (source === "zai" || !QUOTA_COCKPIT_SOURCES.includes(source) || CLI_SOURCES.includes(source)) continue;
+      if (!Number.isFinite(snap.ts) || !snap.login_period || "device_id" in snap) continue;
+      const key = `${source}:${snap.login_period}`;
       const list = groups.get(key) ?? [];
       list.push(snap);
       groups.set(key, list);
     }
-    // 分组键显式用 "|" 分隔；拆分时只切第一个分隔符，凭证备注名本身含 "|"
-    // 不会被截断
-    for (const [key, snaps] of groups) {
-      const sep = key.indexOf("|");
-      const source = key.slice(0, sep) as QuotaCockpitSource;
-      const label = sep >= 0 ? key.slice(sep + 1) : "";
+    const byLabel = new Map<string, CockpitSeries[]>();
+    for (const [id, snaps] of groups) {
       // Only the latest reading can establish which windows still apply to this account.
       const latest = snaps.reduce((a, b) => (a.ts > b.ts ? a : b));
       if (latest.message || !latest.windows.length) continue;
@@ -338,16 +332,20 @@ export function buildCockpitSeries(input: CockpitBuildInput): CockpitSeries[] {
         .map(w => w.key));
       const seriesWindows = windowsFromAgentSnaps(snaps).filter(w => active.has(w.key));
       if (seriesWindows.length === 0) continue;
-      const name = label || null;
-      series.push({
-        id: `${source}:${label ?? ""}`,
-        source,
-        label: name
-          ? `${SOURCE_META[source].label}·${name}`
-          : SOURCE_META[source].label,
-        accountName: name,
-        plan: latestPlanOf(snaps),
-        windows: seriesWindows,
+      const source = latest.source as QuotaCockpitSource;
+      const name = latest.label?.trim() || null;
+      const label = name ? `${SOURCE_META[source].label}·${name}` : SOURCE_META[source].label;
+      const item = { id, source, label, accountName: name, plan: latestPlanOf(snaps), windows: seriesWindows };
+      series.push(item);
+      const matches = byLabel.get(label) ?? [];
+      matches.push(item);
+      byLabel.set(label, matches);
+    }
+    // Stable numbering across changes to the remaining quota and input order.
+    for (const matches of byLabel.values()) {
+      if (matches.length < 2) continue;
+      matches.sort((a, b) => a.id.localeCompare(b.id)).forEach((item, index) => {
+        item.label += ` (${index + 1})`;
       });
     }
   }

@@ -36,6 +36,7 @@ import {
 import {
   AGENT_VISIBILITY_OPTIONS,
   CREDENTIAL_AGENT_KIND,
+  CREDENTIALS_CHANGED_EVENT,
   CREDENTIAL_AGENTS,
   canAddCredential,
   disableAgentByCredential,
@@ -147,7 +148,9 @@ export function ManualCredentialsSection() {
     return () => { aliveRef.current = false; };
   }, []);
 
+  const loadVersion = useRef(0);
   const load = useCallback(async () => {
+    const version = ++loadVersion.current;
     const results = await Promise.all(
       defs.map((s) =>
         listProviderCredentials(s.id).then(
@@ -156,7 +159,7 @@ export function ManualCredentialsSection() {
         )
       )
     );
-    if (!aliveRef.current) return;
+    if (!aliveRef.current || loadVersion.current !== version) return;
     const next: Record<string, ProviderCredentialMeta[]> = {};
     const nextErrors: Record<string, string> = {};
     for (const r of results) {
@@ -170,6 +173,11 @@ export function ManualCredentialsSection() {
 
   useEffect(() => {
     void load();
+    const changed = (event: Event) => {
+      if ((event as CustomEvent).detail?.remote) void load();
+    };
+    window.addEventListener(CREDENTIALS_CHANGED_EVENT, changed);
+    return () => window.removeEventListener(CREDENTIALS_CHANGED_EVENT, changed);
   }, [load]);
 
   // 成功提示 2s 自动消失（与 AccountsPage 卡头 flash 同款）

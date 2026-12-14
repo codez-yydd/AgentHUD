@@ -38,7 +38,7 @@ import {
   hasProviderCredentials,
   listAccounts,
 } from "../../api";
-import { loadAgentVisibility, type AgentId } from "../../agentVisibility";
+import { CREDENTIALS_CHANGED_EVENT, PROVIDER_HISTORY_UPDATED, loadAgentVisibility, type AgentId } from "../../agentVisibility";
 import { useLoginChange } from "../useLoginChange";
 import { useI18n } from "../../i18n";
 import {
@@ -164,7 +164,7 @@ export function useQuotaData(): QuotaCockpitState {
     const [zaiRes, agentRes, providerRes, accountsRes] = await Promise.allSettled([
       getQuotaHistory(true, fromMs),
       getAgentQuotaHistory(fromMs, nowMs + 1),
-      getProviderQuotaHistory(fromMs, nowMs),
+      getProviderQuotaHistory(fromMs, nowMs + 1),
       listAccounts(),
     ]);
     if (!isCurrent()) return;
@@ -349,6 +349,33 @@ export function useQuotaData(): QuotaCockpitState {
     setRefreshFailures(null);
     void loadLocal();
   });
+
+  // Drop the previous credential immediately. The tray notifies us after its
+  // first query and after changes, so the dashboard need only reread local history.
+  useEffect(() => {
+    let timer: number | undefined;
+    const changed = (event: Event) => {
+      if (!PROVIDER_LIVE_SOURCES.includes((event as CustomEvent).detail?.provider)) return;
+      setData(null);
+      setLoading(true);
+      setRefreshFailures(null);
+      void loadLocal();
+    };
+    window.addEventListener(CREDENTIALS_CHANGED_EVENT, changed);
+    let disposed = false;
+    const subscription = listen<{ provider: QuotaCockpitSource }>(PROVIDER_HISTORY_UPDATED, ({ payload }) => {
+      if (disposed || refreshing || !PROVIDER_LIVE_SOURCES.includes(payload?.provider)) return;
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => void loadLocal(), 150);
+    });
+    void subscription.catch(() => {});
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+      window.removeEventListener(CREDENTIALS_CHANGED_EVENT, changed);
+      void subscription.then(stop => stop()).catch(() => {});
+    };
+  }, [loadLocal, refreshing]);
 
   // 首载：纯本地读取（零 HTTP）
   useEffect(() => {

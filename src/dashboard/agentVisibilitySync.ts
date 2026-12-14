@@ -29,7 +29,7 @@ import { listen } from "@tauri-apps/api/event";
 import {
   AGENT_VISIBILITY_BROADCAST_EVENT,
   AGENT_VISIBILITY_EVENT,
-  CREDENTIALS_BROADCAST_EVENT,
+  bridgeCredentialChanges,
   CREDENTIALS_CHANGED_EVENT,
   CREDENTIAL_AGENT_ALIAS,
   CREDENTIAL_AGENTS,
@@ -132,21 +132,9 @@ export function useAgentVisibilitySync(): {
       onCredentialsChanged((e as CustomEvent<{ provider: string }>).detail?.provider);
     };
     window.addEventListener(CREDENTIALS_CHANGED_EVENT, onWindowEvent);
-    let dispose: (() => void) | undefined;
-    let cancelled = false;
-    listen<string>(CREDENTIALS_BROADCAST_EVENT, (event) => {
-      onCredentialsChanged(event.payload);
-    })
-      .then((unlisten) => {
-        if (cancelled) unlisten();
-        else dispose = unlisten;
-      })
-      .catch(() => {
-        /* 静默：悬浮窗凭证操作后延迟到下次挂载探测 */
-      });
+    const stopBridge = bridgeCredentialChanges();
     return () => {
-      cancelled = true;
-      dispose?.();
+      stopBridge();
       window.removeEventListener(CREDENTIALS_CHANGED_EVENT, onWindowEvent);
     };
   }, []);

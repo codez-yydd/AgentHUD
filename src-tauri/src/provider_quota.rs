@@ -9,7 +9,7 @@
 //! - 网络：ureq 同步请求 + 15s 超时 + 复用 codex::resolve_proxy（环境变量 >
 //!   系统代理 > 直连）；command 层 async + spawn_blocking 卸载到阻塞线程池；
 //! - 并发：不持 PROVIDER_LOCK 做网络请求——先取凭证快照，网络查询，再回写
-//!   last_check（record_check 内部自行短暂持锁）；
+//!   last_check（整批复核后一次写回）；
 //! - 容错：单凭证查询失败产出 error/expired 条目，不阻塞其他凭证（凭证数少，
 //!   串行循环即可，不引线程池）；
 //! - 安全：错误消息用中文且不含 secret 片段；secret 只在 Rust 内部构造鉴权头。
@@ -186,7 +186,7 @@ pub(crate) fn flatten_response(
 // 分发骨架（command 薄封装 + 单测入口）
 // ============================================================
 
-/// 查询某 provider 全部凭证的额度（串行逐凭证；每条凭证完成即回写
+/// 查询某 provider 全部凭证的额度（串行逐凭证；整批完成后回写
 /// last_check——ok 回写 "ok"，expired/error 回写 "error" + 原因，供凭证卡
 /// 显示最近校验结论）。无凭证 / provider 未接入返回空数组。
 pub(crate) fn query_provider_quota(
@@ -198,7 +198,7 @@ pub(crate) fn query_provider_quota(
         return Ok(crate::gemini::fetch_quota_entries());
     }
     // 1. 取凭证快照（文件读，锁内瞬时完成；网络请求不在锁内）
-    let snapshots = provider_credentials::load_query_snapshots(provider)?;
+    let (snapshots, periods) = provider_credentials::begin_quota_query(provider)?;
     // grok 为混合型（本地 auth.json + 手动凭证），由其 fetch 内部合并两路，
     // 无手动凭证也可能有本地条目，不能按快照为空早返回；
     // opencodego 同为混合型（本地 opencode.db + 官方 API Key），两路都可用，
@@ -219,7 +219,7 @@ pub(crate) fn query_provider_quota(
         return Ok(vec![]);
     }
     // 2. 按 provider 分发（其余 provider 尚未接入：空数组，前端显示接入提示）
-    let entries = match provider {
+    let mut entries = match provider {
         "moonshot" => crate::moonshot::fetch_quota_entries(&snapshots),
         // DeepSeek 混合型：配了 API Key 凭证时按凭证查（官方口径，与原来完全
         // 一致）；一条凭证都没有时才回退 DSH 本地登录态——实测平台 grant token
@@ -287,34 +287,8 @@ pub(crate) fn query_provider_quota(
         "zai" => crate::zai::fetch_quota_entries(&snapshots),
         _ => return Ok(vec![]),
     };
-    // 3. 回写最近校验状态（record_check 内部短暂持锁做文件 IO；失败只记
-    //    日志不阻塞返回——查询结果照常给前端，last_check 等下一轮补上）
-    for entry in &entries {
-        // 本地型条目（credential_id="local"）不对应凭证体系的任何条目，
-        // 跳过回写（record_check 找不到会报错刷日志）
-        if entry.credential_id == "local" {
-            continue;
-        }
-        let (status, message) = if entry.status == "ok" {
-            ("ok", None)
-        } else {
-            // expired 对凭证卡语义就是校验失败（Key 无效），归入 error 回写
-            ("error", entry.message.as_deref())
-        };
-        if let Err(e) =
-            provider_credentials::record_check(provider, &entry.credential_id, status, message)
-        {
-            eprintln!(
-                "[agenthud-quota] 回写 {provider} 凭证 {} 校验状态失败: {e}",
-                entry.credential_id
-            );
-        }
-    }
-    // 4. 采样写入 provider 快照历史（方案 B：全量额度同步）。覆盖已注册的
-    //    凭证型 provider（gemini / codex / claude / cursor / kimi 不在此列，
-    //    见 provider_quota_history 模块注释）；失败只记日志不影响查询结果。
-    //    每条凭证一条快照（label 区分），余额型 / 错误态同样落盘。
-    crate::provider_quota_history::record_entries(provider, &entries);
+    provider_credentials::finish_quota_query(provider, &snapshots, &periods, &mut entries)?;
+    crate::provider_quota_history::record_entries(provider, &entries, &periods);
     Ok(entries)
 }
 

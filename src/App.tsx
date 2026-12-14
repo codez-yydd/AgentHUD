@@ -30,6 +30,7 @@ import type { Currency, CurrencyMode, PricingConfig } from "./types";
 import {
   AGENT_VISIBILITY_BROADCAST_EVENT,
   AGENT_VISIBILITY_EVENT,
+  bridgeCredentialChanges,
   CREDENTIALS_CHANGED_EVENT,
   CREDENTIAL_AGENTS,
   CREDENTIAL_AGENT_ALIAS,
@@ -138,6 +139,8 @@ export default function App() {
   useEffect(() => {
     void syncAgentVisibility(loadAgentVisibility()).catch(() => {});
   }, []);
+
+  useEffect(bridgeCredentialChanges, []);
 
   // ===== 凭证驱动的 provider 联动 =====
   // 1) presence 探测：启动时批量查全部探测名单（凭证驱动的新 provider +

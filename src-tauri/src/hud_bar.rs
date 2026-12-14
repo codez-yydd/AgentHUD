@@ -1139,6 +1139,27 @@ struct CachedUsage {
     at: Instant,
     usage: HudBarUsage,
     periods: LoginPeriods,
+    provider_versions: [u64; 3],
+}
+
+const PROVIDER_SOURCES: [&str; 3] = ["opencodego", "minimax", "dsh"];
+static PROVIDER_VERSIONS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn provider_versions() -> [u64; 3] {
+    PROVIDER_VERSIONS.each_ref().map(|v| v.load(Ordering::Acquire))
+}
+
+pub(crate) fn credentials_changed(provider: &str) {
+    let source = if provider == "deepseek" { "dsh" } else { provider };
+    if let Some(i) = PROVIDER_SOURCES.iter().position(|s| *s == source) {
+        PROVIDER_VERSIONS[i].fetch_add(1, Ordering::Release);
+        FORCE_PUSH.store(true, Ordering::Release);
+    }
+}
+
+fn remove_changed_providers(agents: &mut Vec<HudBarAgent>, then: [u64; 3], now: [u64; 3]) {
+    agents.retain(|a| PROVIDER_SOURCES.iter().position(|s| *s == a.source)
+        .is_none_or(|i| then[i] == now[i]));
 }
 
 type LoginPeriods = [(&'static str, Option<String>); 4];
@@ -1578,6 +1599,7 @@ fn feed_loop(app: AppHandle) {
     // ZCode 多账号：account_quotas 一次查全部快照。缓存 60s，与当前账号
     // 查询互斥使用（有快照时不再单查当前账号，避免同一账号出现两次）。
     let mut zai_accounts_cache: Option<QueryCache<Vec<crate::accounts::AccountQuotaEntry>>> = None;
+    let mut versions = provider_versions();
     let mut ocg_cache: Option<QueryCache<Vec<ProviderQuotaEntry>>> = None;
     let mut mmx_cache: Option<QueryCache<Vec<ProviderQuotaEntry>>> = None;
     let mut dsh_cache: Option<QueryCache<Vec<ProviderQuotaEntry>>> = None;
@@ -1603,9 +1625,16 @@ fn feed_loop(app: AppHandle) {
             }
         }
         // ---- 数据拍 ----
-        let forced = FORCE_PUSH.load(Ordering::Relaxed);
+        let forced = FORCE_PUSH.swap(false, Ordering::AcqRel);
         if forced || last_tick.elapsed() >= Duration::from_millis(FEED_TICK_MS) {
-            FORCE_PUSH.store(false, Ordering::Relaxed);
+            let current = provider_versions();
+            for (i, cache) in [&mut ocg_cache, &mut mmx_cache, &mut dsh_cache].into_iter().enumerate() {
+                if versions[i] != current[i] {
+                    *cache = None;
+                    subscribed.remove(PROVIDER_SOURCES[i]);
+                }
+            }
+            versions = current;
             last_tick = Instant::now();
             // 各源独立容错：失败源缓存 60s（防重试风暴），本轮跳过
             if !zai_accounts_cache.as_ref().is_some_and(|c| c.fresh()) {
@@ -1717,6 +1746,7 @@ fn feed_loop(app: AppHandle) {
                 agents.push(cursor);
             }
             hide_changed_logins(&mut agents, &periods, &current_periods());
+            remove_changed_providers(&mut agents, versions, provider_versions());
             // 订阅证据：本拍真取到额度/余额的来源记进粘滞集合
             for agent in &agents {
                 if agent.status.is_none() {
@@ -1751,7 +1781,7 @@ fn feed_loop(app: AppHandle) {
             let payload = HudBarUsage { ts, agents: agents.clone() };
             // Refresh first-frame metadata on every tick, even on unchanged readings.
             if let Ok(mut guard) = LAST_USAGE.get_or_init(Default::default).lock() {
-                *guard = Some(CachedUsage { at: Instant::now(), usage: payload.clone(), periods });
+                *guard = Some(CachedUsage { at: Instant::now(), usage: payload.clone(), periods, provider_versions: versions });
             }
             if forced || cache.as_deref() != Some(key.as_str()) {
                 cache = Some(key);
@@ -2288,6 +2318,7 @@ pub fn latest_usage() -> Option<HudBarUsage> {
         return None;
     }
     hide_changed_logins(&mut cached.usage.agents, &cached.periods, &current_periods());
+    remove_changed_providers(&mut cached.usage.agents, cached.provider_versions, provider_versions());
     Some(cached.usage)
 }
 
@@ -4119,6 +4150,16 @@ mod tests {
             }],
             balance: None,
         }
+    }
+
+    #[test]
+    fn hud_first_frame_drops_all_accounts_of_changed_provider() {
+        let mut agents = vec![
+            quota_agent("minimax"), quota_agent("opencodego"), quota_agent("dsh"),
+            quota_agent("minimax"), quota_agent("kimi"),
+        ];
+        remove_changed_providers(&mut agents, [1, 1, 1], [1, 2, 3]);
+        assert_eq!(names(&agents), vec!["opencodego", "kimi"]);
     }
 
     #[test]

@@ -10,7 +10,7 @@
 //!
 //! 工程纪律（沿用 agent_quota_history.rs 的全部惯例）：
 //! - jsonl 追加 + append 锁 + 尾部换行修复 + 90 天滚动清理 + 24h 清理节流；
-//! - 同 source 同 label 同秒去重（多凭证按 label 区分，互不挤占）；
+//! - 按服务与本机凭证周期去重，保留同秒内的状态变化；
 //! - secret 永不落快照：label 是凭证备注名、message 是不含 secret 片段的
 //!   中文错误文案，与 ProviderQuotaEntry 的既有契约一致。
 //!
@@ -41,8 +41,10 @@ const MESSAGE_LIMIT: usize = 128;
 
 static LAST_CLEANUP: OnceLock<Mutex<Option<SystemTime>>> = OnceLock::new();
 static APPEND_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-/// 同 (source, label) 的最近采样秒，用于同秒去重。
-static LAST_TS_BY_KEY: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
+type Readings = HashMap<(String, String), AgentQuotaSnapshot>;
+static LAST_BY_PERIOD: OnceLock<Mutex<Readings>> = OnceLock::new();
+/// Fallback CLI entries never share the period of a saved credential.
+static LOCAL_PERIODS: OnceLock<Mutex<HashMap<String, (String, String)>>> = OnceLock::new();
 
 /// 允许同步的 provider 来源（与 server/db.py 的 AGENT_QUOTA_WINDOWS
 /// proto 7 扩展清单保持一致；kimi 走 CLI 通道不在此列）。
@@ -80,13 +82,39 @@ pub fn history_path() -> Result<PathBuf, String> {
 ///   不计入；
 /// - 余额型（windows 为空但有 balance / plan_name）与错误态（只有 message）
 ///   快照照常落盘，由服务端哨兵行承载。
-pub fn record_entries(provider: &str, entries: &[ProviderQuotaEntry]) {
+pub(crate) fn record_entries(
+    provider: &str,
+    entries: &[ProviderQuotaEntry],
+    periods: &crate::provider_credentials::QueryPeriods,
+) {
     if !is_provider_snapshot_source(provider) {
         return;
     }
+    let local = entries.iter().find(|entry| entry.credential_id == "local");
+    let local_period = {
+        let mut active = LOCAL_PERIODS.get_or_init(Default::default).lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = local {
+            let slot = active.entry(provider.to_owned()).or_default();
+            if slot.0 != entry.label || slot.1.is_empty() {
+                *slot = (entry.label.clone(), uuid::Uuid::new_v4().to_string());
+            }
+            Some(slot.1.clone())
+        } else {
+            active.remove(provider);
+            None
+        }
+    };
     for entry in entries {
-        let snapshot = entry_to_snapshot(provider, entry);
-        append_snapshot(&snapshot);
+        let mut snapshot = entry_to_snapshot(provider, entry);
+        snapshot.login_period = if entry.credential_id == "local" {
+            local_period.clone()
+        } else {
+            periods.get(&entry.credential_id).cloned()
+        };
+        if snapshot.login_period.is_some() {
+            append_snapshot(&snapshot);
+        }
     }
 }
 
@@ -102,13 +130,13 @@ fn entry_to_snapshot(provider: &str, entry: &ProviderQuotaEntry) -> AgentQuotaSn
         .plan_name
         .as_deref()
         .and_then(|name| truncate_non_empty(name, NAME_LIMIT));
-    // 错误态保留原因（status != ok）；ok / pending 的 message 是平台提示，
-    // 不属于错误态语义，不进快照（手机端按 message 有无判定错误展示）
+    // 非成功状态也要有记录，避免上次的有效读数被误当成最新值。
     let message = if entry.status != "ok" {
         entry
             .message
             .as_deref()
             .and_then(|message| truncate_non_empty(message, MESSAGE_LIMIT))
+            .or_else(|| Some("暂无有效额度读数".into()))
     } else {
         None
     };
@@ -164,8 +192,7 @@ fn truncate_non_empty(value: &str, limit: usize) -> Option<String> {
     Some(trimmed.chars().take(limit).collect())
 }
 
-/// 追加一条快照。同一 (source, label) 同一秒内的重复调用只保留第一条，
-/// 避免同一轮多入口查询把同一份额度重复计入采样数。
+/// Same-second retries may change status or return a different set of windows.
 pub fn append_snapshot(snapshot: &AgentQuotaSnapshot) {
     if snapshot.source.trim().is_empty() {
         return;
@@ -198,31 +225,21 @@ fn try_append(snapshot: &AgentQuotaSnapshot) -> Result<(), String> {
         ensure_trailing_newline(&path)?;
     }
 
-    let dedup_key = format!(
-        "{}|{}",
-        snapshot.source,
-        snapshot.label.as_deref().unwrap_or("")
-    );
-    let seen = LAST_TS_BY_KEY.get_or_init(|| {
-        let mut values: HashMap<String, i64> = HashMap::new();
+    let Some(key) = reading_key(snapshot) else { return Ok(()) };
+    let seen = LAST_BY_PERIOD.get_or_init(|| {
+        let mut values = Readings::new();
         let _ = crate::agent_quota_history::visit_history(&path, |old| {
-            if is_provider_snapshot_source(&old.source) {
-                let key = format!("{}|{}", old.source, old.label.as_deref().unwrap_or(""));
-                values
-                    .entry(key)
-                    .and_modify(|ts| *ts = (*ts).max(old.ts))
-                    .or_insert(old.ts);
+            if let Some(key) = reading_key(&old) {
+                if values.get(&key).is_none_or(|last| last.ts <= old.ts) {
+                    values.insert(key, old);
+                }
             }
         });
         Mutex::new(values)
     });
-    let mut seen = seen
-        .lock()
-        .map_err(|_| "provider 额度快照去重锁已中毒".to_string())?;
-    if let Some(last_ts) = seen.get(&dedup_key) {
-        if same_second(*last_ts, snapshot.ts) {
-            return Ok(());
-        }
+    let mut seen = seen.lock().map_err(|_| "provider 额度快照去重锁已中毒".to_string())?;
+    if seen.get(&key).is_some_and(|last| duplicate(last, snapshot)) {
+        return Ok(());
     }
 
     let line = serde_json::to_string(snapshot)
@@ -233,14 +250,19 @@ fn try_append(snapshot: &AgentQuotaSnapshot) -> Result<(), String> {
         .open(&path)
         .map_err(|e| format!("打开 provider 额度快照文件失败: {e}"))?;
     writeln!(file, "{line}").map_err(|e| format!("写入 provider 额度快照失败: {e}"))?;
-    seen.entry(dedup_key)
-        .and_modify(|last_ts| *last_ts = (*last_ts).max(snapshot.ts))
-        .or_insert(snapshot.ts);
+    seen.insert(key, snapshot.clone());
     Ok(())
 }
 
-fn same_second(left_ms: i64, right_ms: i64) -> bool {
-    left_ms / 1000 == right_ms / 1000
+fn reading_key(row: &AgentQuotaSnapshot) -> Option<(String, String)> {
+    Some((row.source.clone(), row.login_period.clone()?))
+}
+
+fn duplicate(last: &AgentQuotaSnapshot, next: &AgentQuotaSnapshot) -> bool {
+    last.ts / 1000 == next.ts / 1000 && last.source == next.source
+        && last.login_period == next.login_period && last.label == next.label
+        && last.windows == next.windows && last.message == next.message
+        && last.plan_name == next.plan_name && last.balance == next.balance
 }
 
 /// 进程异常退出后，若文件尾没有换行，先补齐边界再追加新快照。
@@ -338,7 +360,31 @@ fn load_matching(path: &std::path::Path, keep: impl Fn(i64) -> bool) -> Result<V
 }
 
 pub fn load_range(from_ms: i64, to_ms: i64) -> Result<Vec<AgentQuotaSnapshot>, String> {
-    load_matching(&history_path()?, |ts| (from_ms..to_ms).contains(&ts))
+    let mut rows = load_matching(&history_path()?, |ts| (from_ms..to_ms).contains(&ts))?;
+    let mut active = crate::provider_credentials::active_quota_periods();
+    let local = LOCAL_PERIODS.get_or_init(Default::default).lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for (source, (label, period)) in local.iter() {
+        let labels = active.entry(source.clone()).or_default();
+        if labels.is_empty() || !matches!(source.as_str(), "minimax" | "deepseek") {
+            labels.insert(period.clone(), label.clone());
+        }
+    }
+    drop(local);
+    retain_active(&mut rows, &active);
+    Ok(rows)
+}
+
+// Never infer ownership from a display name. Old unscoped rows stay on disk.
+fn retain_active(rows: &mut Vec<AgentQuotaSnapshot>, active: &HashMap<String, HashMap<String, String>>) {
+    rows.retain_mut(|row| {
+        let Some(period) = &row.login_period else { return false };
+        let Some(label) = active.get(&row.source).and_then(|labels| labels.get(period)) else {
+            return false;
+        };
+        row.label = truncate_non_empty(label, NAME_LIMIT);
+        true
+    });
 }
 
 pub fn load_after(cursor: i64) -> Result<Vec<AgentQuotaSnapshot>, String> {
@@ -347,9 +393,13 @@ pub fn load_after(cursor: i64) -> Result<Vec<AgentQuotaSnapshot>, String> {
 
 fn load_for_sync(path: &std::path::Path, cursor: i64) -> Result<Vec<AgentQuotaSnapshot>, String> {
     // 旧服务端不接受未知 source，不能让单个新来源阻塞整批上传。
-    crate::agent_quota_history::collect_history(path, |s| {
+    let mut rows = crate::agent_quota_history::collect_history(path, |s| {
         s.ts > cursor && SYNC_SOURCES.contains(&s.source.as_str())
-    })
+    })?;
+    for row in &mut rows {
+        row.login_period = None;
+    }
+    Ok(rows)
 }
 
 /// 删除 provider 额度快照历史（与 CLI 通道的清理入口对称）。
@@ -362,7 +412,7 @@ pub fn clear_history() -> Result<(), String> {
     if path.exists() {
         fs::remove_file(path).map_err(|e| format!("删除 provider 额度快照文件失败: {e}"))?;
     }
-    if let Some(seen) = LAST_TS_BY_KEY.get() {
+    if let Some(seen) = LAST_BY_PERIOD.get() {
         seen.lock()
             .map_err(|_| "provider 额度快照去重锁已中毒".to_string())?
             .clear();
@@ -430,6 +480,10 @@ mod tests {
 
     #[test]
     fn error_entry_keeps_message() {
+        let mut missing = entry("expired");
+        missing.message = None;
+        missing.windows.clear();
+        assert!(entry_to_snapshot("qoder", &missing).message.is_some());
         let snapshot = entry_to_snapshot("qoder", &entry("error"));
         assert_eq!(snapshot.message.as_deref(), Some("API Key 无效或已过期"));
     }
@@ -478,10 +532,49 @@ mod tests {
     }
 
     #[test]
+    fn same_second_readings_distinguish_credentials_and_changes() {
+        let mut first = entry_to_snapshot("minimax", &entry("ok"));
+        first.login_period = Some("one".into());
+        let mut next = first.clone();
+        next.ts += 20;
+        assert!(duplicate(&first, &next));
+        next.login_period = Some("two".into());
+        assert_ne!(reading_key(&first), reading_key(&next));
+        assert!(!duplicate(&first, &next));
+        next.login_period = first.login_period.clone();
+        next.windows[0].used_pct = 0.0;
+        assert!(!duplicate(&first, &next));
+        next.windows.clear();
+        next.message = Some("expired".to_string());
+        assert!(!duplicate(&first, &next));
+        assert!(!duplicate(&next, &first));
+    }
+
+    #[test]
+    fn current_period_filter_relabels_and_excludes_deleted_and_legacy_rows() {
+        let mut rows = [Some("active"), Some("deleted"), None].map(|period| {
+            let mut row = entry_to_snapshot("minimax", &entry("ok"));
+            row.login_period = period.map(str::to_owned);
+            row
+        }).to_vec();
+        let mut another = rows[0].clone();
+        another.source = "opencodego".into();
+        rows.push(another);
+        let active = HashMap::from([("minimax".into(), HashMap::from([("active".into(), "renamed".into())]))]);
+        retain_active(&mut rows, &active);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].label.as_deref(), Some("renamed"));
+        retain_active(&mut rows, &HashMap::new());
+        assert!(rows.is_empty());
+    }
+
+    #[test]
     fn local_subscriptions_stay_out_of_sync_batches() {
         let path = std::env::temp_dir().join(format!("provider-history-{}.jsonl", uuid::Uuid::new_v4()));
         let lines = ["kilo", "deepseek", "synthetic"].map(|source| {
-            serde_json::to_string(&entry_to_snapshot(source, &entry("ok"))).unwrap()
+            let mut row = entry_to_snapshot(source, &entry("ok"));
+            row.login_period = Some("private-period".into());
+            serde_json::to_string(&row).unwrap()
         });
         fs::write(&path, lines.join("\n")).unwrap();
         let local = load_matching(&path, |_| true).unwrap();
@@ -490,6 +583,11 @@ mod tests {
         assert_eq!(local.len(), 3);
         assert_eq!(upload.len(), 1);
         assert_eq!(upload[0].source, "deepseek");
+        assert!(local.iter().all(|row| row.login_period.is_some()));
+        let wire = serde_json::to_string(&upload).unwrap();
+        for field in ["private-period", "login_period", "cred-1"] {
+            assert!(!wire.contains(field));
+        }
     }
 
     /// 区间过滤（临时历史文件）：[from, to) 半开区间——

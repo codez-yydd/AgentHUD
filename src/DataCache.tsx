@@ -8,7 +8,7 @@ import {
   useState,
 } from "react";
 import type { ReactNode } from "react";
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import type {
   AgentQuotaDeltaMap,
   AgentQuotaSnapshot,
@@ -84,7 +84,7 @@ import {
 } from "./merge";
 import { loadCache, saveCache, removeCache, loadCacheByPrefix } from "./cache";
 import { useI18n } from "./i18n";
-import { CREDENTIALS_CHANGED_EVENT } from "./agentVisibility";
+import { CREDENTIALS_CHANGED_EVENT, PROVIDER_HISTORY_UPDATED } from "./agentVisibility";
 import {
   ANCHOR_MAX_AGE_MS,
   calculateAgentQuotaDeltas,
@@ -588,7 +588,7 @@ const EMPTY_MINIMAXCODE: MinimaxcodeEntry = emptyLocalCollectEntry();
 
 /** 通用 provider 额度缓存条目（provider → {entries, refreshing, ts}）。
  *  entries 为每条凭证一个 ProviderQuotaEntry（单凭证失败以条目内
- *  status/message 表达，无全局 error）；不含 secret，可安全持久化。 */
+ *  status/message 表达，无全局 error）；仅在当前进程内保留。 */
 export interface ProviderQuotaCacheEntry {
   entries: ProviderQuotaEntry[];
   refreshing: boolean;
@@ -605,22 +605,6 @@ export interface ProviderQuotaCacheEntry {
 export interface ProviderQuotaErrorInfo {
   message: string;
   ts: number;
-}
-
-/** 冷启动恢复缓存时清掉 refreshing 标志（与 stripRefreshing 同款，但
- *  条目缺 entries 字段的旧数据一并兜底为空数组）。 */
-function normalizeQuotaCache(
-  map: Record<string, ProviderQuotaCacheEntry>
-): Record<string, ProviderQuotaCacheEntry> {
-  delete map.gemini;
-  for (const k of Object.keys(map)) {
-    map[k] = {
-      entries: Array.isArray(map[k]?.entries) ? map[k].entries : [],
-      refreshing: false,
-      ts: map[k]?.ts ?? 0,
-    };
-  }
-  return map;
 }
 
 /** 冷启动加载缓存时清掉可能被持久化的 refreshing 标志（崩溃恢复场景）。 */
@@ -1168,20 +1152,23 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     if (pending) return pending;
     const request = listProviderCredentials(provider)
       .then((entries) => {
-        setCredentials((prev) => ({ ...prev, [provider]: entries }));
+        if (credentialsInflight.current.get(provider) === request) {
+          setCredentials((prev) => ({ ...prev, [provider]: entries }));
+        }
       })
       .finally(() => {
-        credentialsInflight.current.delete(provider);
+        if (credentialsInflight.current.get(provider) === request) {
+          credentialsInflight.current.delete(provider);
+        }
       });
     credentialsInflight.current.set(provider, request);
     return request;
   }, []);
 
   // ===== 通用 provider 额度缓存（120s 独立轮询 + 手动刷新）=====
-  // 只恢复按手动凭证记录的额度。Gemini 使用当前 CLI 登录重新查询。
-  const [providerQuota, setProviderQuota] = useState<
-    Record<string, ProviderQuotaCacheEntry>
-  >(() => normalizeQuotaCache(loadCache<Record<string, ProviderQuotaCacheEntry>>("zbar-provider-quota") ?? {}));
+  // Never restore readings before the vault confirms this installation's credentials.
+  const [providerQuota, setProviderQuota] = useState<Record<string, ProviderQuotaCacheEntry>>({});
+  useEffect(() => { removeCache("zbar-provider-quota"); }, []);
   // 各 provider 额度查询的整体失败记录（provider → {message, ts}）：查询
   // 成功即清除该 provider 的记录。仅运行时状态不落盘，理由见
   // ProviderQuotaErrorInfo 注释
@@ -1190,7 +1177,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
   >({});
   const providerQuotaInflight = useRef<Set<string>>(new Set());
   // 事件驱动 force 刷新的补刷登记：inflight 存在时登记，当前查询完成后
-  // 消费（再查一轮）并从集合移除——一次性登记，天然防无限循环
+  // 每次合并同一轮内的变更，丢弃旧响应后用新凭证补刷。
   const providerQuotaPendingForce = useRef<Set<string>>(new Set());
   // providerQuota 的 ref 镜像：presence 补刷判断"是否已有缓存"用
   const providerQuotaRef = useRef(providerQuota);
@@ -1212,12 +1199,20 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
    *  与本轮回写结论同步。
    *  force（事件驱动路径专用）：inflight 存在时不丢弃本次刷新——飞行中的
    *  旧查询持有删除/新增前的凭证列表快照，直接丢弃会短暂留下幽灵额度卡
-   *  （≤120s）；改为登记补刷，当前查询完成后再补一轮（补刷由链内一次性
-   *  消费登记项触发，不再登记，防无限循环）。 */
+   *  （≤120s）；改为登记补刷，当前查询完成后再补一轮（每轮只消费一次登记）。 */
   const refreshProviderQuota = useCallback(
     (provider: string, opts?: { force?: boolean }): Promise<void> => {
       // Copilot presence 表示本地会话目录存在，不触发凭证查询。
       if (provider === "copilot") return Promise.resolve();
+      if (opts?.force) {
+        setProviderQuotaErrors(prev => {
+          if (!(provider in prev)) return prev;
+          const next = { ...prev };
+          delete next[provider];
+          return next;
+        });
+        setProviderQuota(prev => ({ ...prev, [provider]: { entries: [], refreshing: true, ts: 0 } }));
+      }
       // 单轮查询（去重检查在外层）：inflight 标记 → 查询 → 回写/保旧
       const runRound = (): Promise<void> => {
         providerQuotaInflight.current.add(provider);
@@ -1231,6 +1226,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
         }));
         return fetchProviderQuota(provider)
           .then((entries) => {
+            if (providerQuotaPendingForce.current.has(provider)) return;
             // 成功即清除整体失败记录：空数组是后端的正常结论（凭证被清空
             // / 未接入），不是查询失败，同样要清错
             setProviderQuotaErrors((prev) => {
@@ -1245,6 +1241,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
             }));
           })
           .catch((e) => {
+            if (providerQuotaPendingForce.current.has(provider)) return;
             // command 整体失败（读不到任何条目）：旧 entries 照常保留展示
             // （保旧不丢数据），同时记录错误让面板叠加 ⚠ 提示。ts 记最近
             // 一次失败时刻，连续失败时时间随之更新，用户可判断故障是否持续
@@ -1262,7 +1259,6 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
             }));
           })
           .finally(() => {
-            providerQuotaInflight.current.delete(provider);
             // 后端查询完成时已回写 last_check，同步凭证列表（本地文件读，开销可忽略）
             refreshCredentials(provider).catch(() => {});
           });
@@ -1273,15 +1269,20 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
         }
         return Promise.resolve();
       }
-      return runRound().then(() => {
-        // 补刷登记的消费点：本轮结束后立即再查一轮（拿事件后的新凭证列表）；
-        // delete 返回 false 表示无登记，普通路径零开销。补刷轮不触发登记，
-        // 链在此收敛，不会循环
-        if (providerQuotaPendingForce.current.delete(provider)) {
-          return runRound();
+      const initial = !providerQuotaRef.current[provider];
+      return (async () => {
+        let notify = initial || opts?.force;
+        try {
+          await runRound();
+          while (providerQuotaPendingForce.current.delete(provider)) {
+            notify = true;
+            await runRound();
+          }
+        } finally {
+          providerQuotaInflight.current.delete(provider);
         }
-        return undefined;
-      });
+        if (notify) void emit(PROVIDER_HISTORY_UPDATED, { provider }).catch(() => {});
+      })();
     },
     [refreshCredentials]
   );
@@ -1307,6 +1308,8 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     const onCredentialsChanged = (e: Event) => {
       const provider = (e as CustomEvent<{ provider: string }>).detail?.provider;
       if (typeof provider === "string" && provider) {
+        credentialsInflight.current.delete(provider);
+        setCredentials(prev => ({ ...prev, [provider]: [] }));
         refreshCredentials(provider).catch(() => {});
         void refreshProviderQuota(provider, { force: true });
       }
@@ -2643,11 +2646,6 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
   useEffect(() => {
     schedulePersist("zbar-account-quotas", accountQuotas);
   }, [accountQuotas]);
-  useEffect(() => {
-    // Gemini 的条目含本机账号标签，不跨进程恢复。
-    const { gemini: _local, ...persisted } = providerQuota;
-    schedulePersist("zbar-provider-quota", persisted);
-  }, [providerQuota]);
   // 大缓存防抖写盘的兜底防丢：页面隐藏/关闭时同步刷写全部 pending（进程可能
   // 随即被挂起/杀死，空闲回调不再执行）；组件卸载同理。挂载轮的迁移同步写
   // 不经过 pending，不受影响。

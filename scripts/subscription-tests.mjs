@@ -381,7 +381,7 @@ try {
     for (const lang of [zh, en]) assert(lang[`credentials.windowTitle.${key}`]);
   }
   const sample = (source, ts, key, pct, label = "A") => ({
-    source, ts, label, windows: key ? [{ key, used_pct: pct, reset_at: null }] : [],
+    source, ts, label, login_period: "sample-" + label, windows: key ? [{ key, used_pct: pct, reset_at: null }] : [],
   });
   for (const [source, key] of [["minimax", "interval"], ["opencodego", "monthly"]]) {
     const provider = [
@@ -395,6 +395,25 @@ try {
     assert.equal(model.worstRemainingOf(active[0]), 100);
     for (const lang of [zh, en]) assert.notEqual(windowLabel(k => lang[k], key), key);
   }
+  const providerSeries = provider => model.buildCockpitSeries({ zai: [], agent: [], accounts: null, provider });
+  const sameName = (ts, login_period, pct, label = "Team | A") => ({
+    ...sample("minimax", ts, "weekly", pct, label), login_period,
+  });
+  const bothAccounts = [
+    sameName(2000, "second", 90), sameName(1000, "first", 5, "Before"),
+    sameName(2000, "first", 10), sameName(3000, undefined, 99),
+    { ...sameName(4000, "first", 100), device_id: "another" },
+  ];
+  const split = providerSeries(bothAccounts);
+  assert.deepEqual(split.map(s => s.label), ["MiniMax Code·Team | A (1)", "MiniMax Code·Team | A (2)"]);
+  assert.deepEqual(split.map(s => s.windows[0].samples.map(r => r.usedPct)), [[5, 10], [90]]);
+  assert.deepEqual(providerSeries([...bothAccounts].reverse()), split);
+  const oneFailed = providerSeries([...bothAccounts, { ...sameName(3100, "second", 0), message: "expired" }]);
+  assert.equal(oneFailed.length, 1);
+  assert.equal(oneFailed[0].id, split[0].id);
+  assert.equal(oneFailed[0].label, "MiniMax Code·Team | A");
+  assert.equal(model.worstRemainingOf(oneFailed[0]), 90);
+
   const series = model.buildCockpitSeries({
     zai: [], agent: [], accounts: null,
     provider: [

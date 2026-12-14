@@ -1,5 +1,5 @@
 /** 统计页的 Agent 展示偏好，仅影响界面展示，不影响本地采集和同步。 */
-import { emit } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import type { MessageKey } from "./i18n";
 
 export type AgentId =
@@ -677,9 +677,8 @@ export function broadcastAgentVisibilityChanged(): void {
  *  App 重查 presence 决定是否自动开启对应 agent 的展示。 */
 export const CREDENTIALS_CHANGED_EVENT = "zbar-credentials-changed";
 
-/** 凭证增删改跨窗广播（Tauri 事件，payload = { provider }）：凭证操作 UI
- *  全在悬浮窗（CredentialsCard / 添加服务表单），而「有凭证自动显示」联动
- *  已随设置迁移由主窗口持有——悬浮窗操作后经本事件让主窗口重查 presence
+/** 凭证增删改跨窗广播（Tauri 事件，payload = { provider, sender }）。
+ *  主窗口与悬浮窗都可以修改凭证，接收方重新核对凭证状态
  *  并触发联动，行为与升级前（单窗内 window 事件）等价 */
 export const CREDENTIALS_BROADCAST_EVENT = "zbar://credentials-changed";
 
@@ -711,16 +710,32 @@ export function disableAgentByCredential(id: AgentId): void {
   broadcastAgentVisibilityChanged();
 }
 
-/** 凭证增删改后广播（CredentialsCard 在操作成功后调用）。
- *  同窗 window 事件供 DataCache / App 即时刷新；跨窗 Tauri 事件供主窗口
- *  的联动（presence 重查 → 有凭证自动显示）感知悬浮窗里的凭证操作。 */
+// One instance per webview. Tauri broadcasts also reach the sending window.
+const sender = Math.random().toString(36).slice(2);
+export const PROVIDER_HISTORY_UPDATED = "zbar://provider-history-updated";
+
+function dispatchCredentialChange(provider: string, remote = false): void {
+  window.dispatchEvent(new CustomEvent(CREDENTIALS_CHANGED_EVENT, { detail: { provider, remote } }));
+}
+
 export function notifyCredentialsChanged(provider: string): void {
-  window.dispatchEvent(
-    new CustomEvent(CREDENTIALS_CHANGED_EVENT, { detail: { provider } })
-  );
-  emit(CREDENTIALS_BROADCAST_EVENT, { provider }).catch(() => {
-    /* 静默：另一窗最多延迟到下次挂载探测 */
+  dispatchCredentialChange(provider);
+  emit(CREDENTIALS_BROADCAST_EVENT, { provider, sender }).catch(() => {});
+}
+
+export function bridgeCredentialChanges(): () => void {
+  let disposed = false;
+  const subscription = listen<{ provider: string; sender?: string }>(CREDENTIALS_BROADCAST_EVENT, ({ payload }) => {
+    if (!disposed && payload?.sender !== sender && typeof payload?.provider === "string"
+      && PRESENCE_PROVIDERS.includes(payload.provider)) {
+      dispatchCredentialChange(payload.provider, true);
+    }
   });
+  void subscription.catch(() => {});
+  return () => {
+    disposed = true;
+    void subscription.then(stop => stop()).catch(() => {});
+  };
 }
 
 // ============================================================

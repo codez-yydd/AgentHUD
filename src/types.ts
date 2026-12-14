@@ -437,9 +437,11 @@ export interface QuotaHistoryWindow {
 
 /** provider 通道额度快照（provider_quota_history 一行）：结构与 Rust 侧
  *  AgentQuotaSnapshot 一致，source 为 provider 名（凭证型来源），
- *  label 为凭证备注名（同 provider 多凭证的账号维度）。used_pct 均为已用
+ *  label 仅用于展示。used_pct 均为已用
  *  口径，剩余 = 100 − 已用。 */
 export interface ProviderQuotaHistorySnapshot {
+  /** 本机确认的凭证周期，未确认的旧记录不能用于当前额度。 */
+  login_period?: string;
   source: string;
   ts: number;
   plan_type?: string | null;

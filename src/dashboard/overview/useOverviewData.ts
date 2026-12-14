@@ -43,6 +43,7 @@
  *    一并取回，切范围不重新取数、不进入加载态（loading 只在首载与手动刷新
  *    出现）。
  */
+import { CREDENTIALS_CHANGED_EVENT } from "../../agentVisibility";
 import { useLoginChange } from "../useLoginChange";
 import { currentQuotaKey, dashboardQuotaKind, preferredPlanEntry, type DashboardQuotaKind } from "../../agentQuota";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -1000,6 +1001,16 @@ export function useOverviewData(): OverviewDataState {
   }, []);
 
   useLoginChange(reload);
+  useEffect(() => {
+    const onChange = (event: Event) => {
+      const provider = (event as CustomEvent).detail?.provider;
+      if (!PLAN_PROVIDERS.includes(provider)) return;
+      reqIdRef.current++;
+      setNonce(n => n + 1);
+    };
+    window.addEventListener(CREDENTIALS_CHANGED_EVENT, onChange);
+    return () => window.removeEventListener(CREDENTIALS_CHANGED_EVENT, onChange);
+  }, []);
 
   // 数据范围切换是纯视图选择（远端数据随加载一并取回），只持久化偏好
   const setScope = useCallback((next: OverviewScope) => {

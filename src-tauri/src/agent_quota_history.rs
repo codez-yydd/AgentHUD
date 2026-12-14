@@ -41,7 +41,7 @@ pub struct AgentQuotaWindow {
 /// 时按 serde 默认解出 None，读写双向兼容。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AgentQuotaSnapshot {
-    /// Random local login period. Never a token, account identifier or fingerprint.
+    /// Random local login or saved credential period. Never a token or account ID.
     /// Removed at the sync boundary. Older Claude rows stored it under claude_period.
     #[serde(default, alias = "claude_period", skip_serializing_if = "Option::is_none")]
     pub login_period: Option<String>,
@@ -53,7 +53,7 @@ pub struct AgentQuotaSnapshot {
     pub plan_type: Option<String>,
     /// 当前可用的额度窗口。
     pub windows: Vec<AgentQuotaWindow>,
-    /// 凭证备注名（provider 通道：同 provider 多凭证的账号维度，≤64 字）。
+    /// 凭证备注名（provider 通道展示用，≤64 字）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     /// 套餐展示名（provider 通道：DeepSeek 等无 plan_type 概念的来源，≤64 字）。

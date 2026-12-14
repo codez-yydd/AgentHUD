@@ -22,6 +22,7 @@ mod vault;
 
 use crate::pricing::config_dir;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -59,6 +60,9 @@ pub struct CredentialCheck {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CredentialEntry {
     id: String,
+    /// Random, encrypted with the credential. Never derived from an API key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quota_period: Option<String>,
     label: String,
     /// "apiKey" | "cookie" | "token"
     kind: String,
@@ -239,14 +243,25 @@ pub(crate) fn atomic_write(path: &Path, contents: &str) -> Result<(), String> {
 
 /// 首次读取可能需要迁移，调用方必须持有 provider_lock。
 fn load_provider(provider: &str) -> Result<ProviderFile, String> {
-    vault::load(&provider_path(provider)?, provider)
+    let result = vault::load(&provider_path(provider)?, provider);
+    remember_periods(provider, result.as_ref().ok());
+    result
 }
 
 fn save_provider(provider: &str, file: &ProviderFile) -> Result<(), String> {
     let dir = credentials_dir()?;
     fs::create_dir_all(&dir).map_err(|e| format!("创建凭证目录失败: {e}"))?;
     harden_dir(&dir);
-    vault::save(&provider_path(provider)?, provider, file)
+    vault::save(&provider_path(provider)?, provider, file)?;
+    remember_periods(provider, Some(file));
+    Ok(())
+}
+
+/// Only user edits invalidate the HUD. Recording a check must not trigger another query.
+fn save_credential_change(provider: &str, file: &ProviderFile) -> Result<(), String> {
+    save_provider(provider, file)?;
+    crate::hud_bar::credentials_changed(provider);
+    Ok(())
 }
 
 /// secret 掩码：前 6 后 4；5–10 字符只露首尾各 2 位，更短时全部隐藏，避免整串泄露。
@@ -396,6 +411,7 @@ pub(crate) fn add_entry(
     let mut file = load_provider(provider)?;
     let entry = CredentialEntry {
         id: new_entry_id(),
+        quota_period: None,
         label: normalize_label(label, file.entries.len() + 1),
         kind: kind.to_string(),
         secret,
@@ -406,7 +422,7 @@ pub(crate) fn add_entry(
     };
     let meta = CredentialMeta::from(&entry);
     file.entries.push(entry);
-    save_provider(provider, &file)?;
+    save_credential_change(provider, &file)?;
     Ok(meta)
 }
 
@@ -432,6 +448,7 @@ pub(crate) fn add_entry_if_empty(
     }
     let entry = CredentialEntry {
         id: new_entry_id(),
+        quota_period: None,
         label: normalize_label(label, 1),
         kind: kind.to_string(),
         secret,
@@ -441,7 +458,7 @@ pub(crate) fn add_entry_if_empty(
         last_check: None,
     };
     file.entries.push(entry);
-    save_provider(provider, &file)?;
+    save_credential_change(provider, &file)?;
     Ok(true)
 }
 
@@ -455,7 +472,7 @@ fn reset_provider(provider: &str) -> Result<(), String> {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     // 只有无法解析的旧文件能重置。锁定、缺少密钥或未知版本时保留原文件。
     match load_provider(provider) {
-        Err(e) if e.starts_with("凭证文件解析失败") => save_provider(provider, &ProviderFile::empty()),
+        Err(e) if e.starts_with("凭证文件解析失败") => save_credential_change(provider, &ProviderFile::empty()),
         Ok(file) if file.entries.is_empty() => Ok(()),
         Err(e) => Err(e),
         Ok(_) => Err("凭证文件可正常读取，请逐条删除凭证".into()),
@@ -503,18 +520,27 @@ fn update_entry(
     if let Some(name) = new_label {
         entry.label = name;
     }
-    if let Some(s) = new_secret {
-        entry.secret = s;
-        // secret 变更后旧校验结论不再可信，清空待下轮查询回写
-        entry.last_check = None;
-    }
-    if let Some(r) = region {
-        entry.region = if r.is_empty() { None } else { Some(r.to_string()) };
-    }
+    update_auth(entry, new_secret, region);
     entry.updated_at = now_ms();
     let meta = CredentialMeta::from(&*entry);
-    save_provider(provider, &file)?;
+    save_credential_change(provider, &file)?;
     Ok(meta)
+}
+
+fn update_auth(entry: &mut CredentialEntry, secret: Option<String>, region: Option<&str>) {
+    let region = region.map(|r| normalize_region(Some(r)));
+    if secret.as_ref().is_some_and(|s| s != &entry.secret)
+        || region.as_ref().is_some_and(|r| r != &entry.region)
+    {
+        entry.quota_period = None;
+        entry.last_check = None;
+    }
+    if let Some(s) = secret {
+        entry.secret = s;
+    }
+    if let Some(r) = region {
+        entry.region = r;
+    }
 }
 
 fn remove_entry(provider: &str, id: &str) -> Result<(), String> {
@@ -528,7 +554,7 @@ fn remove_entry(provider: &str, id: &str) -> Result<(), String> {
         return Err("未找到该凭证".to_string());
     }
     // 删空仍保存空文件（version 骨架保留，has_credentials 按 entries 判断）
-    save_provider(provider, &file)
+    save_credential_change(provider, &file)
 }
 
 /// 额度查询用的凭证快照（含明文 secret：仅供 Rust 内部各 provider 额度查询
@@ -546,6 +572,16 @@ pub(crate) struct CredentialQuerySnapshot {
     pub region: Option<String>,
 }
 
+fn into_queries(file: ProviderFile) -> Vec<CredentialQuerySnapshot> {
+    file.entries.into_iter().map(|e| CredentialQuerySnapshot {
+        id: e.id,
+        label: e.label,
+        kind: e.kind,
+        secret: e.secret,
+        region: e.region,
+    }).collect()
+}
+
 /// 读取查询快照，首次访问迁移 v1 文件。
 /// 供 provider_quota 在持锁窗口外取快照：先快照 → 网络查询 → 再回写，
 /// 避免持 PROVIDER_LOCK 做网络请求。文件不存在视为空。
@@ -553,20 +589,123 @@ pub(crate) fn load_query_snapshots(
     provider: &str,
 ) -> Result<Vec<CredentialQuerySnapshot>, String> {
     let _guard = provider_lock().lock().unwrap_or_else(|e| e.into_inner());
-    Ok(load_provider(provider)?
-        .entries
-        .into_iter()
-        .map(|e| CredentialQuerySnapshot {
-            id: e.id,
-            label: e.label,
-            kind: e.kind,
-            secret: e.secret,
-            region: e.region,
-        })
-        .collect())
+    Ok(into_queries(load_provider(provider)?))
 }
 
-/// 回写校验状态（provider 额度查询完成后调用；provider_quota 骨架统一回写）。
+// History reads must not unlock the vault. Only expose periods from a successful
+// vault read or write in this process. No secrets or credential IDs in this map.
+type PeriodLabels = HashMap<String, String>;
+static ACTIVE_PERIODS: OnceLock<Mutex<HashMap<String, PeriodLabels>>> = OnceLock::new();
+
+fn remember_periods(provider: &str, file: Option<&ProviderFile>) {
+    if !crate::provider_quota_history::is_provider_snapshot_source(provider) {
+        return;
+    }
+    let labels = file.into_iter().flat_map(|f| &f.entries)
+        .filter_map(|e| Some((e.quota_period.clone()?, e.label.clone())))
+        .collect();
+    ACTIVE_PERIODS.get_or_init(Default::default).lock()
+        .unwrap_or_else(|e| e.into_inner()).insert(provider.to_string(), labels);
+}
+
+pub(crate) fn active_quota_periods() -> HashMap<String, PeriodLabels> {
+    ACTIVE_PERIODS.get_or_init(Default::default).lock()
+        .unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub(crate) type QueryPeriods = HashMap<String, String>;
+
+/// Capture the credential generation before network I/O, also for legacy entries.
+pub(crate) fn begin_quota_query(provider: &str) -> Result<(Vec<CredentialQuerySnapshot>, QueryPeriods), String> {
+    let _guard = provider_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut file = load_provider(provider)?;
+    let mut periods = QueryPeriods::new();
+    if crate::provider_quota_history::is_provider_snapshot_source(provider) {
+        let changed = prepare_periods(&mut file, &mut periods);
+        if changed {
+            save_provider(provider, &file)?;
+        }
+    }
+    Ok((into_queries(file), periods))
+}
+
+fn prepare_periods(file: &mut ProviderFile, periods: &mut QueryPeriods) -> bool {
+    let mut changed = false;
+    let mut used = std::collections::HashSet::new();
+    for entry in &mut file.entries {
+        let valid = entry.quota_period.as_ref().is_some_and(|id| {
+            uuid::Uuid::parse_str(id).is_ok() && used.insert(id.clone())
+        });
+        if !valid {
+            entry.quota_period = Some(uuid::Uuid::new_v4().to_string());
+            changed = true;
+        }
+        if let Some(period) = &entry.quota_period {
+            periods.insert(entry.id.clone(), period.clone());
+        }
+    }
+    changed
+}
+
+fn apply_quota_checks(
+    file: &mut ProviderFile,
+    snapshots: &[CredentialQuerySnapshot],
+    periods: &QueryPeriods,
+    entries: &mut Vec<crate::provider_quota::ProviderQuotaEntry>,
+) -> bool {
+    let mut changed = false;
+    entries.retain_mut(|result| {
+        if result.credential_id == "local" {
+            return true;
+        }
+        let Some(before) = snapshots.iter().find(|e| e.id == result.credential_id) else {
+            return false;
+        };
+        let Some(current) = file.entries.iter_mut().find(|e| e.id == before.id) else {
+            return false;
+        };
+        if current.secret != before.secret || current.kind != before.kind
+            || current.region != before.region || current.quota_period.as_ref() != periods.get(&before.id)
+        {
+            return false;
+        }
+        if current.label != before.label {
+            result.label = current.label.clone();
+        }
+        let ok = result.status == "ok";
+        current.last_check = Some(CredentialCheck {
+            status: if ok { "ok" } else { "error" }.into(),
+            at: result.updated_at,
+            message: if ok { None } else { result.message.as_ref().map(|m| m.chars().take(200).collect()) },
+        });
+        changed = true;
+        true
+    });
+    changed
+}
+
+/// Recheck the file once for the entire batch. A late response must never
+/// validate a replacement credential or bring a deleted account back.
+pub(crate) fn finish_quota_query(
+    provider: &str,
+    snapshots: &[CredentialQuerySnapshot],
+    periods: &QueryPeriods,
+    entries: &mut Vec<crate::provider_quota::ProviderQuotaEntry>,
+) -> Result<(), String> {
+    let _guard = provider_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut file = load_provider(provider)?;
+    if matches!(provider, "minimax" | "deepseek") && !file.entries.is_empty() {
+        entries.retain(|e| e.credential_id != "local");
+    }
+    if apply_quota_checks(&mut file, snapshots, periods, entries) {
+        if let Err(e) = save_provider(provider, &file) {
+            eprintln!("[agenthud-quota] 回写 {provider} 校验状态失败: {e}");
+        }
+    }
+    Ok(())
+}
+
+/// 手动回写校验状态。批量查询走 finish_quota_query。
 pub(crate) fn record_check(
     provider: &str,
     id: &str,

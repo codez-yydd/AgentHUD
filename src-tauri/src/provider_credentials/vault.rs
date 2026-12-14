@@ -279,6 +279,59 @@ mod tests {
     ]}"#;
 
     #[test]
+    fn quota_periods_survive_encrypted_reload_and_rename_but_not_auth_changes() {
+        use super::super::{prepare_periods, update_auth, CredentialMeta, QueryPeriods};
+        let f = Fixture::new();
+        let store = Fake::default();
+        fs::write(&f.0, LEGACY).unwrap();
+        let mut file = open(&f.0, "test", &store).unwrap();
+        file.entries[0].label = file.entries[1].label.clone();
+        let mut periods = QueryPeriods::new();
+        assert!(prepare_periods(&mut file, &mut periods));
+        assert_ne!(periods["one"], periods["two"]);
+        write(&f.0, "test", &file, &store).unwrap();
+        let disk = fs::read_to_string(&f.0).unwrap();
+        assert!(!disk.contains(&periods["one"]));
+        let mut file = open(&f.0, "test", &store).unwrap();
+        let meta = serde_json::to_string(&CredentialMeta::from(&file.entries[0])).unwrap();
+        assert!(!meta.contains(&periods["one"]));
+        file.entries[0].label = "renamed".into();
+        update_auth(&mut file.entries[1], Some("fixture-cookie".into()), Some("cn"));
+        let mut next = QueryPeriods::new();
+        assert!(!prepare_periods(&mut file, &mut next));
+        assert_eq!(periods, next);
+        update_auth(&mut file.entries[0], Some("replacement".into()), None);
+        update_auth(&mut file.entries[1], None, Some("global"));
+        assert!(file.entries[1].last_check.is_none());
+        assert!(prepare_periods(&mut file, &mut next));
+        assert_ne!(periods["one"], next["one"]);
+        assert_ne!(periods["two"], next["two"]);
+    }
+
+    #[test]
+    fn late_quota_results_cannot_verify_removed_or_replaced_credentials() {
+        use super::super::{apply_quota_checks, into_queries, prepare_periods, update_auth, QueryPeriods};
+        let mut file: ProviderFile = serde_json::from_str(LEGACY).unwrap();
+        let mut periods = QueryPeriods::new();
+        prepare_periods(&mut file, &mut periods);
+        let snapshots = into_queries(serde_json::from_str(LEGACY).unwrap());
+        let mut results: Vec<_> = snapshots.iter().map(|e| crate::provider_quota::ProviderQuotaEntry {
+            credential_id: e.id.clone(), label: e.label.clone(), status: "ok".into(),
+            windows: vec![], balance: None, plan_name: None, message: None, updated_at: 12,
+        }).collect();
+        file.entries[0].label = "new name".into();
+        file.entries.pop();
+        assert!(apply_quota_checks(&mut file, &snapshots, &periods, &mut results));
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].label, "new name");
+        update_auth(&mut file.entries[0], Some("replacement".into()), None);
+        update_auth(&mut file.entries[0], Some("fixture-key".into()), None);
+        assert!(!apply_quota_checks(&mut file, &snapshots, &periods, &mut results));
+        assert!(results.is_empty());
+        assert!(file.entries[0].last_check.is_none());
+    }
+
+    #[test]
     fn migration_preserves_accounts_and_reuses_key_with_new_nonce() {
         let f = Fixture::new();
         let store = Fake::default();

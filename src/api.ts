@@ -309,7 +309,7 @@ export async function getAgentQuotaHistory(
 }
 
 /** 读取 provider 通道额度快照历史（凭证型 provider，每条凭证一条
- *  快照按 label 区分；纯本地历史读取，不发 HTTP）。主窗口额度驾驶舱页用。 */
+ *  快照按已核对的凭证周期区分；纯本地历史读取，不发 HTTP）。主窗口额度驾驶舱页用。 */
 export async function getProviderQuotaHistory(
   fromMs: number,
   toMs: number
