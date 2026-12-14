@@ -184,6 +184,11 @@ export function InstrumentCard({
           </span>
         </div>
       )}
+      {balance?.apiUnavailable && (
+        <p className="db-qc-platform-balance__warning">
+          {t("credentials.deepseek.balanceUnavailable")}
+        </p>
+      )}
 
       {rows.length > 0 ? (
         <div

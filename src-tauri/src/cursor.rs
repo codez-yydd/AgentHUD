@@ -1782,6 +1782,7 @@ fn quota_parts_from_summary_at(
             granted: None,
             topped_up: None,
             total_cost: None,
+            api_unavailable: None,
         });
     (windows, plan_name, balance)
 }

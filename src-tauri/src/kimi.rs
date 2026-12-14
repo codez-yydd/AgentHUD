@@ -2422,6 +2422,7 @@ fn quota_entry_from_response(
             granted: None,
             topped_up: None,
             total_cost: None,
+            api_unavailable: None,
         });
     let plan_name = resp
         .user
@@ -3441,6 +3442,7 @@ mod tests {
                 granted: None,
                 topped_up: None,
                 total_cost: None,
+                api_unavailable: None,
             }),
         );
         let limits = limits_from_quota_entry(&full).expect("全窗口条目应映射成功");
@@ -3464,6 +3466,7 @@ mod tests {
                 granted: None,
                 topped_up: None,
                 total_cost: None,
+                api_unavailable: None,
             }),
         );
         assert!(limits_from_quota_entry(&unknown_only).is_none());

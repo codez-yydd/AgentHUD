@@ -1287,6 +1287,7 @@ export const en: typeof zh = {
     "credentials.mimo.walletUnavailable": "Balance unavailable. Showing current plan usage.",
     "credentials.mimo.usageUnavailable": "Plan usage unavailable. Showing account balance.",
     "credentials.mimo.expiredPlan": "Plan expired. Showing account balance.",
+    "credentials.deepseek.balanceUnavailable": "Balance is not currently available for API calls.",
     "credentials.windowTitle.hour5": "5-hour",
     "credentials.windowTitle.weekly": "Weekly",
     "credentials.windowTitle.monthly": "Monthly",

@@ -1441,6 +1441,9 @@ async function checkDashboardDeepSeekBalance(shell) {
       ? "Grok 未提供月额度上限，仅显示本月已用金额。"
       : "This Grok bill has no monthly limit listed, so only spending is shown.",
     grokAmount: zh ? "本月已用 $3.25" : "Used this month $3.25",
+    balanceUnavailable: zh
+      ? "余额暂不可用于 API 调用"
+      : "Balance is not currently available for API calls.",
   };
   const deepseekRow = (login_period, label, amount, currency, extras = {}) => ({
     source: "deepseek", ts: now - 20, login_period, plan_type: null, label,
@@ -1672,6 +1675,47 @@ async function checkDashboardDeepSeekBalance(shell) {
       !shell.querySelector(".db-page__footnote") &&
       !amountOnlyText.includes(copy.grokFootnote),
       "DeepSeek plus Grok amount-only showed the Grok-specific footnote");
+
+    providerHistory = [
+      deepseekRow("ds-warn", "Warn", 13.75, "CNY", {
+        ts: now - 20,
+        balance: { amount: 13.75, currency: "CNY", apiUnavailable: true },
+      }),
+      deepseekRow("ds-zero", "Zero", 0, "USD"),
+      deepseekRow("ds-long", "Long", 1234.3654366, "CNY"),
+    ];
+    await setVisible(["dsh"]);
+    await pause(250);
+    const warningCard = cardFor("DeepSeek·Warn");
+    const zeroCard = cardFor("DeepSeek·Zero");
+    const longCard = cardFor("DeepSeek·Long");
+    const longBox = longCard?.querySelector(".db-qc-platform-balance");
+    const longAmount = longCard?.querySelector(".db-qc-grok-monthly__used");
+    assert(warningCard?.textContent.includes(copy.balanceUnavailable) &&
+      warningCard.querySelector(".db-qc-platform-balance__warning") &&
+      warningCard.textContent.includes("13.75 CNY") &&
+      zeroCard?.textContent.includes("0 USD") &&
+      !zeroCard?.textContent.includes(copy.balanceUnavailable) &&
+      longCard?.textContent.includes("1234.3654366 CNY") &&
+      longBox && longAmount &&
+      longBox.scrollWidth <= longBox.clientWidth + 1 &&
+      longAmount.scrollWidth <= longAmount.clientWidth + 1,
+      "DeepSeek warning isolation, zero balance, or long-balance wrapping regressed");
+
+    providerHistory = [
+      deepseekRow("ds-warn", "Warn", 13.75, "CNY", {
+        ts: now - 20,
+        balance: { amount: 13.75, currency: "CNY", apiUnavailable: true },
+      }),
+      deepseekRow("ds-warn", "Warn", 13.75, "CNY", { ts: now - 10 }),
+    ];
+    await emit("zbar://provider-history-updated", { provider: "deepseek" });
+    await pause(250);
+    const recoveredCard = cardFor("DeepSeek·Warn");
+    assert(recoveredCard?.textContent.includes("13.75 CNY") &&
+      !recoveredCard.textContent.includes(copy.balanceUnavailable) &&
+      !cardFor("DeepSeek·Zero") && !cardFor("DeepSeek·Long"),
+      "DeepSeek warning survived recovery or fell back to an older reading");
   } finally {
     deepseekQuotaEntries = original.entries;
     deepseekPresent = original.present;
@@ -2227,6 +2271,75 @@ async function checkCursorWeeklyPanel(shell) {
   await pause(150);
 }
 
+async function checkDshQuotaPanel(shell) {
+  const { loadAgentVisibility, saveAgentVisibility, AGENT_VISIBILITY_EVENT } =
+    await import("../src/agentVisibility");
+  const originalVisibility = loadAgentVisibility();
+  const originalEntries = deepseekQuotaEntries;
+  const originalCalls = deepseekQuotaCalls;
+  try {
+    saveAgentVisibility({ ...originalVisibility, dsh: true });
+    window.dispatchEvent(new Event(AGENT_VISIBILITY_EVENT));
+    await pause(120);
+    const tab = [...shell.querySelectorAll(".p-tabs .p-tab")]
+      .find(node => node.textContent.includes("DeepSeek Harness"));
+    assert(tab, "Missing DSH panel tab");
+    tab.click();
+    await pause(250);
+    const body = shell.querySelector(".panel-body");
+    assert(body, "Missing DSH panel content");
+    const zh = document.documentElement.lang.toLowerCase().startsWith("zh");
+    const quotaTitle = zh ? "DeepSeek 平台余额" : "DeepSeek platform balance";
+    const quotaHead = () => [...body.querySelectorAll(".p-pagehead")].find(
+      node => node.querySelector(".p-pagehead__title")?.textContent === quotaTitle
+    );
+    const refresh = () => quotaHead()?.querySelector(".p-pagehead__end .toolbar-btn");
+    const card = label => [...body.querySelectorAll(".p-qcard")].find(
+      node => node.querySelector(".p-qcard__titletext")?.textContent === label
+    );
+    const warning = zh
+      ? "余额暂不可用于 API 调用"
+      : "Balance is not currently available for API calls.";
+    const now = Date.now();
+    deepseekQuotaEntries = [
+      {
+        credentialId: "warn", label: "Warn key", status: "ok", updatedAt: now,
+        windows: [], balance: { amount: 13.75, currency: "CNY", apiUnavailable: true },
+      },
+      {
+        credentialId: "normal", label: "Normal key", status: "ok", updatedAt: now,
+        windows: [], balance: { amount: 0, currency: "USD" },
+      },
+    ];
+    assert(refresh(), "Missing DSH quota refresh button");
+    refresh().click();
+    await pause(350);
+    const warned = card("Warn key");
+    const normal = card("Normal key");
+    assert(warned?.textContent.includes(warning) &&
+      warned.querySelector(".p-qcard__notice--neutral") &&
+      normal?.querySelector(".p-qbal__num")?.textContent.trim() === "USD0.00" &&
+      !normal.textContent.includes(warning),
+      "DSH DeepSeek warning was missing, leaked, or hid the zero balance");
+
+    deepseekQuotaEntries = [{
+      credentialId: "warn", label: "Warn key", status: "ok", updatedAt: Date.now(),
+      windows: [], balance: { amount: 13.75, currency: "CNY" },
+    }];
+    refresh().click();
+    await pause(350);
+    const recovered = card("Warn key");
+    assert(recovered && !recovered.textContent.includes(warning) &&
+      !card("Normal key"),
+      "DSH DeepSeek warning did not clear after recovery");
+  } finally {
+    deepseekQuotaEntries = originalEntries;
+    deepseekQuotaCalls = originalCalls;
+    saveAgentVisibility(originalVisibility);
+    window.dispatchEvent(new Event(AGENT_VISIBILITY_EVENT));
+  }
+}
+
 async function checkGrokQuotaPanel(shell) {
   const { loadAgentVisibility, saveAgentVisibility, AGENT_VISIBILITY_EVENT } =
     await import("../src/agentVisibility");
@@ -2614,6 +2727,7 @@ async function run() {
     await checkCursorBudgets(shell);
     await checkCursorWeeklyPanel(shell);
     await checkGrokQuotaPanel(shell);
+    await checkDshQuotaPanel(shell);
   }
   await checkCopilotLogin(shell);
 }

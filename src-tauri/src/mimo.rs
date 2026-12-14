@@ -410,6 +410,7 @@ fn parse_balance(bundle: &QuotaBundle) -> Result<ProviderQuotaBalance, (String, 
         granted: num_any(data, &["giftBalance"]),
         topped_up: num_any(data, &["cashBalance"]),
         total_cost: None,
+        api_unavailable: None,
     })
 }
 

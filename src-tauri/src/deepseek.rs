@@ -11,7 +11,7 @@
 //! topped_up_balance → topped_up（充值）；currency 直接取服务端值。多条
 //! balance_infos 时优先取 currency=="USD" 的，否则取第一条。
 //! 401/403 → status="expired"；is_available=false 且余额非 0 → 仍为 ok，
-//! 但 message 提示「余额暂不可用于 API 调用」。
+//! 仅在余额上标记 api_unavailable，由前端本地化展示提醒。
 
 use crate::provider_credentials::CredentialQuerySnapshot;
 use crate::provider_quota::{
@@ -72,7 +72,7 @@ fn pick_balance_info(v: &serde_json::Value) -> Option<&serde_json::Value> {
 /// 解析单凭证查询结果 → 展示条目（纯函数，网络无关，单测直接构造输入）。
 /// 分支优先级：网络失败(error) > 401/403(expired) > 非 200(error) >
 /// body 解析失败/缺 balance_infos(error) > 成功(ok + 余额，is_available=false
-/// 且余额非 0 时附加提示消息)。
+/// 且余额非 0 时带上余额暂不可用标志)。
 fn entry_from_raw(
     cred_id: &str,
     label: &str,
@@ -112,14 +112,11 @@ fn entry_from_raw(
     let Some(amount) = info.get("total_balance").and_then(parse_flexible_f64) else {
         return fail("error", "DeepSeek 余额响应缺少 total_balance".to_string());
     };
-    // is_available=false 且余额非 0：账户异常冻结等场景，余额仍展示但提示
-    // 暂不可用（status 保持 ok，不算凭证失效）；余额为 0 时不提示（新账号常态）
-    let unavailable = v.get("is_available").and_then(|b| b.as_bool()) == Some(false);
-    let message = if unavailable && amount != 0.0 {
-        Some("余额暂不可用于 API 调用".to_string())
-    } else {
-        None
-    };
+    // is_available=false 且余额非 0：服务端明确不可用，余额仍展示并带结构化
+    // 标志（status 保持 ok，不算凭证失效）；余额为 0 时不标记（新账号常态）。
+    let api_unavailable = (v.get("is_available").and_then(|b| b.as_bool()) == Some(false)
+        && amount != 0.0)
+        .then_some(true);
     ProviderQuotaEntry {
         credential_id: cred_id.to_string(),
         label: label.to_string(),
@@ -137,9 +134,10 @@ fn entry_from_raw(
             topped_up: info.get("topped_up_balance").and_then(parse_flexible_f64),
             // 凭证通道余额接口无累计消费数据源，恒为 None（仅 DSH 本地登录通路有值）
             total_cost: None,
+            api_unavailable,
         }),
         plan_name: None,
-        message,
+        message: None,
         updated_at: now_ms(),
     }
 }
@@ -358,6 +356,7 @@ fn entry_from_local_raw(raw: &Result<(u16, Option<String>), String>) -> Option<P
             granted,
             topped_up: None,
             total_cost,
+            api_unavailable: None,
         }),
     ))
 }
@@ -431,6 +430,7 @@ mod tests {
         assert_eq!(balance.currency, "CNY");
         assert_eq!(balance.granted, Some(10.0));
         assert_eq!(balance.topped_up, Some(100.0));
+        assert_eq!(balance.api_unavailable, None);
     }
 
     /// 多条 balance_infos：优先 USD，否则第一条（保持缺 USD 时的现状）。
@@ -457,9 +457,9 @@ mod tests {
         assert_eq!(entry.balance.expect("余额存在").amount, 88.0);
     }
 
-    /// is_available=false 且余额非 0 → status=ok + 提示消息；余额为 0 不提示。
+    /// is_available=false 且余额非 0 → status=ok + 结构化标志；零余额/缺失不标记。
     #[test]
-    fn unavailable_balance_keeps_ok_with_message() {
+    fn unavailable_balance_keeps_ok_with_flag() {
         let raw = ok_raw(
             r#"{"is_available":false,"balance_infos":[{"currency":"CNY",
                "total_balance":"50.00","granted_balance":"0.00",
@@ -467,13 +467,12 @@ mod tests {
         );
         let entry = entry_from_raw(CRED_ID, LABEL, &raw);
         assert_eq!(entry.status, "ok");
-        assert_eq!(
-            entry.message.as_deref(),
-            Some("余额暂不可用于 API 调用")
-        );
-        assert_eq!(entry.balance.expect("余额仍应展示").amount, 50.0);
+        assert!(entry.message.is_none());
+        let balance = entry.balance.expect("余额仍应展示");
+        assert_eq!(balance.amount, 50.0);
+        assert_eq!(balance.api_unavailable, Some(true));
 
-        // 余额为 0 + is_available=false（新账号常态）：不提示
+        // 余额为 0 + is_available=false（新账号常态）：不标记
         let raw = ok_raw(
             r#"{"is_available":false,"balance_infos":[{"currency":"CNY",
                "total_balance":"0.00","granted_balance":"0.00","topped_up_balance":"0.00"}]}"#,
@@ -481,6 +480,16 @@ mod tests {
         let entry = entry_from_raw(CRED_ID, LABEL, &raw);
         assert_eq!(entry.status, "ok");
         assert!(entry.message.is_none());
+        assert_eq!(entry.balance.expect("零余额仍展示").api_unavailable, None);
+
+        // 缺少 is_available：不误报
+        let raw = ok_raw(
+            r#"{"balance_infos":[{"currency":"CNY","total_balance":"12.00"}]}"#,
+        );
+        let entry = entry_from_raw(CRED_ID, LABEL, &raw);
+        assert_eq!(entry.status, "ok");
+        assert!(entry.message.is_none());
+        assert_eq!(entry.balance.expect("余额仍展示").api_unavailable, None);
     }
 
     /// 401/403 → expired「API Key 无效或已过期」（假 Key 手测链路的预期分支）。
@@ -543,6 +552,7 @@ mod tests {
         assert_eq!(balance.topped_up, None);
         assert!(balance.total_cost.is_some());
         assert!((balance.total_cost.unwrap() - 33.63689752).abs() < 1e-9);
+        assert_eq!(balance.api_unavailable, None);
     }
 
     /// bonus 与 normal 币种不同 → granted 省略（不跨币种取赠送）。

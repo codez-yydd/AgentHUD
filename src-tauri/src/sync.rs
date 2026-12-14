@@ -625,6 +625,10 @@ impl QuotaBatch {
         // advance a cursor for them.
         if snapshot.source == "gemini" { return; }
         snapshot.login_period = None;
+        if let Some(balance) = snapshot.balance.as_mut() {
+            // 余额告警仅本机展示，保持服务端余额字段不变。
+            balance.api_unavailable = None;
+        }
         snapshot.grok_monthly = None;
         let ts = snapshot.ts;
         let scoped = matches!(snapshot.source.as_str(), "claude" | "kimi");
@@ -3184,6 +3188,23 @@ mod tests {
         batch.include(sample, &SyncConfig::default(), 12);
         assert!(batch.pending.is_empty());
         assert!(batch.legacy_max.is_none() && batch.extended_max.is_none());
+    }
+
+    #[test]
+    fn quota_batch_strips_api_unavailable_but_keeps_balance() {
+        let mut batch = QuotaBatch::default();
+        let sample = serde_json::from_value(serde_json::json!({
+            "source": "deepseek", "ts": 10,
+            "windows": [{"key": "hour5", "used_pct": 20, "reset_at": null}],
+            "balance": {"amount": 13.75, "currency": "CNY", "apiUnavailable": true}
+        })).unwrap();
+        batch.include(sample, &SyncConfig::default(), 12);
+        assert_eq!(batch.pending.len(), 1);
+        let balance = batch.pending[0].balance.as_ref().expect("余额应保留");
+        assert_eq!(balance.amount, 13.75);
+        assert_eq!(balance.currency, "CNY");
+        assert_eq!(balance.api_unavailable, None);
+        assert!(!serde_json::to_string(&batch.pending).unwrap().contains("apiUnavailable"));
     }
 
     #[test]

@@ -118,6 +118,7 @@ export const credentials = {
   "credentials.mimo.walletUnavailable": "余额暂不可用，显示本次套餐用量。",
   "credentials.mimo.usageUnavailable": "套餐用量暂不可用，显示当前余额。",
   "credentials.mimo.expiredPlan": "套餐已到期，显示当前余额。",
+  "credentials.deepseek.balanceUnavailable": "余额暂不可用于 API 调用",
   "credentials.windowTitle.hour5": "5 小时",
   "credentials.windowTitle.weekly": "本周",
   "credentials.windowTitle.monthly": "本月",

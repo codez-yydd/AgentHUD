@@ -246,6 +246,9 @@ function QuotaEntryCardContent({
     ? t(!entry.balance ? "credentials.mimo.walletUnavailable"
         : entry.planName ? "credentials.mimo.usageUnavailable" : "credentials.mimo.expiredPlan")
     : entry.message;
+  if (provider === "deepseek" && entry.status === "ok" && entry.balance?.apiUnavailable) {
+    noticeText = t("credentials.deepseek.balanceUnavailable");
+  }
   if (provider === "longcat" && entry.status === "ok") {
     const expiry = entry.windows.find(w => w.key === "fuel")?.resetsAt;
     noticeText = [

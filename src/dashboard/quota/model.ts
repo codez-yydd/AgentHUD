@@ -217,6 +217,7 @@ export interface CockpitPlatformBalance {
   amount: number;
   currency: string;
   sampledAt: number;
+  apiUnavailable: boolean;
 }
 
 /** 一个额度数据系列：zai 每账号一个、CLI 每源一个、provider 每凭证一个 */
@@ -460,7 +461,11 @@ export function buildCockpitSeries(input: CockpitBuildInput): CockpitSeries[] {
         windows: seriesWindows,
         grokMonthly: monthly ? { ...monthly, sampledAt: latest.ts } : null,
         platformBalance: platformBalance
-          ? { ...platformBalance, sampledAt: latest.ts }
+          ? {
+              ...platformBalance,
+              apiUnavailable: latest.balance?.apiUnavailable === true,
+              sampledAt: latest.ts,
+            }
           : null,
       };
       series.push(item);

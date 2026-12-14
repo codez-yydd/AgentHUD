@@ -229,6 +229,7 @@ fn sanitize_balance(balance: Option<&ProviderQuotaBalance>) -> Option<ProviderQu
         granted: balance.granted.filter(|value| value.is_finite()),
         topped_up: balance.topped_up.filter(|value| value.is_finite()),
         total_cost: None,
+        api_unavailable: balance.api_unavailable.filter(|value| *value),
     })
 }
 
@@ -492,6 +493,10 @@ fn load_for_sync(
             row.label = Some("Grok CLI 账号".into());
         }
         row.login_period = None;
+        if let Some(balance) = row.balance.as_mut() {
+            // 仅本机展示；服务端协议不携带该状态，保留原余额字段。
+            balance.api_unavailable = None;
+        }
         // 金额只在本机展示；服务端协议没有该字段，旧服务端也会拒收未知载荷。
         row.grok_monthly = None;
     }
@@ -554,6 +559,7 @@ mod tests {
                 granted: Some(10.0),
                 topped_up: Some(100.0),
                 total_cost: None,
+                api_unavailable: None,
             }),
             plan_name: Some("Pay-as-you-go".into()),
             message: Some("API Key 无效或已过期".into()),
@@ -829,6 +835,59 @@ mod tests {
     }
 
     #[test]
+    fn api_unavailable_is_local_only_and_same_second_recovery_is_kept() {
+        let mut warned = entry("ok");
+        warned.message = None;
+        warned.balance.as_mut().unwrap().api_unavailable = Some(true);
+        let mut first = entry_to_snapshot("deepseek", &warned);
+        first.ts = 1_730_000_000_010;
+        first.login_period = Some("ds-period".into());
+        assert_eq!(first.balance.as_ref().unwrap().api_unavailable, Some(true));
+        assert!(serde_json::to_string(&first).unwrap().contains("\"apiUnavailable\":true"));
+
+        let mut normal = entry("ok");
+        normal.message = None;
+        normal.balance.as_mut().unwrap().api_unavailable = Some(false);
+        let mut second = entry_to_snapshot("deepseek", &normal);
+        second.ts = first.ts + 20;
+        second.login_period = first.login_period.clone();
+        assert_eq!(second.balance.as_ref().unwrap().api_unavailable, None);
+        assert!(!serde_json::to_string(&second).unwrap().contains("apiUnavailable"));
+        assert!(!duplicate(&first, &second));
+        assert!(!duplicate(&second, &first));
+
+        let path = std::env::temp_dir().join(format!(
+            "provider-api-flag-{}.jsonl",
+            uuid::Uuid::new_v4()
+        ));
+        fs::write(
+            &path,
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&first).unwrap(),
+                serde_json::to_string(&second).unwrap()
+            ),
+        )
+        .unwrap();
+        let upload = load_for_sync(&path, cursors(0, None)).unwrap();
+        assert_eq!(upload.len(), 2);
+        for row in &upload {
+            let balance = row.balance.as_ref().expect("上传保留余额");
+            assert_eq!(balance.amount, 110.0);
+            assert_eq!(balance.currency, "CNY");
+            assert_eq!(balance.api_unavailable, None);
+        }
+        assert!(!serde_json::to_string(&upload).unwrap().contains("apiUnavailable"));
+
+        // 旧 JSON 没有该字段时自然回落为 None。
+        let mut legacy = serde_json::to_value(&first).unwrap();
+        legacy["balance"].as_object_mut().unwrap().remove("apiUnavailable");
+        let parsed: AgentQuotaSnapshot = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.balance.unwrap().api_unavailable, None);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn current_period_filter_relabels_and_excludes_deleted_and_legacy_rows() {
         let mut rows = [Some("active"), Some("deleted"), None].map(|period| {
             let mut row = entry_to_snapshot("minimax", &entry("ok"));
@@ -1072,6 +1131,7 @@ mod tests {
             granted: None,
             topped_up: None,
             total_cost: None,
+            api_unavailable: None,
         });
         let snapshot = entry_to_snapshot("deepseek", &value);
         assert!(snapshot.balance.is_none());
@@ -1113,6 +1173,7 @@ mod tests {
                 granted: None,
                 topped_up: None,
                 total_cost: None,
+                api_unavailable: None,
             }),
             message: None,
             grok_monthly: None,

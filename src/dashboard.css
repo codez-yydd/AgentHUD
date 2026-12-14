@@ -6363,6 +6363,18 @@ html.dark .db-shell-lights--blur .db-shell-light {
   text-wrap: balance;
 }
 
+.db-qc-platform-balance__warning {
+  min-width: 0;
+  max-width: 100%;
+  margin: 0;
+  padding: 0 4px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--db-quota-warn);
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
 /* 只有 1 个窗口（Kimi / 部分 provider）：表盘左、标签右，横排占满卡片 */
 .db-qc-gauges--single {
   flex: 1;

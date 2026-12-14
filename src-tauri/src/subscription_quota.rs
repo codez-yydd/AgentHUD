@@ -124,6 +124,7 @@ fn parse_kilo(balance: Reply, pass: Reply, entry: &mut ProviderQuotaEntry) -> Re
                 granted: None,
                 topped_up: None,
                 total_cost: None,
+                api_unavailable: None,
             });
     }
     if let Ok(v) = &pass {

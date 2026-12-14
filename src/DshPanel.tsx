@@ -143,6 +143,7 @@ export function DshPanel(props: Props) {
                 <QuotaEntryCard
                   key={entry.credentialId}
                   entry={entry}
+                  provider="deepseek"
                   accent={AGENT_COLOR.deepseek}
                 />
               ))

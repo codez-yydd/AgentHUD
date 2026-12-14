@@ -73,6 +73,9 @@ pub struct ProviderQuotaBalance {
     /// 缺失会自然取 None，序列化时 None 不出键，对历史快照向后兼容，无需数据迁移。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_cost: Option<f64>,
+    /// 服务端明确返回余额暂不可用（仅 Some(true)，仅本机展示）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_unavailable: Option<bool>,
 }
 
 /// 单条凭证的额度展示条目。
@@ -360,6 +363,7 @@ mod tests {
                 granted: Some(10.0),
                 topped_up: Some(100.0),
                 total_cost: None,
+                api_unavailable: None,
             }),
             plan_name: None,
             message: None,

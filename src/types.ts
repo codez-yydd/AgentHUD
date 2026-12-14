@@ -858,6 +858,8 @@ export interface ProviderQuotaBalance {
   toppedUp?: number;
   /** 累计消费（DSH 本地登录通路有值） */
   totalCost?: number;
+  /** 服务端明确余额暂不可用；仅本机展示，旧历史缺省为 false */
+  apiUnavailable?: boolean;
 }
 
 /** 单条凭证的额度展示条目 */

@@ -354,6 +354,10 @@ try {
   assert(!providerRefreshFailed(
     [deepseekLive({ amount: -13.75, currency: "USD" })], true, "deepseek"
   ));
+  assert(!providerRefreshFailed(
+    [deepseekLive({ amount: 13.75, currency: "CNY", apiUnavailable: true })],
+    true, "deepseek"
+  ));
   for (const invalid of [
     deepseekLive({ amount: 13.75, currency: " " }),
     deepseekLive({ amount: 13.75, currency: "" }),
@@ -1662,7 +1666,7 @@ try {
   assert.deepEqual(deepseekLocal[0].windows, []);
   assert.equal(deepseekLocal[0].grokMonthly, null);
   assert.deepEqual(deepseekLocal[0].platformBalance, {
-    amount: 13.75, currency: "CNY", sampledAt: 1000,
+    amount: 13.75, currency: "CNY", sampledAt: 1000, apiUnavailable: false,
   });
   assert.deepEqual(model.validDeepSeekPlatformBalance({
     amount: 0, currency: " CNY ",
@@ -1696,10 +1700,10 @@ try {
   const deepseekZero = deepseekAccounts.find(s => s.id === "deepseek:ds-zero");
   const deepseekNegative = deepseekAccounts.find(s => s.id === "deepseek:ds-neg");
   assert.deepEqual(deepseekZero?.platformBalance, {
-    amount: 0, currency: "USD", sampledAt: 2000,
+    amount: 0, currency: "USD", sampledAt: 2000, apiUnavailable: false,
   });
   assert.deepEqual(deepseekNegative?.platformBalance, {
-    amount: -2.5, currency: "CNY", sampledAt: 3000,
+    amount: -2.5, currency: "CNY", sampledAt: 3000, apiUnavailable: false,
   });
 
   for (const invalid of [
@@ -1745,6 +1749,27 @@ try {
   ]);
   assert.equal(deepseekLatest.length, 1);
   assert.equal(deepseekLatest[0].platformBalance?.amount, 5.5);
+
+  const deepseekWarned = providerSeries([
+    deepseekRow("ds-warn", "Warned", 13.75, "CNY", {
+      ts: 1000,
+      balance: { amount: 13.75, currency: "CNY", apiUnavailable: true },
+    }),
+    deepseekRow("ds-normal", "Normal", 0, "USD", { ts: 1000 }),
+  ]);
+  const deepseekWarnedCard = deepseekWarned.find(s => s.accountName === "Warned");
+  const deepseekNormalCard = deepseekWarned.find(s => s.accountName === "Normal");
+  assert.equal(deepseekWarnedCard?.platformBalance?.apiUnavailable, true);
+  assert.deepEqual(deepseekWarnedCard?.windows, []);
+  assert.equal(deepseekNormalCard?.platformBalance?.apiUnavailable, false);
+  const deepseekRecovered = providerSeries([
+    deepseekRow("ds-recover", "Recovered", 13.75, "CNY", {
+      ts: 1000,
+      balance: { amount: 13.75, currency: "CNY", apiUnavailable: true },
+    }),
+    deepseekRow("ds-recover", "Recovered", 13.75, "CNY", { ts: 1010 }),
+  ]);
+  assert.equal(deepseekRecovered[0]?.platformBalance?.apiUnavailable, false);
   assert.equal(providerSeries([
     { ...deepseekRow(undefined, "No owner", 13.75, "CNY") },
   ]).length, 0);
@@ -1804,6 +1829,56 @@ try {
     series: deepseekNegative, nowMs: 3000, t: translateLang(zh),
   });
   assert.ok(deepseekNegativeCard.includes("平台余额 -2.5 CNY"));
+
+  for (const [locale, lang] of [["zh", zh], ["en", en]]) {
+    const warning = lang["credentials.deepseek.balanceUnavailable"];
+    const warnedHtml = renderWithLocale(InstrumentCard, {
+      series: deepseekWarnedCard, nowMs: 3000, t: translateLang(lang),
+    }, locale);
+    assert.ok(warnedHtml.includes(warning) &&
+      warnedHtml.includes("db-qc-platform-balance__warning") &&
+      warnedHtml.includes("13.75 CNY") &&
+      !warnedHtml.includes("db-qc-gauge") &&
+      !warnedHtml.includes("db-qc-risk") &&
+      !warnedHtml.includes("db-qc-instrument__foot"),
+    `Missing ${locale} DeepSeek cockpit warning or balance`);
+    if (locale === "en") assert.ok(!warnedHtml.includes("余额暂不可用于 API 调用"));
+    for (const series of [
+      deepseekLocal[0], deepseekNormalCard, deepseekZero, deepseekRecovered[0],
+    ]) {
+      const html = renderWithLocale(InstrumentCard, {
+        series, nowMs: 3000, t: translateLang(lang),
+      }, locale);
+      assert.ok(!html.includes(warning),
+        `${locale} DeepSeek warning leaked to a normal/zero/recovered/old row`);
+    }
+  }
+
+  const deepseekNoticeEntry = apiUnavailable => ({
+    credentialId: "key", label: "Key", status: "ok", updatedAt: 1000,
+    windows: [], balance: { amount: 13.75, currency: "CNY", apiUnavailable },
+  });
+  for (const [locale, lang] of [["zh", zh], ["en", en]]) {
+    const warning = lang["credentials.deepseek.balanceUnavailable"];
+    const html = renderWithLocale(QuotaEntryCard, {
+      provider: "deepseek", accent: "#4d6bfe",
+      entry: deepseekNoticeEntry(true),
+    }, locale);
+    assert.ok(html.includes(warning) && html.includes("p-qcard__notice--neutral"),
+      `Missing ${locale} DeepSeek DSH card warning`);
+    if (locale === "en") assert.ok(!html.includes("余额暂不可用于 API 调用"));
+    const normal = renderWithLocale(QuotaEntryCard, {
+      provider: "deepseek", accent: "#4d6bfe",
+      entry: deepseekNoticeEntry(false),
+    }, locale);
+    assert.ok(!normal.includes(warning),
+      `${locale} normal DeepSeek card showed the warning`);
+  }
+  const otherProviderWarning = renderWithLocale(QuotaEntryCard, {
+    provider: "minimax", accent: "#fe5f1e", entry: deepseekNoticeEntry(true),
+  }, "zh");
+  assert.ok(!otherProviderWarning.includes("余额暂不可用于 API 调用"),
+    "Non-DeepSeek provider rendered the DeepSeek warning");
 
   for (const lang of [zh, en]) {
     assert.equal(windowLabel(k => lang[k], "qoder_org"), lang["credentials.windowTitle.qoder_org"]);
