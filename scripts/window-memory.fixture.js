@@ -7,6 +7,10 @@ const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const ranges = [];
 const historyModes = [];
 const cursorQueries = [];
+const cliQueries = [];
+const cliPeriods = {};
+let forecastReads = 0;
+let suspended = false;
 let cursorPeriod = null;
 let visible = false;
 let error;
@@ -27,14 +31,32 @@ function assert(ok, message) {
 mockWindows(dashboard ? "main-window" : "panel");
 mockIPC(async (cmd, args) => {
   if (cmd === "get_codex_usage") ranges.push(args.req.to_ms - args.req.from_ms);
+  if (/^get_(codex|claude|kimi)_usage$/.test(cmd)) cliQueries.push(cmd);
+  if (cmd === "refresh_cli_quota") {
+    cliQueries.push(args.source);
+    cliPeriods[args.source] = "current-" + args.source;
+    return true;
+  }
+  if (cmd === "get_codex_quota_analysis") {
+    forecastReads++;
+    return null;
+  }
   if (cmd === "get_agent_quota_history") {
     historyModes.push(args.req.latest_per_source);
+    const cli = Object.entries(cliPeriods).map(([source, login_period]) => ({
+      source, login_period, ts: Date.now() - 10, plan_type: "pro",
+      windows: [{
+        key: { codex: "codex_30d", claude: "opus_weekly", kimi: "monthly" }[source],
+        used_pct: { codex: 22, claude: 32, kimi: 42 }[source],
+        reset_at: Date.now() + 86400000,
+      }],
+    }));
     return cursorPeriod ? [{
       source: "cursor", ts: Date.now() - 10, login_period: cursorPeriod, plan_type: "pro",
       windows: [{ key: "cursor_total", used_pct: 25, reset_at: Date.now() + 86400000 }],
-    }] : [];
+    }, ...cli] : cli;
   }
-  if (cmd === "get_agent_quota_periods") return { cursor: cursorPeriod };
+  if (cmd === "get_agent_quota_periods") return { cursor: cursorPeriod, ...cliPeriods, codex_forecast_suspended: suspended };
   if (["refresh_cursor_quota", "get_cursor_usage", "get_cursor_usage_events"].includes(cmd)) {
     cursorQueries.push(cmd);
     if (cmd === "refresh_cursor_quota") {
@@ -92,6 +114,47 @@ async function checkCursorRefresh(shell) {
   assert(!shell.textContent.includes("75%") && cursorQueries.length === 1, "Stale quota after logout");
 }
 
+async function checkCliRefresh(shell) {
+  const { loadAgentVisibility, saveAgentVisibility, AGENT_VISIBILITY_EVENT } = await import("../src/agentVisibility");
+  const enable = async (...ids) => {
+    saveAgentVisibility(Object.fromEntries(Object.keys(loadAgentVisibility()).map(id => [id, ids.includes(id)])));
+    window.dispatchEvent(new Event(AGENT_VISIBILITY_EVENT));
+    await pause(300);
+  };
+  cliQueries.length = 0;
+  await enable("codex", "claude", "kimi");
+  assert(!cliQueries.length, "Visibility changes must not query CLI subscriptions");
+  const before = forecastReads;
+  assert(before === 0, "Forecast requested without an eligible reading");
+  shell.querySelector(".db-qc-header .db-btn").click();
+  await pause(500);
+  assert(cliQueries.sort().join() === "claude,codex,kimi", "Expected only quota requests, got " + cliQueries);
+  assert(forecastReads === before + 1, "Missing or repeated Codex analysis");
+  const cards = () => shell.querySelector(".db-qc-fleet-grid")?.textContent ?? "";
+  assert(["78%", "68%", "58%"].every(pct => cards().includes(pct)), "Missing CLI windows");
+  // Recovery can happen within the same Codex login. Repeated focus while
+  // offline must not schedule more analysis or any live subscription query.
+  for (const [outage, count] of [[true, 2], [true, 2], [false, 3]]) {
+    suspended = outage;
+    window.dispatchEvent(new Event("focus"));
+    await pause(300);
+    assert(forecastReads === before + count && cards().includes("78%"), "Forecast transition lost");
+    assert(cliQueries.length === 3, "Focus triggered an online query");
+  }
+  delete cliPeriods.claude;
+  window.dispatchEvent(new Event("focus"));
+  await pause(400);
+  assert(!cards().includes("68%") && cards().includes("58%") && cards().includes("78%"),
+    "Unexpected gauges after logout: " + cards());
+  cliQueries.length = 0;
+  await enable("kimi");
+  const hidden = forecastReads;
+  shell.querySelector(".db-qc-header .db-btn").click();
+  await pause(500);
+  assert(cliQueries.join() === "kimi" && forecastReads === hidden, "Hidden CLI requested");
+  assert(cursorQueries.length === 1, "Hidden Cursor requested");
+}
+
 async function run() {
   if (dashboard) await import("../src/dashboard-main");
   else await import("../src/main");
@@ -107,6 +170,7 @@ async function run() {
     assert(ranges.length === 1, "Expected one overview request");
     assert(historyModes.length === 1 && historyModes[0], "Overview requested full quota history");
     await checkCursorRefresh(shell);
+    await checkCliRefresh(shell);
   } else {
     assert(shell.querySelector(".p-tabs") && ranges.length === 1, "Unexpected first request count");
     show(false);

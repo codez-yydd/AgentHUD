@@ -25,9 +25,11 @@ export function changedLoginSources(
   if (!previous || !next) return undefined;
   // Manual refresh can establish a login after the last focus check. Compare
   // the period of the actual displayed sample when one is available.
-  const { providers: before, ...oldCli } = { ...previous, ...displayed };
-  const { providers: after, ...newCli } = next;
+  const { providers: before, codex_forecast_suspended: wasSuspended, ...oldCli } = { ...previous, ...displayed };
+  const { providers: after, codex_forecast_suspended: suspended, ...newCli } = next;
   const changed = new Set<string>();
+  // The login can stay the same while a transient outage suspends or restores forecasting.
+  if (!!wasSuspended !== !!suspended) changed.add("codex");
   const compare = (a: Record<string, string | null> = {}, b: Record<string, string | null> = {}) => {
     for (const id of new Set([...Object.keys(a), ...Object.keys(b)])) {
       if (a[id] !== b[id]) changed.add(id);

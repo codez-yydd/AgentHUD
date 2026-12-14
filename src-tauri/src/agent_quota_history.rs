@@ -286,6 +286,7 @@ pub(crate) struct Periods {
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     providers: std::collections::BTreeMap<String, Option<String>>,
     codex: Option<String>,
+    codex_forecast_suspended: bool,
     gemini: Option<String>,
     cursor: Option<String>,
     claude: Option<String>,
@@ -300,15 +301,18 @@ impl Periods {
     // A transient outage preserves history but suspends the forecast. A
     // foreground window must notice both loss and recovery of verification.
     pub(crate) fn dashboard() -> Self {
+        let state = crate::codex::period_state();
         Self {
             providers: crate::provider_login::periods(),
-            ..Self::with_codex(crate::codex::verified_live_period())
+            codex_forecast_suspended: matches!(state, Some((_, false))),
+            ..Self::with_codex(state.map(|(id, _)| id))
         }
     }
 
     fn with_codex(codex: Option<String>) -> Self {
         Self {
             codex,
+            codex_forecast_suspended: false,
             providers: Default::default(),
             claude: crate::claude::current_period(),
             kimi: crate::kimi::current_period(),

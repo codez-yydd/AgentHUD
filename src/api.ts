@@ -295,8 +295,14 @@ export async function remoteSnapshots(
   });
 }
 
+/** Query a single enabled CLI subscription. History remains the source of displayed readings. */
+export function refreshCliQuota(source: "codex" | "claude" | "kimi"): Promise<boolean> {
+  return invoke<boolean>("refresh_cli_quota", { source });
+}
+
 export function getAgentQuotaPeriods() {
   return invoke<Record<AgentQuotaSnapshot["source"], string | null> & {
+    codex_forecast_suspended: boolean;
     providers?: Record<string, string | null>;
   }>("get_agent_quota_periods");
 }

@@ -52,7 +52,7 @@ jobs:
             island::notify::tasks:: island::notify::tests::reminder_targets_are_private \
             island::tests::notify_module_lists_are_normalized main_window::tests:: \
             request_logs::tests::pre_query_import request_logs::tests::only_registered_sync_sources \
-            codex::login:: cli_usage_only codex_quota_without_logs fixed_30d_live_and_scoped_cache \
+            codex::login:: cli_usage_only cli_quota:: codex_quota_without_logs fixed_30d_live_and_scoped_cache \
             hud_bar::tests::hud_first_frame sync::tests::extended_quota_replays_only_unconfirmed_windows \
             sync::tests::personal_cursor_waits_for_an_acknowledgement_from_a_capable_server \
             provider_login::tests:: grok::tests:: deepseek::tests:: \

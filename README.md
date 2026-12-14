@@ -43,6 +43,8 @@ The tray panel covers today, the last 24 hours, 7 days, 30 days or a custom rang
 
 **Quota cockpit** puts the tightest limits first and lists upcoming resets in time order. Hide a source in Settings to exclude it from this page’s cards, totals, trends, reset timeline and refresh requests. This leaves local collection and sync unchanged. After switching Z.ai accounts the cockpit rereads local history. Choose **Refresh** for a new reading.
 
+The cockpit refreshes Claude Code and Kimi Code limits without importing session logs. Codex refreshes skip usage trends and cost calculations. Codex still reads local sessions to fill gaps in today’s quota history and generate forecasts. During a temporary outage, historical readings remain visible and forecasts pause until live limits are confirmed again.
+
 For Cursor, the cockpit requests only the personal plan limits and billing cycle. It skips profile and usage event requests. Cached readings keep their original sample time. Returning to the window after switching accounts or signing out hides the previous login’s readings.
 
 For a signed-in Codex subscription, compare how many tokens the same remaining allowance might cover in Standard or Fast mode. These are alternative scenarios. Expand each estimate to see the range and sample count. The panel flags stale or insufficient observations.

@@ -8,6 +8,7 @@ mod agent_visibility;
 mod alibaba;
 mod alibabatoken;
 mod claude;
+mod cli_quota;
 mod codex;
 mod copilot;
 mod codex_quota_analysis;
@@ -1284,6 +1285,15 @@ async fn sync_modelsdev_pricing() -> Result<ModelsdevSyncResult, String> {
 
 // ===== Codex 用量统计 =====
 
+/// The quota cockpit reads the actual samples from history after refreshing.
+#[tauri::command]
+async fn refresh_cli_quota(source: cli_quota::Source) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || source.refresh())
+        .await
+        .map_err(|_| "订阅额度查询任务失败".to_owned())?
+        .map_err(|_| "无法刷新订阅额度".to_owned())
+}
+
 /// Shared Codex, Claude and Kimi request. Older callers still get live quota.
 #[derive(Debug, Deserialize)]
 struct CliUsageRequest {
@@ -1367,7 +1377,7 @@ async fn get_codex_usage(req: CliUsageRequest) -> Result<CodexSnapshot, String> 
             .unwrap_or_default();
         if let Some(live) = rate_limits.as_ref().filter(|r| codex::confirmed(r)) {
             if !missing_dir {
-                if let Err(error) = codex::backfill(live) {
+                if let Err(error) = codex::backfill(live, || Ok(())) {
                     eprintln!("[agenthud-codex] 无法补齐本机额度历史: {error}");
                 }
             }
@@ -4074,6 +4084,7 @@ pub fn run() {
             get_proxy_config,
             set_proxy_config,
             sync_modelsdev_pricing,
+            refresh_cli_quota,
             get_codex_usage,
             get_codex_debug,
             get_claude_usage,

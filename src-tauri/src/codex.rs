@@ -26,7 +26,7 @@ use std::sync::{Mutex, OnceLock};
 mod login;
 pub(crate) use login::{
     backfill, confirmed, current_key, current_period, fetch_live_rate_limits, forecast_scope,
-    panel_limits, verified_live_period,
+    panel_limits, period_state, verified_live_period,
 };
 
 use crate::agent_quota_history;

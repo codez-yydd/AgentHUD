@@ -121,6 +121,11 @@ try {
           reset_at, end_at, total_tokens: (end_at - reset_at) / 2, requests: (end_at - reset_at) / 10,
         })).reverse();
       }
+      if (command === "refresh_cli_quota") {
+        assert.deepEqual(Object.keys(args), ["source"]);
+        assert(cli.includes(args.source));
+        return args.source !== "kimi";
+      }
       if (command === "refresh_cursor_quota") {
         assert.equal(args?.req, undefined);
         return true;
@@ -139,6 +144,11 @@ try {
     } } };
     assert.equal(await api.refreshCursorQuota(), true);
     assert.deepEqual([...requests.keys()], ["refresh_cursor_quota"]);
+    requests.clear();
+    for (const source of cli) {
+      assert.equal(await api.refreshCliQuota(source), source !== "kimi");
+    }
+    assert.deepEqual([...requests.keys()], ["refresh_cli_quota"]);
     const windows = [[100, 120], [90, 120], [90, 110], [100, 120]].map(([fromMs, toMs]) => ({ fromMs, toMs }));
     const totals = await loadLocalTokenTotals("cursor", windows);
     assert.equal(totals.size, 3);
@@ -187,6 +197,19 @@ try {
   assert.deepEqual([...changedLoginSources(emptyPeriod, emptyPeriod, shown)], ["cursor"]);
   assert.deepEqual([...changedLoginSources(emptyPeriod, shown, shown)], []);
   assert.deepEqual([...changedLoginSources(emptyPeriod, { cursor: "other" }, shown)], ["cursor"]);
+  for (const source of cli) {
+    const current = { [source]: "first" };
+    assert.deepEqual([...changedLoginSources({}, {}, current)], [source]);
+    assert.deepEqual([...changedLoginSources({}, current, current)], []);
+    assert.deepEqual([...changedLoginSources({}, { [source]: "second" }, current)], [source]);
+  }
+  const activeForecast = { codex: "A", codex_forecast_suspended: false };
+  const suspendedForecast = { codex: "A", codex_forecast_suspended: true };
+  const displayed = { codex: "A" };
+  assert.deepEqual([...changedLoginSources(activeForecast, suspendedForecast, displayed)], ["codex"]);
+  assert.deepEqual([...changedLoginSources(suspendedForecast, suspendedForecast, displayed)], []);
+  assert.deepEqual([...changedLoginSources(suspendedForecast, activeForecast, displayed)], ["codex"]);
+  assert.deepEqual([...changedLoginSources(suspendedForecast, { codex: null }, displayed)], ["codex"]);
   const marker = { codex: "A", claude: null, providers: { minimax: "M", opencodego: "G" } };
   assert.deepEqual([...changedLoginSources({ cursor_usage: "old" }, { cursor_usage: "new" })], ["cursor_usage"]);
   assert.deepEqual([...changedLoginSources({ cursor_usage: "old" }, { cursor_usage: null })], ["cursor_usage"]);

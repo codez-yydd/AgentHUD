@@ -4,7 +4,7 @@
  * 零自动 HTTP 铁律：页面加载只读三张本地历史表（zai / CLI 通道 / provider
  * 通道，最新快照即「当前值」，快照时间随行标注让用户知道新鲜度），
  * 不发任何网络请求；页头「刷新」按钮触发历史源 live 查询，Copilot 由独立卡片管理
- * （fetchQuota / fetch*Usage / fetchProviderQuota，Rust 侧均有 TTL 缓存，
+ * （fetchQuota / refreshCliQuota / refreshCursorQuota / fetchProviderQuota，Rust 侧均有 TTL 缓存，
  * 直接调安全），live 成功自然写入历史采样，完成后重读本地历史刷新整页。
  *
  * 容错与守卫（照 SyncPage 先例）：
@@ -21,10 +21,8 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { listen } from "@tauri-apps/api/event";
 import type { AgentQuotaSnapshot, CodexQuotaAnalysis, ProviderQuotaEntry } from "../../types";
 import {
-  fetchClaudeUsage,
-  fetchCodexUsage,
+  refreshCliQuota,
   refreshCursorQuota,
-  fetchKimiUsage,
   fetchProviderQuota,
   fetchQuota,
   getAgentQuotaHistory,
@@ -97,7 +95,7 @@ function startOfDaysAgo(days: number, nowMs: number): number {
 }
 
 export interface QuotaCockpitRaw {
-  cursorPeriod?: string;
+  displayedPeriods: Partial<Record<AgentQuotaSnapshot["source"], string>>;
   series: CockpitSeries[];
   /** 有历史数据的来源集合（「暂无历史数据」名单 = 全集 − 这份） */
   sourcesWithData: Set<QuotaCockpitSource>;
@@ -159,6 +157,10 @@ export function useQuotaData(scope: QuotaScope): QuotaCockpitState {
     if (!scope.cli.includes("codex")) {
       setCodexAnalysisStatus("hidden");
       setCodexAnalysis(null);
+    } else if (!codexReading.current?.login_period || !codexReading.current.plan_type) {
+      // Without a matching sample the result would be discarded by matchingCodexAnalysis.
+      setCodexAnalysisStatus("loaded");
+      setCodexAnalysis(null);
     } else {
       void getCodexQuotaAnalysis().then(
         (analysis) => {
@@ -201,10 +203,10 @@ export function useQuotaData(scope: QuotaScope): QuotaCockpitState {
     const accounts = accountsRes.status === "fulfilled" ? accountsRes.value : null;
     // History is ordered oldest first. Use the latest sample as the plan guard.
     codexReading.current = undefined;
-    let cursorPeriod: string | undefined;
+    const displayedPeriods: QuotaCockpitRaw["displayedPeriods"] = {};
     for (const row of agent) {
       if (row.source === "codex") codexReading.current = row;
-      if (row.source === "cursor") cursorPeriod = row.login_period;
+      if (row.login_period) displayedPeriods[row.source] = row.login_period;
     }
     loadCodex(reqId);
     // Skipped channels cannot hide a failure of the only enabled channel.
@@ -236,7 +238,7 @@ export function useQuotaData(scope: QuotaScope): QuotaCockpitState {
     for (const row of provider) {
       historySourcesRef.current.add(row.source as QuotaCockpitSource);
     }
-    setData({ series, sourcesWithData, cursorPeriod });
+    setData({ series, sourcesWithData, displayedPeriods });
     setLoading(false);
   }, [scope, t, loadCodex]);
 
@@ -251,8 +253,6 @@ export function useQuotaData(scope: QuotaScope): QuotaCockpitState {
     setLoading(true);
     setRefreshFailures(null);
     const failures: string[] = [];
-    const now = Date.now();
-    const from = now - 3_600_000; // live 命令的统计窗口给最近 1 小时（轻量）
     setError(null);
     setPartialFailures(null);
 
@@ -263,22 +263,14 @@ export function useQuotaData(scope: QuotaScope): QuotaCockpitState {
     if (scope.zai) {
       tasks.push({ name: sourceLabelOf("zai"), run: async () => { await fetchQuota(); return true; } });
     }
-    if (scope.cli.includes("codex")) {
+    for (const source of ["codex", "claude", "kimi"] as const) {
+      if (!scope.cli.includes(source)) continue;
       tasks.push({
-        name: sourceLabelOf("codex"),
+        name: sourceLabelOf(source),
         run: async () => {
-          const reading = await fetchCodexUsage(from, now, "day");
-          // Local fallback and an empty result do not refresh historical samples.
-          return reading.rate_limits?.origin === "live";
-        },
-      });
-    }
-    if (scope.cli.includes("claude")) {
-      tasks.push({
-        name: sourceLabelOf("claude"),
-        run: async () => {
-          const reading = await fetchClaudeUsage(from, now, "day");
-          return !!reading.rate_limits || !hadReading("claude");
+          const received = await refreshCliQuota(source);
+          // Codex forecasts always need a verified live reading.
+          return received || (source !== "codex" && !hadReading(source));
         },
       });
     }
@@ -292,15 +284,6 @@ export function useQuotaData(scope: QuotaScope): QuotaCockpitState {
       tasks.push({
         name: sourceLabelOf("gemini"),
         run: () => queryProvider("gemini", hadReading("gemini")),
-      });
-    }
-    if (scope.cli.includes("kimi")) {
-      tasks.push({
-        name: sourceLabelOf("kimi"),
-        run: async () => {
-          const reading = await fetchKimiUsage(from, now, "day");
-          return !!reading.rate_limits || !hadReading("kimi");
-        },
       });
     }
     const { targets, failed } = await providerRefreshTargets(scope, historySourcesRef.current);
@@ -360,7 +343,7 @@ export function useQuotaData(scope: QuotaScope): QuotaCockpitState {
     resetAndRead,
     scope.cli.length > 0 || scope.providers.length > 0,
     "quota",
-    data?.cursorPeriod ? { cursor: data.cursorPeriod } : undefined,
+    data?.displayedPeriods,
   );
 
   useEffect(() => {

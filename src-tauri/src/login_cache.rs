@@ -82,28 +82,25 @@ impl<L: Login> LiveCache<L> {
         }
     }
 
-    /// Only a successful live result can authorize a forecast. An outage can
-    /// preserve history continuity without vouching for the current plan.
-    pub(crate) fn successful_period_for(&self, key: Key) -> Option<String> {
+    /// Read ownership and verification together. An outage can preserve the
+    /// period used by history without authorizing a live forecast.
+    pub(crate) fn period_state_for(&self, key: Key) -> Option<(String, bool)> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let reading = state.cached.as_ref()?;
-        if reading.key != key || !matches!(&reading.value, Ok(Some(_))) {
-            return None;
-        }
-        state
-            .period
+        let period = state.period.as_ref().filter(|p| p.login == key)?;
+        let verified = state
+            .cached
             .as_ref()
-            .filter(|p| p.login == key)
-            .map(|p| p.id.clone())
+            .is_some_and(|reading| reading.key == key && matches!(&reading.value, Ok(Some(_))));
+        Some((period.id.clone(), verified))
+    }
+
+    pub(crate) fn successful_period_for(&self, key: Key) -> Option<String> {
+        self.period_state_for(key)
+            .and_then(|(id, verified)| verified.then_some(id))
     }
 
     pub(crate) fn period_for(&self, key: Key) -> Option<String> {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state
-            .period
-            .as_ref()
-            .filter(|p| p.login == key)
-            .map(|p| p.id.clone())
+        self.period_state_for(key).map(|(id, _)| id)
     }
 
     pub(crate) fn period(&self) -> Option<String> {

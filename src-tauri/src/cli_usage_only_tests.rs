@@ -20,6 +20,16 @@ fn imports_local_usage_without_quota() {
             usage_only: true,
         };
         tauri::async_runtime::block_on(async {
+            // Synthetic logs exist but the test home has no subscriptions. None of
+            // the manual quota commands may open a usage DB or fall back to logs.
+            for source in ["codex", "claude", "kimi"] {
+                let cli = serde_json::from_value(serde_json::json!(source)).unwrap();
+                let result = refresh_cli_quota(cli).await;
+                assert_eq!(result.unwrap_err(), "无法刷新订阅额度");
+                assert!(!root.join(format!(".agenthud/{source}.sqlite")).exists());
+            }
+            assert!(!agent_quota_history::history_path().unwrap().exists());
+
             let codex = get_codex_usage(request()).await.unwrap();
             let claude = get_claude_usage(request()).await.unwrap();
             let kimi = get_kimi_usage(request()).await.unwrap();
@@ -43,6 +53,28 @@ fn imports_local_usage_without_quota() {
                 assert!(trend.iter().any(|day| day.cost_usd > 0.0), "{name}");
             }
         });
+        // Backfill prepares the Codex index once per day/period. A failed
+        // attempt must not suppress the next refresh or invent a sample.
+        let mut limits = codex::CodexRateLimits::default();
+        codex::backfill(&limits, || panic!("missing login")).unwrap();
+        limits.login_period = Some("mock-period".into());
+        limits.plan_type = Some("pro".into());
+        assert!(codex::backfill(&limits, || Err("index unavailable".into())).is_err());
+        let mut prepared = 0;
+        codex::backfill(&limits, || {
+            prepared += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(prepared, 1);
+        codex::backfill(&limits, || panic!("repeated import")).unwrap();
+        limits.login_period = Some("other-period".into());
+        codex::backfill(&limits, || {
+            prepared += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(prepared, 2);
         assert!(!agent_quota_history::history_path().unwrap().exists());
         return;
     }
@@ -53,6 +85,8 @@ fn imports_local_usage_without_quota() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, format!("{body}\n")).unwrap();
     };
+    // An explicitly empty file prevents macOS from falling back to the keychain.
+    write(".claude/.credentials.json", "{}");
     write(
         ".agenthud/pricing.json",
         r#"{"usd":{"local-model":{"input":1,"output":2,"cache_read":0}}}"#,

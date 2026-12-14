@@ -66,8 +66,12 @@ pub(crate) fn current_period() -> Option<String> {
     CACHE.get()?.period_for(current_key()?)
 }
 
+pub(crate) fn period_state() -> Option<(String, bool)> {
+    CACHE.get()?.period_state_for(current_key()?)
+}
+
 pub(crate) fn verified_live_period() -> Option<String> {
-    CACHE.get()?.successful_period_for(current_key()?)
+    period_state().and_then(|(id, verified)| verified.then_some(id))
 }
 
 /// Read the credential once so the account and cached period refer to the
@@ -236,7 +240,10 @@ fn indexed_today(
     Ok(result)
 }
 
-pub(crate) fn backfill(limits: &CodexRateLimits) -> Result<(), String> {
+pub(crate) fn backfill(
+    limits: &CodexRateLimits,
+    prepare_index: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     static LAST: OnceLock<Mutex<Option<(i64, String)>>> = OnceLock::new();
     let Some(period) = limits.login_period.as_ref() else {
         return Ok(());
@@ -250,6 +257,9 @@ pub(crate) fn backfill(limits: &CodexRateLimits) -> Result<(), String> {
     if last.as_ref() == Some(&key) {
         return Ok(());
     }
+    // Usage queries already prepared the index. A quota refresh needs it
+    // only on the first backfill for this day and verified login.
+    prepare_index()?;
     let rows = indexed_today(&open_codex_db()?, limits, from, now_ms_epoch())
         .map_err(|e| e.to_string())?;
     if !rows.is_empty() {
@@ -435,6 +445,13 @@ mod tests {
         assert!(cache.get(load, |_| Err(Failure::Unavailable)).is_err());
         assert_eq!(cache.period_for(key).as_deref(), Some("first"));
         assert!(cache.successful_period_for(key).is_none());
+        assert_eq!(cache.period_state_for(key), Some(("first".into(), false)));
+        assert_eq!(cache.period_state_for([0; 32]), None);
+        cache.expire();
+        cache
+            .get(load, |_| Ok(Some(sample(Some("first")))))
+            .unwrap();
+        assert_eq!(cache.period_state_for(key), Some(("first".into(), true)));
         cache.expire();
         cache
             .get(load, |_| Ok(Some(sample(Some("second")))))

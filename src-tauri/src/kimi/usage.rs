@@ -177,12 +177,9 @@ mod tests {
 }
 
 impl super::KimiRateLimits {
-    pub(crate) fn history_snapshot(
-        &self,
-        ts: i64,
-    ) -> crate::agent_quota_history::AgentQuotaSnapshot {
-        use crate::agent_quota_history::{AgentQuotaSnapshot, AgentQuotaWindow};
-        let windows = [
+    pub(crate) fn windows(&self) -> Vec<crate::agent_quota_history::AgentQuotaWindow> {
+        use crate::agent_quota_history::AgentQuotaWindow;
+        [
             ("hour5", self.primary_pct, self.primary_reset_at),
             ("weekly", self.secondary_pct, self.secondary_reset_at),
             ("monthly", self.monthly_pct, self.monthly_reset_at),
@@ -195,13 +192,19 @@ impl super::KimiRateLimits {
                 reset_at,
             })
         })
-        .collect();
-        AgentQuotaSnapshot {
+        .collect()
+    }
+
+    pub(crate) fn history_snapshot(
+        &self,
+        ts: i64,
+    ) -> crate::agent_quota_history::AgentQuotaSnapshot {
+        crate::agent_quota_history::AgentQuotaSnapshot {
             source: "kimi".into(),
             ts,
             login_period: self.login_period.clone(),
             plan_type: self.plan_type.clone(),
-            windows,
+            windows: self.windows(),
             label: None,
             plan_name: None,
             balance: None,
