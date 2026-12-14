@@ -1,3 +1,4 @@
+import { isGeminiModel } from "../../agentQuota";
 /**
  * Agent 统计表：每个 Agent 一行——图标/名称、今日 Token、范围内 Token、
  * 范围内成本、周额度剩余%（取不到显示 "--"）、5 小时窗口剩余%（无该窗口
@@ -270,6 +271,7 @@ function QuotaCell({ row }: { row: AgentRow }) {
         <span className="db-quota__label">
           {window === "billing"
             ? t("dashboard.overview.billingCycle")
+            : isGeminiModel(window) ? t(`credentials.windowTitle.${window}`)
             : window === "monthly" ? t("dashboard.overview.monthlyShort")
             : window === "codex_30d" ? t("stats.codex30d") : t("dashboard.overview.weekShort")}
         </span>

@@ -1786,7 +1786,7 @@ export const en: typeof zh = {
 
     // Footer scope note (data source / granularity / retention / risk bins)
     "dashboard.quota.footnote":
-      "Local quota samples are kept for 90 days. Claude and Kimi show only the current uninterrupted login. Z.ai groups samples by account fingerprint, credential providers by label, and Codex and Cursor by source. Balance-only services are omitted. Refresh updates live readings. Overall reserve is the mean remaining percentage across windows. Up to 20% is Critical, and above 20% through 50% is Low.",
+      "Local quota samples are kept for 90 days. Claude, Kimi, Gemini CLI and Cursor show only the current uninterrupted login. Z.ai groups samples by account fingerprint, credential providers by label, and Codex by source. Balance-only services are omitted. Refresh updates live readings. Overall reserve is the mean remaining percentage across windows. Up to 20% is Critical, and above 20% through 50% is Low.",
 
     // ===== Sync & devices page (wide window): local status card / device
     // table / server data management =====

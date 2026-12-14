@@ -9,6 +9,9 @@
 //!    - GET /api/auth/me        账户身份
 //!    - POST /api/dashboard/get-filtered-usage-events  token 花费明细（分页）
 
+mod login;
+pub(crate) use login::current_period;
+
 use base64::Engine;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -315,7 +318,7 @@ fn opt_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, 
 // ============================================================
 
 /// GET /api/usage-summary 的完整响应
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UsageSummary {
     #[serde(default)]
@@ -331,7 +334,7 @@ struct UsageSummary {
     team_usage: Option<TeamUsage>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct IndividualUsage {
     #[serde(default)]
@@ -340,7 +343,7 @@ struct IndividualUsage {
     on_demand: Option<OnDemandUsage>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PlanUsage {
     #[serde(default)]
@@ -359,7 +362,7 @@ struct PlanUsage {
     total_percent_used: Option<f64>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct OnDemandUsage {
     #[serde(default)]
@@ -372,7 +375,7 @@ struct OnDemandUsage {
     remaining: Option<i64>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[allow(dead_code)]
 struct TeamUsage {
@@ -383,7 +386,7 @@ struct TeamUsage {
 }
 
 /// GET /api/auth/me 的响应
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AuthMe {
     #[serde(default, deserialize_with = "opt_string")]
@@ -963,10 +966,11 @@ const EVENTS_CACHE_SLOTS: usize = 8;
 
 /// key → (事件列表, 拉取时间)。事件列表用 Arc 共享：
 /// 命中路径只克隆引用计数，不再深拷贝几万条事件。
-static EVENTS_CACHE: OnceLock<Mutex<HashMap<String, (Arc<Vec<UsageEvent>>, Instant)>>> =
+type EventsCache = HashMap<(crate::login_cache::Key, i64, i64), (Arc<Vec<UsageEvent>>, Instant)>;
+static EVENTS_CACHE: OnceLock<Mutex<EventsCache>> =
     OnceLock::new();
 
-fn events_cache() -> &'static Mutex<HashMap<String, (Arc<Vec<UsageEvent>>, Instant)>> {
+fn events_cache() -> &'static Mutex<EventsCache> {
     EVENTS_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -987,9 +991,8 @@ fn fetch_events_cached(
     to_ms: i64,
 ) -> Result<Arc<Vec<UsageEvent>>, String> {
     // 取整后构建 key，避免 to_ms=Date.now() 导致每次 miss
-    let key = format!(
-        "{}|{}|{}",
-        cookie,
+    let key = (
+        crate::login_cache::digest(&[cookie]),
         round_for_cache(from_ms),
         round_for_cache(to_ms)
     );
@@ -1084,6 +1087,7 @@ pub struct CursorOnDemandInfo {
 #[derive(Debug, Clone, Serialize)]
 pub struct CursorSnapshot {
     /// 是否成功登录并获取到数据
+    pub login_period: String,
     pub logged_in: bool,
     pub error: Option<String>,
     /// events 拉取失败时的错误信息（套餐数据可能仍可用）
@@ -1225,6 +1229,14 @@ fn plan_from_summary(summary: &UsageSummary) -> Option<CursorPlanInfo> {
     if p.enabled == Some(false) || !plan_is_paid(summary.membership_type.as_deref(), &plan) {
         plan.total_pct = None;
     }
+    // Missing membership metadata is common on API-only responses.
+    // Suppress only explicitly disabled pools or free-tier zero placeholders.
+    let free = summary.membership_type.as_deref()
+        .is_some_and(|m| FREE_MEMBERSHIPS.iter().any(|tier| m.trim().eq_ignore_ascii_case(tier)));
+    if p.enabled == Some(false) || (free && plan.auto_pct.unwrap_or(0.) == 0. && plan.api_pct.unwrap_or(0.) == 0.) {
+        plan.auto_pct = None;
+        plan.api_pct = None;
+    }
     Some(plan)
 }
 
@@ -1236,14 +1248,9 @@ impl CursorPlanInfo {
 
 /// 拉取 Cursor 完整用量快照（套餐 + events 明细）
 pub fn fetch_cursor_snapshot(from_ms: i64, to_ms: i64) -> Result<CursorSnapshot, String> {
-    let cfg = load_cursor_config()?;
-    let cookie = resolve_cookie(&cfg)?;
-
-    // 并行拉取三路数据（ureq 是同步的，顺序拉取）
-    let summary = fetch_usage_summary(&cookie)?;
-    let auth = fetch_auth_me(&cookie).unwrap_or_default();
-
-    let plan = plan_from_summary(&summary);
+    let (subscription, cookie) = login::subscription()?;
+    let summary = &subscription.summary;
+    let plan = plan_from_summary(summary);
 
     // events 可能较慢 / 失败，不阻断套餐展示，但透传错误信息
     let mut events_error: Option<String> = None;
@@ -1297,15 +1304,18 @@ pub fn fetch_cursor_snapshot(from_ms: i64, to_ms: i64) -> Result<CursorSnapshot,
         }
     });
 
+    login::verify(&subscription)?;
+    let auth = subscription.auth;
     Ok(CursorSnapshot {
+        login_period: subscription.period,
         logged_in: true,
         error: None,
         events_error,
         account_email: auth.email,
         account_name: auth.name,
         membership_type: summary.membership_type.clone(),
-        billing_cycle_start: summary.billing_cycle_start,
-        billing_cycle_end: summary.billing_cycle_end,
+        billing_cycle_start: summary.billing_cycle_start.clone(),
+        billing_cycle_end: summary.billing_cycle_end.clone(),
         plan,
         on_demand,
         events: events_summary,
@@ -1324,6 +1334,9 @@ pub fn fetch_cursor_usage_totals(from_ms: i64, to_ms: i64) -> Result<(f64, i64),
     let cfg = load_cursor_config()?;
     let cookie = resolve_cookie(&cfg)?;
     let events = fetch_events_cached(&cookie, from_ms, to_ms)?;
+    if resolve_cookie(&load_cursor_config()?)? != cookie {
+        return Err("Cursor 登录已变更，请刷新用量".into());
+    }
     let (summary, _, _, _) = aggregate_events(&events);
     Ok((summary.total_cost_usd, summary.total_tokens))
 }
@@ -1342,6 +1355,9 @@ pub fn fetch_cursor_period_buckets(
     let cfg = load_cursor_config()?;
     let cookie = resolve_cookie(&cfg)?;
     let events = fetch_events_cached(&cookie, from_ms, to_ms)?;
+    if resolve_cookie(&load_cursor_config()?)? != cookie {
+        return Err("Cursor 登录已变更，请刷新用量".into());
+    }
     let mut buckets: Vec<crate::db::PeriodBucket> = periods
         .iter()
         .map(|&(reset_at, end_at)| crate::db::PeriodBucket {
@@ -1463,7 +1479,7 @@ fn quota_parts_from_summary(
                     used: None,
                     total: None,
                     unit: None,
-                    resets_at: None,
+                    resets_at: summary.billing_cycle_end.as_deref().and_then(crate::parse_iso_ts_ms),
                 });
             }
         }

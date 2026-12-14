@@ -67,6 +67,7 @@ const providers = {
   cursor: {
     windows: ["auto", "api", "cursor_total"],
     input: fields({
+      billingCycleEnd: timestamp,
       membershipType: oneOf("free", "hobby", "team", "pro", "pro_plus", "ultra", "business"),
       individualUsage: fields({
         plan: fields({

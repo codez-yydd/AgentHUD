@@ -45,7 +45,7 @@
  *    一并取回，切范围不重新取数、不进入加载态（loading 只在首载与手动刷新
  *    出现）。
  */
-import { currentQuotaKey } from "../../agentQuota";
+import { currentQuotaKey, dashboardQuotaKind, type DashboardQuotaKind } from "../../agentQuota";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import type {
@@ -214,7 +214,7 @@ export interface QuotaInfo {
   /** 下次重置时间（毫秒，可能为 null） */
   resetAt: number | null;
   /** 窗口语义：weekly = 周额度；billing = 账单周期（Cursor） */
-  window: "weekly" | "billing" | "codex_30d" | "monthly";
+  window: DashboardQuotaKind;
   /** 5 小时窗口剩余（快照 / provider quota 有该窗口时给出，否则 null） */
   hour5?: Hour5Info | null;
   /** Additional allowance shown beneath the primary quota. */
@@ -496,12 +496,13 @@ function zaiQuotaFrom(history: QuotaSnapshot[]): QuotaInfo | null {
   };
 }
 
-/** 各 Agent 额度窗口键：Cursor 是账单周期（cursor_auto），其余为周窗口 */
+/** 各来源的默认窗口。当前读数优先，缺失时不推断额度。 */
 const AGENT_QUOTA_WINDOW: Record<AgentQuotaSource, AgentQuotaWindowKey> = {
   codex: "weekly",
   claude: "weekly",
   kimi: "weekly",
   cursor: "cursor_auto",
+  gemini: "pro",
 };
 
 /** 快照窗口 → 5 小时剩余（无该窗口 / 百分比非法为 null） */
@@ -537,8 +538,7 @@ export function agentQuotasFrom(
     out.set(source, {
       remainingPct: clampPct(100 - window.used_pct),
       resetAt: window.reset_at ?? null,
-      window: source === "cursor" ? "billing"
-        : windowKey === "codex_30d" || windowKey === "monthly" ? windowKey : "weekly",
+      window: dashboardQuotaKind(windowKey),
       fixed30: extra ? { remainingPct: clampPct(100 - extra.used_pct), resetAt: extra.reset_at } : null,
       hour5: hour5From(snapshot),
       monthly: month ? { remainingPct: clampPct(100 - month.used_pct), resetAt: month.reset_at } : null,

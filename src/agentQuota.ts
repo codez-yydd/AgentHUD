@@ -59,6 +59,7 @@ const AGENT_QUOTA_WINDOWS: Record<AgentQuotaSource, ReadonlySet<AgentQuotaWindow
   claude: new Set(["hour5", "weekly", "opus_weekly", "sonnet_weekly", "claude_budget"]),
   cursor: new Set(["cursor_auto", "cursor_api", "cursor_total"]),
   kimi: new Set(["hour5", "weekly", "monthly"]),
+  gemini: new Set(["pro", "flash", "flash_lite"]),
 };
 
 /** Pick one series for the selected period. Never splice a previous
@@ -67,15 +68,41 @@ export function currentQuotaKey(snapshots: AgentQuotaSnapshot[], fallback: Agent
   if (snapshots.length === 0) return fallback;
   const latest = snapshots.reduce((a, b) => a.ts > b.ts ? a : b);
   const has = (key: AgentQuotaWindowKey) => latest.windows.some((w) => w.key === key);
-  if (latest.source === "cursor" && has("cursor_total") && !has("cursor_auto") && !has("cursor_api")) return "cursor_total";
+  if (latest.source === "gemini") {
+    const models = ["pro", "flash", "flash_lite"] as const;
+    return models.find(key => latest.windows.some(w => w.key === key && w.used_pct === 100))
+      ?? models.find(has) ?? fallback;
+  }
+  if (latest.source === "cursor" && !has("cursor_auto")) {
+    if (has("cursor_api")) return "cursor_api";
+    if (has("cursor_total")) return "cursor_total";
+  }
   if (latest.source === "codex" && has("codex_30d") && !has("weekly")) return "codex_30d";
   if (latest.source === "kimi" && has("monthly") && !has("weekly")) return "monthly";
   return fallback;
 }
 
+/** Keep model quotas distinct from time-based windows throughout the dashboard. */
+export function dashboardQuotaKind(key?: AgentQuotaWindowKey) {
+  switch (key) {
+    case "pro": case "flash": case "flash_lite": case "codex_30d": case "monthly":
+      return key;
+    case "cursor_total": case "cursor_auto": case "cursor_api":
+      return "billing";
+    default:
+      return "weekly";
+  }
+}
+
+export type DashboardQuotaKind = ReturnType<typeof dashboardQuotaKind>;
+
+export function isGeminiModel(key: DashboardQuotaKind) {
+  return key === "pro" || key === "flash" || key === "flash_lite";
+}
+
 function isAgentQuotaSource(value: string): value is AgentQuotaSource {
   return (
-    value === "codex" || value === "claude" || value === "cursor" || value === "kimi"
+    value === "codex" || value === "claude" || value === "cursor" || value === "kimi" || value === "gemini"
   );
 }
 
@@ -94,9 +121,10 @@ function isValidWindow(
   );
 }
 
-type ScopedSource = "claude" | "kimi";
+const scopedSources = ["claude", "kimi", "cursor", "gemini"] as const;
+type ScopedSource = typeof scopedSources[number];
 export function usesLoginPeriod(source?: string): source is ScopedSource {
-  return source === "claude" || source === "kimi";
+  return scopedSources.some(id => id === source);
 }
 
 // Legacy or remote snapshots cannot establish a continuous local login.
@@ -119,7 +147,7 @@ export function currentLoginDeltas(
   deltas: AgentQuotaDeltaMap, periods: Partial<Record<ScopedSource, string | undefined>>
 ): AgentQuotaDeltaMap {
   const copy = { ...deltas };
-  for (const source of ["claude", "kimi"] as const) {
+  for (const source of scopedSources) {
     const rows = deltas[source];
     if (rows && (!periods[source] || Object.values(rows).some(d => d.login_period !== periods[source]))) {
       delete copy[source];
@@ -171,53 +199,6 @@ export function mergeAgentQuotaSnapshots(
 
 function sameResetAt(a: number | null, b: number | null): boolean {
   return (a ?? null) === (b ?? null);
-}
-
-/** 远端 Cursor 失真快照过滤的百分比容差（百分点）。
- *  旧版本设备会持续上传「美元/百分比两套口径混用」的合成快照（实测虚高约 37 点）。
- *  周期百分比是账户级单调值：任何设备任何时刻采到的真实值都不可能超过本机刚
- *  拉到的实时值，超出容差的必然是失真合成值；取 2 点既足以区分失真样本，
- *  也容忍锚点几分钟滞后期间的真实增长。 */
-const INFLATED_CURSOR_TOLERANCE_PCT = 2.0;
-
-/**
- * 用本机最近一次实时拉取的 Cursor plan 百分比作锚点，剔除远端快照里
- * 当前周期内超出锚点 + 容差的失真窗口；剔除后 windows 为空的快照整条丢弃。
- * 锚点缺失（anchors 为 null）时原样返回，宁缺毋滥。
- */
-export function filterInflatedRemoteCursorSnapshots(
-  remote: RemoteAgentQuotaSnapshot[],
-  anchors: {
-    autoPct: number | null;
-    apiPct: number | null;
-    resetAtMs: number | null;
-  } | null
-): RemoteAgentQuotaSnapshot[] {
-  if (!anchors) return remote;
-  const out: RemoteAgentQuotaSnapshot[] = [];
-  for (const snapshot of remote) {
-    if (snapshot.source !== "cursor") {
-      out.push(snapshot);
-      continue;
-    }
-    const windows = snapshot.windows.filter((window) => {
-      if (window.key !== "cursor_auto" && window.key !== "cursor_api") return true;
-      const anchor = window.key === "cursor_auto" ? anchors.autoPct : anchors.apiPct;
-      // 该侧无可用锚点时不过滤（宁缺毋滥）
-      if (anchor === null || !Number.isFinite(anchor) || anchor <= 0) return true;
-      // 仅精确匹配当前周期；reset 不匹配（含双方为 null）说明是其他周期
-      // 的历史数据，不属于当前周期，直接保留（与 Rust 端清理同口径）
-      const resetAt = window.reset_at ?? null;
-      if (anchors.resetAtMs === null || resetAt === null || resetAt !== anchors.resetAtMs) {
-        return true;
-      }
-      return window.used_pct <= anchor + INFLATED_CURSOR_TOLERANCE_PCT;
-    });
-    if (windows.length > 0) {
-      out.push({ ...snapshot, windows });
-    }
-  }
-  return out;
 }
 
 /** 合并后只缓存零点前每个来源、每个有效窗口的最新样本。

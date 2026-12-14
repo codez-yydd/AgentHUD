@@ -591,6 +591,7 @@ impl QuotaBatch {
     fn include(&mut self, mut snapshot: AgentQuotaSnapshot, cfg: &SyncConfig, proto: u32) {
         // Local login periods, scoped windows and monthly budgets are not
         // part of the server protocol. Never advance a cursor for them.
+        if snapshot.source == "gemini" { return; }
         snapshot.login_period = None;
         let ts = snapshot.ts;
         let scoped = matches!(snapshot.source.as_str(), "claude" | "kimi");
@@ -3119,6 +3120,18 @@ mod tests {
             Some(&serde_json::json!(1_234)),
             "快照游标保持既有语义（不重置）"
         );
+    }
+
+    #[test]
+    fn gemini_upload_never_sends_quota_or_moves_sync_cursors() {
+        let mut batch = QuotaBatch::default();
+        let sample = serde_json::from_value(serde_json::json!({
+            "source": "gemini", "ts": 10, "login_period": "local", "plan_type": "Paid",
+            "windows": [{"key":"flash", "used_pct": 42, "reset_at": null}]
+        })).unwrap();
+        batch.include(sample, &SyncConfig::default(), 12);
+        assert!(batch.pending.is_empty());
+        assert!(batch.legacy_max.is_none() && batch.extended_max.is_none());
     }
 
     #[test]

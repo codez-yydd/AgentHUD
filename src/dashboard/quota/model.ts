@@ -4,7 +4,7 @@
  * 三个本地历史表 → 统一「系列 × 窗口」模型：
  * - zai：quota_history（QuotaSnapshot），**账号指纹维度**（每账号一个系列，
  *   窗口 = 周额度 weekly / 5 小时窗 hour5 / MCP 月度 mcp）；
- * - codex / claude / cursor / kimi：agent_quota_history（CLI 登录态通道），
+ * - codex / claude / cursor / kimi / gemini：agent_quota_history（CLI 登录态通道），
  *   源级粒度（每源一个系列，窗口键 hour5 / weekly / cursor_auto / cursor_api）；
  * - 其余凭证型 provider：provider_quota_history，**凭证 label 维度**
  *   （每凭证一个系列，窗口键为各 provider 归一后的稳定键：hour5 / weekly /
@@ -28,7 +28,7 @@ import type { BrandIconName } from "../../BrandIcon";
 
 /** 本页参与的来源（顺序即区块① 的分组展示顺序）。全部是 AgentId 域的
  *  合法值（BrandIcon 品牌名同字面、AGENT_COLOR 有对应色）。
- *  gemini / dsh / doubao 没有额度历史通道，不列——它们不会出现在
+ *  dsh / doubao 没有额度历史通道，不列——它们不会出现在
  *  「暂无历史数据」名单里（本页只谈有额度采样通道的源）。 */
 export type QuotaCockpitSource =
   | "zai"
@@ -36,6 +36,7 @@ export type QuotaCockpitSource =
   | "claude"
   | "cursor"
   | "kimi"
+  | "gemini"
   | "deepseek"
   | "moonshot"
   | "minimax"
@@ -56,6 +57,7 @@ export const QUOTA_COCKPIT_SOURCES: readonly QuotaCockpitSource[] = [
   "claude",
   "cursor",
   "kimi",
+  "gemini",
   "deepseek",
   "moonshot",
   "minimax",
@@ -71,12 +73,13 @@ export const QUOTA_COCKPIT_SOURCES: readonly QuotaCockpitSource[] = [
   "alibabatoken",
 ];
 
-/** CLI 通道来源（agent_quota_history 只写这四个；provider 通道刻意不含） */
+/** CLI 通道来源（agent_quota_history 按来源记录；provider 通道刻意不含） */
 const CLI_SOURCES: readonly QuotaCockpitSource[] = [
   "codex",
   "claude",
   "cursor",
   "kimi",
+  "gemini",
 ];
 
 /** 来源展示元数据（label 与对比页 compare/model.ts 的 AGENT_META 同名同值，
@@ -89,6 +92,7 @@ const SOURCE_META: Record<
   codex: { label: "Codex", brand: "codex" },
   claude: { label: "Claude", brand: "claude" },
   cursor: { label: "Cursor", brand: "cursor" },
+  gemini: { label: "Gemini CLI", brand: "gemini" },
   kimi: { label: "Kimi Code", brand: "kimi" },
   deepseek: { label: "DeepSeek", brand: "deepseek" },
   moonshot: { label: "Kimi", brand: "moonshot" },
@@ -130,6 +134,9 @@ const WINDOW_ORDER: readonly string[] = [
   "cursor_total",
   "cursor_auto",
   "cursor_api",
+  "pro",
+  "flash",
+  "flash_lite",
   "mcp",
 ];
 

@@ -1,4 +1,4 @@
-import { currentQuotaKey } from "../../agentQuota";
+import { currentQuotaKey, dashboardQuotaKind, type DashboardQuotaKind } from "../../agentQuota";
 /**
  * 周额度对比页（主窗口大窗版）的纯数据模型与聚合工具：无 React、无 IPC。
  *
@@ -23,9 +23,7 @@ import type { BrandIconName } from "../../BrandIcon";
 import type { CompareTokenSource } from "../../api";
 
 /** 对比页参与的 Agent（与窄窗版 COMPARE_AGENTS 同集同序）。
- *  kimi/dsh/opencodego/minimax 为本地采集型：纳入 Token 用量对比；因无订阅
- *  额度窗口快照（后端 agent_quota_history 只写 cursor/codex/claude/kimi），
- *  不登记 AGENT_WINDOW_KEY，故不出现在周额度系列里。 */
+ *  额度系列按 AGENT_WINDOW_KEY 选择当前可用的窗口。 */
 export type CompareAgent =
   | "zai"
   | "codex"
@@ -97,6 +95,7 @@ const AGENT_WINDOW_KEY: Partial<Record<AgentId, AgentQuotaWindowKey>> = {
   codex: "weekly",
   claude: "weekly",
   cursor: "cursor_auto",
+  gemini: "pro",
   kimi: "weekly",
 };
 
@@ -446,7 +445,7 @@ export interface MatrixCell {
   /** 5 小时窗口剩余 %（无该窗口为 null） */
   hour5RemainingPct: number | null;
   /** 窗口语义：weekly = 周额度；billing = 账单周期（Cursor） */
-  windowKind: "weekly" | "billing" | "codex_30d" | "monthly";
+  windowKind: DashboardQuotaKind;
   /** 最近一次采样时刻（毫秒） */
   sampledAt: number;
 }
@@ -485,9 +484,8 @@ export function buildQuotaMatrix(
         resetAt: latest.resetAt,
         hour5RemainingPct:
           latest.hour5UsedPct == null ? null : 100 - latest.hour5UsedPct,
-        // 与总览页额度列同口径：Cursor 的 cursor_auto 是账单周期，其余为周窗口
-        windowKind: agent === "cursor" ? "billing"
-          : timeline.windowKey === "codex_30d" || timeline.windowKey === "monthly" ? timeline.windowKey : "weekly",
+        // Gemini 只展示当前模型的额度，不推断重置周期。
+        windowKind: dashboardQuotaKind(timeline.windowKey),
         sampledAt: latest.ts,
       });
     }

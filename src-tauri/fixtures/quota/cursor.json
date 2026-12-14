@@ -44,5 +44,28 @@
       "teamUsage": { "pooled": { "remaining": 900 } }
     },
     "usedPercent": { "auto": 100, "api": 30 }
+  },
+  {
+    "input": {
+      "membershipType": "business",
+      "billingCycleEnd": "2030-01-01T00:00:00Z",
+      "individualUsage": { "plan": { "apiPercentUsed": 18.5 } }
+    },
+    "usedPercent": { "api": 18.5 },
+    "resetMs": { "api": 1893456000000 }
+  },
+  {
+    "input": {
+      "membershipType": "hobby",
+      "individualUsage": { "plan": { "apiPercentUsed": 0, "autoPercentUsed": 0 } }
+    },
+    "usedPercent": {}
+  },
+  {
+    "input": {
+      "membershipType": "ultra",
+      "individualUsage": { "plan": { "enabled": false, "apiPercentUsed": 60, "autoPercentUsed": 50 } }
+    },
+    "usedPercent": {}
   }
 ]

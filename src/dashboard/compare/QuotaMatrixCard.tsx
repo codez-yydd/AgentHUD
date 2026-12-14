@@ -1,3 +1,4 @@
+import { isGeminiModel } from "../../agentQuota";
 /**
  * 额度矩阵卡（大窗版独有）：全部「额度系列」平铺进一个网格——
  * Z.ai 每账号一块、其余 Agent 各一块，不再按 Agent 分行（行头只会吃掉
@@ -170,6 +171,7 @@ function QuotaCellView({
           <span className="db-qcell__kind">
             {cell.windowKind === "codex_30d" ? t("stats.codex30d")
               : cell.windowKind === "monthly" ? t("stats.kimiMonthlyQuota")
+              : isGeminiModel(cell.windowKind) ? t(`credentials.windowTitle.${cell.windowKind}`)
               : cell.windowKind === "billing" ? t("dashboard.overview.billingCycle")
               : t("dashboard.overview.weekShort")}
           </span>

@@ -1,9 +1,19 @@
 //! Isolate short-lived usage responses by credential. Bind only a random,
 //! per-login marker to history. Never persist or serialize the credential key.
+use sha2::{Digest, Sha256};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub(crate) type Key = [u8; 32];
+
+pub(crate) fn digest(fields: &[&str]) -> Key {
+    let mut hash = Sha256::new();
+    for field in fields {
+        hash.update((field.len() as u64).to_be_bytes());
+        hash.update(field.as_bytes());
+    }
+    hash.finalize().into()
+}
 
 pub(crate) trait Login {
     type Limits: Clone;
@@ -57,6 +67,16 @@ impl<L: Login> LiveCache<L> {
     #[cfg(test)]
     pub(crate) fn expire(&self) {
         self.state.lock().unwrap().cached = None;
+    }
+
+    pub(crate) fn invalidate_period(&self, period: &str) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.period.as_ref().is_some_and(|p| p.id == period) {
+            state.period = None;
+            state.cached = None;
+            state.in_flight = None;
+            self.wake.notify_all();
+        }
     }
 
     pub(crate) fn period(&self) -> Option<String> {

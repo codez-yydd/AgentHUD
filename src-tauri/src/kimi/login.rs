@@ -1,17 +1,8 @@
 //! Pin a request to one credential and one region. Cache keys never leave memory.
 use super::*;
+pub(super) use crate::login_cache::digest;
 use crate::login_cache::{Key, LiveCache, Login};
 use crate::provider_credentials::CredentialQuerySnapshot;
-use sha2::{Digest, Sha256};
-
-pub(super) fn digest(fields: &[&str]) -> Key {
-    let mut hash = Sha256::new();
-    for field in fields {
-        hash.update((field.len() as u64).to_be_bytes());
-        hash.update(field.as_bytes());
-    }
-    hash.finalize().into()
-}
 
 pub(super) struct Scoped<T>(pub Key, pub T);
 

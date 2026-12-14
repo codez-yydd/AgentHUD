@@ -9,7 +9,7 @@
 //!    vertex-ai → pending 条目（不支持非 OAuth 认证方式）；
 //! 2. access_token 缺失或 expiry_date 过期 → POST oauth2.googleapis.com/token
 //!    刷新（client_id/secret 优先从本机 gemini-cli 安装的 oauth2.js 提取，
-//!    失败用内置常量），成功后原子写回 oauth_creds.json；连续「需重登」
+//!    失败用内置常量），成功后仅在本进程缓存；连续「需重登」
 //!    （401/403/400，Google 对失效 refresh_token 返 400 invalid_grant）失败
 //!    达 MAX_REFRESH_FAILURES 次后熔断，停止自动重试（复用 kimi.rs
 //!    「OAuth 自动续期熔断」状态机，见 GEMINI_REFRESH_CIRCUIT），
@@ -21,9 +21,12 @@
 //!
 //! 工程纪律（对齐 provider_quota.rs / opencodego.rs）：
 //! - 网络：ureq 同步请求 + 15s 超时 + codex::resolve_proxy，调用方
-//!   spawn_blocking；刷新写回用 tmp+rename 原子写（provider_credentials 惯例）；
+//!   spawn_blocking；
 //! - 安全：错误消息中文且不含 token/client_secret 片段；凭证只在 Rust 内部
 //!   构造鉴权头，永不下发前端、不进日志。
+
+mod login;
+pub(crate) use login::current_period;
 
 use crate::kimi::{
     circuit_after_refresh, circuit_before_refresh, credential_fingerprint,
@@ -151,18 +154,21 @@ fn b64url_decode(input: &str) -> Option<Vec<u8>> {
         .ok()
 }
 
-/// 从 id_token（JWT）payload 解出 email（不验签，仅展示用；损坏/缺 email
-/// 返回 None，不阻断查询）。
-fn decode_jwt_email(id_token: Option<&str>) -> Option<String> {
+/// 仅用于显示账号与套餐提示。未验签的 JWT 字段不参与登录隔离。
+fn jwt_claim(id_token: Option<&str>, key: &str) -> Option<String> {
     let token = id_token?.trim();
     let payload = token.split('.').nth(1)?;
     let bytes = b64url_decode(payload)?;
     let v = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
-    v.get("email")
+    v.get(key)
         .and_then(|e| e.as_str())
         .map(str::trim)
         .filter(|e| !e.is_empty())
         .map(str::to_string)
+}
+
+fn decode_jwt_email(id_token: Option<&str>) -> Option<String> {
+    jwt_claim(id_token, "email")
 }
 
 /// loadCodeAssist 的项目与订阅信息。
@@ -210,6 +216,7 @@ fn parse_code_assist(body: &serde_json::Value) -> CodeAssistStatus {
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .or_else(|| body.pointer("/currentTier/name")?.as_str().map(str::trim).filter(|s| !s.is_empty()))
         .or_else(|| match body.pointer("/currentTier/id")?.as_str()? {
             "standard-tier" => Some("Paid"),
             "free-tier" => Some("Free"),
@@ -490,7 +497,7 @@ fn extract_js_string_const(content: &str, name: &str) -> Option<String> {
 // kimi.rs「OAuth 自动续期熔断」段的状态机：连续 MAX_REFRESH_FAILURES 次
 // 「需重登」失败后停止自动重试，等 refresh_token 真正变化时自动恢复。
 // 与 kimi 的差异：gemini 不打逐轮终端日志（错误只进面板条目），只打熔断那
-// 一条汇总日志；刷新成功会原子写回 oauth_creds.json（见 write_back_creds）。
+// 一条汇总日志；刷新结果仅在本进程缓存。
 
 /// 「需重登」类失败的文案前缀：refresh_failure_message 的 400/401/403 分支
 /// 必须以此开头，熔断按前缀分类错误串（改文案必须同步
@@ -609,28 +616,6 @@ fn refresh_access_token(
     })
 }
 
-/// 刷新成功后原子写回 oauth_creds.json（保留原有字段——含 refresh_token——
-/// 只更新 access_token / expiry_date / id_token）。
-fn write_back_creds(path: &std::path::Path, outcome: &RefreshOutcome) -> Result<(), String> {
-    let raw = std::fs::read_to_string(path)
-        .map_err(|e| format!("读取 Gemini 凭证文件失败: {e}"))?;
-    let mut v: serde_json::Value = serde_json::from_str(&raw)
-        .map_err(|e| format!("解析 Gemini 凭证文件失败: {e}"))?;
-    if !v.is_object() {
-        return Err("Gemini 凭证文件结构异常".to_string());
-    }
-    v["access_token"] = serde_json::Value::String(outcome.access_token.clone());
-    v["expiry_date"] = serde_json::Value::Number(
-        serde_json::Number::from((now_ms() + outcome.expires_in * 1000).max(0)),
-    );
-    if let Some(id_token) = &outcome.id_token {
-        v["id_token"] = serde_json::Value::String(id_token.clone());
-    }
-    let data = serde_json::to_string_pretty(&v)
-        .map_err(|e| format!("序列化 Gemini 凭证失败: {e}"))?;
-    crate::provider_credentials::atomic_write(path, &data)
-}
-
 /// POST loadCodeAssist（失败静默降级为空状态——项目发现走回退端点）。
 fn fetch_code_assist_status(
     agent: &ureq::Agent,
@@ -711,10 +696,13 @@ fn entry_from_quota_raw(
     }
     let body_text = body.as_deref().unwrap_or_default();
     if *http_status == 403 {
-        if body_text.contains("SUBSCRIPTION_REQUIRED") || (assist.unsupported_client && assist.plan.is_none()) {
+        if assist.unsupported_client && assist.plan.is_none() {
             return fail("error", "当前 Google 账号不支持 Code Assist 配额查询".to_string());
         }
-        return fail("error", format!("Gemini 配额查询失败（HTTP 403）"));
+        if body_text.contains("SUBSCRIPTION_REQUIRED") && assist.plan.is_none() {
+            return fail("error", "Gemini 配额查询需要 Code Assist 订阅（HTTP 403）".into());
+        }
+        return fail("error", "Gemini 配额查询失败（HTTP 403）".into());
     }
     if *http_status != 200 {
         return fail("error", format!("Gemini 配额查询失败（HTTP {http_status}）"));
@@ -743,125 +731,9 @@ fn entry_from_quota_raw(
 // 主入口（provider_quota 早返回分支调用）
 // ============================================================
 
-/// 读取 Gemini CLI 登录态并查询配额，产出单条展示条目（home 注入版，
-/// 单测可指向临时目录；后续路径会发起网络请求，单测只覆盖离线分支）：
-/// - oauth_creds.json 不存在 → 空 Vec（前端 tab 不出现，presence 同口径）；
-/// - settings.json 显式 api-key / vertex-ai → pending 提示；
-/// - 凭证解析失败 / 刷新失败 / 查询失败 → error 条目（中文原因）；
-/// - 成功 → ok 条目（账号与订阅名分开）。
-fn fetch_entries_from(home: &std::path::Path) -> Vec<ProviderQuotaEntry> {
-    let creds_path = home.join("oauth_creds.json");
-    if !creds_path.exists() {
-        return vec![];
-    }
-    let pending = |message: String| ProviderQuotaEntry {
-        credential_id: "local".to_string(),
-        label: "Gemini CLI 账号".to_string(),
-        status: "pending".to_string(),
-        windows: vec![],
-        balance: None,
-        plan_name: None,
-        message: Some(message),
-        updated_at: now_ms(),
-    };
-    let error = |message: String| ProviderQuotaEntry {
-        credential_id: "local".to_string(),
-        label: "Gemini CLI 账号".to_string(),
-        status: "error".to_string(),
-        windows: vec![],
-        balance: None,
-        plan_name: None,
-        message: Some(message),
-        updated_at: now_ms(),
-    };
-
-    // settings.json 认证方式检查（文件缺失/字段缺失按 OAuth 处理，不阻断）
-    if let Ok(settings_raw) = std::fs::read_to_string(home.join("settings.json")) {
-        if let Ok(settings) = serde_json::from_str::<serde_json::Value>(&settings_raw) {
-            if auth_type_unsupported(&settings) {
-                return vec![pending(
-                    "Gemini CLI 当前认证方式不受支持（需 OAuth 个人登录）".to_string(),
-                )];
-            }
-        }
-    }
-
-    // 凭证读取
-    let creds_raw = match std::fs::read_to_string(&creds_path) {
-        Ok(raw) => raw,
-        Err(e) => return vec![error(format!("读取 Gemini 凭证文件失败: {e}"))],
-    };
-    let mut creds = match parse_creds(&creds_raw) {
-        Some(creds) => creds,
-        None => return vec![error("Gemini 凭证文件解析失败，请在终端重新运行 gemini 登录".to_string())],
-    };
-
-    let agent = quota_http_agent();
-
-    // 过期 → 刷新（成功原子写回后重新读一次 id_token，保持 email 展示最新）；
-    // 连续「需重登」失败达 MAX_REFRESH_FAILURES 次熔断（GEMINI_REFRESH_CIRCUIT），
-    // 之后跳过刷新 HTTP，直接给 error 条目（与 kimi 两条链路口径一致）
-    if needs_refresh(&creds, now_ms()) {
-        let Some(refresh_token) = creds.refresh_token.as_deref().filter(|t| !t.is_empty()) else {
-            return vec![error(
-                "Gemini 登录态已失效，请在终端重新运行 gemini 登录".to_string(),
-            )];
-        };
-        // 指纹供熔断判定：refresh_token 变化（用户重新登录 gemini）自动清零解熔断
-        let credential_hash = credential_fingerprint(refresh_token);
-        if gemini_circuit_before_refresh(credential_hash) {
-            // 熔断中：该 refresh_token 已连续被 Google 判失效（只有重新登录能
-            // 救活）——不再白打刷新 HTTP，也不再逐轮产出刷新失败文案
-            return vec![error(
-                "Gemini 登录态已失效，请在终端重新运行 gemini 登录".to_string(),
-            )];
-        }
-        match refresh_access_token(&agent, refresh_token) {
-            Ok(outcome) => {
-                gemini_circuit_after_refresh(credential_hash, crate::kimi::RefreshOutcome::Success);
-                // 写回失败不阻断本轮查询（新 token 本轮仍可用），只记日志；
-                // 文件未更新的后果是下一轮重新刷新一次，可接受
-                if let Err(e) = write_back_creds(&creds_path, &outcome) {
-                    eprintln!("[agenthud-gemini] 刷新后写回凭证文件失败（下一轮将重新刷新）: {e}");
-                }
-                creds.access_token = Some(outcome.access_token);
-                if outcome.id_token.is_some() {
-                    creds.id_token = outcome.id_token;
-                }
-            }
-            Err(e) => {
-                let outcome = classify_gemini_refresh_error(&e);
-                if gemini_circuit_after_refresh(credential_hash, outcome) {
-                    // 只打一条汇总日志，之后静默（逐轮刷屏到此为止）
-                    eprintln!(
-                        "[agenthud-gemini] OAuth 续期连续 {MAX_REFRESH_FAILURES} 次失败（refresh_token 已失效），已停止自动重试；请在终端重新运行 gemini 登录"
-                    );
-                }
-                // 「需重登」类文案已自带重登指引，不再重复追加；网络类保持原追加口径
-                let message = match outcome {
-                    crate::kimi::RefreshOutcome::RequiresRelogin => e,
-                    _ => format!("{e}，请在终端重新运行 gemini 登录"),
-                };
-                return vec![error(message)];
-            }
-        }
-    }
-    let Some(access_token) = creds.access_token.as_deref().filter(|t| !t.is_empty()) else {
-        return vec![error("Gemini 登录态已失效，请在终端重新运行 gemini 登录".to_string())];
-    };
-    let email = decode_jwt_email(creds.id_token.as_deref());
-
-    // 项目发现：loadCodeAssist → cloudresourcemanager 回退
-    let assist = fetch_code_assist_status(&agent, access_token).unwrap_or_default();
-    let project = assist.project_id.clone()
-        .or_else(|| discover_project(&agent, access_token));
-    let raw = fetch_user_quota_raw(&agent, access_token, project.as_deref());
-    vec![entry_from_quota_raw(&raw, email.as_deref(), &assist)]
-}
-
 /// 查询入口（provider_quota 早返回分支调用）：以 ~/.gemini 为根。
 pub(crate) fn fetch_quota_entries() -> Vec<ProviderQuotaEntry> {
-    fetch_entries_from(&gemini_home())
+    login::fetch_entries_from(&gemini_home())
 }
 
 // ============================================================
@@ -870,6 +742,7 @@ pub(crate) fn fetch_quota_entries() -> Vec<ProviderQuotaEntry> {
 
 #[cfg(test)]
 mod tests {
+    use super::login::fetch_entries_from;
     use super::*;
 
     #[test]
@@ -1105,14 +978,35 @@ mod tests {
         assert!(parse_quota_buckets(&serde_json::json!({})).is_empty());
     }
 
+    #[test]
+    fn named_and_licensed_tiers_keep_their_403_diagnostics() {
+        let raw = Ok((403, Some("SUBSCRIPTION_REQUIRED".into())));
+        for (tier, name) in [
+            (serde_json::json!({"id":"standard-tier"}), "Paid"),
+            (serde_json::json!({"id":"future-tier", "name":" Enterprise "}), "Enterprise"),
+        ] {
+            let assist = parse_code_assist(&serde_json::json!({
+                "currentTier": tier,
+                "ineligibleTiers": [{"reasonCode": "UNSUPPORTED_CLIENT"}]
+            }));
+            let entry = entry_from_quota_raw(&raw, None, &assist);
+            assert_eq!(entry.plan_name.as_deref(), Some(name));
+            assert_eq!(entry.message.as_deref(), Some("Gemini 配额查询失败（HTTP 403）"));
+        }
+        let blocked = parse_code_assist(&serde_json::json!({
+            "ineligibleTiers": [{"reasonCode": "UNSUPPORTED_CLIENT"}]
+        }));
+        assert!(entry_from_quota_raw(&raw, None, &blocked).message.unwrap().contains("不支持"));
+    }
+
     /// retrieveUserQuota 响应映射：403 SUBSCRIPTION_REQUIRED、401、网络失败、成功。
     #[test]
     fn quota_entry_mapping() {
-        // 403 + SUBSCRIPTION_REQUIRED → 账号不支持
+        // 403 缺少套餐信息时提示订阅要求
         let raw = Ok((403, Some(r#"{"error":{"code":403,"status":"SUBSCRIPTION_REQUIRED"}}"#.into())));
         let entry = entry_from_quota_raw(&raw, None, &CodeAssistStatus::default());
         assert_eq!(entry.status, "error");
-        assert_eq!(entry.message.as_deref(), Some("当前 Google 账号不支持 Code Assist 配额查询"));
+        assert!(entry.message.unwrap().contains("需要 Code Assist 订阅"));
         // 403 其他原因 → 常规错误
         let raw = Ok((403, Some("forbidden".into())));
         let entry = entry_from_quota_raw(&raw, None, &CodeAssistStatus::default());

@@ -90,7 +90,6 @@ import {
   ANCHOR_MAX_AGE_MS,
   calculateAgentQuotaDeltas,
   currentLoginDeltas,
-  filterInflatedRemoteCursorSnapshots,
   mergeAgentQuotaSnapshots,
   latestQuotaAnchors,
   todayStartMs,
@@ -109,7 +108,7 @@ import { foldByModelStats, foldCursorModelRows } from "./modelName";
  *  - 按需补刷：切到无缓存或过期的日期范围时加载，首显与配置变更由定时任务负责。
  *  - 刷新期间不清空旧值（只设 refreshing），新数据到达后平滑替换 → 无闪烁。
  *  - pricing 未就绪时保留旧 cost，避免空价格表把花费覆盖成 0。
- *  - localStorage 持久化：进程重启后各范围仍秒显。
+ *  - 仅持久化可跨登录复用的范围数据。Cursor 快照和 Gemini 订阅读数只存内存。
  */
 
 // 需要后台持续刷新的预设范围（custom 无法预缓存，仅当用户停留在自定义视图时
@@ -265,48 +264,6 @@ interface CursorEntry {
   error: string | null;
   refreshing: boolean;
   ts: number;
-}
-
-/** Cursor 锚点新鲜度门槛：localStorage 恢复的陈旧缓存不能当锚点——锚点偏低
- *  会把锚点滞后期间真实增长的更高快照误删；实时拉取通常几分钟一轮，10 分钟
- *  足以覆盖正常间隔，同时挡住隔夜/离线恢复的过期缓存。 */
-const CURSOR_ANCHOR_MAX_AGE_MS = 10 * 60_000;
-
-/** 从本机 Cursor 缓存构造远端失真快照的过滤锚点：取 ts 最新条目的
- *  plan 百分比与计费周期结束时间。auto/api 两侧锚点独立取值（任一侧可能
- *  无值，如未使用 API 时 api_pct 为 null）；条目过期、plan 缺失或两侧
- *  百分比都无效时返回 null（锚点缺失不过滤，宁缺毋滥）。 */
-function buildCursorQuotaAnchors(
-  cache: Record<string, CursorEntry>
-): {
-  autoPct: number | null;
-  apiPct: number | null;
-  resetAtMs: number | null;
-} | null {
-  const now = Date.now();
-  let latest: CursorEntry | null = null;
-  for (const entry of Object.values(cache)) {
-    if (!entry.snapshot || entry.ts <= 0) continue;
-    if (!latest || entry.ts > latest.ts) latest = entry;
-  }
-  if (!latest || now - latest.ts > CURSOR_ANCHOR_MAX_AGE_MS) return null;
-  const snapshot = latest.snapshot;
-  if (!snapshot) return null;
-  const plan = snapshot.plan;
-  if (!plan) return null;
-  const validPct = (value: number | null): number | null =>
-    value !== null && Number.isFinite(value) && value > 0 ? value : null;
-  const autoPct = validPct(plan.auto_pct);
-  const apiPct = validPct(plan.api_pct);
-  if (autoPct === null && apiPct === null) return null;
-  const resetAtMs = snapshot.billing_cycle_end
-    ? Date.parse(snapshot.billing_cycle_end)
-    : null;
-  return {
-    autoPct,
-    apiPct,
-    resetAtMs: resetAtMs !== null && Number.isFinite(resetAtMs) ? resetAtMs : null,
-  };
 }
 
 // Live limits are login-specific, while stats and trends are date-specific.
@@ -642,6 +599,7 @@ export interface ProviderQuotaErrorInfo {
 function normalizeQuotaCache(
   map: Record<string, ProviderQuotaCacheEntry>
 ): Record<string, ProviderQuotaCacheEntry> {
+  delete map.gemini;
   for (const k of Object.keys(map)) {
     map[k] = {
       entries: Array.isArray(map[k]?.entries) ? map[k].entries : [],
@@ -1059,13 +1017,14 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
       return LEGACY_SPEED_CACHE ? migrateSpeedEntries(raw) : raw;
     }
   );
-  const [cursorCache, setCursorCache] = useState<Record<string, CursorEntry>>(
-    () =>
-      stripRefreshing(
-        migrateSplitCacheKey<CursorEntry>("zbar-cursor-cache") ??
-          loadCacheByPrefix<CursorEntry>("zbar-cursor-cache|")
-      )
-  );
+  // Every field, including event totals, belongs to a specific Cursor login.
+  const [cursorCache, setCursorCache] = useState<Record<string, CursorEntry>>({});
+  useEffect(() => {
+    removeCache("zbar-cursor-cache");
+    for (const key of Object.keys(loadCacheByPrefix("zbar-cursor-cache|"))) {
+      removeCache("zbar-cursor-cache|" + key);
+    }
+  }, []);
   const [codexCache, setCodexCache] = useState<Record<string, AgentEntry>>(
     () =>
       stripRefreshing(
@@ -1222,8 +1181,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
   }, []);
 
   // ===== 通用 provider 额度缓存（120s 独立轮询 + 手动刷新）=====
-  // 条目为每凭证一条 ProviderQuotaEntry（无 secret），可安全持久化：
-  // 冷启动先用缓存渲染配额卡，后台轮询刷新后覆盖。
+  // 只恢复按手动凭证记录的额度。Gemini 使用当前 CLI 登录重新查询。
   const [providerQuota, setProviderQuota] = useState<
     Record<string, ProviderQuotaCacheEntry>
   >(() => normalizeQuotaCache(loadCache<Record<string, ProviderQuotaCacheEntry>>("zbar-provider-quota") ?? {}));
@@ -1269,7 +1227,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
         setProviderQuota((prev) => ({
           ...prev,
           [provider]: {
-            entries: prev[provider]?.entries ?? [],
+            entries: provider === "gemini" ? [] : prev[provider]?.entries ?? [],
             refreshing: true,
             ts: prev[provider]?.ts ?? 0,
           },
@@ -1300,7 +1258,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
             setProviderQuota((prev) => ({
               ...prev,
               [provider]: {
-                entries: prev[provider]?.entries ?? [],
+                entries: provider === "gemini" ? [] : prev[provider]?.entries ?? [],
                 refreshing: false,
                 ts: prev[provider]?.ts ?? 0,
               },
@@ -1335,7 +1293,9 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
   // 首条凭证）时立即查一轮，不等下一个 120s tick
   useEffect(() => {
     for (const [provider, has] of Object.entries(credentialPresence)) {
-      if (has && !providerQuotaRef.current[provider]) {
+      if (provider === "gemini" && !has && providerQuotaRef.current.gemini?.entries.length) {
+        void refreshProviderQuota(provider, { force: true });
+      } else if (has && !providerQuotaRef.current[provider]) {
         void refreshProviderQuota(provider);
       }
     }
@@ -1584,43 +1544,30 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     [syncConfig, syncEnabled, pricing, fxRate]
   );
 
-  /** 刷新单个 Cursor 范围（账号级，不受设备筛选影响）。刷新期间不清空旧值。 */
+  // Ranges may complete out of order. Only a newer request may change the
+  // current login. A late result from an older login cannot restore its rows.
+  const cursorSequence = useRef(0);
+  const cursorAccepted = useRef({ sequence: 0, period: "" });
   const refreshCursorRange = useCallback((key: string, from: number, to: number) => {
     if (cursorInflight.current.has(key)) return;
     cursorInflight.current.add(key);
-    setCursorCache((prev) => ({
-      ...prev,
-      [key]: { ...(prev[key] ?? EMPTY_CURSOR), refreshing: true },
+    const sequence = ++cursorSequence.current;
+    setCursorCache(prev => ({
+      ...prev, [key]: { ...(prev[key] ?? EMPTY_CURSOR), refreshing: true },
     }));
-
+    const finish = (snapshot: CursorSnapshot | null, error: string | null) => {
+      const period = snapshot?.login_period ?? "";
+      const accepted = cursorAccepted.current;
+      if (sequence < accepted.sequence && period !== accepted.period) return;
+      const reset = !period || accepted.period !== period;
+      cursorAccepted.current = { sequence: Math.max(accepted.sequence, sequence), period };
+      setCursorCache(prev => trimCustomEntries({
+        ...(reset ? {} : prev),
+        [key]: { snapshot, error, refreshing: false, ts: Date.now() },
+      }, MAX_CUSTOM_ENTRIES));
+    };
     fetchCursorUsage(from, to)
-      .then((data) => {
-        setCursorCache((prev) =>
-          trimCustomEntries(
-            {
-              ...prev,
-              [key]: { snapshot: data, error: null, refreshing: false, ts: Date.now() },
-            },
-            MAX_CUSTOM_ENTRIES
-          )
-        );
-      })
-      .catch((e) => {
-        setCursorCache((prev) =>
-          trimCustomEntries(
-            {
-              ...prev,
-              [key]: {
-                ...(prev[key] ?? EMPTY_CURSOR),
-                error: String(e),
-                refreshing: false,
-                ts: Date.now(),
-              },
-            },
-            MAX_CUSTOM_ENTRIES
-          )
-        );
-      })
+      .then(data => finish(data, null), e => finish(null, String(e)))
       .finally(() => {
         cursorInflight.current.delete(key);
         scheduleAgentQuotaReload();
@@ -2510,16 +2457,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     ])
       .then(([local, remote, anchors]) => {
         if (reqId !== agentQuotaReqId.current) return;
-        // 旧版本设备可能仍在上传「美元/百分比口径混用」的失真 Cursor 快照
-        // （如 cursor_auto=65.02），合并前先用本机最新实时 plan 百分比作锚点过滤。
-        // cursorCacheRef 读最新值，避免把 cache 加进本回调的依赖。
-        const filteredRemote = remote.length > 0
-          ? filterInflatedRemoteCursorSnapshots(
-              remote,
-              buildCursorQuotaAnchors(cursorCacheRef.current)
-            )
-          : remote;
-        const merged = mergeAgentQuotaSnapshots(local, filteredRemote);
+        const merged = mergeAgentQuotaSnapshots(local, remote);
         // 锚点快照（0 点前 24h 窗口）与今日序列同一数组传入：
         // calculateAgentQuotaDeltas 把 ts < dayStartMs 的条目按分组键各取
         // 最后一条作锚点前置，今日条目不受影响（请求序号守卫不变）
@@ -2709,7 +2647,6 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
   // effect 按声明顺序同步执行，不受防抖影响），时序语义与既有约定一致；
   // 开关仅在迁移会话为 true 且写完标记即复位，正常路径恒走防抖调度器。
   useSplitCachePersist("zbar-zai-cache", zaiCache, speedMigrationSyncWrite);
-  useSplitCachePersist("zbar-cursor-cache", cursorCache, false);
   useSplitCachePersist("zbar-codex-cache", codexCache, false);
   useSplitCachePersist("zbar-claude-cache", claudeCache, speedMigrationSyncWrite);
   useSplitCachePersist("zbar-kimi-cache", kimiCache, speedMigrationSyncWrite);
@@ -2752,8 +2689,9 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     schedulePersist("zbar-account-quotas", accountQuotas);
   }, [accountQuotas]);
   useEffect(() => {
-    // ProviderQuotaEntry 不含 secret（凭证明文永不下发前端），可安全持久化
-    schedulePersist("zbar-provider-quota", providerQuota);
+    // Gemini 的条目含本机账号标签，不跨进程恢复。
+    const { gemini: _local, ...persisted } = providerQuota;
+    schedulePersist("zbar-provider-quota", persisted);
   }, [providerQuota]);
   // 大缓存防抖写盘的兜底防丢：页面隐藏/关闭时同步刷写全部 pending（进程可能
   // 随即被挂起/杀死，空闲回调不再执行）；组件卸载同理。挂载轮的迁移同步写
@@ -2788,9 +2726,12 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     refreshOpencodeRange(deviceFilter, zKey, f, t, trendBucket);
     refreshMinimaxcodeRange(deviceFilter, zKey, f, t, trendBucket);
     refreshCursorRange(rangeKey(preset, custom), f, t);
+    if (credentialPresenceRef.current.gemini || providerQuotaRef.current.gemini) {
+      void refreshProviderQuota("gemini", { force: true });
+    }
     // 额度采样由上述后台命令写入，稍后读取以覆盖本次手动刷新产生的快照。
     window.setTimeout(loadAgentQuotaDeltas, 1_000);
-  }, [preset, custom, deviceFilter, trendBucket, refreshZaiRange, refreshCodexRange, refreshClaudeRange, refreshKimiRange, refreshDshRange, refreshCopilotRange, refreshGeminiRange, refreshOpencodeRange, refreshMinimaxcodeRange, refreshCursorRange, loadAgentQuotaDeltas]);
+  }, [preset, custom, deviceFilter, trendBucket, refreshZaiRange, refreshCodexRange, refreshClaudeRange, refreshKimiRange, refreshDshRange, refreshCopilotRange, refreshGeminiRange, refreshOpencodeRange, refreshMinimaxcodeRange, refreshCursorRange, refreshProviderQuota, loadAgentQuotaDeltas]);
 
   const refreshQuota = useCallback(() => loadQuota(), [loadQuota]);
   const refreshAccountQuotas = useCallback(
@@ -2949,6 +2890,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
       agentQuotaDeltas: currentLoginDeltas(agentQuotaDeltas, {
         claude: claudeLive?.rate_limits?.login_period,
         kimi: kimiLive?.rate_limits?.login_period,
+        cursor: curCursor.snapshot?.login_period,
       }),
       quotaError,
       accountQuotas: accountQuotasMerged,

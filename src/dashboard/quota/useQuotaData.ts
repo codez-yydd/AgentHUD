@@ -16,7 +16,7 @@
  * - 账号列表（zai 系列命名用）读取失败静默：系列标签退化为指纹前 6 位。
  *
  * live 目标集合：
- * - zai + codex/claude/cursor/kimi：按 agent 展示开关过滤（用户隐藏的源
+ * - zai + codex/claude/cursor/kimi/gemini：按 agent 展示开关过滤（用户隐藏的源
  *   不主动查询，尊重设置语义）；
  * - 凭证型 provider：历史里出现过的源 ∪ 本机有凭证的源
  *   （hasProviderCredentials 逐源探测，均为本地文件检查）。
@@ -54,7 +54,7 @@ export const QUOTA_COCKPIT_DAYS = 90;
 /** provider 通道的 live 查询目标全集（与 Rust is_provider_snapshot_source 同集） */
 const PROVIDER_LIVE_SOURCES: readonly QuotaCockpitSource[] =
   QUOTA_COCKPIT_SOURCES.filter(
-    (s) => s !== "zai" && !["codex", "claude", "cursor", "kimi"].includes(s)
+    (s) => s !== "zai" && !["codex", "claude", "cursor", "kimi", "gemini"].includes(s)
   );
 
 /** N 天前（含今天共 N 天）的本地自然日 0 点（与对比页 startOfDaysAgo 同口径） */
@@ -242,6 +242,12 @@ export function useQuotaData(): QuotaCockpitState {
       tasks.push({
         name: sourceLabelOf("cursor"),
         run: () => fetchCursorUsage(from, now),
+      });
+    }
+    if (enabled("gemini")) {
+      tasks.push({
+        name: sourceLabelOf("gemini"),
+        run: () => fetchProviderQuota("gemini"),
       });
     }
     if (enabled("kimi")) {

@@ -194,8 +194,6 @@ fn harden_file(path: &Path) {
 }
 
 /// 同目录临时文件 + rename 原子写（凭证文件含 secret，必须避免半截文件）。
-/// pub(crate)：gemini.rs 刷新 token 后写回 ~/.gemini/oauth_creds.json 复用
-/// 同一惯例（刷新成功与写回之间进程被杀时，半截文件会毁掉用户的登录态）。
 ///
 /// rename 前先对临时文件 `sync_all()` 强制落盘。真实事故（2026-11-03）：一次
 /// 写入中断后 `~/.agenthud/credentials/opencodego.json` 变成 400 字节全 NUL

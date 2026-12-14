@@ -1,6 +1,6 @@
 //! 全量 provider 额度快照历史（方案 B：手机端零配置看全部 agent 额度）。
 //!
-//! 与 agent_quota_history（CLI 登录态通道：codex / claude / cursor / kimi）
+//! 与 agent_quota_history（CLI 登录态通道：codex / claude / cursor / kimi / gemini）
 //! 分开存储：本文件覆盖原有 11 个凭证型 provider（deepseek / moonshot /
 //! minimax / opencodego / alibaba / qoder / longcat / mimo / stepfun / grok /
 //! alibabatoken）和仅限本机的 Kilo / Synthetic，把 provider_quota.rs 每轮查询的归一结果
@@ -15,7 +15,7 @@
 //!   中文错误文案，与 ProviderQuotaEntry 的既有契约一致。
 //!
 //! 刻意排除的来源（保持既有通道边界，避免数据混淆）：
-//! - gemini：纯本地 CLI 型（无凭证体系），不采集；
+//! - gemini：纯本地 CLI 型，仅由 agent_quota_history 在本机记录；
 //! - codex / claude / cursor / kimi：额度已有 agent_quota_history 通道，
 //!   claude / cursor / kimi 在 provider_quota 分发里的手动凭证形态不重复采集，
 //!   否则同一 source 两路快照在服务端 / 手机端会互相覆盖展示。

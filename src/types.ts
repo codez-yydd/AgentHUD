@@ -384,10 +384,13 @@ export interface QuotaSnapshot {
 
 // ===== Agent 额度快照（Codex / Claude / Cursor） =====
 
-export type AgentQuotaSource = "codex" | "claude" | "cursor" | "kimi";
+export type AgentQuotaSource = "codex" | "claude" | "cursor" | "kimi" | "gemini";
 
 /** Agent 额度窗口键。hour5/weekly 用于 Codex / Claude，cursor_* 用于 Cursor。 */
 export type AgentQuotaWindowKey =
+  | "pro"
+  | "flash"
+  | "flash_lite"
   | "hour5"
   | "weekly"
   | "cursor_auto"
@@ -626,6 +629,7 @@ export interface CursorModelDailyEntry extends CursorModelStat {
 
 /** Cursor 完整快照（get_cursor_usage 返回） */
 export interface CursorSnapshot {
+  login_period: string;
   /** 是否成功登录并获取到数据 */
   logged_in: boolean;
   error: string | null;
