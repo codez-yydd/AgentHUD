@@ -57,7 +57,7 @@ jobs:
             sync::tests::personal_cursor_waits_for_an_acknowledgement_from_a_capable_server \
             provider_login::tests:: grok::tests:: deepseek::tests:: \
             community_quota_samples minimax::tests:: opencodego::tests:: subscription_quota:: gemini:: claude::tests:: \
-            claude::live_cache:: claude::usage:: kimi:: cursor:: kimi_quota_without_logs claude_quota_without_logs \
+            claude::live_cache:: claude::usage:: kimi:: kimi_oauth:: cursor:: kimi_quota_without_logs claude_quota_without_logs \
             sync::tests::claude_upload_never sync::tests::kimi_upload_never sync::tests::gemini_upload_never \
             provider_quota_history:: provider_quota:: credential_overview:: \
             provider_credentials:: cookie_util:: alibaba:: longcat:: qoder:: mimo:: stepfun:: \

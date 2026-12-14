@@ -14,7 +14,7 @@
 //! - **device_code 不出后端**：前端只持 session_id，device_code 存后端内存
 //!   会话表（锁内只做查改，网络请求在锁外）；
 //! - 成功落凭证复用 provider_credentials::add_entry（同一存储、同一校验、
-//!   同一原子写护栏），secret 存 refresh_token——实测非 rotation 型可复用，
+//!   同一原子写护栏），单独保存网页登录返回的 refresh_token，
 //!   凭证链路额度查询时按需换新 access_token（见 kimi.rs 凭证区块）。
 //!
 //! 安全护栏：

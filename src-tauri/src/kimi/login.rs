@@ -13,15 +13,7 @@ impl<T> Scoped<T> {
 }
 
 pub(super) fn cli_key(credential: &KimiCredential, endpoints: KimiEndpoints) -> Key {
-    match credential {
-        KimiCredential::Plain(token) => digest(&["cli", endpoints.api_base, token]),
-        KimiCredential::OAuth(oauth) => digest(&[
-            "oauth",
-            endpoints.api_base,
-            &oauth.refresh_token,
-            &oauth.access_token,
-        ]),
-    }
+    credential.identity(endpoints.api_base)
 }
 
 enum Account {
@@ -76,7 +68,11 @@ fn select(
     saved: impl FnOnce() -> Result<Vec<CredentialQuerySnapshot>, String>,
 ) -> Result<Account, Failure> {
     match cli {
-        Ok(cred) => Ok(Account::Cli(cred, endpoints()?)),
+        Ok(cred) => {
+            cred.token_at(chrono::Utc::now().timestamp_millis())
+                .map_err(Failure::Rejected)?;
+            Ok(Account::Cli(cred, endpoints()?))
+        }
         Err(reason) => {
             // Only an unambiguous saved account may stand in for an absent CLI.
             // Auth and network errors on a known login must never switch accounts.
@@ -105,7 +101,10 @@ fn load() -> Result<Account, Failure> {
 // refreshing a token or falling back when the CLI region is unreadable.
 fn local_key(root: &Path, saved: impl FnOnce() -> Option<Key>) -> Option<Key> {
     match scan_cli_credentials(root) {
-        Ok(cred) => Some(cli_key(&cred, kimi_endpoints(root).ok()?)),
+        Ok(cred) => {
+            cred.token_at(chrono::Utc::now().timestamp_millis()).ok()?;
+            Some(cli_key(&cred, kimi_endpoints(root).ok()?))
+        }
         Err(_) => saved(),
     }
 }
@@ -269,7 +268,8 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let file = dir.join("kimi-code.json");
         let region = root.join("region");
-        let original = r#"{"access_token":"demo-a","refresh_token":"demo-r","expires_at":1}"#;
+        let original =
+            r#"{"access_token":"demo-a","refresh_token":"demo-r","expires_at":4102444800}"#;
         std::fs::write(&file, original).unwrap();
         let cache = LiveCache::<Account>::default();
         let load = || {
@@ -377,13 +377,51 @@ mod tests {
     }
 
     #[test]
+    fn cli_renewal_is_read_only_and_external_replacement_bypasses_the_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let dir = home.join("credentials");
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("kimi-code.json");
+        let expired = r#"{"access_token":"old","expires_at":1,"refresh_token":"private"}"#;
+        std::fs::write(&file, expired).unwrap();
+        std::fs::write(dir.join("other.json"), r#"{"token":"unrelated"}"#).unwrap();
+        let cache = LiveCache::<Account>::default();
+        let load = || {
+            select(
+                scan_cli_credentials(home),
+                || kimi_endpoints(home),
+                || panic!("known CLI login must not unlock saved credentials"),
+            )
+        };
+        let denied = || cache.get(load, |_| panic!("no request on stale access"));
+        assert!(matches!(denied(), Err(Failure::Rejected(_))));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), expired);
+        assert!(local_key(home, || panic!("no fallback")).is_none());
+        let fresh = r#"{"access_token":"new","expires_at":4102444800,"refresh_token":"rotated"}"#;
+        std::fs::write(&file, fresh).unwrap();
+        let result = cache.get(load, |_| usage(24., "demo")).ok().unwrap();
+        assert!(result.1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), fresh);
+        for inactive in [
+            expired,
+            "{",
+            r#"{"access_token":"","expires_at":0,"refresh_token":""}"#,
+        ] {
+            std::fs::write(&file, inactive).unwrap();
+            assert!(matches!(denied(), Err(Failure::Rejected(_))));
+            assert!(cache.period().is_none());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), inactive);
+        }
+    }
+
+    #[test]
     fn oauth_key_distinguishes_rotations_regions_and_plain_tokens() {
         let oauth = |access: &str, refresh: &str| {
-            KimiCredential::OAuth(KimiOAuthCredential {
-                access_token: access.into(),
-                refresh_token: refresh.into(),
-                expires_at_ms: 0,
-            })
+            KimiCredential::parse(&serde_json::json!({
+                "access_token": access, "refresh_token": refresh, "expires_at": 4102444800_i64
+            }))
+            .unwrap()
         };
         let cn = endpoints_for_region("cn");
         let cached = Scoped(cli_key(&oauth("a", "r"), cn), "demo");

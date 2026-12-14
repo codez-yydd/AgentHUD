@@ -29,15 +29,9 @@
 //! - **额度来源**：会话文件里没有 rate_limits，订阅额度实时调
 //!   GET {apiBase}/usages（Kimi Code CLI 内部同款）。域名按 CLI 的
 //!   ~/.kimi-code/region 分流：global → api.kimi.ai/coding/v1，否则（含
-//!   文件缺失）默认 api.kimi.com/coding/v1。凭据只读 Kimi Code CLI 的
-//!   ~/.kimi-code/credentials/*.json：OAuth 结构（access_token + expires_at +
-//!   refresh_token 三者齐全）的 access_token 有效期仅 15 分钟且只有 CLI
-//!   运行时才刷新，应用打开时大概率已过期，故过期时用 refresh_token 调
-//!   POST {oauthHost}/api/oauth/token 换新——新 token 只存内存缓存，绝不
-//!   写回凭据文件（CLI 自己管理该文件，应用只读；refresh_token 实测非
-//!   rotation 型可复用，内存刷新不影响 CLI）。refresh_token 一旦被服务端判失效
-//!   （invalid_grant），自动续期永远不可能成功，故两条链路都有失效熔断
-//!   （见「OAuth 自动续期熔断」段）：连续多次「需重登」失败后停止重试。
+//!   文件缺失）默认 api.kimi.com/coding/v1。CLI 自己协调 OAuth 续期与令牌
+//!   轮换。额度和翻译只复用有效的 access_token，绝不代 CLI 刷新或回写。
+//!   AgentHUD 网页登录保存的独立凭证单独续期。
 //!
 //! 实现方式与 claude.rs 同构：原始 jsonl 只读 + 派生自有库 ~/.agenthud/kimi.sqlite
 //! （更名前 ~/.zbar，启动自动迁移），file_progress 偏移增量续读。
@@ -1863,62 +1857,26 @@ fn extract_token_from_value(v: &serde_json::Value) -> Option<String> {
     None
 }
 
-/// CLI credentials 文件的 OAuth 凭据（kimi-code.json 标准结构）：
-/// access_token + expires_at + refresh_token 三者齐全才视为 OAuth 模式，
-/// 缺失任一则降级为普通 token 探测（extract_token_from_value）。
-#[derive(Debug, Clone)]
-struct KimiOAuthCredential {
-    access_token: String,
-    refresh_token: String,
-    /// 统一折算为毫秒的过期时间
-    expires_at_ms: i64,
-}
+mod cli;
+use cli::KimiCredential;
 
-/// expires_at 单位判别：> 10^12 视为毫秒原样保留，否则按秒 ×1000
-/// （OAuth 凭据文件的 expires_at 专用，与 /usages 的 RFC3339 resetTime 无关）。
-fn normalize_expires_at_ms(t: i64) -> i64 {
-    if t > 1_000_000_000_000 {
-        t
-    } else {
-        t.saturating_mul(1000)
-    }
-}
-
-/// 从凭据 JSON 识别 OAuth 结构：access_token / refresh_token 需为非空
-/// 字符串（trim 后），expires_at 需为整数；任一缺失/类型不符返回 None
-/// （由调用方降级到多键名探测）。
-fn parse_oauth_credential(v: &serde_json::Value) -> Option<KimiOAuthCredential> {
-    let field = |key: &str| {
-        v.get(key)
-            .and_then(|t| t.as_str())
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .map(|t| t.to_string())
-    };
-    Some(KimiOAuthCredential {
-        access_token: field("access_token")?,
-        refresh_token: field("refresh_token")?,
-        expires_at_ms: normalize_expires_at_ms(v.get("expires_at").and_then(|t| t.as_i64())?),
-    })
-}
-
-/// CLI credentials 文件识别出的凭据。
-#[derive(Debug)]
-enum KimiCredential {
-    /// OAuth 结构（过期可用 refresh_token 续期）
-    OAuth(KimiOAuthCredential),
-    /// 纯 token 结构（apiKey/token 等单键，无过期信息，视为长期有效）
-    Plain(String),
-}
-
-/// 扫描 CLI credentials 目录（按 mtime 降序：多个凭据文件并存时优先取
-/// 最新修改的，旧文件可能已被替换；mtime 读取失败的排在最后）识别凭据：
-/// 每个文件先按 OAuth 结构识别（可续期），失败再降级多键名容错探测
-/// （Kimi Code CLI 不同版本/登录方式的字段名不统一）。
+/// 首选 CLI 专用凭证。兼容旧版目录时才按修改时间查找其他 JSON。
 fn scan_cli_credentials(root: &Path) -> Result<KimiCredential, String> {
     let dir = root.join("credentials");
     if !dir.is_dir() {
         return Err("未找到 Kimi 凭据：请先登录 Kimi Code CLI（运行一次 kimi 命令），或在应用内添加网页登录凭证".into());
+    }
+    let parse = |data: &str| {
+        serde_json::from_str(data)
+            .ok()
+            .and_then(|value| KimiCredential::parse(&value))
+    };
+    let primary = dir.join("kimi-code.json");
+    match std::fs::read_to_string(&primary) {
+        Ok(data) => return Ok(parse(&data).unwrap_or(KimiCredential::Unavailable)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        // Do not switch to another account when the active file is unreadable.
+        Err(_) => return Ok(KimiCredential::Unavailable),
     }
     let mut files: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&dir)
         .map(|entries| {
@@ -1940,17 +1898,11 @@ fn scan_cli_credentials(root: &Path) -> Result<KimiCredential, String> {
         .unwrap_or_default();
     files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     for (_, path) in files {
-        let Ok(data) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) else {
-            continue;
-        };
-        if let Some(oauth) = parse_oauth_credential(&value) {
-            return Ok(KimiCredential::OAuth(oauth));
-        }
-        if let Some(token) = extract_token_from_value(&value) {
-            return Ok(KimiCredential::Plain(token));
+        let credential = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|data| parse(&data));
+        if let Some(credential) = credential {
+            return Ok(credential);
         }
     }
     Err(format!(
@@ -1959,8 +1911,7 @@ fn scan_cli_credentials(root: &Path) -> Result<KimiCredential, String> {
     ))
 }
 
-/// 内存 OAuth token 缓存：刷新换来的新 access_token 只存内存，绝不写回
-/// ~/.kimi-code/credentials/**（该文件由 CLI 自己管理，应用只读）。
+/// 仅供 AgentHUD 网页登录使用，CLI 文件的访问令牌不在此缓存。
 #[derive(Debug, Clone)]
 struct OAuthTokenCache {
     access_token: String,
@@ -1971,29 +1922,15 @@ mod login;
 use login::Scoped;
 use crate::login_cache::Key as LoginKey;
 
-fn oauth_token_cache() -> &'static Mutex<Option<Scoped<OAuthTokenCache>>> {
-    static CACHE: OnceLock<Mutex<Option<Scoped<OAuthTokenCache>>>> = OnceLock::new();
-    CACHE.get_or_init(Default::default)
-}
-
-fn clear_oauth_cache(key: LoginKey) {
-    let mut cache = oauth_token_cache().lock().unwrap_or_else(|e| e.into_inner());
-    if cache.as_ref().is_some_and(|c| c.0 == key) {
-        *cache = None;
-    }
-}
-
 fn token_usable(expires_at_ms: i64, now_ms: i64) -> bool {
-    now_ms + 60_000 < expires_at_ms
+    now_ms.saturating_add(60_000) < expires_at_ms
 }
 
 /// OAuth 刷新端点的 client_id（Kimi Code CLI 内置值，从 CLI 源码提取实测可用）。
 /// pub(crate)：kimi_oauth 模块的设备码登录共用同一 client_id。
 pub(crate) const KIMI_OAUTH_CLIENT_ID: &str = "17e5f671-d194-4dfb-9706-5516cb48c098";
 
-/// POST {oauth_host}/api/oauth/token 的响应结构。响应里的 refresh_token
-/// 实测为非 rotation 型（旧值可重复使用），且应用绝不写回凭据文件，
-/// 故不解析该字段。
+/// AgentHUD 内独立登录的续期响应。
 #[derive(Debug, Deserialize)]
 struct OAuthTokenResponse {
     #[serde(default)]
@@ -2017,34 +1954,16 @@ pub(crate) fn build_kimi_agent() -> ureq::Agent {
     builder.build()
 }
 
-// ===== OAuth 自动续期熔断 =====
-//
-// 背景：refresh_token 一旦被服务端判定失效（实测 HTTP 400 invalid_grant），
-// 只有重新登录才能救活。旧实现每轮额度轮询都会白打一次刷新 HTTP、回退旧
-// token、再用 401 清缓存，日志无限刷屏且永远不可能成功。故加进程内熔断：
-// 连续 MAX_REFRESH_FAILURES 次「需重登」失败后停止自动重试，等凭据真正变化
-// （用户重新登录 / 删除重录）时自动恢复。
-//
-// 本段的状态机与常量是 crate 内唯一的续期熔断实现，由 kimi 两条链路与
-// gemini.rs（Google refresh_token 链路）共用：改动会同时影响两个 provider，
-// 勿只按单条链路的语义单独修改。
+// ===== 应用内凭证的 OAuth 自动续期熔断 =====
 
-/// 自动续期连续失败多少次触发熔断。三条链路（CLI 凭据 resolve_request_token、
-/// 凭证体系 resolve_credential_token 与 gemini.rs 的 Google 刷新）共用同一
-/// 阈值，改这里即全部同时生效——不要给某条链路另立常量。
-///
+/// Kimi 网页登录和 Gemini 的 Google 刷新共用阈值。
 /// 为什么是 10：单次失败可能是服务端抖动或代理瞬时故障，凭证链路 120s 一轮，
 /// 连续 10 轮（约 20 分钟）仍失败才足以判定 refresh_token 已死；阈值太低会把
 /// 短暂网络问题误判为需重登，反而停掉了本可自愈的自动续期。
 pub(crate) const MAX_REFRESH_FAILURES: u32 = 10;
 
-/// 「需重登」类失败的文案前缀：refresh_failure_message 的 400/401/403 分支
-/// 必须以此开头，熔断按前缀分类错误串（先复用该常量拼文案，再单测锚定；
-/// 改文案必须同步本常量，勿只改一处）。
-const RELOGIN_FAILURE_PREFIX: &str = "refresh_token 已失效";
-
 /// 一次刷新尝试的结果（熔断只对 RequiresRelogin 计数）。
-/// pub(crate)：kimi 两条链路与 gemini.rs 的 Google 刷新共用一个分类口径。
+/// pub(crate)：Kimi 网页登录与 gemini.rs 的 Google 刷新共用一个分类口径。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RefreshOutcome {
     /// 刷新成功 → 计数清零并解除熔断
@@ -2126,197 +2045,6 @@ pub(crate) fn circuit_after_refresh(
         }
         // 网络抖动不计数也不清零：连续口径只针对「需重登」失败
         RefreshOutcome::NetworkFailure => (state, false),
-    }
-}
-
-/// 刷新错误串 → 熔断事件（纯函数）。「需重登」类只由 refresh_failure_message
-/// 的 400/401/403 分支产出，以 RELOGIN_FAILURE_PREFIX 开头；网络失败、响应
-/// 解析失败、缺少 access_token 等一律归网络类不计数（宁可少判也不误停续期）。
-fn classify_refresh_error(err: &str) -> RefreshOutcome {
-    if err.starts_with(RELOGIN_FAILURE_PREFIX) {
-        RefreshOutcome::RequiresRelogin
-    } else {
-        RefreshOutcome::NetworkFailure
-    }
-}
-
-/// 刷新失败的 HTTP 状态 + 响应体 → 用户可执行的中文原因（纯函数，便于单测）。
-///
-/// 为什么单独分类：实测（2026-10 本机真实凭据）服务端对失效的 refresh_token
-/// 返回 **HTTP 400**，体为
-/// `{"error":"invalid_grant","error_description":"The provided authorization grant is invalid"}`，
-/// 同时文件里的 access_token 走 `/usages` 也是 401——即「凭据已死，必须重新登录
-/// CLI」，不是网络问题。旧实现把所有非 401/403 一律写成「网络错误或服务不可用」，
-/// 用户看到 400 会以为是网络抖动，无从下手。
-fn refresh_failure_message(status: u16, body: Option<&str>) -> String {
-    match status {
-        400 | 401 | 403 => {
-            let detail = body.and_then(oauth_error_detail);
-            // 前缀用 RELOGIN_FAILURE_PREFIX 拼接（与熔断分类锚定，见该常量注释）
-            match detail {
-                Some(d) => {
-                    format!("{RELOGIN_FAILURE_PREFIX}（需重新登录 Kimi Code CLI）：{d}")
-                }
-                None => format!("{RELOGIN_FAILURE_PREFIX}（需重新登录 Kimi Code CLI）"),
-            }
-        }
-        _ => format!("刷新请求失败（网络错误或服务不可用）: HTTP {status}"),
-    }
-}
-
-/// 从 OAuth 错误响应体里摘出 error / error_description（纯函数）。
-/// 只取这两个固定字段，绝不整段回显响应体——错误体里可能夹带 token 类字段，
-/// 而这个字符串会进日志与面板文案。
-fn oauth_error_detail(body: &str) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_str(body).ok()?;
-    let err = v.get("error").and_then(|e| e.as_str()).map(str::trim);
-    let desc = v
-        .get("error_description")
-        .and_then(|d| d.as_str())
-        .map(str::trim);
-    match (err.filter(|s| !s.is_empty()), desc.filter(|s| !s.is_empty())) {
-        (Some(e), Some(d)) => Some(format!("{e}: {d}")),
-        (Some(e), None) => Some(e.to_string()),
-        (None, Some(d)) => Some(d.to_string()),
-        (None, None) => None,
-    }
-}
-
-/// 用 refresh_token 换新 access_token（ureq 自带 form 编码，代理复用额度
-/// 请求同一套）。返回的缓存条目由调用方决定只进内存，本函数不碰任何文件。
-fn refresh_oauth_token(refresh_token: &str, endpoints: KimiEndpoints) -> Result<OAuthTokenCache, String> {
-    // 错误分支需要读响应体才能给出可执行原因，故先取出 owned 的 Result 再分类
-    //（ureq 的 Error::Status 里带着 Response，map_err 拿到的只是引用，读不了体）。
-    let resp = match build_kimi_agent()
-        .post(&format!("{}/api/oauth/token", endpoints.oauth_host))
-        .send_form(&[
-            ("client_id", KIMI_OAUTH_CLIENT_ID),
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh_token),
-        ]) {
-        Ok(resp) => resp,
-        Err(ureq::Error::Status(code, resp)) => {
-            let body = resp.into_string().ok();
-            return Err(refresh_failure_message(code, body.as_deref()));
-        }
-        Err(e) => return Err(format!("刷新请求失败（网络错误或服务不可用）: {e}")),
-    };
-    let body: OAuthTokenResponse = resp
-        .into_json()
-        .map_err(|e| format!("解析刷新响应失败: {e}"))?;
-    let access_token = body
-        .access_token
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty())
-        .ok_or("刷新响应缺少 access_token")?;
-    // expires_in 缺失按 CLI 实测值 900 秒兜底
-    let expires_in_s = body.expires_in.unwrap_or(900).max(0);
-    let expires_at_ms = chrono::Utc::now().timestamp_millis() + expires_in_s.saturating_mul(1000);
-    Ok(OAuthTokenCache {
-        access_token,
-        expires_at_ms,
-    })
-}
-
-/// CLI 凭据链路的续期熔断状态（进程内，不持久化）。
-///
-/// 为什么不持久化：重启后最多再打 MAX_REFRESH_FAILURES 次刷新、再记同样多
-/// 条日志，代价可接受；若落盘则要在「重新登录检测」（指纹比对）之外再维护
-/// 过期清理逻辑，收益不抵复杂度。凭据文件 refresh_token 变化由指纹兜底恢复。
-static CLI_REFRESH_CIRCUIT: OnceLock<Mutex<RefreshCircuitState>> = OnceLock::new();
-
-fn cli_refresh_circuit() -> &'static Mutex<RefreshCircuitState> {
-    CLI_REFRESH_CIRCUIT.get_or_init(|| Mutex::new(RefreshCircuitState::default()))
-}
-
-/// 进入刷新前：记录/重置指纹，返回是否应跳过刷新（短持锁，HTTP 在锁外）。
-fn cli_circuit_before_refresh(credential_hash: u64) -> bool {
-    let mut state = cli_refresh_circuit()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (next, skip) = circuit_before_refresh(*state, credential_hash);
-    *state = next;
-    skip
-}
-
-/// 回写刷新结果：返回本次是否刚触发熔断（调用方据此打唯一一条汇总日志）。
-fn cli_circuit_after_refresh(credential_hash: u64, outcome: RefreshOutcome) -> bool {
-    let mut state = cli_refresh_circuit()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (next, just_tripped) = circuit_after_refresh(*state, credential_hash, outcome);
-    *state = next;
-    just_tripped
-}
-
-/// 解析额度请求的 Bearer token（含 OAuth 内存续期）。优先级：
-/// a. 内存缓存的新 access_token（未过期）；
-/// b. 直接使用当前凭据文件中未过期的 access_token；
-/// c. 文件 token 过期但有 refresh_token → POST 刷新端点换新（仅进内存
-///    缓存，不写文件）；连续「需重登」类失败达 MAX_REFRESH_FAILURES 次后
-///    熔断（CLI_REFRESH_CIRCUIT），之后跳过刷新直接走 d，直至凭据变化；
-/// d. 刷新失败（网络/HTTP 错误）或熔断中 → 回退文件旧 access_token 试一次，
-///    由 /usages 的 401 分支给出最终指引。
-/// 并发：锁只保护缓存读写，刷新 HTTP 在锁外执行，偶发重复刷新无害
-/// （refresh_token 可复用）。
-fn resolve_request_token(credential: &KimiCredential, endpoints: KimiEndpoints) -> Result<String, String> {
-    let key = login::cli_key(credential, endpoints);
-    let now_ms = chrono::Utc::now().timestamp_millis();
-
-    // a. 内存缓存（上次刷新得到的新 token；锁内只做读取判断）
-    {
-        let cache = oauth_token_cache()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(cached) = cache.as_ref().and_then(|c| c.for_key(key)) {
-            if token_usable(cached.expires_at_ms, now_ms) {
-                return Ok(cached.access_token.clone());
-            }
-        }
-    }
-
-    match credential {
-        KimiCredential::Plain(token) => Ok(token.clone()),
-        KimiCredential::OAuth(oauth) => {
-            // b. 文件 token 未过期 → 直接用并同步内存缓存
-            if token_usable(oauth.expires_at_ms, now_ms) {
-                return Ok(oauth.access_token.clone());
-            }
-            // c. 过期但有 refresh_token → 换新（只进内存，不写文件）
-            let credential_hash = u64::from_le_bytes(key[..8].try_into().unwrap());
-            if cli_circuit_before_refresh(credential_hash) {
-                // 熔断中：该 refresh_token 已连续被服务端判失效（只有重新登录
-                // 能救活），不再打刷新 HTTP、不再打逐轮日志；直接回退旧文件
-                // token，由 /usages 的 401 分支给出最终指引
-                return Ok(oauth.access_token.clone());
-            }
-            match refresh_oauth_token(&oauth.refresh_token, endpoints) {
-                Ok(fresh) => {
-                    let token = fresh.access_token.clone();
-                    *oauth_token_cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(Scoped(key, fresh));
-                    cli_circuit_after_refresh(credential_hash, RefreshOutcome::Success);
-                    Ok(token)
-                }
-                Err(e) => {
-                    // d. 刷新失败 → 回退旧 token 试一次
-                    let just_tripped = cli_circuit_after_refresh(
-                        credential_hash,
-                        classify_refresh_error(&e),
-                    );
-                    if just_tripped {
-                        // 只打一条汇总日志，之后静默（逐轮刷屏到此为止）
-                        eprintln!(
-                            "[agenthud-kimi] OAuth 续期连续 {MAX_REFRESH_FAILURES} 次失败（refresh_token 已失效），已停止自动重试；请重新登录 Kimi Code CLI 或在应用内重新网页登录"
-                        );
-                    } else {
-                        eprintln!(
-                            "[agenthud-kimi] OAuth token 自动续期失败（回退凭据文件 token 重试）: {e}"
-                        );
-                    }
-                    Ok(oauth.access_token.clone())
-                }
-            }
-        }
     }
 }
 
@@ -2569,9 +2297,12 @@ fn fetch_user_level_name(token: &str, endpoints: KimiEndpoints, key: LoginKey) -
 }
 
 fn fetch_live_rate_limits_uncached(
-    credential: &KimiCredential, endpoints: KimiEndpoints,
+    credential: &KimiCredential,
+    endpoints: KimiEndpoints,
 ) -> Result<Option<KimiRateLimits>, login::Failure> {
-    let token = resolve_request_token(credential, endpoints)?;
+    let token = credential
+        .token_at(chrono::Utc::now().timestamp_millis())
+        .map_err(login::Failure::Rejected)?;
     let agent = build_kimi_agent();
 
     let resp_result = agent
@@ -2580,13 +2311,12 @@ fn fetch_live_rate_limits_uncached(
         .set("Accept", "application/json")
         .call();
     let resp = resp_result.map_err(|e| match &e {
-        // OAuth token 被服务端拒绝：清空内存缓存，下次取 token 改走
-        // 重读凭据文件/刷新路径，避免无效 token 在缓存 TTL 内反复 401
-        ureq::Error::Status(401, _) | ureq::Error::Status(403, _) => {
-            clear_oauth_cache(login::cli_key(credential, endpoints));
-            login::Failure::Rejected("Kimi 授权失效，请重新登录 Kimi Code CLI 或检查 API Key".to_string())
-        }
-        _ => login::Failure::Other(format!("Kimi 实时额度请求失败（网络错误或服务不可用）: {e}")),
+        ureq::Error::Status(401, _) | ureq::Error::Status(403, _) => login::Failure::Rejected(
+            "Kimi 授权失效，请重新登录 Kimi Code CLI 或检查 API Key".to_string(),
+        ),
+        _ => login::Failure::Other(format!(
+            "Kimi 实时额度请求失败（网络错误或服务不可用）: {e}"
+        )),
     })?;
     let usages: KimiUsagesResponse = resp
         .into_json()
@@ -2596,8 +2326,13 @@ fn fetch_live_rate_limits_uncached(
     // user.membership.level。rate_limits_from_response 保持纯函数不动（单测
     // 直接断言其原始输出），合并只发生在真实调用侧。
     if let Some(entry) = limits.as_mut() {
-        let name_key = login::digest(&[endpoints.api_base, &token, entry.plan_type.as_deref().unwrap_or_default()]);
-        entry.plan_type = fetch_user_level_name(&token, endpoints, name_key).or(entry.plan_type.take());
+        let name_key = login::digest(&[
+            endpoints.api_base,
+            token,
+            entry.plan_type.as_deref().unwrap_or_default(),
+        ]);
+        entry.plan_type =
+            fetch_user_level_name(token, endpoints, name_key).or(entry.plan_type.take());
     }
     Ok(limits)
 }
@@ -2644,22 +2379,20 @@ fn limits_from_quota_entry(
 // ===== 通用凭证体系链路（provider="kimi"，~/.agenthud/credentials/kimi.json）=====
 //
 // 与上方 CLI 链路的关系（对齐 claude/cursor 先例）：本地 CLI 登录态继续走
-// resolve_request_token / fetch_live_rate_limits*（主面板额度卡，带缓存与
+// fetch_live_rate_limits*（主面板额度卡，带缓存与
 // 历史采样），凭证体系的每条凭证独立走本链路（get_provider_quota("kimi")，
 // 面板「其他账号」区），两路互不并入、避免双查询。
 //
 // 凭证语义：
 // - kind=apiKey：secret 即 API Key，直接作 Bearer（服务端与 OAuth token
 //   同一 usages 接口，不区分鉴权形态）；
-// - kind=token：secret 是 OAuth refresh_token（网页登录/CLI 凭据的
-//   refresh_token，实测非 rotation 型可复用），先换新 access_token 再查询；
+// - kind=token：使用 AgentHUD 网页登录的独立 refresh_token 获取访问令牌；
 // - region：凭证所属区域决定域名组（None/空按大陆 .com，与 CLI region
 //   文件语义一致）。
 
 /// 凭证链路的 access_token 内存缓存（key = credential_id）：token 型凭证
 /// 的 secret 是长效 refresh_token，access_token 短效（15 分钟），仅在缓存
-/// 缺失/过期时换新。并发口径与 CLI 链路 OAUTH_TOKEN_CACHE 一致——锁只保护
-/// 哈希表读写，换新 HTTP 在锁外执行，偶发重复换新无害（refresh_token 可复用）。
+/// 缺失/过期时换新。锁只保护哈希表读写，换新 HTTP 在锁外执行。
 static CREDENTIAL_TOKEN_CACHE: OnceLock<Mutex<HashMap<String, Scoped<OAuthTokenCache>>>> =
     OnceLock::new();
 
@@ -2679,10 +2412,19 @@ fn clear_credential_token_cache(credential_id: &str, key: LoginKey) {
 
 #[derive(Debug)]
 enum CredentialTokenFailure {
-    /// refresh_token 被服务端拒绝（401/403）→ 条目按 expired 处理，引导重新登录
+    /// refresh_token 被服务端拒绝（invalid_grant 或 401/403）→ 条目按 expired 处理，引导重新登录
     Rejected,
     /// 网络/服务不可用或响应异常 → 条目按 error 处理（不误导为过期）
     Network(String),
+}
+
+// Only explicit OAuth grant rejection should count toward the saved login's
+// failure limit. Never forward the response body to logs or IPC.
+fn saved_grant_rejected(status: u16, body: &str) -> bool {
+    matches!(status, 401 | 403)
+        || (status == 400
+            && serde_json::from_str::<serde_json::Value>(body)
+                .is_ok_and(|v| v["error"].as_str() == Some("invalid_grant")))
 }
 
 /// 用 refresh_token 换新 access_token（指定 oauth_host：凭证区域可能与
@@ -2701,9 +2443,17 @@ fn refresh_credential_token(
         ]);
     let resp = match resp {
         Ok(resp) => resp,
-        // refresh_token 被服务端拒绝：明确引导重新登录
-        Err(ureq::Error::Status(401, _)) | Err(ureq::Error::Status(403, _)) => {
-            return Err(CredentialTokenFailure::Rejected);
+        Err(ureq::Error::Status(status, response)) => {
+            let body = if status == 400 {
+                response.into_string().unwrap_or_default()
+            } else {
+                String::new()
+            };
+            return Err(if saved_grant_rejected(status, &body) {
+                CredentialTokenFailure::Rejected
+            } else {
+                CredentialTokenFailure::Network(format!("刷新登录凭证失败（HTTP {status}）"))
+            });
         }
         Err(e) => {
             return Err(CredentialTokenFailure::Network(format!(
@@ -2721,9 +2471,11 @@ fn refresh_credential_token(
         .ok_or(CredentialTokenFailure::Network(
             "刷新响应缺少 access_token".to_string(),
         ))?;
-    // expires_in 缺失按 CLI 实测值 900 秒兜底（与 CLI 链路同口径）
+    // expires_in 缺失按 CLI 实测值 900 秒兜底
     let expires_in_s = body.expires_in.unwrap_or(900).max(0);
-    let expires_at_ms = chrono::Utc::now().timestamp_millis() + expires_in_s.saturating_mul(1000);
+    let expires_at_ms = chrono::Utc::now()
+        .timestamp_millis()
+        .saturating_add(expires_in_s.saturating_mul(1000));
     Ok(OAuthTokenCache {
         access_token,
         expires_at_ms,
@@ -2731,7 +2483,7 @@ fn refresh_credential_token(
 }
 
 /// 凭证体系链路的续期熔断状态（key = credential_id，进程内，不持久化；阈值
-/// 与 CLI 链路共用 MAX_REFRESH_FAILURES）。
+/// 与 Gemini 共用 MAX_REFRESH_FAILURES）。
 ///
 /// 为什么不清理已删除凭证的状态：HashMap 体量极小（每条凭证一个定长状态），
 /// 且重新添加凭证必然带来新 secret → 指纹不同自动重置，无需删除钩子；
@@ -2994,16 +2746,19 @@ pub(crate) fn fetch_quota_entries(
 
 /// 翻译链路：本机 Kimi Code CLI 登录态是否可用于翻译（只读文件探测，不刷新）。
 pub(crate) fn has_local_translation_login() -> bool {
-    scan_cli_credentials(&kimi_code_root()).is_ok()
+    let root = kimi_code_root();
+    kimi_endpoints(&root).is_ok()
+        && scan_cli_credentials(&root)
+            .is_ok_and(|cred| cred.token_at(chrono::Utc::now().timestamp_millis()).is_ok())
 }
 
 /// 翻译链路：读取本机 CLI 登录态的 Bearer 与区域（api.kimi.ai → Some("global")）。
-/// 复用 resolve_request_token 的既有内存缓存/换新/熔断逻辑；错误为中文且不含
-/// secret。刷新失败时沿既有口径回退文件旧 token，由实际翻译请求的 401 兜底。
+/// 与额度查询共用只读检查。令牌过期后由 CLI 完成续期。
 pub(crate) fn local_translation_bearer() -> Result<(String, Option<String>), String> {
     let root = kimi_code_root();
     let endpoints = kimi_endpoints(&root)?;
-    let token = resolve_request_token(&scan_cli_credentials(&root)?, endpoints)?;
+    let credential = scan_cli_credentials(&root)?;
+    let token = credential.token_at(chrono::Utc::now().timestamp_millis())?.to_owned();
     let region = (endpoints.api_base == "https://api.kimi.ai/coding/v1")
         .then(|| "global".to_string());
     Ok((token, region))
@@ -3317,64 +3072,6 @@ mod tests {
         assert_eq!(probe(r#"{"apiKey":"  "}"#), None);
         assert_eq!(probe(r#"{"apiKey":123}"#), None);
         assert_eq!(probe(r#"{"other":"x"}"#), None);
-    }
-
-    /// OAuth 凭据识别：access_token + expires_at + refresh_token 三字段
-    /// 齐全才视为 OAuth 模式（expires_at 兼容秒/毫秒），任一缺失/为空/
-    /// 类型不符均降级（返回 None，走多键名探测）。
-    #[test]
-    fn oauth_credential_detection_and_expires_unit() {
-        let parse = |json: &str| {
-            parse_oauth_credential(&serde_json::from_str::<serde_json::Value>(json).unwrap())
-        };
-        // 三字段齐全（CLI 登录后的真实结构，expires_at 为秒）→ 折算毫秒
-        let cred = parse(
-            r#"{"access_token":"at","refresh_token":"rt","expires_at":1756000000,
-                "expires_in":900,"token_type":"Bearer","scope":"openid"}"#,
-        )
-        .expect("三字段齐全应识别为 OAuth");
-        assert_eq!(cred.access_token, "at");
-        assert_eq!(cred.refresh_token, "rt");
-        assert_eq!(cred.expires_at_ms, 1_756_000_000_000);
-        // expires_at 为毫秒 → 原样保留
-        let cred_ms =
-            parse(r#"{"access_token":"at","refresh_token":"rt","expires_at":1756000900000}"#)
-                .expect("毫秒 expires_at 应识别");
-        assert_eq!(cred_ms.expires_at_ms, 1_756_000_900_000);
-        // 字段带空白 → trim 后仍可用
-        let cred_pad =
-            parse(r#"{"access_token":" at ","refresh_token":" rt ","expires_at":1756000000}"#)
-                .expect("带空白字段应识别");
-        assert_eq!(cred_pad.access_token, "at");
-        assert_eq!(cred_pad.refresh_token, "rt");
-        // 缺任一字段 → 降级（非 OAuth）
-        assert!(
-            parse(r#"{"access_token":"at","expires_at":123}"#).is_none(),
-            "缺 refresh_token 应降级"
-        );
-        assert!(
-            parse(r#"{"refresh_token":"rt","expires_at":123}"#).is_none(),
-            "缺 access_token 应降级"
-        );
-        assert!(
-            parse(r#"{"access_token":"at","refresh_token":"rt"}"#).is_none(),
-            "缺 expires_at 应降级"
-        );
-        // 空串 / 非字符串 / expires_at 非整数 → 降级
-        assert!(parse(r#"{"access_token":"","refresh_token":"rt","expires_at":123}"#).is_none());
-        assert!(parse(r#"{"access_token":"at","refresh_token":"  ","expires_at":123}"#).is_none());
-        assert!(parse(r#"{"access_token":"at","refresh_token":"rt","expires_at":"123"}"#).is_none());
-        // 纯 apiKey 文件 → 非 OAuth
-        assert!(parse(r#"{"apiKey":"k-1"}"#).is_none());
-    }
-
-    /// expires_at 单位判别边界：秒 ×1000、毫秒原样、0 与负值安全折算。
-    #[test]
-    fn expires_at_unit_detection() {
-        assert_eq!(normalize_expires_at_ms(1_756_000_000), 1_756_000_000_000); // 秒
-        assert_eq!(normalize_expires_at_ms(1_756_000_000_000), 1_756_000_000_000); // 毫秒
-        assert_eq!(normalize_expires_at_ms(0), 0);
-        assert_eq!(normalize_expires_at_ms(-5), -5_000);
     }
 
     /// region 域名分流：global → .ai；mainland-cn/缺失/未知值 → 默认 .com。
@@ -4356,49 +4053,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    /// 刷新失败的分类（纯函数）：4xx 一律是「凭据已失效，需重新登录 CLI」，
-    /// 并把服务端的 error / error_description 带出来（实测 invalid_grant）；
-    /// 其余状态码才按网络/服务不可用措辞。
     #[test]
-    fn refresh_failure_message_classifies_status() {
-        // 本机真实响应体（2026-10 实测）
-        let real = r#"{"error":"invalid_grant","error_description":"The provided authorization grant is invalid"}"#;
-        let msg = refresh_failure_message(400, Some(real));
-        assert!(msg.contains("refresh_token 已失效"), "{msg}");
-        assert!(msg.contains("重新登录 Kimi Code CLI"), "{msg}");
-        assert!(msg.contains("invalid_grant"), "要带上服务端原因: {msg}");
-        assert!(
-            msg.contains("The provided authorization grant is invalid"),
-            "error_description 也要带: {msg}"
-        );
-
-        // 无 body / 坏 body：仍给可执行结论，但不编造原因
-        for status in [400u16, 401, 403] {
-            let msg = refresh_failure_message(status, None);
-            assert!(msg.contains("重新登录 Kimi Code CLI"), "{msg}");
-            assert!(!msg.contains("网络错误"), "4xx 不该说成网络问题: {msg}");
+    fn only_rejected_saved_grants_require_relogin() {
+        let invalid = r#"{"error":"invalid_grant","error_description":"private"}"#;
+        for status in [400, 401, 403] {
+            assert!(saved_grant_rejected(status, invalid));
         }
-        assert_eq!(
-            refresh_failure_message(401, Some("not json")),
-            "refresh_token 已失效（需重新登录 Kimi Code CLI）"
-        );
-        // 只有 error 或只有 error_description 也要能用
-        assert_eq!(
-            oauth_error_detail(r#"{"error":"invalid_client"}"#),
-            Some("invalid_client".to_string())
-        );
-        assert_eq!(
-            oauth_error_detail(r#"{"error_description":" revoked "}"#),
-            Some("revoked".to_string())
-        );
-        assert_eq!(oauth_error_detail(r#"{"error":"  "}"#), None);
-        assert_eq!(oauth_error_detail("{}"), None);
-        assert_eq!(oauth_error_detail("not json"), None);
-
-        // 5xx / 429 等：保持原网络/服务措辞 + 状态码
-        let msg = refresh_failure_message(503, Some(real));
-        assert!(msg.contains("网络错误或服务不可用"), "{msg}");
-        assert!(msg.contains("503"), "{msg}");
+        for status in [429, 500, 503] {
+            assert!(!saved_grant_rejected(status, invalid));
+        }
+        assert!(!saved_grant_rejected(400, "not json"));
+        assert!(!saved_grant_rejected(400, r#"{"error":"invalid_request"}"#));
+        let api_key = resolve_credential_token("demo", "apiKey", " demo ", "unused").unwrap();
+        assert_eq!(api_key, "demo");
     }
 
     /// 便捷：走一遍「进入刷新前」记录指纹，得到可回写结果的初始状态
@@ -4484,42 +4151,6 @@ mod tests {
             circuit_after_refresh(after_network, hash, RefreshOutcome::Success);
         assert_eq!(after_success.consecutive_failures, 0);
         assert!(!after_success.tripped);
-    }
-
-    /// 熔断分类与 refresh_failure_message 文案锚定：4xx（含无 body / 坏 body）
-    /// 归「需重登」，5xx 与网络/解析异常归网络类。改 refresh_failure_message
-    /// 的 400/401/403 前缀会让本测试先红（提示同步 RELOGIN_FAILURE_PREFIX）。
-    #[test]
-    fn classify_refresh_error_anchors_on_failure_message() {
-        let real = r#"{"error":"invalid_grant","error_description":"The provided authorization grant is invalid"}"#;
-        for status in [400u16, 401, 403] {
-            assert_eq!(
-                classify_refresh_error(&refresh_failure_message(status, Some(real))),
-                RefreshOutcome::RequiresRelogin,
-                "HTTP {status} 应归需重登"
-            );
-            assert_eq!(
-                classify_refresh_error(&refresh_failure_message(status, None)),
-                RefreshOutcome::RequiresRelogin,
-                "HTTP {status} 无 body 也应归需重登"
-            );
-        }
-        assert_eq!(
-            classify_refresh_error(&refresh_failure_message(503, Some(real))),
-            RefreshOutcome::NetworkFailure
-        );
-        assert_eq!(
-            classify_refresh_error("刷新请求失败（网络错误或服务不可用）: timeout"),
-            RefreshOutcome::NetworkFailure
-        );
-        assert_eq!(
-            classify_refresh_error("解析刷新响应失败: expected value"),
-            RefreshOutcome::NetworkFailure
-        );
-        assert_eq!(
-            classify_refresh_error("刷新响应缺少 access_token"),
-            RefreshOutcome::NetworkFailure
-        );
     }
 
     /// 指纹只用于区分凭据、不泄露内容：同 token 同 hash、不同 token 不同 hash。
