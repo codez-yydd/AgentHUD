@@ -61,7 +61,6 @@ import {
   listProviderCredentials,
   listRemoteDevices,
   remoteUsage,
-  remoteAgentQuotaSnapshots,
   remoteSnapshots,
   showNotification,
   switchAccount,
@@ -268,7 +267,7 @@ interface CursorEntry {
 
 // Live limits are login-specific, while stats and trends are date-specific.
 // Publish only the newest local request and never persist its subscription.
-function useLoginUsage<T extends ClaudeSnapshot | KimiSnapshot>(
+function useLoginUsage<T extends CodexSnapshot | ClaudeSnapshot | KimiSnapshot>(
   fetchUsage: (from: number, to: number, bucket: TrendBucket) => Promise<T>
 ) {
   const [live, setLive] = useState<Pick<T, "rate_limits" | "rate_limits_error"> | null>(null);
@@ -309,6 +308,20 @@ interface AgentEntry {
   error: string | null;
   refreshing: boolean;
   ts: number;
+}
+
+// Discard legacy login readings. Persist only the date-specific ledger.
+function restoreAgentCache(key: string) {
+  const raw = stripRefreshing(
+    migrateSplitCacheKey<AgentEntry>(key) ?? loadCacheByPrefix<AgentEntry>(key + "|")
+  );
+  for (const entry of Object.values(raw)) {
+    if (!entry.snapshot) continue;
+    const { stats, trend } = entry.snapshot;
+    entry.snapshot = entry.snapshot.no_local_logs ? null : { stats, trend, rate_limits: null };
+    entry.ts = 0;
+  }
+  return raw;
 }
 
 /** 「本地采集 + 远端合并」四源（Kimi / DSH / OpenCode / MiniMax Code）的
@@ -1026,27 +1039,11 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     }
   }, []);
   const [codexCache, setCodexCache] = useState<Record<string, AgentEntry>>(
-    () =>
-      stripRefreshing(
-        migrateSplitCacheKey<AgentEntry>("zbar-codex-cache") ??
-          loadCacheByPrefix<AgentEntry>("zbar-codex-cache|")
-      )
+    () => restoreAgentCache("zbar-codex-cache")
   );
   const [claudeCache, setClaudeCache] = useState<Record<string, AgentEntry>>(
     () => {
-      const raw = stripRefreshing(
-        migrateSplitCacheKey<AgentEntry>("zbar-claude-cache") ??
-          loadCacheByPrefix<AgentEntry>("zbar-claude-cache|")
-      );
-      // Discard legacy login-specific readings on restore. Only the local
-      // usage ledger belongs in the persisted, time-range keyed cache.
-      for (const entry of Object.values(raw)) {
-        if (entry.snapshot) {
-          const { stats, trend } = entry.snapshot;
-          entry.snapshot = entry.snapshot.no_local_logs ? null : { stats, trend, rate_limits: null };
-          entry.ts = 0;
-        }
-      }
+      const raw = restoreAgentCache("zbar-claude-cache");
       return LEGACY_SPEED_CACHE ? migrateSpeedEntries(raw) : raw;
     }
   );
@@ -1712,6 +1709,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     [syncConfig, syncEnabled, pricing, fxRate, scheduleAgentQuotaReload]
   );
 
+  const [codexLive, fetchLocalCodex] = useLoginUsage(fetchCodexUsage);
   const refreshCodexRange = useCallback(
     (
       df: string,
@@ -1724,7 +1722,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
         {
           source: "codex",
           label: "Codex",
-          fetchLocal: fetchCodexUsage,
+          fetchLocal: fetchLocalCodex,
           inflight: codexInflight.current,
           setCache: setCodexCache,
         },
@@ -1734,7 +1732,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
         to,
         bucket
       ),
-    [refreshAgentRange]
+    [refreshAgentRange, fetchLocalCodex]
   );
 
   const [claudeLive, fetchLocalClaude] = useLoginUsage(fetchClaudeUsage);
@@ -2384,89 +2382,46 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
       .catch(() => {});
   }, [syncEnabled, syncConfig]);
 
-  /** Agent 额度锚点缓存：每个本地日只取一次"今日 0 点前 ANCHOR_MAX_AGE_MS
-   *  窗口"的本机 + 远端快照（已走 mergeAgentQuotaSnapshots 多端合并口径去重），
-   *  供 calculateAgentQuotaDeltas 前置锚点修复"零点 ~ 今日首条采样"空档漏账。
-   *  30s 轮询主查询只查今日，锚点窗口若每轮都拉成本不可接受；跨天运行时
-   *  dayStart 变化自然触发重取。scope 绑定设备筛选与同步身份，变化时自动失效
-   *  重取（与下方 effect 的"设备切换作废上一轮结果"语义一致）。 */
+  // Remote snapshots lack a verifiable login marker. Keep the midnight
+  // baseline local and reload it when the active subscription changes.
   const agentQuotaAnchorsRef = useRef<{
     dayStart: number;
     scope: string;
     promise: Promise<AgentQuotaSnapshot[]>;
   } | null>(null);
-
-  /** 读取并合并今日 Agent 额度快照，供详情页与汇总页共用。 */
+  const quotaScope = JSON.stringify([
+    codexLive?.rate_limits?.login_period, claudeLive?.rate_limits?.login_period,
+    kimiLive?.rate_limits?.login_period, cursorCache[rangeKey(preset, custom)]?.snapshot?.login_period,
+  ]);
   const loadAgentQuotaDeltas = useCallback(() => {
     const reqId = ++agentQuotaReqId.current;
+    if (deviceFilter !== "local" && deviceFilter !== "all") {
+      setAgentQuotaDeltas({});
+      return;
+    }
     const from = todayStartMs();
     const to = Date.now() + 1;
-    const includeLocal = deviceFilter === "local" || deviceFilter === "all";
-    const localPromise = includeLocal ? getAgentQuotaHistory(from, to) : Promise.resolve([]);
-    const wantRemote = syncEnabled && deviceFilter !== "local" && !!syncConfig;
-    const remotePromise = wantRemote
-      ? remoteAgentQuotaSnapshots(from, to, deviceFilter === "all"
-          ? { excludeDevice: syncConfig!.device_id }
-          : { devices: deviceFilter })
-      : Promise.resolve([]);
-
-    // 锚点：每个本地日只取一次 0 点前 24h 窗口的快照，窗口口径、多端合并
-    // （同源同秒去重、取较高值）与主查询一致；本机分支遵循主查询
-    // localSelected 的规则（仅 local / all 档含本机快照，指定远端设备时
-    // 排除本机——本机可能是另一个账号，混进来会把远端设备序列的基线抬高），
-    // 远端分支与主查询一致（all 档排除本机设备，指定设备档只拉该设备）
-    const scope = `${deviceFilter}|${syncEnabled ? "1" : "0"}|${syncConfig?.device_id ?? ""}`;
-    const cachedAnchors = agentQuotaAnchorsRef.current;
-    let anchorsPromise: Promise<AgentQuotaSnapshot[]>;
-    if (cachedAnchors && cachedAnchors.dayStart === from && cachedAnchors.scope === scope) {
-      anchorsPromise = cachedAnchors.promise;
-    } else {
-      const anchorFrom = from - ANCHOR_MAX_AGE_MS;
-      const anchorRemotePromise = wantRemote
-        ? remoteAgentQuotaSnapshots(anchorFrom, from - 1, deviceFilter === "all"
-            ? { excludeDevice: syncConfig!.device_id }
-            : { devices: deviceFilter })
-        : Promise.resolve([]);
-      const anchorLocalPromise = includeLocal
-        ? getAgentQuotaHistory(anchorFrom, from - 1)
-        : Promise.resolve<AgentQuotaSnapshot[]>([]);
-      anchorsPromise = Promise.all([
-        anchorLocalPromise,
-        anchorRemotePromise.catch(() => []),
-      ])
-        // 先按同源同秒合并，再按窗口保留锚点，不在 Promise 中常驻整天的采样。
-        .then(([local, remote]) =>
-          Array.from(latestQuotaAnchors(mergeAgentQuotaSnapshots(local, remote), from).values())
-        )
-        // 整体失败按空处理：增量退回"今日首条起算"的旧口径；同时把锚点缓存
-        // 重置回 null（仅当缓存仍指向本轮 promise），空结果不缓存一整天、
-        // 下一轮可重试（远端分支单独失败不重置——此时本机锚点仍可用，属合理降级）
+    const cached = agentQuotaAnchorsRef.current;
+    if (!cached || cached.dayStart !== from || cached.scope !== quotaScope) {
+      const promise: Promise<AgentQuotaSnapshot[]> = getAgentQuotaHistory(from - ANCHOR_MAX_AGE_MS, from)
+        .then(rows => Array.from(latestQuotaAnchors(mergeAgentQuotaSnapshots(rows), from).values()))
         .catch(() => {
-          if (agentQuotaAnchorsRef.current?.promise === anchorsPromise) {
-            agentQuotaAnchorsRef.current = null;
-          }
+          if (agentQuotaAnchorsRef.current?.promise === promise) agentQuotaAnchorsRef.current = null;
           return [];
         });
-      agentQuotaAnchorsRef.current = { dayStart: from, scope, promise: anchorsPromise };
+      agentQuotaAnchorsRef.current = { dayStart: from, scope: quotaScope, promise };
     }
-
-    Promise.all([
-      localPromise,
-      remotePromise.catch(() => []),
-      anchorsPromise,
-    ])
-      .then(([local, remote, anchors]) => {
+    Promise.all([getAgentQuotaHistory(from, to), agentQuotaAnchorsRef.current!.promise])
+      .then(([local, anchors]) => {
         if (reqId !== agentQuotaReqId.current) return;
-        const merged = mergeAgentQuotaSnapshots(local, remote);
-        // 锚点快照（0 点前 24h 窗口）与今日序列同一数组传入：
-        // calculateAgentQuotaDeltas 把 ts < dayStartMs 的条目按分组键各取
-        // 最后一条作锚点前置，今日条目不受影响（请求序号守卫不变）
-        setAgentQuotaDeltas(calculateAgentQuotaDeltas([...anchors, ...merged], from, to));
+        setAgentQuotaDeltas(calculateAgentQuotaDeltas(
+          [...anchors, ...mergeAgentQuotaSnapshots(local)], from, to
+        ));
       })
       .catch(() => {
         if (reqId === agentQuotaReqId.current) setAgentQuotaDeltas({});
       });
-  }, [deviceFilter, syncConfig, syncEnabled]);
+  }, [deviceFilter, quotaScope]);
 
   // 刷新函数定义在数据源刷新函数之后，因此用 ref 让前面的完成回调
   // 能调用到最新的设备筛选与同步配置。
@@ -2828,6 +2783,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
       codex: curCodex.snapshot
         ? {
             ...curCodex.snapshot,
+            ...(deviceFilter === "all" || deviceFilter === "local" ? codexLive : null),
             stats: foldByModelStats(curCodex.snapshot.stats),
           }
         : curCodex.snapshot,
@@ -2888,6 +2844,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
       quota,
       todayDelta: todayDeltaMerged,
       agentQuotaDeltas: currentLoginDeltas(agentQuotaDeltas, {
+        codex: codexLive?.rate_limits?.login_period,
         claude: claudeLive?.rate_limits?.login_period,
         kimi: kimiLive?.rate_limits?.login_period,
         cursor: curCursor.snapshot?.login_period,
@@ -2915,6 +2872,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
       deviceFilter,
       curZai,
       curCodex,
+      codexLive,
       curClaude,
       claudeLive,
       kimiLive,

@@ -1074,21 +1074,17 @@ fn build_usage(
 /// Cursor 没有 5h/周窗口，只有套餐 Auto/API 百分比；billing_cycle_end 是
 /// RFC3339 字符串，这里转成毫秒时间戳供注入条/HUD 倒计时。未登录/无套餐
 /// 返回 None（该 Agent 本轮不出现）。
-pub(crate) fn cursor_agent() -> Option<HudBarAgent> {
-    let now = chrono::Utc::now().timestamp_millis();
-    let from = now - 30 * 24 * 3600 * 1000;
-    let snapshot = crate::cursor::fetch_cursor_snapshot(from, now).ok()?;
-    let plan = snapshot.plan.as_ref()?;
+fn cursor_agent(summary: crate::cursor::HudPlan) -> Option<(HudBarAgent, String)> {
+    let crate::cursor::HudPlan { plan, membership, cycle_end, period } = summary;
     // 免费账号（membership = free / hobby）在 usage-summary 里同样返回 plan，
     // 且 auto/api/total 恒 0、limit 0——单看「有没有百分比」会把免费档当成
     // 订阅，于是没订阅、当天也没用过的 Cursor 常驻在条上。这里按
     // membership 判「有没有订阅」，没订阅就不出额度条目（当天真用过的话，
     // 今日用量证据会把它以「仅用量」加回来）。
-    if !crate::cursor::plan_is_paid(snapshot.membership_type.as_deref(), plan) {
+    if !crate::cursor::plan_is_paid(membership.as_deref(), &plan) {
         return None;
     }
-    let reset = snapshot
-        .billing_cycle_end
+    let reset = cycle_end
         .as_deref()
         .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
         .map(|value| value.timestamp_millis());
@@ -1105,24 +1101,24 @@ pub(crate) fn cursor_agent() -> Option<HudBarAgent> {
     if quotas.is_empty() {
         None
     } else {
-        Some(HudBarAgent {
+        Some((HudBarAgent {
             id: "cursor".into(),
             source: "cursor".into(),
             account: None,
-            plan: plan_of(snapshot.membership_type.as_deref()),
+            plan: plan_of(membership.as_deref()),
             status: None,
             quotas,
             balance: None,
-        })
+        }, period))
     }
 }
 
 /// 只返回设置里开启的 Cursor 条目（注入额度线程用）。
-pub(crate) fn enabled_cursor_agent() -> Option<HudBarAgent> {
+fn enabled_cursor_agent() -> Option<(HudBarAgent, String)> {
     if !crate::agent_visibility::is_visible("cursor") {
         return None;
     }
-    cursor_agent()
+    cursor_agent(crate::cursor::hud_plan()?)
 }
 
 // ============================================================
@@ -1134,7 +1130,43 @@ pub(crate) fn enabled_cursor_agent() -> Option<HudBarAgent> {
 static LAST_POS: OnceLock<Mutex<Option<(f64, f64)>>> = OnceLock::new();
 /// 最后一次广播的额度快照（灵动岛首帧补拉用：窗口可能晚于数据线程启动，
 /// 只靠事件会错过首拍）
-static LAST_USAGE: OnceLock<Mutex<Option<HudBarUsage>>> = OnceLock::new();
+static LAST_USAGE: OnceLock<Mutex<Option<CachedUsage>>> = OnceLock::new();
+
+// Kept outside the serialized payload. A window opening between refreshes must
+// not replay a prior login's plan or quotas, even if the percentages coincide.
+#[derive(Clone)]
+struct CachedUsage {
+    at: Instant,
+    usage: HudBarUsage,
+    periods: LoginPeriods,
+}
+
+type LoginPeriods = [(&'static str, Option<String>); 4];
+
+fn current_periods() -> LoginPeriods {
+    [
+        ("codex", crate::codex::current_period()),
+        ("claude", crate::claude::current_period()),
+        ("kimi", crate::kimi::current_period()),
+        ("cursor", crate::cursor::current_period()),
+    ]
+}
+
+fn hide_changed_logins(agents: &mut [HudBarAgent], sampled: &LoginPeriods, current: &LoginPeriods) {
+    for agent in agents.iter_mut().filter(|a| a.status.is_none()) {
+        let Some((_, expected)) = sampled.iter().find(|(name, _)| *name == agent.source) else {
+            continue;
+        };
+        if expected.is_some() && current.iter().any(|(name, id)| *name == agent.source && id == expected) {
+            continue;
+        }
+        agent.account = None;
+        agent.plan = None;
+        agent.quotas.clear();
+        agent.balance = None;
+        agent.status = Some("unavailable".into());
+    }
+}
 /// 最后一次 Moved 事件时刻（毫秒，0 = 从未）：吸附守护的静默判定锚点
 static LAST_MOVED_AT: AtomicU64 = AtomicU64::new(0);
 /// 程序侧（吸附/扩窗/缩窗）落定的逻辑位置：随后到达的同位置 Moved 事件
@@ -1546,9 +1578,6 @@ fn feed_loop(app: AppHandle) {
     // ZCode 多账号：account_quotas 一次查全部快照。缓存 60s，与当前账号
     // 查询互斥使用（有快照时不再单查当前账号，避免同一账号出现两次）。
     let mut zai_accounts_cache: Option<QueryCache<Vec<crate::accounts::AccountQuotaEntry>>> = None;
-    // Cursor 套餐额度单独缓存：fetch_cursor_snapshot 可能拉 events（较慢），
-    // 60s 内复用，且只在该 agent 开启时查询
-    let mut cursor_cache: Option<QueryCache<HudBarAgent>> = None;
     let mut ocg_cache: Option<QueryCache<Vec<ProviderQuotaEntry>>> = None;
     let mut mmx_cache: Option<QueryCache<Vec<ProviderQuotaEntry>>> = None;
     let mut dsh_cache: Option<QueryCache<Vec<ProviderQuotaEntry>>> = None;
@@ -1646,12 +1675,14 @@ fn feed_loop(app: AppHandle) {
             let codex = crate::codex::fetch_live_rate_limits().ok().flatten();
             let claude = crate::claude::fetch_live_rate_limits().ok().flatten();
             let kimi = crate::kimi::fetch_live_rate_limits().ok().flatten();
-            if !cursor_cache.as_ref().is_some_and(|c| c.fresh()) {
-                cursor_cache = Some(QueryCache {
-                    at: Instant::now(),
-                    value: enabled_cursor_agent(),
-                });
-            }
+            // The shared Cursor cache checks the login on every tick.
+            let cursor = enabled_cursor_agent();
+            let periods = [
+                ("codex", codex.as_ref().and_then(|r| r.login_period.clone())),
+                ("claude", claude.as_ref().and_then(|r| r.login_period.clone())),
+                ("kimi", kimi.as_ref().and_then(|r| r.login_period.clone())),
+                ("cursor", cursor.as_ref().map(|(_, id)| id.clone())),
+            ];
             let mut agents = build_usage(
                 zai_cache.as_ref().and_then(|c| c.value.as_ref()),
                 codex.as_ref(),
@@ -1682,9 +1713,10 @@ fn feed_loop(app: AppHandle) {
                     );
                 }
             }
-            if let Some(cursor) = cursor_cache.as_ref().and_then(|c| c.value.as_ref()) {
-                agents.push(cursor.clone());
+            if let Some((cursor, _)) = cursor {
+                agents.push(cursor);
             }
+            hide_changed_logins(&mut agents, &periods, &current_periods());
             // 订阅证据：本拍真取到额度/余额的来源记进粘滞集合
             for agent in &agents {
                 if agent.status.is_none() {
@@ -1716,21 +1748,13 @@ fn feed_loop(app: AppHandle) {
             // 变化检测：agents 序列化字节不变则不 emit（倒计时由前端本地
             // 计算，无需按秒推送）
             let key = serde_json::to_string(&agents).unwrap_or_default();
+            let payload = HudBarUsage { ts, agents: agents.clone() };
+            // Refresh first-frame metadata on every tick, even on unchanged readings.
+            if let Ok(mut guard) = LAST_USAGE.get_or_init(Default::default).lock() {
+                *guard = Some(CachedUsage { at: Instant::now(), usage: payload.clone(), periods });
+            }
             if forced || cache.as_deref() != Some(key.as_str()) {
                 cache = Some(key);
-                // 广播（不是 emit_to 条窗口）：额度数据两个窗口都要——条页画
-                // 条目，卡片窗口画详情卡（卡片是独立 webview，拿不到 emit_to
-                // 只发给条的 payload，卡里就会是空数据）
-                let payload = HudBarUsage {
-                    ts,
-                    agents: agents.clone(),
-                };
-                if let Ok(mut guard) = LAST_USAGE
-                    .get_or_init(|| Mutex::new(None))
-                    .lock()
-                {
-                    *guard = Some(payload.clone());
-                }
                 let _ = app.emit(HUD_BAR_USAGE_EVENT, payload);
             }
             // 条目数变化 → 窗口尺寸自适应（拖拽中由 drag_geometry 接管，
@@ -2258,11 +2282,13 @@ pub fn hud_bar_state() -> Result<HudBarState, String> {
 
 /// 最近一次额度快照（灵动岛窗口启动晚于数据线程时补拉首帧）
 pub fn latest_usage() -> Option<HudBarUsage> {
-    LAST_USAGE
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .ok()
-        .and_then(|g| g.clone())
+    let mut cached = LAST_USAGE.get_or_init(Default::default).lock().ok()?.clone()?;
+    if cached.at.elapsed() >= QUERY_CACHE_TTL {
+        FORCE_PUSH.store(true, Ordering::Relaxed);
+        return None;
+    }
+    hide_changed_logins(&mut cached.usage.agents, &cached.periods, &current_periods());
+    Some(cached.usage)
 }
 
 /// 面板顶部按钮开关 HUD（异步命令：建窗必须投递回主线程；同步命令在主
@@ -4093,6 +4119,29 @@ mod tests {
             }],
             balance: None,
         }
+    }
+
+    #[test]
+    fn hud_first_frame_hides_changed_subscriptions_without_touching_other_sources() {
+        let mut agents = vec![quota_agent("codex"), quota_agent("cursor"), quota_agent("kimi"), quota_agent("zai")];
+        agents[0].plan = Some("old plan".into());
+        let sampled = [
+            ("codex", Some("first".into())), ("claude", None),
+            ("kimi", Some("same".into())), ("cursor", Some("signed-out".into())),
+        ];
+        let mut current = sampled.clone();
+        current[0].1 = Some("second".into());
+        current[3].1 = None;
+        hide_changed_logins(&mut agents, &sampled, &current);
+        assert!(agents[0].plan.is_none());
+        for entry in &agents[..2] {
+            assert!(entry.quotas.is_empty());
+            assert_eq!(entry.status.as_deref(), Some("unavailable"));
+        }
+        assert_eq!(agents[2].quotas.len(), 1);
+        assert_eq!(agents[3].quotas.len(), 1);
+        let wire = serde_json::to_string(&agents).unwrap();
+        assert!(!wire.contains("old plan") && !wire.contains("signed-out"));
     }
 
     fn names(agents: &[HudBarAgent]) -> Vec<&str> {

@@ -131,7 +131,8 @@ export function QuotaPage({ onOpenTask }: { onOpenTask: (target: TaskReminder) =
   );
   const stats = useMemo(() => trendStatsOf(points), [points]);
   const loginPeriod = usesLoginPeriod(selected?.source);
-  const trendRange = t(loginPeriod ? "dashboard.quota.loginRange" : "dashboard.overview.range.90d");
+  const codexPeriod = selected?.source === "codex";
+  const trendRange = t(codexPeriod ? "dashboard.quota.codexRange" : loginPeriod ? "dashboard.quota.loginRange" : "dashboard.overview.range.90d");
   // A new login can have just one measurement. Keep the point at the
   // right edge and give the time labels at least a minute of separation.
   const trendEnd = Math.max(nowMs, points[points.length - 1]?.ts ?? 0);
@@ -407,7 +408,7 @@ export function QuotaPage({ onOpenTask }: { onOpenTask: (target: TaskReminder) =
                       points={points}
                       fromMs={trendStart}
                       toMs={trendEnd}
-                      footnote={loginPeriod ? t("dashboard.quota.loginPeriodHint") : undefined}
+                      footnote={codexPeriod ? t("dashboard.quota.codexPeriodHint") : loginPeriod ? t("dashboard.quota.loginPeriodHint") : undefined}
                       color={quotaTone(stats?.current ?? 100)}
                     />
                   </>

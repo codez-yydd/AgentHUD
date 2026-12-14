@@ -396,6 +396,9 @@ export const dashboard = {
   "dashboard.quota.updatedAgo": "更新 {time}",
   "dashboard.quota.staleData": "数据较旧",
   // 卡底 90 天迷你剩余曲线：标题行文案 + 折线容器的悬停说明
+  "dashboard.quota.codexPeriod": "{window} · 当前账号走势",
+  "dashboard.quota.codexRange": "当前账号与套餐",
+  "dashboard.quota.codexPeriodHint": "仅显示本机可核对的当前账号和套餐读数。缺少账号或套餐标识时，只显示本次登录期间的读数。",
   "dashboard.quota.loginPeriod": "{window} · 本次登录走势",
   "dashboard.quota.loginRange": "本次登录",
   "dashboard.quota.loginPeriodHint": "仅显示本机连续登录期间的读数。重启应用、凭证更新或套餐变化后重新开始。",
@@ -438,7 +441,7 @@ export const dashboard = {
 
   // 页脚口径说明（数据来源 / 粒度 / 保留期 / 风险分级）
   "dashboard.quota.footnote":
-    "本机保留近 90 天的额度采样。Claude、Kimi、Gemini CLI 和 Cursor 仅展示本次连续登录期间的读数。智谱按账号指纹分组，其他凭证按备注名分组，Codex 按来源分组。仅提供按量付费余额的服务不在此页展示。点击「刷新」可更新采样。整体余量取各窗口剩余百分比的平均值，剩余不超过 20% 标为「告急」，超过 20% 且不超过 50% 标为「偏低」。",
+    "本机保留近 90 天的额度采样。Claude、Kimi、Gemini CLI 和 Cursor 仅展示本次连续登录期间的读数。智谱按账号指纹分组，其他凭证按备注名分组，Codex 按本机可确认的账号和套餐分组。仅提供按量付费余额的服务不在此页展示。点击「刷新」可更新采样。整体余量取各窗口剩余百分比的平均值，剩余不超过 20% 标为「告急」，超过 20% 且不超过 50% 标为「偏低」。",
 
   // ===== 同步与设备页（大窗）：本机状态卡 / 设备表 / 数据管理 =====
   // 相对时间（沿面板 sync.* 同款措辞，键独立以兼顾本页语境）

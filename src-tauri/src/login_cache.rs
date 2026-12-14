@@ -23,6 +23,9 @@ pub(crate) trait Login {
     fn rejected(error: &Self::Error) -> bool;
     fn plan(&self, limits: &Self::Limits) -> Option<String>;
     fn bind(&self, limits: &mut Self::Limits, period: String);
+    fn verified_period(&self, _limits: &Self::Limits) -> Option<String> {
+        None
+    }
 }
 
 struct Entry<V, E> {
@@ -77,6 +80,15 @@ impl<L: Login> LiveCache<L> {
             state.in_flight = None;
             self.wake.notify_all();
         }
+    }
+
+    pub(crate) fn period_for(&self, key: Key) -> Option<String> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .period
+            .as_ref()
+            .filter(|p| p.login == key)
+            .map(|p| p.id.clone())
     }
 
     pub(crate) fn period(&self) -> Option<String> {
@@ -148,15 +160,16 @@ impl<L: Login> LiveCache<L> {
             match &mut value {
                 Ok(Some(limits)) => {
                     let plan = current.plan(limits);
-                    if state
-                        .period
-                        .as_ref()
-                        .is_none_or(|p| p.login != id || p.plan != plan)
-                    {
+                    let verified = current.verified_period(limits);
+                    if state.period.as_ref().is_none_or(|p| {
+                        p.login != id
+                            || p.plan != plan
+                            || verified.as_ref().is_some_and(|id| id != &p.id)
+                    }) {
                         state.period = Some(Period {
                             login: id,
                             plan,
-                            id: uuid::Uuid::new_v4().to_string(),
+                            id: verified.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
                         });
                     }
                     if let Some(period) = &state.period {

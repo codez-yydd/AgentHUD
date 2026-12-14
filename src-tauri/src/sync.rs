@@ -3206,7 +3206,8 @@ mod tests {
                 .collect(),
         };
         let mut cfg = SyncConfig::default();
-        let codex = sample("codex", &["hour5", "codex_30d"], 10);
+        let mut codex = sample("codex", &["hour5", "codex_30d"], 10);
+        codex.login_period = Some("local-codex-period".into());
         let cursor = sample("cursor", &["cursor_total"], 20);
         let mut old = QuotaBatch::default();
         old.include(codex.clone(), &cfg, 11);
@@ -3222,6 +3223,8 @@ mod tests {
         assert_eq!(upgraded.pending.len(), 2);
         assert_eq!(upgraded.pending[1].windows.len(), 1);
         assert_eq!(upgraded.pending[1].windows[0].key, "codex_30d");
+        assert!(old.pending[0].login_period.is_none());
+        assert!(upgraded.pending[1].login_period.is_none());
         assert_eq!(upgraded.legacy_max, None);
         upgraded.confirm_extended(&mut cfg, 11);
         assert_eq!(cfg.last_uploaded_extended_quota_ts, 0);

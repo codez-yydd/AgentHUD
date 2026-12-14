@@ -1269,11 +1269,31 @@ struct CodexUsageRequest {
 /// 本地导入库统计 + 趋势（含花费，与 get_trend 同款计算）+ 最新订阅额度。
 #[derive(Debug, Serialize)]
 struct CodexSnapshot {
+    no_local_logs: bool,
     stats: db::Stats,
     trend: Vec<TrendBucket>,
     rate_limits: Option<codex::CodexRateLimits>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     mode_usage: Vec<codex::ModeUsageBucket>,
+}
+
+fn codex_snapshot(
+    stats: db::Stats,
+    trend: Vec<TrendBucket>,
+    mode_usage: Vec<codex::ModeUsageBucket>,
+    missing_dir: bool,
+    rate_limits: Option<codex::CodexRateLimits>,
+) -> Result<CodexSnapshot, String> {
+    if missing_dir && rate_limits.as_ref().is_none_or(|r| r.login_period.is_none()) {
+        return Err("未找到 Codex 会话目录或可用的订阅额度".into());
+    }
+    Ok(CodexSnapshot {
+        no_local_logs: stats.earliest_ms.is_none() && rate_limits.is_some(),
+        stats,
+        trend,
+        rate_limits,
+        mode_usage,
+    })
 }
 
 /// 拉取 Codex 用量快照（本地 sessions jsonl 增量导入 + 聚合查询）。
@@ -1286,40 +1306,27 @@ async fn get_codex_usage(req: CodexUsageRequest) -> Result<CodexSnapshot, String
         // stats/trend/花费折算无数据依赖：先起线程发 HTTP，本线程继续
         // 本地查询，最后 join 取结果——cache miss 时 HTTP（最坏 10s）不再
         // 串行阻塞本地聚合。采样写入只看 freshness，语义不变。
-        let quota_account = codex::current_quota_account();
-        let live_handle = std::thread::spawn(codex::fetch_live_rate_limits_with_freshness);
-        let stats = codex::query_stats(req.from_ms, req.to_ms)?;
-        if let Ok(added) = codex::backfill_today_rate_limit_history() {
-            if added > 0 {
-                eprintln!("[agenthud-codex] 已补齐今日 {added} 条额度快照");
-            }
-        }
-        let (buckets, mode_usage) =
-            codex::query_trend_and_modes(req.from_ms, req.to_ms, &req.bucket, req.with_modes)?;
-        let pricing = load_pricing().unwrap_or_default();
-
-        // 额度：优先实时接口（wham/usage，参照 CodexBar，60s 缓存），
-        // 失败（未登录/网络不通/接口变更）静默降级到本地快照（已滤过期窗口）
-        let live_rate_limits = live_handle
-            .join()
-            .unwrap_or_else(|_| Err("实时额度线程异常退出".to_string()))
-            .and_then(|live| {
-                if quota_account == codex::current_quota_account() {
-                    Ok(live)
-                } else {
-                    Err("Codex 账号在查询期间已切换".into())
-                }
-            });
-        let rate_limits = match &live_rate_limits {
-            Ok((live, _)) => live
-                .clone()
-                .or_else(|| codex::latest_rate_limits().ok().flatten()),
-            Err(_) => codex::latest_rate_limits().ok().flatten(),
+        let login = codex::current_key();
+        let live_handle = std::thread::spawn(codex::panel_limits);
+        let missing_dir = matches!(codex::sessions_dir_path().try_exists(), Ok(false));
+        let stats = if missing_dir {
+            db::Stats { from_ms: req.from_ms, to_ms: req.to_ms, ..Default::default() }
+        } else {
+            codex::query_stats(req.from_ms, req.to_ms)?
         };
-        // 只有实时接口成功返回的值才写入历史；本地 rate_limits_state 是旧快照，
-        // 网络失败时不能重复采样，避免把陈旧数据伪装成今日用量。
-        if let Ok((Some(live), true)) = live_rate_limits {
-            append_agent_quota_snapshot("codex", live.plan_type.clone(), live.windows());
+        let (buckets, mode_usage) = if stats.earliest_ms.is_none() {
+            (Vec::new(), Vec::new())
+        } else {
+            codex::query_trend_and_modes(req.from_ms, req.to_ms, &req.bucket, req.with_modes)?
+        };
+        let pricing = load_pricing().unwrap_or_default();
+        let rate_limits = live_handle.join().unwrap_or_default();
+        if let Some(live) = rate_limits.as_ref().filter(|r| codex::confirmed(r)) {
+            if !missing_dir {
+                if let Err(error) = codex::backfill(live) {
+                    eprintln!("[agenthud-codex] 无法补齐本机额度历史: {error}");
+                }
+            }
         }
 
         // 花费计算与 get_trend 完全同款：桶内按模型聚合后用 cost_for 求和。
@@ -1344,12 +1351,11 @@ async fn get_codex_usage(req: CodexUsageRequest) -> Result<CodexSnapshot, String
             })
             .collect();
 
-        Ok(CodexSnapshot {
-            stats,
-            trend,
-            rate_limits,
-            mode_usage,
-        })
+        let rate_limits = rate_limits.filter(|r| {
+            login.is_some() && login == codex::current_key()
+                && (r.login_period.is_none() || codex::confirmed(r))
+        });
+        codex_snapshot(stats, trend, mode_usage, missing_dir, rate_limits)
     })
     .await
     .map_err(|e| format!("Codex 查询任务失败: {e}"))?
@@ -1818,20 +1824,6 @@ async fn get_minimaxcode_debug() -> Result<minimaxcode::MinimaxcodeDebugInfo, St
     tauri::async_runtime::spawn_blocking(minimaxcode::debug_info)
         .await
         .map_err(|e| format!("MiniMax Code 诊断任务失败: {e}"))?
-}
-
-fn append_agent_quota_snapshot(
-    source: &str,
-    plan_type: Option<String>,
-    windows: Vec<agent_quota_history::AgentQuotaWindow>,
-) {
-    append_agent_quota_snapshot_at(
-        source,
-        plan_type,
-        chrono::Local::now().timestamp_millis(),
-        windows,
-        None,
-    );
 }
 
 fn append_agent_quota_snapshot_at(
@@ -4387,6 +4379,20 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_quota_without_logs_requires_live_confirmation() {
+        let build = |limits| codex_snapshot(db::Stats::default(), vec![], vec![], true, limits);
+        let mut limits = codex::CodexRateLimits {
+            thirty_day_pct: Some(0.0), ..Default::default()
+        };
+        assert!(build(None).is_err());
+        assert!(build(Some(limits.clone())).is_err());
+        limits.login_period = Some("active".into());
+        let snapshot = build(Some(limits)).unwrap();
+        assert!(snapshot.no_local_logs && snapshot.trend.is_empty() && snapshot.mode_usage.is_empty());
+        assert_eq!(snapshot.rate_limits.unwrap().thirty_day_pct, Some(0.0));
+    }
 
     #[test]
     fn kimi_quota_without_logs_requires_a_confirmed_current_login() {

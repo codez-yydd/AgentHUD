@@ -7,7 +7,6 @@ import type {
   DeviceInfo,
   QuotaSnapshot,
   RemoteSnapshot,
-  RemoteAgentQuotaSnapshot,
   RemoteUsage,
   SyncConfig,
   WeeklyTokenBucket,
@@ -21,7 +20,6 @@ import {
   getSyncConfig,
   listAccounts,
   listRemoteDevices,
-  remoteAgentQuotaSnapshots,
   remoteSnapshots,
   remoteUsage,
   selectableRemoteDevices,
@@ -432,7 +430,6 @@ export function CompareContent({ agentVisibility }: Props) {
       let localHistory: QuotaSnapshot[] = [];
       let remoteHistory: RemoteSnapshot[] = [];
       let localAgentHistory: AgentQuotaSnapshot[] = [];
-      let remoteAgentHistory: RemoteAgentQuotaSnapshot[] = [];
       let accounts: AccountMeta[] | null = null;
       const historyTasks: Promise<unknown>[] = [];
       if (wantLocal) {
@@ -464,15 +461,6 @@ export function CompareContent({ agentVisibility }: Props) {
             })
         );
       }
-      if (wantRemote && syncConfig && snapshotOpts) {
-        historyTasks.push(
-          remoteAgentQuotaSnapshots(fromMs, nowMs, snapshotOpts)
-            .then((history) => (remoteAgentHistory = history))
-            .catch(() => {
-              // 汇总页保留本机快照；指定设备没有远端快照时仍显示其他可用数据。
-            })
-        );
-      }
       if (enabledAgents.includes("zai")) {
         historyTasks.push(
           listAccounts()
@@ -489,10 +477,7 @@ export function CompareContent({ agentVisibility }: Props) {
         localHistory,
         remoteHistory.map(toQuotaSnapshot)
       );
-      const mergedAgentSnapshots = mergeAgentQuotaSnapshots(
-        localAgentHistory,
-        remoteAgentHistory
-      );
+      const mergedAgentSnapshots = mergeAgentQuotaSnapshots(localAgentHistory);
       const seriesData = buildQuotaSeries(
         weekSlots,
         snapshots,

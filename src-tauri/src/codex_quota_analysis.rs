@@ -250,6 +250,7 @@ pub(crate) fn clear_history() -> Result<(), String> {
         crate::codex::open_codex_db()?
             .execute_batch(
                 "BEGIN;
+                DELETE FROM codex_quota_periods;
                 DELETE FROM codex_quota_observations;
                 DELETE FROM codex_quota_rollout_observations;
                 COMMIT;",

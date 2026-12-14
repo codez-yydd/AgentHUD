@@ -33,21 +33,37 @@ try {
     source, ts, plan_type: null, windows: [{ key, used_pct, reset_at: 90000 }],
   });
   const mixed = mergeAgentQuotaSnapshots([
-    snapshot("codex", 1000, "weekly", 98),
-    snapshot("codex", 2000, "codex_30d", 0),
-    snapshot("codex", 3000, "codex_30d", 10),
+    { ...snapshot("codex", 1000, "weekly", 98), login_period: "x" },
+    { ...snapshot("codex", 2000, "codex_30d", 0), login_period: "x" },
+    { ...snapshot("codex", 3000, "codex_30d", 10), login_period: "x" },
     { ...snapshot("cursor", 1000, "cursor_auto", 99), login_period: "c" },
     { ...snapshot("cursor", 2000, "cursor_total", 20), login_period: "c" },
     { ...snapshot("cursor", 3000, "cursor_total", 25), login_period: "c" },
-  ], [
-    snapshot("codex", 3100, "codex_30d", 15),
-    snapshot("cursor", 3100, "cursor_total", 100),
+    { ...snapshot("codex", 3100, "codex_30d", 15), login_period: "x" },
+    { ...snapshot("codex", 3200, "codex_30d", 99), device_id: "remote", login_period: "x" },
+    { ...snapshot("cursor", 3100, "cursor_total", 100), device_id: "remote" },
     snapshot("claude", 4000, "codex_30d", 75),
     snapshot("codex", 4000, "cursor_total", 60),
   ]);
   assert.equal(mixed.length, 6);
   const delta = calculateAgentQuotaDeltas(mixed, 0, 5000);
   assert.equal(delta.codex.codex_30d.pct, 15);
+  assert.equal(currentLoginDeltas(delta, { codex: "other" }).codex, undefined);
+  assert.equal(currentLoginDeltas(delta, { codex: "x" }).codex.codex_30d.pct, 15);
+  const codexSwitch = [
+    { ...snapshot("codex", 900, "weekly", 1), login_period: "previous" },
+    { ...snapshot("codex", 1100, "weekly", 95), login_period: "previous" },
+    { ...snapshot("codex", 1200, "weekly", 0), login_period: "new" },
+    { ...snapshot("codex", 2300, "weekly", 4), login_period: "new" },
+    { ...snapshot("codex", 3200, "weekly", 90), login_period: "new", device_id: "remote" },
+    snapshot("codex", 4000, "weekly", 99),
+  ];
+  assert.equal(calculateAgentQuotaDeltas(codexSwitch, 1000, 5000).codex.weekly.pct, 4);
+  assert.deepEqual(mergeAgentQuotaSnapshots(codexSwitch).map(row => row.ts), [1200, 2300]);
+  assert.equal(model.buildCockpitSeries({ zai: [], provider: [], agent: codexSwitch, accounts: null })[0].windows[0].samples.length, 2);
+  for (const lang of [zh, en]) {
+    for (const key of ["codexRange", "codexPeriod", "codexPeriodHint"]) assert(lang[`dashboard.quota.${key}`]);
+  }
   assert.equal(delta.cursor.cursor_total.pct, 5);
   const overviewQuotas = agentQuotasFrom(mixed);
   assert.equal(overviewQuotas.get("codex").remainingPct, 85);
@@ -81,10 +97,10 @@ try {
   const first = claudeReading("two", 2200, 10);
   const second = claudeReading("two", 3800, 14);
   const otherDevice = { ...claudeReading("two", 2250, 99), device_id: "demo" };
-  const localOnly = mergeAgentQuotaSnapshots([second, previous, first], [otherDevice]);
+  const localOnly = mergeAgentQuotaSnapshots([second, previous, first, otherDevice]);
   assert.deepEqual(localOnly, [first, second]);
-  assert.deepEqual(mergeAgentQuotaSnapshots([], [otherDevice]), []);
-  assert.deepEqual(mergeAgentQuotaSnapshots([snapshot("claude", 100, "weekly", 55)], []), []);
+  assert.deepEqual(mergeAgentQuotaSnapshots([otherDevice]), []);
+  assert.deepEqual(mergeAgentQuotaSnapshots([snapshot("claude", 100, "weekly", 55)]), []);
   const yesterday = claudeReading("one", 900, 2);
   const measured = calculateAgentQuotaDeltas([yesterday, first, second], 1000, 4000);
   assert.deepEqual(measured.claude.weekly, { pct: 4, samples: 2, login_period: "two" });
@@ -109,14 +125,14 @@ try {
   assert.deepEqual(claudeSeries([previous, ...budgetHistory])[0].windows.map(w => w.key), ["claude_budget"]);
   assert.equal(claudeSeries([previous, first, second])[0].windows[0].samples.length, 2);
   const cursorApi = { ...snapshot("cursor", 5500, "cursor_api", 12), login_period: "new" };
-  const switched = mergeAgentQuotaSnapshots([...mixed, cursorApi], [
+  const switched = mergeAgentQuotaSnapshots([...mixed, cursorApi,
     { ...cursorApi, device_id: "remote", windows: snapshot("cursor", 5500, "cursor_api", 99).windows },
   ]);
   assert.equal(switched.filter(s => s.source === "cursor").length, 1);
   assert.equal(agentQuotasFrom(switched).get("cursor").remainingPct, 88);
   assert.equal(currentLoginDeltas(delta, { cursor: "new" }).cursor, undefined);
   assert.equal(currentLoginDeltas(delta, { cursor: "c" }).cursor.cursor_total.pct, 5);
-  assert.deepEqual(mergeAgentQuotaSnapshots([snapshot("cursor", 1, "cursor_auto", 99)], []), []);
+  assert.deepEqual(mergeAgentQuotaSnapshots([snapshot("cursor", 1, "cursor_auto", 99)]), []);
 
   const gemini = (ts, login_period, values) => ({
     source: "gemini", ts, login_period, plan_type: "Workspace",
@@ -125,7 +141,8 @@ try {
   const models = mergeAgentQuotaSnapshots([
     gemini(1000, "old", { pro: 93 }), gemini(2100, "active", { pro: 5, flash_lite: 80 }),
     gemini(3200, "active", { pro: 12, flash: 0, flash_lite: 100 }),
-  ], [gemini(4400, "active", { pro: 99 })]);
+    { ...gemini(4400, "active", { pro: 99 }), device_id: "remote" },
+  ]);
   assert.equal(models.length, 2);
   const geminiSeries = claudeSeries(models)[0];
   assert.equal(geminiSeries.label, "Gemini CLI");
@@ -146,7 +163,7 @@ try {
     ...snapshot("kimi", ts, "monthly", pct), login_period,
   });
   const kimiRows = [kimiMonth(2100, 93, "kimi-old"), kimiMonth(2200, 0), kimiMonth(3400, 25)];
-  const combined = mergeAgentQuotaSnapshots([...kimiRows, first, second], [
+  const combined = mergeAgentQuotaSnapshots([...kimiRows, first, second,
     { ...kimiMonth(3499, 100), device_id: "remote" },
   ]);
   assert.equal(combined.length, 4);

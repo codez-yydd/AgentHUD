@@ -40,7 +40,8 @@ jobs:
             island::notify::tasks:: island::notify::tests::reminder_targets_are_private \
             island::tests::notify_module_lists_are_normalized main_window::tests:: \
             request_logs::tests::pre_query_import request_logs::tests::only_registered_sync_sources \
-            fixed_30d_live_and_scoped_cache sync::tests::extended_quota_replays_only_unconfirmed_windows \
+            codex::login:: codex_quota_without_logs fixed_30d_live_and_scoped_cache \
+            hud_bar::tests::hud_first_frame sync::tests::extended_quota_replays_only_unconfirmed_windows \
             community_quota_samples subscription_quota:: gemini:: claude::tests:: \
             claude::live_cache:: claude::usage:: kimi:: cursor:: kimi_quota_without_logs claude_quota_without_logs \
             sync::tests::claude_upload_never sync::tests::kimi_upload_never sync::tests::gemini_upload_never \

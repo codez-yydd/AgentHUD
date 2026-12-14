@@ -14,7 +14,7 @@
 //! - token_count 事件本身不带模型名，用同文件内最近的 turn_context 事件
 //!   payload.model 归因（会话开始前的事件模型留空 ""）。
 //! - rate_limits 仅 ChatGPT 订阅登录模式非空（custom provider 全为 null），
-//!   最新快照存 rate_limits_state 单行表，resets_at 由 Unix 秒转毫秒。
+//!   额度回退只使用账号已确认且未过期的快照。resets_at 由 Unix 秒转毫秒。
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -23,7 +23,8 @@ use std::io::{BufRead, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use chrono::{Datelike, Local, TimeZone};
+mod login;
+pub(crate) use login::{backfill, confirmed, current_key, current_period, fetch_live_rate_limits, panel_limits};
 
 use crate::agent_quota_history;
 use crate::codex_quota_analysis::{account_scope, QuotaContext};
@@ -148,6 +149,12 @@ pub(crate) const SCHEMA_SQL: &str = "PRAGMA journal_mode=WAL;
         observed_at INTEGER NOT NULL,
         used_pct REAL NOT NULL,
         reset_at INTEGER
+     );
+     CREATE TABLE IF NOT EXISTS codex_quota_periods (
+        account_scope TEXT PRIMARY KEY,
+        plan_type TEXT NOT NULL,
+        period TEXT NOT NULL,
+        started_at INTEGER NOT NULL
      );
      CREATE TABLE IF NOT EXISTS codex_quota_observations (
         account_scope TEXT NOT NULL,
@@ -470,6 +477,8 @@ fn latest_model_before_offset(path: &Path, before_offset: u64) -> Result<String,
 /// 查询用的最新额度快照（resets_at 已转为毫秒）
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CodexRateLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_period: Option<String>,
     pub plan_type: Option<String>,
     pub primary_pct: Option<f64>,
     /// 5 小时窗口重置时间（毫秒时间戳）
@@ -559,6 +568,7 @@ fn to_rate_limits(r: &RateLimitsPayload) -> CodexRateLimits {
     result
 }
 
+#[cfg(test)]
 fn agent_windows_from_rate_limits(
     r: &RateLimitsPayload,
 ) -> Vec<agent_quota_history::AgentQuotaWindow> {
@@ -1044,7 +1054,7 @@ fn import_lock() -> &'static Mutex<()> {
 /// 导入，前端 30s 一轮 × 4 个预设范围 × 多个命令会放大到十余次"锁 + 开库 +
 /// 递归扫目录"；会话文件是分钟级追加，5 秒节流足够实时且省掉重复扫描。
 static LAST_IMPORT_AT: OnceLock<Mutex<Option<std::time::Instant>>> = OnceLock::new();
-static LAST_RATE_LIMIT_BACKFILL_DAY: OnceLock<Mutex<Option<i32>>> = OnceLock::new();
+
 
 fn last_import_at() -> &'static Mutex<Option<std::time::Instant>> {
     LAST_IMPORT_AT.get_or_init(|| Mutex::new(None))
@@ -1363,125 +1373,6 @@ pub fn backfill_session_meta() -> Result<usize, String> {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut conn = open_codex_db()?;
     backfill_session_meta_locked(&mut conn)
-}
-
-/// 补录只读取额度事件，不为其它行构造包含正文、工具输出和图片的 JSON 树。
-fn backfill_event(bytes: &[u8]) -> Option<(i64, RateLimitsPayload)> {
-    #[derive(Deserialize)]
-    struct Event {
-        timestamp: String,
-        #[serde(rename = "type")]
-        kind: String,
-        payload: TokenCountPayload,
-    }
-
-    let event: Event = serde_json::from_slice(bytes).ok()?;
-    if event.kind != "event_msg" || event.payload.msg_type.as_deref() != Some("token_count") {
-        return None;
-    }
-    Some((parse_ts_ms(&event.timestamp)?, event.payload.rate_limits?))
-}
-
-/// 把今天 Codex CLI 会话中已经记录的有效额度快照补入 Agent 历史。
-///
-/// 额度历史功能可能在用户当天已经使用了一段时间后才启动；如果只从
-/// `wham/usage` 的首次实时采样开始，今日早先的真实使用会被误当成今日
-/// 起点。Codex CLI 自己会在每次 token_count 事件中记录 rate_limits，
-/// 这些是有效的提供方快照，不是网络失败时的旧回退值，因此可以安全补齐。
-/// 每个本地日期最多扫描一次，重复启动通过历史中的“来源 + 同秒”集合去重。
-pub fn backfill_today_rate_limit_history() -> Result<usize, String> {
-    // 同时打开多个窗口或时间范围时只允许一轮扫描。失败不记日期，可重试。
-    let mut guard = LAST_RATE_LIMIT_BACKFILL_DAY
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let now = Local::now();
-    let day = now.date_naive();
-    let day_key = day.num_days_from_ce();
-    if *guard == Some(day_key) {
-        return Ok(0);
-    }
-
-    let Some(day_start) = day
-        .and_hms_opt(0, 0, 0)
-        .and_then(|naive| Local.from_local_datetime(&naive).single())
-        .map(|value| value.timestamp_millis())
-    else {
-        return Ok(0);
-    };
-    let day_dir = sessions_dir_path()
-        .join(format!("{:04}", day.year()))
-        .join(format!("{:02}", day.month()))
-        .join(format!("{:02}", day.day()));
-    if !day_dir.is_dir() {
-        return Ok(0);
-    }
-
-    let mut files = Vec::new();
-    collect_session_files(&day_dir, 0, &mut files);
-    files.sort();
-    if files.is_empty() {
-        return Ok(0);
-    }
-
-    let mut snapshots = Vec::new();
-    for path in files {
-        let Ok(file) = std::fs::File::open(&path) else {
-            continue;
-        };
-        let mut reader = std::io::BufReader::new(file);
-        let mut line = Vec::with_capacity(4096);
-        loop {
-            line.clear();
-            if line.capacity() > 256 * 1024 {
-                line.shrink_to(4096);
-            }
-            if reader.read_until(b'\n', &mut line).map_err(|e| format!("读取额度日志失败: {e}"))? == 0 {
-                break;
-            }
-            let Some((ts, limits)) = backfill_event(&line) else {
-                continue;
-            };
-            if ts < day_start || ts > now.timestamp_millis() {
-                continue;
-            }
-            let windows = agent_windows_from_rate_limits(&limits);
-            if windows.is_empty() {
-                continue;
-            }
-            snapshots.push(agent_quota_history::AgentQuotaSnapshot {
-                login_period: None,
-                source: "codex".to_string(),
-                ts,
-                plan_type: limits.plan_type.clone(),
-                windows,
-                label: None,
-                plan_name: None,
-                balance: None,
-                message: None,
-            });
-        }
-    }
-    snapshots.sort_by_key(|snapshot| snapshot.ts);
-
-    let mut existing_seconds = HashSet::new();
-    agent_quota_history::visit_history(&agent_quota_history::history_path()?, |s| {
-        if s.source == "codex" && s.ts / 1000 >= day_start / 1000 {
-            existing_seconds.insert(s.ts / 1000);
-        }
-    })?;
-    let mut added = 0usize;
-    for snapshot in snapshots {
-        let second = snapshot.ts / 1000;
-        if !existing_seconds.insert(second) {
-            continue;
-        }
-        agent_quota_history::append_snapshot(&snapshot);
-        added += 1;
-    }
-
-    *guard = Some(day_key);
-    Ok(added)
 }
 
 /// 解析单个 rollout 文件的增量部分。known = 上次记录的 (offset, size)。
@@ -1830,7 +1721,7 @@ fn import_one_file(
                             latest_scoped_limits = Some((to_rate_limits(limits), started_at, account.to_owned()));
                             if started_at >= quota_cutoff {
                                 for window in [&limits.primary, &limits.secondary].into_iter().flatten() {
-                                    if let (Some(minutes @ (300 | 10080)), Some(reset_at), Some(used_pct)) =
+                                    if let (Some(minutes @ (300 | 10080 | 43200)), Some(reset_at), Some(used_pct)) =
                                         (window.window_minutes, window.resets_at, window.used_percent)
                                     {
                                         insert_observation.execute(rusqlite::params![
@@ -2694,10 +2585,13 @@ fn scoped_limits_at(
                 s.secondary_reset_at, d.used_pct, d.reset_at
          FROM codex_scoped_rollout_limits s LEFT JOIN codex_scoped_30d d
            ON s.account_scope=d.account_scope AND s.observed_at=d.observed_at
-         WHERE s.account_scope=?1",
+         LEFT JOIN codex_quota_periods p ON p.account_scope=s.account_scope
+         WHERE s.account_scope=?1
+           AND (p.period IS NULL OR (s.plan_type=p.plan_type AND s.observed_at>=p.started_at))",
             [account],
             |row| {
                 Ok(CodexRateLimits {
+                    login_period: None,
                     plan_type: row.get(0)?,
                     primary_pct: row.get(1)?,
                     primary_reset_at: row.get(2)?,
@@ -2972,21 +2866,16 @@ fn load_codex_auth() -> Result<CodexAuth, String> {
         .map_err(|e| format!("读取 auth.json 失败: {e}"))?;
     let v: serde_json::Value =
         serde_json::from_str(&data).map_err(|e| format!("解析 auth.json 失败: {e}"))?;
-    let token = v
-        .pointer("/tokens/access_token")
-        .and_then(|t| t.as_str())
-        .or_else(|| v.get("access_token").and_then(|t| t.as_str()))
-        .filter(|t| !t.is_empty())
-        .ok_or("auth.json 中无 access_token")?;
-    let account_id = v
-        .pointer("/tokens/account_id")
-        .and_then(|t| t.as_str())
-        .or_else(|| v.get("account_id").and_then(|t| t.as_str()))
-        .filter(|t| !t.is_empty())
-        .map(|s| s.to_string());
+    parse_auth(&v)
+}
+
+fn parse_auth(v: &serde_json::Value) -> Result<CodexAuth, String> {
+    // Never attach an account ID from a different credential layout.
+    let tokens = v.get("tokens").filter(|t| t.get("access_token").is_some()).unwrap_or(v);
+    let field = |name: &str| tokens.get(name)?.as_str().map(str::trim).filter(|s| !s.is_empty());
     Ok(CodexAuth {
-        access_token: token.to_string(),
-        account_id,
+        access_token: field("access_token").ok_or("auth.json 中无 access_token")?.into(),
+        account_id: field("account_id").map(str::to_owned),
     })
 }
 
@@ -3221,118 +3110,14 @@ mod proxy_tests {
     }
 }
 
-/// 实时额度结果缓存（成功 60s / 失败 15s 双 TTL，照 claude.rs / kimi.rs 模式）。
-/// 成功缓存：前端多命令高频触发（30s 一轮 × 4 个预设范围都进
-/// get_codex_usage），防止打爆 wham/usage 端点。
-/// 失败负缓存：网络不通/未登录时同样会被高频触发，若不缓存，一轮内每个
-/// 范围都要各付满 10s 超时；短暂缓存失败结果可避免重试风暴拖慢查询。
-struct LiveLimitsCacheEntry {
-    key: String,
-    at: std::time::Instant,
-    result: Result<Option<CodexRateLimits>, String>,
-}
-
-static LIVE_LIMITS_CACHE: OnceLock<Mutex<Option<LiveLimitsCacheEntry>>> = OnceLock::new();
-
-fn live_cache_key(auth: &CodexAuth) -> String {
-    auth.account_id.as_deref().map(account_scope)
-        // 无账号 ID 的旧凭证仍可查询实时额度，指纹只在本进程缓存中使用。
-        .unwrap_or_else(|| account_scope(&auth.access_token))
-}
-
-/// single-flight 在途标记：True = 有线程正在发真实 HTTP。
-/// 同一轮 4 个范围并发同时 cache miss 时，只有首个线程发请求，其余在
-/// Condvar 上等待共享同一份结果（否则 4 发重复 HTTP 各 10s 超时）。
-/// 等待有上限（HTTP 总超时 10s + 余量），leader 意外挂死时等待者超时后
-/// 退回各自请求，不会永久阻塞。
-static LIVE_LIMITS_INFLIGHT: OnceLock<(Mutex<bool>, std::sync::Condvar)> = OnceLock::new();
-
-/// single-flight 等待上限：略大于 HTTP 总超时 10s，leader 正常必然先完成。
-const LIVE_LIMITS_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
-
-/// 拉取实时订阅额度：GET https://chatgpt.com/backend-api/wham/usage
-/// （Codex CLI 内部使用的同一端点，需 ChatGPT 订阅登录；API 中转模式
-/// 的用量不走该接口，但只要本机登录过订阅账号即可查询账号额度）。
-/// 失败返回 Err，调用方降级到本地快照。60 秒内复用上次结果。
-#[allow(dead_code)]
-pub fn fetch_live_rate_limits() -> Result<Option<CodexRateLimits>, String> {
-    fetch_live_rate_limits_with_freshness().map(|(limits, _)| limits)
-}
-
-/// 拉取实时额度并标记本次结果是否来自新的 HTTP 请求。
-/// 缓存命中仍可用于当前进度展示，但不应作为新的历史采样。
-/// single-flight 的等待者拿到的是 leader 新请求的结果，但标记为 false：
-/// 同一轮的采样由 leader 完成一次即可，避免并发范围各自重复写入历史。
-pub fn fetch_live_rate_limits_with_freshness(
-) -> Result<(Option<CodexRateLimits>, bool), String> {
-    loop {
-        let auth = load_codex_auth()?;
-        let key = live_cache_key(&auth);
-        // 1) 缓存命中（双 TTL）：Ok 60s / Err 15s（负缓存防重试风暴）
-        let cache = LIVE_LIMITS_CACHE.get_or_init(|| Mutex::new(None));
-        {
-            let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(entry) = guard.as_ref().filter(|entry| entry.key == key) {
-                let ttl = if entry.result.is_ok() { 60 } else { 15 };
-                if entry.at.elapsed() < std::time::Duration::from_secs(ttl) {
-                    return entry.result.clone().map(|limits| (limits, false));
-                }
-            }
-        }
-
-        // 2) single-flight：有在途请求则等待（leader 完成后先写缓存再清标记，
-        //    醒来回到循环头必然命中缓存）；等待超时视为 leader 挂死，退回直接请求
-        let (lock, cond) = LIVE_LIMITS_INFLIGHT
-            .get_or_init(|| (Mutex::new(false), std::sync::Condvar::new()));
-        {
-            let mut inflight = lock.lock().unwrap_or_else(|p| p.into_inner());
-            if *inflight {
-                let deadline = std::time::Instant::now() + LIVE_LIMITS_MAX_WAIT;
-                while *inflight {
-                    let remain = deadline.saturating_duration_since(std::time::Instant::now());
-                    if remain.is_zero() {
-                        break;
-                    }
-                    let (guard, _) = cond
-                        .wait_timeout(inflight, remain)
-                        .unwrap_or_else(|p| p.into_inner());
-                    inflight = guard;
-                }
-                if !*inflight {
-                    continue; // leader 已完成并写入缓存，回循环头取结果
-                }
-                // 超时（leader 意外挂死）：放弃等待，本线程直接请求
-                //（退化为无 single-flight 的旧行为，多发一次无害）
-                eprintln!("[agenthud-codex] 实时额度在途请求等待超时，本线程改为直接请求");
-            }
-            *inflight = true;
-        }
-
-        // 3) leader：执行真实 HTTP，写缓存后广播唤醒所有等待者
-        let result = fetch_live_rate_limits_uncached(&auth);
-        *cache.lock().unwrap_or_else(|p| p.into_inner()) =
-            Some(LiveLimitsCacheEntry { key: key.clone(), at: std::time::Instant::now(), result: result.clone() });
-        {
-            let mut inflight = lock.lock().unwrap_or_else(|p| p.into_inner());
-            *inflight = false;
-            cond.notify_all();
-        }
-        if live_cache_key(&load_codex_auth()?) != key {
-            return Err("Codex 账号在查询期间已切换".into());
-        }
-        return result.map(|limits| (limits, true));
-    }
-}
-
-/// 真实发起 wham/usage HTTP 请求（无缓存、无并发去重，由
-/// fetch_live_rate_limits_with_freshness 统一调度）。
-fn fetch_live_rate_limits_uncached(auth: &CodexAuth) -> Result<Option<CodexRateLimits>, String> {
+/// Only the login cache publishes readings after rechecking the credential.
+fn fetch_live_rate_limits_uncached(auth: &CodexAuth) -> Result<Option<login::Reading>, login::Failure> {
     let mut builder = ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs(10));
     if let Some(url) = resolve_proxy() {
         match ureq::Proxy::new(&url) {
             Ok(p) => builder = builder.proxy(p),
-            Err(e) => eprintln!("[agenthud-codex] 代理地址无效（改为直连）: {url} ({e})"),
+            Err(_) => eprintln!("[agenthud-codex] 代理地址无效（改为直连）"),
         }
     }
     let agent = builder.build();
@@ -3346,20 +3131,15 @@ fn fetch_live_rate_limits_uncached(auth: &CodexAuth) -> Result<Option<CodexRateL
     }
     let resp: WhamUsageResponse = req
         .call()
-        .map_err(|e| format!("实时额度请求失败: {e}"))?
+        .map_err(login::Failure::http)?
         .into_json()
-        .map_err(|e| format!("解析实时额度失败: {e}"))?;
+        .map_err(|_| login::Failure::Unavailable)?;
     let observed_at = now_ms_epoch();
 
     let (limits, observations) = parse_live_limits(resp, observed_at);
-    if let (Some(account), Some(plan)) = (&auth.account_id, &limits.plan_type) {
-        if let Err(error) =
-            crate::codex_quota_analysis::record_live(&account_scope(account), plan, &observations)
-        {
-            eprintln!("[agenthud-codex] 无法保存额度分析观测: {error}");
-        }
-    }
-    Ok((!limits.windows().is_empty()).then_some(limits))
+    Ok((!limits.windows().is_empty()).then_some(login::Reading {
+        limits, observations, observed_at,
+    }))
 }
 
 fn parse_live_limits(
@@ -3510,26 +3290,6 @@ mod tests {
         assert!(scoped_limits_at(&conn, "a", 3_000_000).unwrap().is_none());
         save_scoped_limits(&conn, "a", 51, &CodexRateLimits::default()).unwrap();
         assert!(scoped_limits_at(&conn, "a", 52).unwrap().is_none());
-    }
-
-    #[test]
-    fn backfill_extracts_only_quota_events() {
-        let body = "x".repeat(1024 * 1024);
-        let mut event = serde_json::json!({
-            "type": "event_msg", "timestamp": "2026-11-30T00:00:01Z",
-            "payload": {"type":"token_count", "extra": body,
-                "rate_limits":{"plan_type":"pro","primary":{"used_percent":42.5}}}
-        });
-        let parse = |e: &serde_json::Value| backfill_event(&serde_json::to_vec(e).unwrap());
-        let (ts, limits) = parse(&event).unwrap();
-        assert_eq!(Some(ts), parse_ts_ms("2026-11-30T00:00:01Z"));
-        assert_eq!(limits.primary.unwrap().used_percent, Some(42.5));
-        event["type"] = "response_item".into();
-        assert!(parse(&event).is_none());
-        event["type"] = "event_msg".into();
-        event["payload"]["type"] = "other".into();
-        assert!(parse(&event).is_none());
-        assert!(backfill_event(b"{").is_none());
     }
 
     /// 冒烟测试：对本机真实 sessions 目录执行增量导入并做全范围查询，

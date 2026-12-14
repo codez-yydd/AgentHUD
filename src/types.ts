@@ -941,6 +941,7 @@ export interface CodexQuotaAnalysis {
 
 /** Codex（OpenAI Codex CLI）速率限制（解析本地 ~/.codex 会话得到） */
 export interface CodexRateLimits {
+  login_period?: string;
   /** 套餐类型："plus" / "pro" 等 */
   plan_type: string | null;
   /** 5 小时窗口已用百分比（0-100） */
@@ -958,6 +959,8 @@ export interface CodexRateLimits {
 /** Codex 用量快照（get_codex_usage 返回）。
  *  stats / trend 与 z.ai 的 get_stats / get_trend 同构，展示层可直接复用。 */
 export interface CodexSnapshot {
+  no_local_logs?: boolean;
+  rate_limits_error?: string | null;
   stats: Stats;
   trend: TrendPoint[];
   /** 本机已识别的模式，与 trend 共用分桶及用量口径。 */

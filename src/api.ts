@@ -623,7 +623,7 @@ export function getCodexQuotaAnalysis(): Promise<CodexQuotaAnalysis | null> {
 }
 
 /** 拉取 Codex 用量快照（stats + trend + 速率限制）。
- *  Codex 未安装 / 无会话目录时后端返回 Err（中文提示），调用方需容错。 */
+ *  没有本地会话时可独立显示已确认的实时订阅额度。 */
 export async function fetchCodexUsage(
   fromMs: number,
   toMs: number,

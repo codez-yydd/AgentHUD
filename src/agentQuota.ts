@@ -8,7 +8,6 @@ import type {
   AgentQuotaWindowKey,
   ClaudeRateLimits,
   CursorPlanInfo,
-  RemoteAgentQuotaSnapshot,
 } from "./types";
 
 /** Never combine a plan-wide reading with the Auto or API pool. */
@@ -121,7 +120,7 @@ function isValidWindow(
   );
 }
 
-const scopedSources = ["claude", "kimi", "cursor", "gemini"] as const;
+const scopedSources = ["codex", "claude", "kimi", "cursor", "gemini"] as const;
 type ScopedSource = typeof scopedSources[number];
 export function usesLoginPeriod(source?: string): source is ScopedSource {
   return scopedSources.some(id => id === source);
@@ -131,11 +130,12 @@ export function usesLoginPeriod(source?: string): source is ScopedSource {
 export function currentLoginHistory(rows: AgentQuotaSnapshot[]): AgentQuotaSnapshot[] {
   const latest: Partial<Record<ScopedSource, AgentQuotaSnapshot>> = {};
   for (const row of rows) {
-    if (!usesLoginPeriod(row.source) || !row.login_period || !Number.isFinite(row.ts)) continue;
+    if ("device_id" in row || !usesLoginPeriod(row.source) || !row.login_period || !Number.isFinite(row.ts)) continue;
     const prior = latest[row.source];
     if (!prior || row.ts >= prior.ts) latest[row.source] = row;
   }
   return rows.filter(row => {
+    if ("device_id" in row) return false;
     if (!usesLoginPeriod(row.source)) return true;
     const current = latest[row.source];
     return current && row.login_period === current.login_period && row.plan_type === current.plan_type;
@@ -156,19 +156,16 @@ export function currentLoginDeltas(
   return copy;
 }
 
-/** 同一时刻多设备采样合并：额度百分比不相加，取较高值避免低估。 */
-export function mergeAgentQuotaSnapshots(
-  local: AgentQuotaSnapshot[],
-  remote: RemoteAgentQuotaSnapshot[]
-): AgentQuotaSnapshot[] {
+/** Deduplicate verified local samples taken in the same second. */
+export function mergeAgentQuotaSnapshots(local: AgentQuotaSnapshot[]): AgentQuotaSnapshot[] {
   const byKey = new Map<string, AgentQuotaSnapshot>();
-  for (const snapshot of [...currentLoginHistory(local), ...remote.filter(s => !usesLoginPeriod(s.source))]) {
+  for (const snapshot of currentLoginHistory(local)) {
     if (!Number.isFinite(snapshot.ts) || !isAgentQuotaSource(snapshot.source)) continue;
     const validWindows = snapshot.windows.filter((window) =>
       isValidWindow(snapshot.source, window)
     );
     if (validWindows.length === 0) continue;
-    // 各设备的同一轮采样时间可能相差几毫秒，按本地同秒去重口径合并。
+    // 同一轮采样时间可能相差几毫秒，按本地同秒去重口径合并。
     const key = `${snapshot.source}:${Math.floor(snapshot.ts / 1000)}`;
     const previous = byKey.get(key);
     if (!previous) {

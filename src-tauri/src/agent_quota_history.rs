@@ -4,7 +4,6 @@
 //! Agent 额度窗口则使用可扩展的 windows 数组，供今日增量和多设备同步使用。
 
 use chrono::Local;
-#[cfg(test)]
 use chrono::TimeZone;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -280,10 +279,11 @@ pub(crate) fn collect_history(
     Ok(out)
 }
 
-// Read login periods without touching credentials or making a live request.
+// Codex also checks the local credential key. No network requests here.
 // Recheck after scanning so a switch cannot publish the old account.
 #[derive(Default)]
 struct Periods {
+    codex: Option<String>,
     gemini: Option<String>,
     cursor: Option<String>,
     claude: Option<String>,
@@ -293,6 +293,7 @@ struct Periods {
 impl Periods {
     fn current() -> Self {
         Self {
+            codex: crate::codex::current_period(),
             claude: crate::claude::current_period(),
             kimi: crate::kimi::current_period(),
             gemini: crate::gemini::current_period(),
@@ -302,6 +303,7 @@ impl Periods {
 
     fn visible(&self, s: &AgentQuotaSnapshot) -> bool {
         let period = match s.source.as_str() {
+            "codex" => &self.codex,
             "claude" => &self.claude,
             "kimi" => &self.kimi,
             "gemini" => &self.gemini,
@@ -363,7 +365,6 @@ pub fn clear_history() -> Result<(), String> {
 }
 
 /// 本地时区今日零点（毫秒）。
-#[cfg(test)]
 pub fn today_start_ms() -> i64 {
     Local::now()
         .date_naive()
@@ -381,7 +382,7 @@ mod tests {
     fn sample(ts: i64, pct: f64, reset_at: Option<i64>) -> AgentQuotaSnapshot {
         AgentQuotaSnapshot {
             login_period: None,
-            source: "codex".into(),
+            source: "unscoped-test".into(),
             ts,
             plan_type: Some("pro".into()),
             windows: vec![AgentQuotaWindow {
@@ -413,6 +414,19 @@ mod tests {
         assert_eq!(tail.len(), 1);
         assert_eq!(tail[0].ts, 4000);
         assert!(collect_history(&path, |_| true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn codex_history_never_relabels_legacy_or_other_accounts() {
+        let mut row = sample(1234, 45., None);
+        row.source = "codex".into();
+        let periods = Periods { codex: Some("active".into()), ..Default::default() };
+        assert!(!periods.visible(&row));
+        row.login_period = Some("other".into());
+        assert!(!periods.visible(&row));
+        row.login_period = Some("active".into());
+        assert!(periods.visible(&row));
+        assert!(!Periods::default().visible(&row));
     }
 
     #[test]

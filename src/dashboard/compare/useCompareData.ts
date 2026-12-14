@@ -35,7 +35,6 @@ import type {
   AgentQuotaSnapshot,
   DeviceInfo,
   QuotaSnapshot,
-  RemoteAgentQuotaSnapshot,
   RemoteSnapshot,
   RemoteUsage,
   SyncConfig,
@@ -47,7 +46,6 @@ import {
   getSyncConfig,
   listAccounts,
   listRemoteDevices,
-  remoteAgentQuotaSnapshots,
   remoteSnapshots,
   remoteUsage,
 } from "../../api";
@@ -146,7 +144,6 @@ interface Generation {
   zaiHistory: QuotaSnapshot[];
   remoteHistory: RemoteSnapshot[];
   agentHistory: AgentQuotaSnapshot[];
-  remoteAgentHistory: RemoteAgentQuotaSnapshot[];
   accounts: AccountMeta[] | null;
   /** 本机各 Agent：窗口键（`${起点}|${终点}`）→ 合计（一次请求带回全部窗口） */
   localTotals: Map<
@@ -297,10 +294,7 @@ export function useCompareData(
         g.zaiHistory,
         g.remoteHistory.map(toQuotaSnapshot)
       );
-      const mergedAgent = mergeAgentQuotaSnapshots(
-        g.agentHistory,
-        g.remoteAgentHistory
-      );
+      const mergedAgent = mergeAgentQuotaSnapshots(g.agentHistory);
       const timelines = buildQuotaTimelines(
         mergedZai,
         mergedAgent,
@@ -432,7 +426,6 @@ export function useCompareData(
         zaiHistory: [],
         remoteHistory: [],
         agentHistory: [],
-        remoteAgentHistory: [],
         accounts: null,
         localTotals: new Map(),
         remoteUsage: new Map(),
@@ -582,16 +575,6 @@ export function useCompareData(
                 })
               );
             }
-            g.degraded = true;
-          })
-      );
-      remoteTasks.push(
-        remoteAgentQuotaSnapshots(historyFromMs, nowMs, snapshotOpts)
-          .then((history) => {
-            g.remoteAgentHistory = history;
-          })
-          .catch(() => {
-            // 汇总保留本机快照；指定设备没有远端快照时仍显示其他可用数据。
             g.degraded = true;
           })
       );

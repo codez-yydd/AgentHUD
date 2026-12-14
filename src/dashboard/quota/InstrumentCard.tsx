@@ -209,7 +209,7 @@ export function InstrumentCard({
       <footer className="db-qc-instrument__foot">
         <div className="db-qc-instrument__spark-head">
           <span className="db-qc-instrument__spark-label">
-            {t(usesLoginPeriod(series.source) ? "dashboard.quota.loginPeriod" : "dashboard.quota.sparkLabel", {
+            {t(series.source === "codex" ? "dashboard.quota.codexPeriod" : usesLoginPeriod(series.source) ? "dashboard.quota.loginPeriod" : "dashboard.quota.sparkLabel", {
               window: windowLabel(t, primaryKey),
             })}
           </span>
@@ -218,7 +218,7 @@ export function InstrumentCard({
           </span>
         </div>
         {/* 折线的悬停说明包一层普通 div（svg 自身 aria-hidden 无语义） */}
-        <div title={t(usesLoginPeriod(series.source) ? "dashboard.quota.loginPeriodHint" : "dashboard.quota.sparkHint")}>
+        <div title={t(series.source === "codex" ? "dashboard.quota.codexPeriodHint" : usesLoginPeriod(series.source) ? "dashboard.quota.loginPeriodHint" : "dashboard.quota.sparkHint")}>
           <Sparkline
             points={sparkPoints}
             tone={quotaTone(primaryLatest ?? 100)}

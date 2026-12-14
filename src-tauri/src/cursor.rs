@@ -1246,6 +1246,26 @@ impl CursorPlanInfo {
     }
 }
 
+/// The HUD only needs the current plan. Avoid fetching a month of events.
+pub(crate) struct HudPlan {
+    pub plan: CursorPlanInfo,
+    pub membership: Option<String>,
+    pub cycle_end: Option<String>,
+    pub period: String,
+}
+
+pub(crate) fn hud_plan() -> Option<HudPlan> {
+    let (subscription, _) = login::subscription().ok()?;
+    let summary = subscription.summary;
+    let plan = plan_from_summary(&summary)?;
+    Some(HudPlan {
+        plan,
+        membership: summary.membership_type,
+        cycle_end: summary.billing_cycle_end,
+        period: subscription.period,
+    })
+}
+
 /// 拉取 Cursor 完整用量快照（套餐 + events 明细）
 pub fn fetch_cursor_snapshot(from_ms: i64, to_ms: i64) -> Result<CursorSnapshot, String> {
     let (subscription, cookie) = login::subscription()?;
