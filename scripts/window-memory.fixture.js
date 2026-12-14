@@ -454,63 +454,146 @@ async function checkCursorWeeklyHelpers() {
     ),
   "Cockpit stopped clamping finite overages on other providers");
 
-  const grok = {
-    source: "grok", ts: thirdAt, login_period: "grok-week", plan_type: null,
-    label: "Grok test", plan_name: null, balance: null, message: null,
-    windows: [{ key: "weekly", used_pct: 55, reset_at: reset + day }],
-  };
+  const grokRow = (login_period, label, used_pct, reset_at, key = "weekly") => ({
+    source: "grok", ts: thirdAt, login_period, plan_type: null, label,
+    plan_name: null, balance: null, message: null,
+    windows: [{ key, used_pct, reset_at }],
+  });
+  const grok = grokRow("grok-week", "Grok test", 55, reset + day);
+  const pair = (cursorLoginPeriod, grokSeriesId) => ({
+    cursorLoginPeriod,
+    weeklyPairing: { cursorLoginPeriod, grokSeriesId },
+  });
+  const summary = (agent, provider, options = {}) => cockpitModel.summarizeCockpit(
+    cockpitModel.buildCockpitSeries({ zai: [], agent, provider, accounts: null }),
+    now, options
+  );
   const shared = cockpitModel.buildCockpitSeries({
     zai: [], provider: [grok], agent: [weeklyTwo], accounts: null,
   });
+  const sharedDefault = cockpitModel.summarizeCockpit(shared, now, {
+    cursorLoginPeriod: "week-one",
+  });
+  const sharedPaired = cockpitModel.summarizeCockpit(shared, now, pair("week-one", "grok:grok-week"));
   assert(shared.length === 2 &&
-    shared.every(series => series.windows.some(window => window.key === "weekly")),
-  "Shared Cursor weekly suppressed an individual series");
-  const sharedSummary = cockpitModel.summarizeCockpit(shared, now);
-  assert(sharedSummary.seriesCount === 2 && sharedSummary.sourceCount === 2 &&
-    sharedSummary.windowCount === 2 && sharedSummary.rows[0].series.source === "grok" &&
-    Math.round(sharedSummary.averageRemaining) === 45 &&
-    sharedSummary.riskCounts.healthy === 1 && sharedSummary.riskCounts.warning === 1 &&
-    sharedSummary.resets.map(item => item.series.source).sort().join() === "cursor,grok",
-  "Cockpit double-counted Cursor and Grok shared weekly");
+    shared.every(series => series.windows.some(window => window.key === "weekly")) &&
+    sharedDefault.seriesCount === 2 && sharedDefault.sourceCount === 2 &&
+    sharedDefault.windowCount === 2 && sharedDefault.averageWindowCount === 2 &&
+    sharedDefault.weeklyPairing.choices?.grokSeries.length === 1 &&
+    sharedDefault.weeklyPairing.active === null &&
+    sharedDefault.rows[0].series.source === "grok" &&
+    sharedDefault.averageRemaining === 52.5 &&
+    sharedDefault.riskCounts.healthy === 1 && sharedDefault.riskCounts.warning === 1 &&
+    sharedDefault.resets.map(item => item.series.source).sort().join() === "cursor,grok",
+  "Cockpit did not count Cursor and Grok separately by default");
+  assert(sharedPaired.windowCount === 2 && sharedPaired.averageWindowCount === 1 &&
+    sharedPaired.averageRemaining === 45 && sharedPaired.resets.length === 2 &&
+    sharedPaired.riskCounts.healthy === 1 && sharedPaired.riskCounts.warning === 1 &&
+    sharedPaired.worstRow?.series.source === "grok" &&
+    sharedPaired.weeklyPairing.active?.grokSeriesId === "grok:grok-week",
+  "Explicit shared weekly pairing changed more than the average");
+  const stalePairing = cockpitModel.summarizeCockpit(shared, now, {
+    cursorLoginPeriod: "week-two", weeklyPairing: sharedPaired.weeklyPairing.active,
+  });
+  assert(stalePairing.weeklyPairing.active === null &&
+    stalePairing.averageWindowCount === 2 && stalePairing.averageRemaining === 52.5,
+    "Stale Cursor login pairing still changed the average");
 
   const criticalCursor = row("critical-week", sixthAt, [
     { key: "weekly", used_pct: 90, reset_at: reset },
   ]);
-  const criticalSummary = cockpitModel.summarizeCockpit(
-    cockpitModel.buildCockpitSeries({
-      zai: [], provider: [grok], agent: [criticalCursor], accounts: null,
-    }),
-    now
-  );
-  assert(criticalSummary.riskCounts.critical === 1 &&
-    criticalSummary.worstRow?.series.source === "cursor" &&
-    criticalSummary.windowCount === 2 && criticalSummary.resets.length === 2 &&
-    Math.round(criticalSummary.averageRemaining) === 45,
-  "Shared Grok week suppressed a Cursor critical alert or reset reminder");
-
-  const inactiveGrok = {
-    ...grok, ts: expiredLatestAt, login_period: "grok-old",
-    windows: [{ key: "weekly", used_pct: 55, reset_at: pastReset }],
-  };
-  const inactiveSummary = cockpitModel.summarizeCockpit(
-    cockpitModel.buildCockpitSeries({
-      zai: [], provider: [inactiveGrok], agent: [weeklyTwo], accounts: null,
-    }),
-    now
-  );
-  assert(inactiveSummary.averageRemaining === 52.5,
-    "Inactive Grok weekly wrongly excluded Cursor from the average");
-
-  const creditsGrok = { ...grok, windows: [{ key: "credits", used_pct: 20, reset_at: reset }] };
-  const notShared = cockpitModel.buildCockpitSeries({
-    zai: [], provider: [creditsGrok], agent: [weeklyTwo], accounts: null,
+  const critical = summary([criticalCursor], [grok], pair("critical-week", "grok:grok-week"));
+  const criticalMismatch = summary([criticalCursor], [grok], {
+    cursorLoginPeriod: "critical-week",
+    weeklyPairing: { cursorLoginPeriod: "week-one", grokSeriesId: "grok:grok-week" },
   });
-  assert(cockpitModel.summarizeCockpit(notShared, now).windowCount === 2,
-    "Unshared Grok quota hid Cursor weekly aggregate");
+  assert(critical.riskCounts.critical === 1 && critical.worstRow?.series.source === "cursor" &&
+    critical.windowCount === 2 && critical.averageWindowCount === 1 &&
+    critical.resets.length === 2 && critical.averageRemaining === 45 &&
+    criticalMismatch.weeklyPairing.active === null &&
+    criticalMismatch.averageWindowCount === 2 && criticalMismatch.averageRemaining === 27.5,
+  "Shared weekly pairing suppressed Cursor alerts or accepted a login mismatch");
+
+  const sameWeek = { key: "weekly", used_pct: 40, reset_at: reset + day };
+  const matching = summary(
+    [row("same-login", sixthAt, [sameWeek])],
+    [{ ...grokRow("same-login", "Same label", 40, reset + day), plan_name: "Same plan" }],
+    { cursorLoginPeriod: "same-login" }
+  );
+  assert(matching.windowCount === 2 && matching.averageWindowCount === 2 &&
+    matching.averageRemaining === 60 && matching.riskCounts.healthy === 2 &&
+    matching.weeklyPairing.active === null,
+  "Matching quota readings, labels, plans or login strings implied shared quota");
+
+  const inactive = summary(
+    [weeklyTwo],
+    [{ ...grokRow("grok-old", "Old", 55, pastReset), ts: expiredLatestAt }],
+    pair("week-one", "grok:grok-old")
+  );
+  const credits = summary(
+    [weeklyTwo],
+    [grokRow("grok-credits", "Credits", 20, reset, "credits")],
+    pair("week-one", "grok:grok-week")
+  );
+  assert(inactive.weeklyPairing.choices === null &&
+    inactive.averageWindowCount === 2 && inactive.averageRemaining === 52.5 &&
+    credits.weeklyPairing.choices === null && credits.averageWindowCount === 2,
+  "Expired or credits-only Grok quota was eligible for pairing");
+
+  const mixedProviders = [
+    grokRow("grok-a", "Same", 55, reset + day),
+    grokRow("grok-b", "Same", 75, reset + day),
+    grokRow("grok-expired", "Expired", 20, pastReset),
+    grokRow("grok-missing", "Missing", 30, null),
+    grokRow("grok-bad", "Invalid", NaN, reset),
+    grokRow("grok-credits", "Credits", 10, reset, "credits"),
+  ];
+  const mixedSeries = cockpitModel.buildCockpitSeries({
+    zai: [], provider: mixedProviders, agent: [weeklyTwo], accounts: null,
+  });
+  const mixedDefault = cockpitModel.summarizeCockpit(mixedSeries, now, {
+    cursorLoginPeriod: "week-one",
+  });
+  const mixedPaired = cockpitModel.summarizeCockpit(mixedSeries, now, pair("week-one", "grok:grok-b"));
+  const mixedChoices = mixedDefault.weeklyPairing.choices;
+  assert(mixedChoices?.grokSeries.map(item => item.id).join() === "grok:grok-a,grok:grok-b" &&
+    mixedChoices.grokSeries.map(item => item.label).join() === "Grok·Same (1),Grok·Same (2)" &&
+    mixedDefault.windowCount === 6 && mixedDefault.averageWindowCount === 6 &&
+    mixedPaired.windowCount === 6 && mixedPaired.averageWindowCount === 5 &&
+    mixedPaired.averageRemaining === 62 &&
+    mixedPaired.weeklyPairing.active?.grokSeriesId === "grok:grok-b" &&
+    JSON.stringify(mixedPaired.riskCounts) === JSON.stringify(mixedDefault.riskCounts) &&
+    mixedPaired.resets.length === mixedDefault.resets.length,
+  "Multiple Grok accounts changed eligibility, denominator or non-average summary");
+  const renamed = summary(
+    [weeklyTwo],
+    mixedProviders.map(item => item.login_period === "grok-b" ? { ...item, label: "Renamed" } : item),
+    pair("week-one", "grok:grok-b")
+  );
+  assert(renamed.weeklyPairing.active?.grokSeriesId === "grok:grok-b" &&
+    renamed.weeklyPairing.choices?.grokSeries.some(item => item.label === "Grok·Renamed"),
+  "Renaming a Grok account cleared its exact-ID pairing");
+  const expiringSeries = cockpitModel.buildCockpitSeries({
+    zai: [], accounts: null,
+    agent: [row("week-one", now - 1000, [
+      { key: "weekly", used_pct: 30, reset_at: now + 86400000 },
+    ])],
+    provider: [grokRow("grok-soon", "Soon", 55, now + 60000)],
+  });
+  const expiringNow = cockpitModel.summarizeCockpit(expiringSeries, now, {
+    cursorLoginPeriod: "week-one",
+  });
+  const expiringLater = cockpitModel.summarizeCockpit(
+    expiringSeries, now + 60000, pair("week-one", "grok:grok-soon")
+  );
+  assert(expiringNow.weeklyPairing.choices?.grokSeries[0]?.id === "grok:grok-soon" &&
+    expiringLater.weeklyPairing.active === null &&
+    expiringLater.averageWindowCount === 2,
+  "Expired Grok weekly stayed eligible for pairing");
 }
 
 async function checkCursorWeeklyDashboard(shell) {
-  const { loadAgentVisibility, saveAgentVisibility, AGENT_VISIBILITY_EVENT } =
+  const { loadAgentVisibility, saveAgentVisibility, AGENT_VISIBILITY_EVENT, CREDENTIALS_CHANGED_EVENT } =
     await import("../src/agentVisibility");
   const setVisible = async (...ids) => {
     saveAgentVisibility(Object.fromEntries(
@@ -520,23 +603,47 @@ async function checkCursorWeeklyDashboard(shell) {
     await pause(250);
   };
   const now = Date.now();
-  providerHistory = [{
-    source: "grok",
-    login_period: "grok-week-dashboard",
-    ts: now - 20,
-    plan_type: null,
-    label: "Grok test",
-    plan_name: null,
-    balance: null,
-    message: null,
-    windows: [{ key: "weekly", used_pct: 55, reset_at: now + 2 * 86400000 }],
-  }];
+  const grokRow = (login_period, label, used_pct, reset_at) => ({
+    source: "grok", login_period, ts: now - 20, plan_type: null, label,
+    plan_name: null, balance: null, message: null,
+    windows: [{ key: "weekly", used_pct, reset_at }],
+  });
+  providerHistory = [grokRow("grok-week-dashboard", "Grok test", 55, now + 2 * 86400000)];
   cursorHistoryMode = "weekly";
   cursorPeriod = "cursor-week-dashboard";
   await setVisible("cursor", "grok");
   await emit("zbar://dashboard-navigate", "quota");
   await pause(600);
 
+  const ringValue = () => shell.querySelector(".db-qc-ring__value")?.textContent.trim();
+  const averageSub = () => shell.querySelector(".db-qc-hero__sub")?.textContent.trim() ?? "";
+  const pairingTrigger = () => shell.querySelector(".db-qc-pairing [aria-haspopup=listbox]");
+  const fleetCount = () =>
+    shell.querySelector(".db-qc-fleet .db-qc-section-meta.num")?.textContent.trim() ?? "";
+  const riskCounts = () => [...shell.querySelectorAll(".db-qc-legend__item b.num")]
+    .map(node => node.textContent.trim()).join(",");
+  const separateText = /分别计算|Count separately/;
+  const sharedText = /共用|Shared with/;
+  const averageIs = (pct, count) =>
+    ringValue() === `${pct}%` && averageSub().replace(/\D/g, "") === String(count);
+  const isSeparate = () => separateText.test(pairingTrigger()?.textContent ?? "");
+  const choosePairing = async predicate => {
+    const trigger = pairingTrigger();
+    assert(trigger, "Missing weekly pairing selector");
+    trigger.click();
+    await pause(20);
+    const option = [...document.querySelectorAll('[role="option"]')]
+      .find(node => predicate(node.textContent.trim()));
+    assert(option, "Missing weekly pairing option");
+    assert(option.title === option.textContent.trim(),
+      "Weekly pairing option title did not preserve the full account label");
+    option.click();
+    await pause(40);
+  };
+  const reloadCursor = async () => {
+    window.dispatchEvent(new CustomEvent(CREDENTIALS_CHANGED_EVENT, { detail: { provider: "cursor" } }));
+    await pause(80);
+  };
   const cardFor = (label) => [...shell.querySelectorAll(".db-qc-instrument")].find(
     card => card.querySelector(".db-qc-instrument__title")?.textContent === label
   );
@@ -549,21 +656,34 @@ async function checkCursorWeeklyDashboard(shell) {
   "Cockpit did not show Cursor weekly: " + cursorCard.textContent.slice(0, 220));
   assert(!/\bAuto\b|\bAPI\b|Plan total|套餐总额度|账单周期/.test(cursorCard.textContent),
     "Cockpit duplicated Cursor monthly pools in weekly mode");
-  assert(shell.querySelector(".db-qc-ring__value")?.textContent.trim() === "45%",
-    "Cockpit averaged the shared Cursor/Grok week twice");
-  const fleetMeta = shell.querySelector(".db-qc-fleet .db-qc-section-meta.num")?.textContent.trim() ?? "";
-  assert(/^2(?!\d)/.test(fleetMeta),
-    "Cockpit suppressed a separate Cursor/Grok current window: " + fleetMeta);
-  const riskCounts = [...shell.querySelectorAll(".db-qc-legend__item b.num")]
-    .map(node => node.textContent.trim()).join(",");
-  assert(riskCounts === "1,1,0",
-    "Cockpit suppressed Cursor/Grok risk counts: " + riskCounts);
+  assert(averageIs(58, 2),
+    "Cockpit did not average separate Cursor/Grok weeks by default");
+  assert(/Cursor 周额度|Cursor weekly quota/.test(pairingTrigger()?.textContent ?? "") &&
+    separateText.test(pairingTrigger()?.textContent ?? "") &&
+    /仅影响整体平均余量|Affects only the overall average/.test(
+      shell.querySelector(".db-qc-pairing__hint")?.textContent ?? ""
+    ) &&
+    /页面内|page visit/.test(shell.querySelector(".db-qc-pairing__hint")?.textContent ?? "") &&
+    !shell.querySelector(".db-qc-pairing")?.textContent.includes("grok-week-dashboard"),
+  "Missing accessible localized weekly pairing control");
+  assert(/^2(?!\d)/.test(fleetCount()) && riskCounts() === "1,1,0",
+    "Cockpit suppressed separate Cursor/Grok windows or risk counts");
   const resetLabels = [...shell.querySelectorAll(".db-qc-timeline .db-qc-reset__label")]
     .map(node => node.textContent.trim());
   assert(resetLabels.length === 2 &&
     resetLabels.some(label => label.includes("Grok")) &&
     resetLabels.some(label => label.includes("Cursor")),
   "Cockpit suppressed a separate shared weekly reset reminder: " + resetLabels.join(","));
+  await choosePairing(text => sharedText.test(text));
+  assert(averageIs(45, 1) &&
+    shell.querySelectorAll(".db-qc-instrument").length === 2 &&
+    /^2(?!\d)/.test(fleetCount()) && riskCounts() === "1,1,0" &&
+    shell.querySelectorAll(".db-qc-timeline .db-qc-reset__label").length === 2 &&
+    pairingTrigger()?.title.includes("Grok·Grok test"),
+  "Explicit weekly pairing changed cards, counts, risk or resets");
+  await choosePairing(text => separateText.test(text));
+  assert(averageIs(58, 2),
+    "Switching back to separate did not restore the average denominator");
 
   let triggers = [...shell.querySelectorAll(".db-qc-trend-toolbar [aria-haspopup=listbox]")];
   assert(triggers.length === 2, "Missing Cursor trend selectors");
@@ -580,6 +700,65 @@ async function checkCursorWeeklyDashboard(shell) {
   "Selecting Cursor did not pick its weekly series");
   assert(shell.querySelector(".db-qc-trend-stats")?.textContent.includes("70%"),
     "Cursor weekly trend did not show remaining percentage");
+
+  const multiple = [
+    grokRow("grok-week-dashboard", "Grok test", 55, now + 2 * 86400000),
+    grokRow("grok-week-second", "Grok test", 80, now + 2 * 86400000),
+  ];
+  const reloadProviders = async () => {
+    await emit("zbar://provider-history-updated", { provider: "grok" });
+    await pause(180);
+  };
+  providerHistory = multiple;
+  await reloadProviders();
+  assert(shell.querySelectorAll(".db-qc-instrument").length === 3 && averageIs(45, 3),
+  "Multiple Grok accounts did not preserve the separate default");
+  await choosePairing(text => sharedText.test(text) && text.includes("(2)"));
+  assert(averageIs(33, 2) && /^3(?!\d)/.test(fleetCount()) &&
+    !shell.querySelector(".db-qc-pairing")?.textContent.includes("grok-week") &&
+    pairingTrigger()?.title.includes("Grok·Grok test (2)"),
+  "Explicit pairing did not omit only Cursor or rendered a raw Grok ID");
+  providerHistory = [
+    multiple[0],
+    grokRow("grok-week-second", "Renamed Grok", 80, now + 2 * 86400000),
+  ];
+  await reloadProviders();
+  assert(averageIs(33, 2) && /Renamed Grok/.test(pairingTrigger()?.textContent ?? "") &&
+    pairingTrigger()?.title.includes("Grok·Renamed Grok"),
+  "Renaming the selected Grok account cleared its pairing");
+  await reloadCursor();
+  assert(averageIs(33, 2) && /Renamed Grok/.test(pairingTrigger()?.textContent ?? ""),
+    "Same-login refresh cleared the weekly pairing");
+  cursorPeriod = "cursor-week-dashboard-next";
+  await reloadCursor();
+  assert(averageIs(45, 3) && isSeparate(),
+  "Cursor login change kept a stale weekly pairing");
+  await choosePairing(text => sharedText.test(text) && text.includes("Renamed Grok"));
+  providerHistory = [
+    multiple[0],
+    grokRow("grok-week-replacement", "Renamed Grok", 80, now + 2 * 86400000),
+  ];
+  await reloadProviders();
+  assert(averageIs(45, 3) && isSeparate(),
+  "Replacement Grok with the same label inherited an old pairing");
+  cursorPeriod = "cursor-week-dashboard";
+  await reloadCursor();
+  assert(averageIs(45, 3) && isSeparate(),
+  "Old Grok match reappeared after changing the Cursor login back");
+  cursorPeriod = "cursor-week-dashboard-next";
+  await reloadCursor();
+  await choosePairing(text => sharedText.test(text) && text.includes("Renamed Grok"));
+  cursorHistoryMode = "monthly";
+  await reloadCursor();
+  assert(!shell.querySelector(".db-qc-pairing"),
+    "Weekly pairing stayed visible after switching away from weekly");
+  cursorHistoryMode = "weekly";
+  await reloadCursor();
+  assert(averageIs(45, 3) && isSeparate(),
+  "Switching away from weekly did not forget the pairing");
+  providerHistory = [grokRow("grok-week-dashboard", "Grok test", 55, now + 2 * 86400000)];
+  cursorHistoryMode = "weekly";
+  cursorPeriod = "cursor-week-dashboard";
 
   await setVisible("cursor");
   await emit("zbar://dashboard-navigate", "overview");

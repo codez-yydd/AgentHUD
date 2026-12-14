@@ -1797,6 +1797,11 @@ export const en: typeof zh = {
     "dashboard.quota.deckEyebrow": "Overall reserve",
     "dashboard.quota.deckSubOne": "Remaining across 1 quota window",
     "dashboard.quota.deckSub": "Mean remaining across {count} quota windows",
+    "dashboard.quota.weeklyPairingLabel": "Cursor weekly quota",
+    "dashboard.quota.weeklyPairingSeparate": "Count separately",
+    "dashboard.quota.weeklyPairingShare": "Shared with {series}",
+    "dashboard.quota.weeklyPairingHint":
+      "Affects only the overall average and lasts for this page visit. When shared, the selected Grok week replaces Cursor's week and is counted once.",
     "dashboard.quota.deckStatusHealthy": "Reserve healthy",
     "dashboard.quota.deckStatusWarningCount": "{count} windows low",
     "dashboard.quota.deckStatusWarningCountOne": "1 window low",

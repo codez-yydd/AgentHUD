@@ -554,14 +554,87 @@ export function riskOf(remainingPct: number): QuotaRisk {
   return "healthy";
 }
 
+/** 周额度共用选择绑定当前 Cursor 登录周期与精确的 Grok 系列 id。 */
+export interface CockpitWeeklyPairing {
+  cursorLoginPeriod: string;
+  grokSeriesId: string;
+}
+
+/** 可供用户明确选择的 Grok 周额度系列。 */
+export interface CockpitWeeklyPairingChoices {
+  cursorLoginPeriod: string;
+  grokSeries: CockpitSeries[];
+}
+
+function isEligibleWeeklySeries(series: CockpitSeries, nowMs: number) {
+  const win = series.windows.find((item) => item.key === "weekly");
+  const latest = win?.samples[win.samples.length - 1];
+  if (
+    !latest ||
+    !Number.isFinite(nowMs) ||
+    !Number.isFinite(latest.usedPct) ||
+    latest.usedPct < 0 ||
+    latest.usedPct > 100 ||
+    latest.resetAt == null ||
+    !Number.isSafeInteger(latest.resetAt) ||
+    latest.resetAt <= nowMs
+  ) {
+    return false;
+  }
+  return series.source !== "cursor" ||
+    isValidCursorWeek(latest.usedPct, latest.resetAt, nowMs);
+}
+
+/** 仅在当前 Cursor 有有效周额度且至少一个 Grok 周额度可用时返回选项。
+ *  不根据额度数值、重置时间、名称或登录字符串推断账号关系。 */
+function weeklyPairingChoices(
+  series: CockpitSeries[],
+  nowMs: number,
+  cursorLoginPeriod?: string | null
+): CockpitWeeklyPairingChoices | null {
+  if (!cursorLoginPeriod) return null;
+  const cursor = series.find((item) => item.source === "cursor");
+  if (!cursor || !isEligibleWeeklySeries(cursor, nowMs)) return null;
+  const grokSeries = series.filter(
+    (item) =>
+      item.source === "grok" && isEligibleWeeklySeries(item, nowMs)
+  );
+  return grokSeries.length
+    ? { cursorLoginPeriod, grokSeries }
+    : null;
+}
+
+/** 在渲染时校验选择是否仍属于当前登录与仍然有效的 Grok 系列。 */
+function resolveWeeklyPairing(
+  choices: CockpitWeeklyPairingChoices | null,
+  pairing?: CockpitWeeklyPairing | null
+): CockpitWeeklyPairing | null {
+  if (
+    !choices ||
+    !pairing ||
+    pairing.cursorLoginPeriod !== choices.cursorLoginPeriod ||
+    !choices.grokSeries.some((item) => item.id === pairing.grokSeriesId)
+  ) {
+    return null;
+  }
+  return pairing;
+}
+
 /** 驾驶舱控制台的汇总口径：全部当前窗口（系列 × 窗口）。
- *  平均剩余 = 窗口剩余百分比的算术平均（不是按 token 加权）。
- *  Cursor 的统一周额度与 Grok 共用同一池时，仅从均值中去掉 Cursor 这一份，
- *  仍保留各自的仪表、风险计数与重置提醒。 */
+ *  默认平均剩余 = 全部窗口剩余百分比的算术平均（不是按 token 加权）。
+ *  只有用户显式为当前 Cursor 登录选择有效的 Grok 周额度时，才从均值中去掉
+ *  Cursor 这一份，仍保留双方的仪表、风险计数与重置提醒。 */
 export interface CockpitSummary {
   /** 全部当前行（剩余升序，最紧的在前） */
   rows: CockpitCurrentRow[];
   windowCount: number;
+  /** 实际计入平均值的窗口数（共用配对时比 windowCount 少 1） */
+  averageWindowCount: number;
+  /** 可供选择的配对项与本次渲染实际生效的已校验选择。 */
+  weeklyPairing: {
+    choices: CockpitWeeklyPairingChoices | null;
+    active: CockpitWeeklyPairing | null;
+  };
   seriesCount: number;
   sourceCount: number;
   averageRemaining: number | null;
@@ -573,24 +646,29 @@ export interface CockpitSummary {
   nextReset: CockpitResetItem | null;
 }
 
+export interface CockpitSummaryOptions {
+  cursorLoginPeriod?: string | null;
+  weeklyPairing?: CockpitWeeklyPairing | null;
+}
+
 export function summarizeCockpit(
   series: CockpitSeries[],
-  nowMs: number
+  nowMs: number,
+  options: CockpitSummaryOptions = {}
 ): CockpitSummary {
   const rows = series
     .flatMap((item) => currentRowsOf(item, nowMs))
     .sort((a, b) => a.remainingPct - b.remainingPct);
-  const grokWeekActive = series.some(
-    (item) =>
-      item.source === "grok" &&
-      currentRowsOf(item, nowMs).some(
-        (row) =>
-          row.windowKey === "weekly" &&
-          row.resetAt != null &&
-          row.resetAt > nowMs
-      )
+  const pairingChoices = weeklyPairingChoices(
+    series,
+    nowMs,
+    options.cursorLoginPeriod
   );
-  const averageRows = grokWeekActive
+  const activePairing = resolveWeeklyPairing(
+    pairingChoices,
+    options.weeklyPairing
+  );
+  const averageRows = activePairing
     ? rows.filter(
         (row) =>
           !(row.series.source === "cursor" && row.windowKey === "weekly")
@@ -618,6 +696,11 @@ export function summarizeCockpit(
   return {
     rows,
     windowCount: rows.length,
+    averageWindowCount: averageRows.length,
+    weeklyPairing: {
+      choices: pairingChoices,
+      active: activePairing,
+    },
     seriesCount: series.length,
     sourceCount: new Set(series.map((s) => s.source)).size,
     averageRemaining: averageRows.length > 0 ? sum / averageRows.length : null,

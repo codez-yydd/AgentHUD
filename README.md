@@ -47,6 +47,8 @@ The cockpit refreshes Claude Code and Kimi Code limits without importing session
 
 For Cursor, the cockpit requests only the personal plan limits and billing cycle. It skips profile and usage event requests. Cached readings keep their original sample time. Returning to the window after switching accounts or signing out hides the previous login’s readings.
 
+Cursor and Grok weekly quotas count separately in the cockpit average by default. When both weeks use one shared allowance, select that Grok account in the Cursor weekly quota control to replace Cursor’s weekly reading with Grok and count the shared week once. The choice stays in page memory only and clears when the Cursor login changes, the selected Grok week expires or disappears, Cursor leaves the weekly window, or the page closes. Same-login refreshes and Grok renames keep it.
+
 The Cursor tray panel shows the personal spending cap and shared team pool in a separate compact section. The team pool belongs to the team and is never added to your personal cap. Disabled values, zero limits, and all-zero placeholders without positive evidence are hidden. A true zero used or remaining amount stays visible when paired with a positive cap or another positive reading. These amounts stay on this panel and do not enter quota history, the HUD, on-demand balance or sync.
 
 For a signed-in Codex subscription, compare how many tokens the same remaining allowance might cover in Standard or Fast mode. These are alternative scenarios. Expand each estimate to see the range and sample count. The panel flags stale or insufficient observations.

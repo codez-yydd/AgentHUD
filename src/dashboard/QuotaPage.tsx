@@ -49,6 +49,7 @@ import {
   sortSeriesByRisk,
   sourceLabelOf,
   summarizeCockpit,
+  type CockpitWeeklyPairing,
   type RemainingPoint,
 } from "./quota/model";
 import {
@@ -114,10 +115,22 @@ export function QuotaPage({ onOpenTask, agentVisibility }: {
   // ---- 趋势选择器状态（系列 + 窗口；数据刷新后按 id 尽量保序保持选中） ----
   const [seriesId, setSeriesId] = useState("");
   const [windowKey, setWindowKey] = useState("");
+  const [weeklyPairing, setWeeklyPairing] =
+    useState<CockpitWeeklyPairing | null>(null);
 
   const data = state.data;
   const series = data?.series ?? [];
-  const summary = summarizeCockpit(series, nowMs);
+  const cursorLoginPeriod = data?.displayedPeriods.cursor ?? null;
+  const summary = summarizeCockpit(series, nowMs, {
+    cursorLoginPeriod,
+    weeklyPairing,
+  });
+  const pairingChoices = summary.weeklyPairing.choices;
+  const activeWeeklyPairing = summary.weeklyPairing.active;
+  useEffect(() => {
+    if (!data || !weeklyPairing || activeWeeklyPairing) return;
+    setWeeklyPairing(null);
+  }, [data, weeklyPairing, activeWeeklyPairing]);
   // 仪表阵列与趋势下拉共用「最紧的在前」顺序：默认聚焦最需要处理的系列
   const orderedSeries = useMemo(
     () => sortSeriesByRisk(series, nowMs),
@@ -288,7 +301,29 @@ export function QuotaPage({ onOpenTask, agentVisibility }: {
       ) : (
         <>
           {/* ---- 控制台：整体余量 / 风险分布 / 态势读数 ---- */}
-          <CockpitDeck summary={summary} nowMs={nowMs} t={t} />
+          <CockpitDeck
+            summary={summary}
+            nowMs={nowMs}
+            t={t}
+            weeklyPairing={
+              pairingChoices
+                ? {
+                    groks: pairingChoices.grokSeries,
+                    value: activeWeeklyPairing?.grokSeriesId ?? "",
+                    onChange: (grokSeriesId) => {
+                      if (!grokSeriesId) {
+                        setWeeklyPairing(null);
+                        return;
+                      }
+                      setWeeklyPairing({
+                        cursorLoginPeriod: pairingChoices.cursorLoginPeriod,
+                        grokSeriesId,
+                      });
+                    },
+                  }
+                : undefined
+            }
+          />
 
           <div className="db-qc-workspace">
             {/* ---- 仪表阵列（最紧的系列在前） ---- */}

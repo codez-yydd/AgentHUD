@@ -370,7 +370,12 @@ export const dashboard = {
   // ---- 驾驶舱控制台：整体余量 / 风险分布 / 态势读数 ----
   "dashboard.quota.deckEyebrow": "整体余量",
   "dashboard.quota.deckSubOne": "1 个额度窗口的剩余比例",
-  "dashboard.quota.deckSub": "全部 {count} 个额度窗口的平均剩余",
+  "dashboard.quota.deckSub": "{count} 个额度窗口的平均剩余",
+  "dashboard.quota.weeklyPairingLabel": "Cursor 周额度",
+  "dashboard.quota.weeklyPairingSeparate": "分别计算",
+  "dashboard.quota.weeklyPairingShare": "与 {series} 共用",
+  "dashboard.quota.weeklyPairingHint":
+    "仅影响整体平均余量，仅在当前页面内保留。选择共用时，用所选 Grok 周额度替代 Cursor 周额度，只计一次。",
   "dashboard.quota.deckStatusHealthy": "余量充足",
   "dashboard.quota.deckStatusWarningCount": "{count} 个窗口偏低",
   // 数量 = 1 时的单数键（英文复数形态不同；中文文案与原键一致）

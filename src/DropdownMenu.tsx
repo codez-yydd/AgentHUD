@@ -56,6 +56,8 @@ interface DropdownMenuProps {
   onChange: (value: string) => void;
   /** 无障碍名称：弹层用；触发器无可见 label 时也用它兜底 */
   ariaLabel: string;
+  /** 关联外部说明文字（如触发器下方的可见提示） */
+  ariaDescribedBy?: string;
   /** 触发器前置说明文字（如「设备」）；不传则只显示当前选中项 */
   label?: string;
   /** 禁用：降透明度且不可展开 */
@@ -121,6 +123,7 @@ export function DropdownMenu({
   value,
   onChange,
   ariaLabel,
+  ariaDescribedBy,
   label,
   disabled = false,
   title,
@@ -269,6 +272,7 @@ export function DropdownMenu({
         }
         aria-haspopup="listbox"
         aria-expanded={open}
+        aria-describedby={ariaDescribedBy}
         // 有可见 label 时由「label + 当前值」拼出可访问名（把选中项也读出来）；
         // 无可见 label 时用 ariaLabel 兜底，避免出现无名按钮
         aria-label={label == null ? ariaLabel : undefined}
@@ -313,6 +317,7 @@ export function DropdownMenu({
                 }}
                 type="button"
                 role="option"
+                title={option.label}
                 aria-selected={active}
                 // 选中行的强调底色写在非悬停分支上：不给选中行加悬停灰，
                 // 避免悬停时把选中底色盖掉（原有 CSS 靠源顺序解决的同一问题）

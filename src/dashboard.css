@@ -5816,6 +5816,31 @@ html.dark .db-shell-lights--blur .db-shell-light {
   background: var(--db-card-bg);
 }
 
+.db-qc-pairing {
+  flex: 1 0 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--db-border);
+}
+
+.db-qc-pairing__select {
+  flex: 0 1 260px;
+  width: 260px;
+  max-width: 100%;
+}
+
+.db-qc-pairing__hint {
+  flex: 1 1 260px;
+  min-width: 0;
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--db-text-dim);
+}
+
 /* 左侧一组：分段圆环 + 三行文字块 */
 .db-qc-hero {
   display: flex;
@@ -6837,6 +6862,11 @@ html.dark .db-shell-lights--blur .db-shell-light {
 
   .db-qc-timeline {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .db-qc-pairing__select {
+    flex-basis: 100%;
+    width: 100%;
   }
 }
 

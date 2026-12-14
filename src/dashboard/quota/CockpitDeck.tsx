@@ -8,16 +8,18 @@
  *
  * 左侧一组：72px 分段圆环按「正常 / 偏低 / 告急」的窗口数量占比分段着色
  * （段间约 2px 缺口，从正上方顺时针依次是正常、偏低、告急；数量为 0 的
- * 段不画），圆环正中是全部窗口的平均剩余百分数。右侧一组：三列读数，
+ * 段不画），圆环正中是计入平均的窗口的平均剩余百分数。右侧一组：三列读数，
  * 列间竖向发丝线；只有带状态含义的数值（最紧张窗口的剩余）上状态色，
  * 其余数值用主文字色。
  */
 import { quotaPercentText } from "../../format";
-import type { CSSProperties } from "react";
+import { useId, type CSSProperties } from "react";
 import type { TFn } from "../../i18n";
+import { DropdownMenu } from "../../DropdownMenu";
 import { countdownCore, riskLabel, windowLabel } from "./format";
 import {
   QUOTA_COCKPIT_SOURCES,
+  type CockpitSeries,
   type CockpitSummary,
   type QuotaRisk,
 } from "./model";
@@ -134,13 +136,37 @@ export function CockpitDeck({
   summary,
   nowMs,
   t,
+  weeklyPairing,
 }: {
   summary: CockpitSummary;
   nowMs: number;
   t: TFn;
+  weeklyPairing?: {
+    groks: CockpitSeries[];
+    value: string;
+    onChange: (grokSeriesId: string) => void;
+  };
 }) {
+  const pairingHintId = useId();
   const average = summary.averageRemaining;
   const averageRounded = average == null ? null : quotaPercentText(average);
+  const pairingOptions = weeklyPairing
+    ? [
+        {
+          value: "",
+          label: t("dashboard.quota.weeklyPairingSeparate"),
+        },
+        ...weeklyPairing.groks.map((item) => ({
+          value: item.id,
+          label: t("dashboard.quota.weeklyPairingShare", {
+            series: item.label,
+          }),
+        })),
+      ]
+    : [];
+  const selectedPairingLabel =
+    pairingOptions.find((item) => item.value === weeklyPairing?.value)?.label ??
+    "";
   // 主状态按「最严重的窗口」而不是平均值：平均 89% 也可能藏着 1 个告急窗口，
   // 控制台必须先说最危险的那件事（圆环本身仍显示平均值）
   const statusKey =
@@ -192,7 +218,12 @@ export function CockpitDeck({
         <div className="db-qc-hero__copy">
           <div className="db-qc-hero__status">{statusText}</div>
           <p className="db-qc-hero__sub">
-            {t(summary.windowCount === 1 ? "dashboard.quota.deckSubOne" : "dashboard.quota.deckSub", { count: summary.windowCount })}
+            {t(
+              summary.averageWindowCount === 1
+                ? "dashboard.quota.deckSubOne"
+                : "dashboard.quota.deckSub",
+              { count: summary.averageWindowCount }
+            )}
           </p>
           <div className="db-qc-legend">
             {RISKS.map((risk) => (
@@ -281,6 +312,29 @@ export function CockpitDeck({
           </div>
         </div>
       </div>
+
+      {weeklyPairing && (
+        <div
+          className="db-qc-pairing"
+          role="group"
+          aria-label={t("dashboard.quota.weeklyPairingLabel")}
+        >
+          <DropdownMenu
+            className="db-qc-pairing__select"
+            ariaLabel={t("dashboard.quota.weeklyPairingLabel")}
+            ariaDescribedBy={pairingHintId}
+            label={t("dashboard.quota.weeklyPairingLabel")}
+            options={pairingOptions}
+            value={weeklyPairing.value}
+            onChange={weeklyPairing.onChange}
+            active={weeklyPairing.value !== ""}
+            title={selectedPairingLabel || undefined}
+          />
+          <p id={pairingHintId} className="db-qc-pairing__hint">
+            {t("dashboard.quota.weeklyPairingHint")}
+          </p>
+        </div>
+      )}
     </section>
   );
 }
