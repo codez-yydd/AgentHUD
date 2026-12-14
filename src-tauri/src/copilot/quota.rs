@@ -2,6 +2,8 @@
 //! Wire contract: github/copilot-sdk, account.getQuota over stdio JSON-RPC.
 //! No session is created. Raw responses, status messages and login identifiers
 //! never leave this module. Local session statistics are independent.
+use super::login;
+use crate::login_cache::Key;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -29,6 +31,8 @@ pub(crate) enum QuotaError {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Snapshot {
     sampled_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    login_period: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     plan: Option<Plan>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -117,6 +121,7 @@ fn parse(result: &Value) -> Result<Snapshot, QuotaError> {
     }
     Ok(Snapshot {
         sampled_at: crate::provider_quota::now_ms(),
+        login_period: None,
         plan: None,
         usage_based: None,
         meters,
@@ -155,12 +160,7 @@ impl Snapshot {
             return Ok(());
         };
         // Some CLI versions return a base URL, others a bare host.
-        let normalize = |s: &str| {
-            s.trim_end_matches('/')
-                .trim_start_matches("https://")
-                .to_ascii_lowercase()
-        };
-        if normalize(host) != normalize(other_host) {
+        if login::host(host) != login::host(other_host) {
             return Err(QuotaError::Changed);
         }
         let mut matched = false;
@@ -369,7 +369,7 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
         Ok((parse(&result)?, auth))
     }
 
-    async fn quota(&mut self) -> Result<Snapshot, QuotaError> {
+    async fn quota(&mut self) -> Result<(Snapshot, Option<Key>), QuotaError> {
         let (mut snapshot, auth) =
             tokio::time::timeout(Duration::from_secs(15), self.verified_quota())
                 .await
@@ -388,11 +388,15 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Rpc<R, W> {
                 _ => {}
             }
         }
-        Ok(snapshot)
+        let account = auth["host"]
+            .as_str()
+            .zip(auth["login"].as_str())
+            .and_then(|(host, name)| login::account(host, name));
+        Ok((snapshot, account))
     }
 }
 
-async fn query(mut command: Command) -> Result<Snapshot, QuotaError> {
+async fn query(mut command: Command) -> Result<(Snapshot, Option<Key>), QuotaError> {
     let cwd = tempfile::tempdir().map_err(|_| QuotaError::StartFailed)?;
     command
         .args([
@@ -437,7 +441,37 @@ pub(crate) async fn get_copilot_quota() -> Result<Snapshot, QuotaError> {
     static BUSY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = BUSY.try_lock().map_err(|_| QuotaError::Busy)?;
     let path = cli_path().ok_or(QuotaError::NotInstalled)?;
-    query(Command::new(path)).await
+    let mut command = Command::new(path);
+    // The CLI runs in a temporary directory. Resolve a relative override
+    // against the same directory as the local session importer.
+    if let Some(root) = super::config_root().filter(|p| p.is_relative()) {
+        command.env(
+            "COPILOT_HOME",
+            std::path::absolute(root).map_err(|_| QuotaError::StartFailed)?,
+        );
+    }
+    let before = login::current();
+    match query(command).await {
+        Ok((mut snapshot, account)) => {
+            snapshot.login_period = login::bind(before, account)?;
+            Ok(snapshot)
+        }
+        Err(error) => {
+            if matches!(error, QuotaError::Changed | QuotaError::SignIn) {
+                login::clear();
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Local ownership check only. Never start Copilot or look up a credential.
+#[tauri::command]
+pub(crate) async fn get_copilot_quota_period() -> Option<String> {
+    tauri::async_runtime::spawn_blocking(login::checked_period)
+        .await
+        .ok()
+        .flatten()
 }
 
 #[cfg(test)]
@@ -575,7 +609,9 @@ mod tests {
                 }}}),
             ),
         ]);
-        let snap = serde_json::to_value(run(rpc.quota()).unwrap()).unwrap();
+        let (snapshot, account) = run(rpc.quota()).unwrap();
+        assert_eq!(account, login::account("private", "隐藏"));
+        let snap = serde_json::to_value(snapshot).unwrap();
         assert!(snap["sampledAt"].as_i64().unwrap() > 0);
         assert_eq!(
             snap["meters"],
@@ -667,7 +703,7 @@ mod tests {
                 reply(4, auth.clone()),
                 last,
             ]);
-            let snapshot = run(rpc.quota()).unwrap();
+            let (snapshot, _) = run(rpc.quota()).unwrap();
             assert_eq!(snapshot.meters[0].remaining_pct, Some(70.0));
             assert_eq!(snapshot.plan, None);
             assert_eq!(snapshot.usage_based, None);

@@ -4107,6 +4107,7 @@ pub fn run() {
             get_opencode_usage,
             get_copilot_usage,
             copilot::quota::get_copilot_quota,
+            copilot::quota::get_copilot_quota_period,
             get_gemini_usage,
             get_opencode_debug,
             get_minimaxcode_usage,

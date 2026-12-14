@@ -1,6 +1,7 @@
 //! GitHub Copilot CLI session-state importer. Only read local accounting events.
 //! Format reference: ccusage/ccusage rust/adapters/copilot/src/parser/session_state.rs.
 //! Detailed logs see receipts only. Legacy shutdown deltas also feed the overview.
+mod login;
 pub(crate) mod quota;
 
 use crate::projects;
@@ -44,12 +45,15 @@ CREATE VIEW IF NOT EXISTS model_usage AS
  SELECT *,id AS rowid FROM usage_total WHERE legacy=0;
 ";
 
-fn session_root() -> Option<PathBuf> {
+fn config_root() -> Option<PathBuf> {
     std::env::var_os("COPILOT_HOME")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(|| dirs::home_dir().map(|p| p.join(".copilot")))
-        .map(|p| p.join("session-state"))
+}
+
+fn session_root() -> Option<PathBuf> {
+    config_root().map(|p| p.join("session-state"))
 }
 
 pub fn has_local_data() -> bool {

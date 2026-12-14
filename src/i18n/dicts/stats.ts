@@ -97,6 +97,8 @@ export const stats = {
   "stats.copilotQuota.account": "本机 CLI 账号",
   "stats.copilotQuota.sample": "查询于 {time}",
   "stats.copilotQuota.note": "切换账号后请刷新额度。",
+  "stats.copilotQuota.verifying": "正在核对本机 Copilot 账号…",
+  "stats.copilotQuota.recheck": "无法确认当前账号与上次查询一致，已隐藏旧额度。请重新查询。",
   "stats.copilotQuota.premium_interactions": "高级请求",
   "stats.copilotQuota.chat": "聊天",
   "stats.copilotQuota.completions": "代码补全",

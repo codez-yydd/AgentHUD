@@ -710,6 +710,11 @@ export function fetchCopilotQuota() {
   return invoke<CopilotQuota>("get_copilot_quota");
 }
 
+/** Recheck a displayed quota without starting the CLI or accessing the keychain. */
+export function getCopilotQuotaPeriod() {
+  return invoke<string | null>("get_copilot_quota_period");
+}
+
 /** Local Copilot CLI session accounting only. No quota or remote endpoint. */
 export async function fetchCopilotUsage(
   fromMs: number,

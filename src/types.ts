@@ -1051,6 +1051,8 @@ export interface CopilotQuotaMeter {
 
 export interface CopilotQuota {
   sampledAt: number;
+  /** Random process-local marker, absent when the CLI account cannot be confirmed locally. */
+  loginPeriod?: string;
   plan?: "free" | "individual" | "business" | "enterprise";
   usageBased?: boolean;
   meters: CopilotQuotaMeter[];

@@ -210,6 +210,8 @@ export const en: typeof zh = {
     "stats.copilotQuota.account": "Local CLI account",
     "stats.copilotQuota.sample": "Checked {time}",
     "stats.copilotQuota.note": "Refresh quota after switching accounts.",
+    "stats.copilotQuota.verifying": "Checking the local Copilot account…",
+    "stats.copilotQuota.recheck": "We couldn’t confirm the same Copilot account is active. The previous quota is hidden. Check quota again.",
     "stats.copilotQuota.premium_interactions": "Premium requests",
     "stats.copilotQuota.chat": "Chat",
     "stats.copilotQuota.completions": "Completions",

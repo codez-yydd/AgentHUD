@@ -23,6 +23,10 @@ let loginStarts = 0;
 const cancelledLogins = [];
 const polls = [];
 let signedIn = false;
+let copilotPeriod = "first";
+let copilotCalls = 0;
+let copilotReads = 0;
+let delayCopilotRead = false;
 let error;
 window.isTauri = true;
 window.addEventListener("error", event => { error = event.message; });
@@ -40,6 +44,19 @@ function assert(ok, message) {
 }
 mockWindows(dashboard ? "main-window" : "panel");
 mockIPC(async (cmd, args) => {
+  if (cmd === "get_copilot_quota") {
+    copilotCalls++;
+    return {
+      sampledAt: Date.now(), loginPeriod: copilotPeriod ?? undefined, plan: "enterprise",
+      meters: [{ key: "chat", unlimited: false, remainingPct: 37 }],
+    };
+  }
+  if (cmd === "get_copilot_quota_period") {
+    copilotReads++;
+    const current = copilotPeriod;
+    if (delayCopilotRead) await pause(400);
+    return current;
+  }
   if (cmd === "list_accounts") return { current: null, accounts: [] };
   if (cmd === "fetch_credential_overview") return [];
   if (dashboard && cmd === "list_provider_credentials") {
@@ -423,6 +440,64 @@ async function checkDeviceLogin(shell) {
   assert(cancelledLogins.includes("5") && !shell.querySelector(start), "Service switch left the old login active");
 }
 
+async function checkCopilotLogin(shell) {
+  const { loadAgentVisibility, saveAgentVisibility, AGENT_VISIBILITY_EVENT } = await import("../src/agentVisibility");
+  saveAgentVisibility({ ...loadAgentVisibility(), copilot: true });
+  window.dispatchEvent(new Event(AGENT_VISIBILITY_EVENT));
+  await pause(250);
+  if (dashboard) {
+    await emit("zbar://dashboard-navigate", "quota");
+  } else {
+    const tab = [...shell.querySelectorAll(".p-tab")].find(node => node.textContent.includes("Copilot"));
+    assert(tab, "No Copilot panel tab");
+    tab.click();
+  }
+  await pause(500);
+  const content = () => (dashboard ? shell.querySelector(".db-copilot-quota") : shell)?.textContent ?? "";
+  const button = () => dashboard ? shell.querySelector(".db-copilot-quota .db-btn") :
+    [...shell.querySelectorAll(".p-mini-btn")].find(b => /查询额度|刷新额度|Check quota|Refresh quota/.test(b.textContent));
+  const query = async () => {
+    assert(button(), "No Copilot query button");
+    button().click();
+    await pause(100);
+    assert(content().includes("37%") && content().includes("Enterprise"), "Missing Copilot quota " + copilotCalls + " " + content().slice(0, 190));
+  };
+  const focus = () => window.dispatchEvent(new Event("focus"));
+  focus();
+  await pause(100);
+  assert(!copilotCalls && !copilotReads, "Unopened Copilot account was probed");
+  await query();
+  focus();
+  await pause(150);
+  assert(copilotReads && content().includes("37%"), "Lost unchanged Copilot account");
+  copilotPeriod = "other";
+  show(false);
+  await pause(100);
+  show(true);
+  await pause(150);
+  assert(!content().includes("37%") && !content().includes("Enterprise"), "Old account survived return");
+  await query();
+  delayCopilotRead = true;
+  copilotPeriod = null;
+  focus();
+  await pause(80);
+  assert(!content().includes("37%"), "Stale quota visible during verification");
+  copilotPeriod = "new";
+  await query();
+  await pause(400);
+  assert(content().includes("37%"), "Late check discarded a newer query");
+  delayCopilotRead = false;
+  copilotPeriod = null;
+  focus();
+  await pause(150);
+  assert(!content().includes("37%"), "Old quota survived sign-out");
+  await query();
+  focus();
+  await pause(100);
+  assert(!content().includes("37%"), "Unverifiable reading survived focus");
+  assert(copilotCalls === 4, "Local rechecks launched the Copilot CLI");
+}
+
 async function run() {
   if (dashboard) await import("../src/dashboard-main");
   else await import("../src/main");
@@ -453,6 +528,7 @@ async function run() {
     assert(historyModes.length && historyModes.every(mode => !mode), "Panel requires complete samples");
     await checkQuotaAnchors();
   }
+  await checkCopilotLogin(shell);
 }
 const report = document.querySelector("#report");
 run().then(

@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { fetchCopilotQuota } from "./api";
+import { useEffect, useState } from "react";
+import { fetchCopilotQuota, getCopilotQuotaPeriod } from "./api";
 import { formatResetStamp } from "./format";
 import { useI18n, type TFn } from "./i18n";
 import type { CopilotQuota } from "./types";
@@ -58,9 +58,39 @@ export function copilotQuotaNote(snapshot: CopilotQuota, t: TFn) {
 // Each mounted view owns its reading. There is no persistent or shared account cache.
 export function useCopilotQuota() {
   const { t } = useI18n();
-  const [state, setState] = useState<CopilotQuota | "intro" | "loading" | typeof errors[number]>("intro");
+  const [state, setState] = useState<CopilotQuota | "intro" | "loading" | "recheck" | typeof errors[number]>("intro");
+  const reading = typeof state === "object" ? state : null;
+  const [verifying, setVerifying] = useState(false);
+
+  useEffect(() => {
+    if (!reading) return;
+    let generation = 0;
+    const verify = async () => {
+      const request = ++generation;
+      setVerifying(true);
+      if (document.hidden) return;
+      const period = reading.loginPeriod
+        ? await getCopilotQuotaPeriod().catch(() => null)
+        : null;
+      if (request !== generation) return;
+      if (!period || period !== reading.loginPeriod) {
+        setState(current => current === reading ? "recheck" : current);
+      }
+      setVerifying(false);
+    };
+    window.addEventListener("focus", verify);
+    document.addEventListener("visibilitychange", verify);
+    if (document.hidden) void verify();
+    return () => {
+      generation++;
+      window.removeEventListener("focus", verify);
+      document.removeEventListener("visibilitychange", verify);
+    };
+  }, [reading]);
+
   const loading = state === "loading";
   const check = async () => {
+    setVerifying(false);
     setState("loading");
     try {
       setState(await fetchCopilotQuota());
@@ -68,9 +98,10 @@ export function useCopilotQuota() {
       setState(copilotErrorCode(error));
     }
   };
-  const snapshot = typeof state === "object" ? state : null;
+  const snapshot = verifying ? null : reading;
   const button = loading ? t("stats.copilotQuota.loading") : snapshot
     ? t("stats.copilotQuota.refresh") : t("stats.copilotQuota.query");
-  const message = typeof state === "object" ? null : t(`stats.copilotQuota.${state}`);
+  const message = verifying ? t("stats.copilotQuota.verifying")
+    : typeof state === "object" ? null : t(`stats.copilotQuota.${state}`);
   return { snapshot, loading, check, button, message };
 }
