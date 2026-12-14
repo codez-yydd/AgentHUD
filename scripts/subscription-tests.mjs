@@ -29,7 +29,7 @@ try {
   const { mergeAgentQuotaSnapshots, calculateAgentQuotaDeltas, currentLoginDeltas } = await server.ssrLoadModule("/src/agentQuota.ts");
   const [
     { agentQuotasFrom, overviewLedger, codexQuotaFromRate, providerQuotaFrom },
-    { reusableLocalTotals }, { matchingCodexAnalysis, providerRefreshFailed }, { codexSampleInfo },
+    { reusableLocalTotals }, { matchingCodexAnalysis, providerRefreshFailed, providerRefreshTargets }, { codexSampleInfo },
   ] = await Promise.all([
     "/src/dashboard/overview/useOverviewData.ts", "/src/dashboard/compare/useCompareData.ts",
     "/src/dashboard/quota/useQuotaData.ts", "/src/agentQuota.ts",
@@ -512,6 +512,56 @@ try {
     assert.equal(model.worstRemainingOf(active[0]), 100);
     for (const lang of [zh, en]) assert.notEqual(windowLabel(k => lang[k], key), key);
   }
+  // A visibility switch applies to history, hints, local probes and live refreshes.
+  const hidden = Object.fromEntries(Object.keys(agents.loadAgentVisibility()).map(id => [id, false]));
+  const visible = (...ids) => model.quotaScope({
+    ...hidden, ...Object.fromEntries(ids.map(id => [id, true])),
+  });
+  assert.deepEqual(visible("copilot", "dsh", "moonshot", "deepseek").sources, []);
+  assert.deepEqual(visible("zai", "gemini", "longcat"), {
+    sources: ["zai", "gemini", "longcat"], cli: ["gemini"], providers: ["longcat"], zai: true,
+  });
+  for (const id of model.QUOTA_COCKPIT_SOURCES) {
+    const only = visible(id);
+    assert.deepEqual(only.sources, [id]);
+    assert.equal(Number(only.zai) + only.cli.length + only.providers.length, 1);
+  }
+  const probed = [];
+  const refresh = await providerRefreshTargets(
+    visible("grok", "minimax", "opencodego", "stepfun", "longcat", "mimo", "copilot", "gemini"),
+    new Set(["qoder", "longcat", "opencodego"]),
+    async source => {
+      probed.push(source);
+      if (source === "mimo") throw new Error("private");
+      return source !== "longcat"; // Removed after the most recent local sample.
+    }
+  );
+  assert.deepEqual(probed, ["minimax", "opencodego", "longcat", "mimo", "stepfun", "grok"]);
+  assert.deepEqual(refresh, {
+    targets: [
+      { source: "minimax", expected: false },
+      { source: "opencodego", expected: true },
+      { source: "stepfun", expected: true },
+      { source: "grok", expected: true },
+    ],
+    failed: ["mimo"],
+  });
+  assert(!providerRefreshFailed([plan("local", {}, "pending")], false));
+  assert(providerRefreshFailed([plan("local", {}, "pending")], true));
+  const oldAccount = {
+    ts: 1, account: "account-a", level: "max", weekly_pct: 25, hour5_pct: 10, mcp_pct: 0,
+  };
+  const singleZai = (currentFingerprint, zai = [oldAccount]) => model.buildCockpitSeries({
+    zai, agent: [], provider: [], currentFingerprint,
+    accounts: [{ fingerprint: "account-a", display_name: "Team A" }],
+  });
+  assert.equal(singleZai("account-a")[0].label, "Z.ai");
+  assert.equal(singleZai("account-b")[0].label, "Z.ai·Team A");
+  assert.equal(singleZai(null)[0].label, "Z.ai·Team A");
+  const legacy = [{ ...oldAccount, account: null }];
+  assert.equal(singleZai("account-b", legacy).length, 0);
+  assert.equal(singleZai(null, legacy).length, 1);
+
   const providerSeries = provider => model.buildCockpitSeries({ zai: [], agent: [], accounts: null, provider });
   const step = providerSeries([
     sample("stepfun", 1, "weekly", 100),

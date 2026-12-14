@@ -347,18 +347,19 @@ export const dashboard = {
   "dashboard.quota.errorTitle": "加载失败",
   "dashboard.quota.errorReason": "原因：{error}",
   "dashboard.quota.retry": "重新加载",
+  "dashboard.quota.offTitle": "未开启额度来源",
+  "dashboard.quota.offHint": "请在设置中开启需要查看的 Agent。",
   "dashboard.quota.emptyTitle": "暂无额度历史",
   "dashboard.quota.emptyHint":
     "点击「刷新」可更新支持历史记录的来源。",
   // 本地历史读取通道名（单通道失败的弱提示拼接用）
   "dashboard.quota.channelZai": "智谱（Z.ai）",
-  "dashboard.quota.channelAgent": "Codex / Claude / Cursor / Kimi",
   "dashboard.quota.channelProvider": "凭证型 Provider",
   "dashboard.quota.partialFailures":
     "部分通道历史读取失败，已按暂无历史数据展示：{names}",
   // 页头刷新按钮（仅更新历史来源）
   "dashboard.quota.refreshHint":
-    "查询支持历史记录的来源并写入本机采样。Copilot 需单独查询。",
+    "查询已开启且支持历史记录的来源，保存本机采样。Copilot 需单独查询。",
   "dashboard.quota.refreshing": "查询中…",
   "dashboard.quota.refreshFailed":
     "{names} 的部分额度未能刷新。请查看各账号卡片上的采样时间。",
@@ -442,7 +443,7 @@ export const dashboard = {
 
   // 页脚口径说明（数据来源 / 粒度 / 保留期 / 风险分级）
   "dashboard.quota.footnote":
-    "本机保留近 90 天的额度采样。Claude、Kimi、Gemini CLI 和 Cursor 仅展示本次连续登录期间的读数。智谱按账号指纹分组，其他凭证按备注名分组，Codex 按本机可确认的账号和套餐分组。仅提供按量付费余额的服务不在此页展示。点击「刷新」可更新采样。整体余量取各窗口剩余百分比的平均值，剩余不超过 20% 标为「告急」，超过 20% 且不超过 50% 标为「偏低」。",
+    "本机保留近 90 天的额度采样，按账号或凭证分组。整体余量取已开启来源各窗口剩余百分比的平均值。剩余不超过 20% 标为「告急」，超过 20% 且不超过 50% 标为「偏低」。纯余额服务不参与统计。",
 
   // ===== 同步与设备页（大窗）：本机状态卡 / 设备表 / 数据管理 =====
   // 相对时间（沿面板 sync.* 同款措辞，键独立以兼顾本页语境）

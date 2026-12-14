@@ -23,12 +23,12 @@ import type {
   QuotaSnapshot,
 } from "../../types";
 import { currentLoginHistory, usesLoginPeriod } from "../../agentQuota";
-import { AGENT_COLOR, type AgentId } from "../../agentVisibility";
+import { AGENT_COLOR, type AgentId, type AgentVisibility } from "../../agentVisibility";
 import type { BrandIconName } from "../../BrandIcon";
 
 /** 本页参与的来源（顺序即区块① 的分组展示顺序）。全部是 AgentId 域的
  *  合法值（BrandIcon 品牌名同字面、AGENT_COLOR 有对应色）。
- *  dsh / doubao 没有额度历史通道，不列——它们不会出现在
+ *  纯余额来源（DeepSeek、Moonshot）和没有额度历史的来源不列，它们不会出现在
  *  「暂无历史数据」名单里（本页只谈有额度采样通道的源）。 */
 export type QuotaCockpitSource =
   | "zai"
@@ -37,8 +37,6 @@ export type QuotaCockpitSource =
   | "cursor"
   | "kimi"
   | "gemini"
-  | "deepseek"
-  | "moonshot"
   | "minimax"
   | "opencodego"
   | "alibaba"
@@ -58,8 +56,6 @@ export const QUOTA_COCKPIT_SOURCES: readonly QuotaCockpitSource[] = [
   "cursor",
   "kimi",
   "gemini",
-  "deepseek",
-  "moonshot",
   "minimax",
   "opencodego",
   "alibaba",
@@ -82,6 +78,16 @@ const CLI_SOURCES: readonly QuotaCockpitSource[] = [
   "gemini",
 ];
 
+/** The same selection gates history, empty hints, probes and live refreshes. */
+export function quotaScope(visibility: AgentVisibility) {
+  const sources = QUOTA_COCKPIT_SOURCES.filter(source => visibility[source]);
+  const cli = sources.filter(source => CLI_SOURCES.includes(source));
+  const providers = sources.filter(source => source !== "zai" && !CLI_SOURCES.includes(source));
+  return { sources, cli, providers, zai: sources.includes("zai") };
+}
+
+export type QuotaScope = ReturnType<typeof quotaScope>;
+
 /** 来源展示元数据（label 与对比页 compare/model.ts 的 AGENT_META 同名同值，
  *  该表未导出，此处为本页独立登记；品牌名与 AgentId 同字面） */
 const SOURCE_META: Record<
@@ -94,8 +100,6 @@ const SOURCE_META: Record<
   cursor: { label: "Cursor", brand: "cursor" },
   gemini: { label: "Gemini CLI", brand: "gemini" },
   kimi: { label: "Kimi Code", brand: "kimi" },
-  deepseek: { label: "DeepSeek", brand: "deepseek" },
-  moonshot: { label: "Kimi", brand: "moonshot" },
   minimax: { label: "MiniMax Code", brand: "minimax" },
   opencodego: { label: "OpenCode", brand: "opencodego" },
   alibaba: { label: "通义灵码", brand: "alibaba" },
@@ -210,6 +214,7 @@ export interface CockpitBuildInput {
   agent: AgentQuotaSnapshot[];
   provider: ProviderQuotaHistorySnapshot[];
   accounts: AccountMeta[] | null;
+  currentFingerprint?: string | null;
 }
 
 /**
@@ -224,7 +229,8 @@ export function buildCockpitSeries(input: CockpitBuildInput): CockpitSeries[] {
 
   // ---- zai：账号指纹维度 ----
   {
-    const hasFingerprint = input.zai.some((s) => s.account);
+    // With a known current login, legacy samples without an owner are ambiguous.
+    const hasFingerprint = !!input.currentFingerprint || input.zai.some((s) => s.account);
     const usable = hasFingerprint
       ? input.zai.filter((s) => s.account)
       : input.zai;
@@ -271,7 +277,8 @@ export function buildCockpitSeries(input: CockpitBuildInput): CockpitSeries[] {
         if (mcp) windows.push(mcp);
       }
       const latest = snaps[snaps.length - 1];
-      const name = single
+      // A single history series may belong to the account we just switched away from.
+      const name = single && (input.currentFingerprint === undefined || input.currentFingerprint === key)
         ? null
         : input.accounts?.find((a) => a.fingerprint === key)?.display_name?.trim() ||
           key.slice(0, 6);

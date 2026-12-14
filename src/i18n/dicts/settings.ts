@@ -60,7 +60,7 @@ export const settings = {
   "settings.sources": "统计展示来源",
   "settings.instant": "即时生效",
   "settings.sourcesHint":
-    "关闭后仅从统计标签和汇总中隐藏，不影响本地采集与设备同步。",
+    "关闭后，统计标签、汇总和额度驾驶舱会隐藏该来源。驾驶舱刷新时会跳过它，本地采集与设备同步不受影响。",
   // 分组小节标题；归属由 agentVisibility 的 AGENT_GROUP（数据来源）决定，
   // 本地采集 = zai/codex/claude/cursor/kimi/dsh/minimax，其余为凭证接入
   "settings.groupLocal": "本地采集",

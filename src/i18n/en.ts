@@ -662,7 +662,7 @@ export const en: typeof zh = {
     "settings.sources": "Stats sources",
     "settings.instant": "Instant",
     "settings.sourcesHint":
-      "Hiding a source only removes its tab and summary card; local collection and device sync are unaffected.",
+      "Hidden sources are omitted from tabs, summaries and the quota cockpit, including its refresh button. Local collection and device sync are unaffected.",
     // Group subtitles; membership comes from AGENT_GROUP (data origin) in
     // agentVisibility: local collection = zai/codex/claude/cursor/kimi/dsh/minimax
     "settings.groupLocal": "Local collection",
@@ -1745,18 +1745,19 @@ export const en: typeof zh = {
     "dashboard.quota.errorTitle": "Failed to load",
     "dashboard.quota.errorReason": "Reason: {error}",
     "dashboard.quota.retry": "Reload",
+    "dashboard.quota.offTitle": "No quota sources enabled",
+    "dashboard.quota.offHint": "Enable an agent in Settings to view its quota.",
     "dashboard.quota.emptyTitle": "No quota history yet",
     "dashboard.quota.emptyHint":
       "Choose Refresh to update sources that support history.",
     // Local history channel names (joined in the partial-failure banner)
     "dashboard.quota.channelZai": "Z.ai",
-    "dashboard.quota.channelAgent": "Codex / Claude / Cursor / Kimi",
     "dashboard.quota.channelProvider": "credential-based providers",
     "dashboard.quota.partialFailures":
       "Some history channels failed to load and are shown as no data: {names}",
     // Header refresh button (history sources only)
     "dashboard.quota.refreshHint":
-      "Update sources that support history and save local samples. Check Copilot separately.",
+      "Update enabled sources that support history and save local samples. Check Copilot separately.",
     "dashboard.quota.refreshing": "Querying…",
     "dashboard.quota.refreshFailed":
       "Some quotas for {names} could not be refreshed. Check the time on each account card.",
@@ -1841,7 +1842,7 @@ export const en: typeof zh = {
 
     // Footer scope note (data source / granularity / retention / risk bins)
     "dashboard.quota.footnote":
-      "Local quota samples are kept for 90 days. Claude, Kimi, Gemini CLI and Cursor show only the current uninterrupted login. Z.ai groups samples by account fingerprint, credential providers by label, and Codex by verified account and plan on this device. Balance-only services are omitted. Refresh updates live readings. Overall reserve is the mean remaining percentage across windows. Up to 20% is Critical, and above 20% through 50% is Low.",
+      "Local samples are kept for 90 days and grouped by account or credential. Overall reserve averages the remaining percentages across enabled quota windows. Balance-only services are excluded. Up to 20% is Critical, and above 20% through 50% is Low.",
 
     // ===== Sync & devices page (wide window): local status card / device
     // table / server data management =====

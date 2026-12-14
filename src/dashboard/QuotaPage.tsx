@@ -43,7 +43,7 @@ import { InstrumentCard } from "./quota/InstrumentCard";
 import { ResetRail } from "./quota/ResetRail";
 import { useQuotaData, QUOTA_COCKPIT_DAYS } from "./quota/useQuotaData";
 import {
-  QUOTA_COCKPIT_SOURCES,
+  quotaScope,
   primaryWindowOf,
   remainingPointsOf,
   sortSeriesByRisk,
@@ -56,6 +56,7 @@ import {
   timeAgo,
   windowLabel,
 } from "./quota/format";
+import type { AgentVisibility } from "../agentVisibility";
 import { quotaTone } from "./quota/tone";
 
 /** 页面内计时器：每 intervalMs 更新一次 nowMs（倒计时 / 相对时间跟随） */
@@ -100,12 +101,14 @@ function startOfTrendWindow(nowMs: number): number {
   return d.getTime();
 }
 
-export function QuotaPage({ onOpenTask, showCopilot }: {
+export function QuotaPage({ onOpenTask, agentVisibility }: {
   onOpenTask: (target: TaskReminder) => void;
-  showCopilot: boolean;
+  agentVisibility: AgentVisibility;
 }) {
   const { t } = useI18n();
-  const state = useQuotaData();
+  const scope = useMemo(() => quotaScope(agentVisibility), [agentVisibility]);
+  const state = useQuotaData(scope);
+  const hasSources = scope.sources.length > 0;
   const nowMs = useNow(30_000);
 
   // ---- 趋势选择器状态（系列 + 窗口；数据刷新后按 id 尽量保序保持选中） ----
@@ -126,8 +129,8 @@ export function QuotaPage({ onOpenTask, showCopilot }: {
       ? primaryWindowOf(selected)
       : "";
 
-  // 暂无历史数据的来源名单（全集 − 有数据的；弱提示行，不占卡片）
-  const emptySources = QUOTA_COCKPIT_SOURCES.filter(
+  // 暂无历史数据的来源名单（已开启 − 有数据的；弱提示行，不占卡片）
+  const emptySources = scope.sources.filter(
     (s) => !data?.sourcesWithData.has(s)
   );
 
@@ -177,7 +180,7 @@ export function QuotaPage({ onOpenTask, showCopilot }: {
             type="button"
             className="db-btn"
             onClick={state.refreshLive}
-            disabled={state.refreshing}
+            disabled={!hasSources || state.refreshing}
             title={t("dashboard.quota.refreshHint")}
           >
             <RefreshIcon
@@ -190,7 +193,7 @@ export function QuotaPage({ onOpenTask, showCopilot }: {
         </div>
       </header>
 
-      {showCopilot && <CopilotQuotaCard />}
+      {agentVisibility.copilot && <CopilotQuotaCard />}
 
       {state.codexAnalysisStatus !== "hidden" && (
         <CodexQuotaCard
@@ -224,8 +227,13 @@ export function QuotaPage({ onOpenTask, showCopilot }: {
         </AlertBanner>
       )}
 
-      {state.error != null && !hasAnyData ? (
-        /* 整页硬错误：三路本地历史全部失败且无任何数据（照 SyncPage 的
+      {!hasSources ? (
+        !agentVisibility.copilot && <EmptyState
+          title={t("dashboard.quota.offTitle")}
+          hint={t("dashboard.quota.offHint")}
+        />
+      ) : state.error != null && !hasAnyData ? (
+        /* 整页硬错误：已开启的历史通道全部读取失败（照 SyncPage 的
            db-errorstate 重试态；「重新加载」纯重读本地，不发 HTTP） */
         <div className="db-errorstate">
           <div className="db-errorstate__title">

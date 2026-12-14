@@ -10,20 +10,16 @@
  * 容错与守卫（照 SyncPage 先例）：
  * - loadReqId 请求序号守卫：快速连点刷新 / 卸载后，旧请求的响应不写 state；
  * - 三路历史各自独立容错：单路失败只落 partialFailures 弱提示（该通道展示
- *   「暂无历史数据」），不拖垮其他通道；三路全部失败且无任何数据才是整页
+ *   「暂无历史数据」），不拖垮其他通道；已开启的通道全部失败才是整页
  *   硬错误（db-errorstate 重试态）；
  * - live 刷新逐源容错：失败源名收进 refreshFailures 弱提示，其余源照常；
  * - 账号列表（zai 系列命名用）读取失败静默：系列标签退化为指纹前 6 位。
  *
- * live 目标集合：
- * - zai + codex/claude/cursor/kimi/gemini：按 agent 展示开关过滤（用户隐藏的源
- *   不主动查询，尊重设置语义）；
- * - 凭证型 provider：历史里出现过的源 ∪ 本机有凭证的源
- *   （hasProviderCredentials 逐源探测，均为本地文件检查）。
+ * 历史、展示和手动刷新共用设置里开启的来源。凭证型查询前再次检查本机凭证或登录数据。
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import type { AccountMeta, AgentQuotaSnapshot, CodexQuotaAnalysis, ProviderQuotaEntry } from "../../types";
+import type { AgentQuotaSnapshot, CodexQuotaAnalysis, ProviderQuotaEntry } from "../../types";
 import {
   fetchClaudeUsage,
   fetchCodexUsage,
@@ -38,11 +34,11 @@ import {
   hasProviderCredentials,
   listAccounts,
 } from "../../api";
-import { CREDENTIALS_CHANGED_EVENT, PROVIDER_HISTORY_UPDATED, loadAgentVisibility, type AgentId } from "../../agentVisibility";
+import { CREDENTIALS_CHANGED_EVENT, PROVIDER_HISTORY_UPDATED } from "../../agentVisibility";
 import { useLoginChange } from "../useLoginChange";
 import { useI18n } from "../../i18n";
 import {
-  QUOTA_COCKPIT_SOURCES,
+  type QuotaScope,
   buildCockpitSeries,
   sourceLabelOf,
   type CockpitSeries,
@@ -51,12 +47,6 @@ import {
 
 /** 历史取数窗口：与对比页 COMPARE_HISTORY_DAYS 一致（快照保留期即 90 天） */
 export const QUOTA_COCKPIT_DAYS = 90;
-
-/** provider 通道的 live 查询目标全集（与 Rust is_provider_snapshot_source 同集） */
-const PROVIDER_LIVE_SOURCES: readonly QuotaCockpitSource[] =
-  QUOTA_COCKPIT_SOURCES.filter(
-    (s) => s !== "zai" && !["codex", "claude", "cursor", "kimi", "gemini"].includes(s)
-  );
 
 /** Commands can succeed while one credential fails. Report only the service name. */
 export function providerRefreshFailed(
@@ -72,6 +62,30 @@ export function providerRefreshFailed(
       pct != null && Number.isFinite(pct) && pct >= 0 && pct <= 100
     );
   });
+}
+
+// An unsuccessful sample still permits a retry, but never overrides visibility.
+export async function providerRefreshTargets(
+  scope: QuotaScope,
+  history: ReadonlySet<QuotaCockpitSource>,
+  probe: (source: QuotaCockpitSource) => Promise<boolean> = hasProviderCredentials,
+) {
+  const checks = await Promise.allSettled(scope.providers.map(source => probe(source)));
+  const failed: QuotaCockpitSource[] = [];
+  const targets = scope.providers.flatMap((source, index) => {
+    const result = checks[index];
+    if (result.status === "rejected") {
+      failed.push(source);
+      return [];
+    }
+    // Old history cannot authorize a query after the last credential is removed.
+    if (!result.value) return [];
+    const known = history.has(source);
+    // MiniMax and OpenCode presence can come solely from local usage.
+    const expected = known || (source !== "minimax" && source !== "opencodego");
+    return [{ source, expected }];
+  });
+  return { targets, failed };
 }
 
 /** N 天前（含今天共 N 天）的本地自然日 0 点（与对比页 startOfDaysAgo 同口径） */
@@ -94,7 +108,7 @@ export interface QuotaCockpitState {
   codexAnalysisStatus: "hidden" | "loading" | "loaded" | "error";
   /** 首载进行中（无任何数据可渲染时） */
   loading: boolean;
-  /** 整页硬错误：三路历史全部失败且无任何数据（重试态用） */
+  /** 整页硬错误：所有已开启的历史通道读取失败。 */
   error: string | null;
   /** 弱提示：读取失败的本地历史通道名（单通道降级，不阻塞其他通道） */
   partialFailures: string[] | null;
@@ -123,7 +137,7 @@ export function matchingCodexAnalysis(
   return analysis.plan === reading.plan_type ? analysis : null;
 }
 
-export function useQuotaData(): QuotaCockpitState {
+export function useQuotaData(scope: QuotaScope): QuotaCockpitState {
   const { t } = useI18n();
   const [data, setData] = useState<QuotaCockpitRaw | null>(null);
   const codexReading = useRef<AgentQuotaSnapshot | undefined>(undefined);
@@ -137,11 +151,11 @@ export function useQuotaData(): QuotaCockpitState {
 
   /** 请求序号守卫（照 SyncPage 的 loadReqId 先例）：旧请求的响应不写 state */
   const loadReqId = useRef(0);
-  /** 上一轮 live 刷新时 provider 历史里出现过的来源（live 目标并集的一半） */
+  /** 当前账号已有读数的来源，供刷新时判断是否缺少预期额度。 */
   const historySourcesRef = useRef<Set<QuotaCockpitSource>>(new Set());
   const loadCodex = useCallback((reqId: number) => {
     const isCurrent = () => reqId === loadReqId.current;
-    if (loadAgentVisibility().codex === false) {
+    if (!scope.cli.includes("codex")) {
       setCodexAnalysisStatus("hidden");
       setCodexAnalysis(null);
     } else {
@@ -158,67 +172,70 @@ export function useQuotaData(): QuotaCockpitState {
         },
       );
     }
-  }, []);
+  }, [scope]);
 
   /** 纯本地读取：三路历史 + 账号列表并行，各路独立容错 */
   const loadLocal = useCallback(async () => {
     const reqId = ++loadReqId.current;
     const isCurrent = () => reqId === loadReqId.current;
+    setRefreshing(false);
     const nowMs = Date.now();
     const fromMs = startOfDaysAgo(QUOTA_COCKPIT_DAYS, nowMs);
     setCodexAnalysis(null);
-    setCodexAnalysisStatus(loadAgentVisibility().codex === false ? "hidden" : "loading");
+    setCodexAnalysisStatus(!scope.cli.includes("codex") ? "hidden" : "loading");
 
     const [zaiRes, agentRes, providerRes, accountsRes] = await Promise.allSettled([
-      getQuotaHistory(true, fromMs),
-      getAgentQuotaHistory(fromMs, nowMs + 1),
-      getProviderQuotaHistory(fromMs, nowMs + 1),
-      listAccounts(),
+      scope.zai ? getQuotaHistory(true, fromMs) : [],
+      scope.cli.length ? getAgentQuotaHistory(fromMs, nowMs + 1) : [],
+      scope.providers.length ? getProviderQuotaHistory(fromMs, nowMs + 1) : [],
+      scope.zai ? listAccounts() : null,
     ]);
     if (!isCurrent()) return;
 
     const zai = zaiRes.status === "fulfilled" ? zaiRes.value : [];
-    const agent = agentRes.status === "fulfilled" ? agentRes.value : [];
+    const agent = agentRes.status === "fulfilled"
+      ? agentRes.value.filter(row => scope.cli.includes(row.source)) : [];
+    const provider = providerRes.status === "fulfilled"
+      ? providerRes.value.filter(row => scope.providers.includes(row.source as QuotaCockpitSource)) : [];
+    const accounts = accountsRes.status === "fulfilled" ? accountsRes.value : null;
     // History is ordered oldest first. Use the latest sample as the plan guard.
     codexReading.current = undefined;
     for (const row of agent) {
       if (row.source === "codex") codexReading.current = row;
     }
     loadCodex(reqId);
-    const provider = providerRes.status === "fulfilled" ? providerRes.value : [];
-    const accounts: AccountMeta[] | null =
-      accountsRes.status === "fulfilled" ? accountsRes.value.accounts : null;
-
-    // 单通道失败：弱提示（该通道按「暂无历史数据」降级），不阻塞其他通道
-    const failures: string[] = [];
-    if (zaiRes.status === "rejected") failures.push(t("dashboard.quota.channelZai"));
-    if (agentRes.status === "rejected") failures.push(t("dashboard.quota.channelAgent"));
-    if (providerRes.status === "rejected") {
-      failures.push(t("dashboard.quota.channelProvider"));
-    }
-    setPartialFailures(failures.length > 0 ? failures : null);
-
-    // A failed reload cannot verify the owner of a previous subscription.
-    if (zaiRes.status === "rejected" && agentRes.status === "rejected" && providerRes.status === "rejected") {
-      setError(shortError(agentRes.reason));
+    // Skipped channels cannot hide a failure of the only enabled channel.
+    const channels = [
+      { active: scope.zai, result: zaiRes, name: t("dashboard.quota.channelZai") },
+      { active: scope.cli.length > 0, result: agentRes, name: scope.cli.map(sourceLabelOf).join(" / ") },
+      { active: scope.providers.length > 0, result: providerRes, name: t("dashboard.quota.channelProvider") },
+    ].filter(channel => channel.active);
+    const failures = channels.filter(({ result }) => result.status === "rejected");
+    setPartialFailures(failures.length ? failures.map(channel => channel.name) : null);
+    const first = failures[0]?.result;
+    if (first?.status === "rejected" && failures.length === channels.length) {
+      historySourcesRef.current.clear();
+      setError(shortError(first.reason));
       setData(null);
       setLoading(false);
       return;
     }
     setError(null);
 
-    const series = buildCockpitSeries({ zai, agent, provider, accounts });
+    const series = buildCockpitSeries({
+      zai, agent, provider,
+      accounts: accounts?.accounts ?? null,
+      currentFingerprint: accounts?.current?.fingerprint ?? null,
+    });
     const sourcesWithData = new Set<QuotaCockpitSource>(series.map((s) => s.source));
     // A failed last sample hides the gauge, but must not prevent the next retry.
     historySourcesRef.current = new Set(sourcesWithData);
     for (const row of provider) {
-      if (PROVIDER_LIVE_SOURCES.includes(row.source as QuotaCockpitSource)) {
-        historySourcesRef.current.add(row.source as QuotaCockpitSource);
-      }
+      historySourcesRef.current.add(row.source as QuotaCockpitSource);
     }
     setData({ series, sourcesWithData });
     setLoading(false);
-  }, [t, loadCodex]);
+  }, [scope, t, loadCodex]);
 
   /** live 刷新：按可见性与凭证探测确定目标源，逐源容错并行查询，
    *  全部结束后重读本地历史（live 成功的源已把新采样写进历史表） */
@@ -226,24 +243,24 @@ export function useQuotaData(): QuotaCockpitState {
     const reqId = ++loadReqId.current;
     setRefreshing(true);
     setCodexAnalysis(null);
-    setCodexAnalysisStatus(loadAgentVisibility().codex === false ? "hidden" : "loading");
+    setCodexAnalysisStatus(!scope.cli.includes("codex") ? "hidden" : "loading");
     setData(null);
     setLoading(true);
     setRefreshFailures(null);
     const failures: string[] = [];
     const now = Date.now();
     const from = now - 3_600_000; // live 命令的统计窗口给最近 1 小时（轻量）
-    const visibility = loadAgentVisibility();
+    setError(null);
+    setPartialFailures(null);
 
     const tasks: { name: string; run: () => Promise<boolean> }[] = [];
     const hadReading = (source: QuotaCockpitSource) => historySourcesRef.current.has(source);
     const queryProvider = async (source: QuotaCockpitSource, expected: boolean) =>
       !providerRefreshFailed(await fetchProviderQuota(source), expected, source);
-    const enabled = (id: AgentId) => visibility[id] !== false;
-    if (enabled("zai")) {
+    if (scope.zai) {
       tasks.push({ name: sourceLabelOf("zai"), run: async () => { await fetchQuota(); return true; } });
     }
-    if (enabled("codex")) {
+    if (scope.cli.includes("codex")) {
       tasks.push({
         name: sourceLabelOf("codex"),
         run: async () => {
@@ -253,7 +270,7 @@ export function useQuotaData(): QuotaCockpitState {
         },
       });
     }
-    if (enabled("claude")) {
+    if (scope.cli.includes("claude")) {
       tasks.push({
         name: sourceLabelOf("claude"),
         run: async () => {
@@ -262,7 +279,7 @@ export function useQuotaData(): QuotaCockpitState {
         },
       });
     }
-    if (enabled("cursor")) {
+    if (scope.cli.includes("cursor")) {
       tasks.push({
         name: sourceLabelOf("cursor"),
         run: async () => {
@@ -271,13 +288,13 @@ export function useQuotaData(): QuotaCockpitState {
         },
       });
     }
-    if (enabled("gemini")) {
+    if (scope.cli.includes("gemini")) {
       tasks.push({
         name: sourceLabelOf("gemini"),
         run: () => queryProvider("gemini", hadReading("gemini")),
       });
     }
-    if (enabled("kimi")) {
+    if (scope.cli.includes("kimi")) {
       tasks.push({
         name: sourceLabelOf("kimi"),
         run: async () => {
@@ -286,28 +303,14 @@ export function useQuotaData(): QuotaCockpitState {
         },
       });
     }
-    // provider 目标 = 历史出现过的源 ∪ 本机有凭证的源（本地文件探测）
-    const withCredentials = await Promise.all(
-      PROVIDER_LIVE_SOURCES.map(async (source) => ({
-        source,
-        has: await hasProviderCredentials(source).catch(() => false),
-      }))
-    );
-    if (reqId !== loadReqId.current) {
-      // 本轮已被作废（并发触发了更新一轮 refreshLive / reload 前进了序号）：
-      // refreshing 由本轮置起，退出前必须复位，否则在「页头刷新 × 错误卡
-      // 重新加载」并发触发时它会永久卡在 true（按钮禁用、图标常转直到
-      // 重挂载）。若前进源于新的一轮 refreshLive，其自身收尾会再管理该状态。
-      setRefreshing(false);
-      return;
-    }
-    for (const { source, has } of withCredentials) {
-      if (has || hadReading(source)) {
-        tasks.push({
-          name: sourceLabelOf(source),
-          run: () => queryProvider(source, true),
-        });
-      }
+    const { targets, failed } = await providerRefreshTargets(scope, historySourcesRef.current);
+    if (reqId !== loadReqId.current) return;
+    failures.push(...failed.map(sourceLabelOf));
+    for (const { source, expected } of targets) {
+      tasks.push({
+        name: sourceLabelOf(source),
+        run: () => queryProvider(source, expected),
+      });
     }
 
     await Promise.all(
@@ -319,16 +322,11 @@ export function useQuotaData(): QuotaCockpitState {
         }
       })
     );
-    if (reqId !== loadReqId.current) {
-      // 同上：作废退出也必须复位 refreshing，保证任何路径退出都收尾
-      setRefreshing(false);
-      return;
-    }
+    if (reqId !== loadReqId.current) return;
     setRefreshFailures(failures.length > 0 ? failures : null);
-    setRefreshing(false);
     // 历史表已被 live 查询自然更新：重读本地（loadReqId 再 +1，本轮作废）
     await loadLocal();
-  }, [loadLocal]);
+  }, [loadLocal, scope]);
 
   // A live reading is held back until late request settlements can arrive.
   // Re-read local data once after that boundary without polling the provider.
@@ -342,58 +340,61 @@ export function useQuotaData(): QuotaCockpitState {
     return () => window.clearTimeout(timer);
   }, [pendingUntil, refreshing, loadCodex]);
 
-  useLoginChange(() => {
+  // Invalidate pending probes and reads before rendering a new selection or owner.
+  const resetAndRead = useCallback(() => {
+    historySourcesRef.current.clear();
     setData(null);
+    setError(null);
     setLoading(true);
     setRefreshFailures(null);
+    setPartialFailures(null);
     void loadLocal();
-  });
+  }, [loadLocal]);
 
-  // Drop the previous credential immediately. The tray notifies us after its
-  // queries and credential changes. The dashboard only rereads local history.
+  useLayoutEffect(() => {
+    resetAndRead();
+    return () => { loadReqId.current++; };
+  }, [resetAndRead]);
+
+  useLoginChange(resetAndRead, scope.cli.length > 0 || scope.providers.length > 0);
+
   useEffect(() => {
     let timer: number | undefined;
+    let disposed = false;
     const changed = (event: Event) => {
-      if (!PROVIDER_LIVE_SOURCES.includes((event as CustomEvent).detail?.provider)) return;
-      setData(null);
-      setLoading(true);
-      setRefreshFailures(null);
-      void loadLocal();
+      const source = (event as CustomEvent).detail?.provider;
+      if (!scope.sources.includes(source)) return;
+      window.clearTimeout(timer);
+      resetAndRead();
     };
     window.addEventListener(CREDENTIALS_CHANGED_EVENT, changed);
-    let disposed = false;
-    const subscription = listen<{ provider: QuotaCockpitSource }>(PROVIDER_HISTORY_UPDATED, ({ payload }) => {
-      if (disposed || refreshing || !PROVIDER_LIVE_SOURCES.includes(payload?.provider)) return;
+    const history = listen<{ provider: QuotaCockpitSource }>(PROVIDER_HISTORY_UPDATED, ({ payload }) => {
+      if (disposed || refreshing || !scope.providers.includes(payload?.provider)) return;
       window.clearTimeout(timer);
-      timer = window.setTimeout(() => void loadLocal(), 150);
+      const id = loadReqId.current;
+      timer = window.setTimeout(() => {
+        if (id === loadReqId.current) void loadLocal();
+      }, 150);
     });
-    void subscription.catch(() => {});
     return () => {
       disposed = true;
       window.clearTimeout(timer);
       window.removeEventListener(CREDENTIALS_CHANGED_EVENT, changed);
+      void history.then(stop => stop()).catch(() => {});
+    };
+  }, [scope, resetAndRead, loadLocal, refreshing]);
+
+  useEffect(() => {
+    if (!scope.zai) return;
+    let disposed = false;
+    const subscription = listen("zbar://account-changed", () => {
+      if (!disposed) resetAndRead();
+    });
+    return () => {
+      disposed = true;
       void subscription.then(stop => stop()).catch(() => {});
     };
-  }, [loadLocal, refreshing]);
-
-  // 首载：纯本地读取（零 HTTP）
-  useEffect(() => {
-    const subscription = listen("zbar://account-changed", () => {
-      loadReqId.current++;
-      setCodexAnalysis(null);
-      setCodexAnalysisStatus("loading");
-      void fetchQuota().catch(() => {}).then(() => loadLocal());
-    });
-    return () => { void subscription.then((unlisten) => unlisten()); };
-  }, [loadLocal]);
-
-  useEffect(() => {
-    void loadLocal();
-    return () => {
-      loadReqId.current += 1; // 卸载后作废在途请求
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [scope.zai, resetAndRead]);
 
   return {
     data,
