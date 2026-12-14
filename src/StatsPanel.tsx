@@ -33,17 +33,11 @@ import { ProviderAccountsSection } from "./ProviderAccountsSection";
 import { AddServiceMenu } from "./AddServiceMenu";
 import { DropdownMenu } from "./DropdownMenu";
 import { BrandTile } from "./BrandTile";
-import {
-  CredentialFormDialog,
-  type CredentialOAuthFlow,
-} from "./CredentialsCard";
+import { CredentialFormDialog } from "./CredentialsCard";
 import { credentialFormTraits, regionOptionsFor } from "./CredentialFormFields";
+import { kimiOAuthFlow } from "./deviceLogin";
 import { usePanelStickyWhile } from "./usePanelStickyWhile";
-import {
-  addProviderCredential,
-  pollKimiDeviceAuth,
-  startKimiDeviceAuth,
-} from "./api";
+import { addProviderCredential } from "./api";
 import type { BrandIconName } from "./BrandIcon";
 import {
   AGENT_VISIBILITY_OPTIONS,
@@ -352,18 +346,7 @@ export function StatsPanel({
 
   // OAuth 网页登录流程（目前仅 kimi 提供）：与手动添加成功后的联动语义
   // 一致——开启 tab 偏好 + 广播 presence/额度刷新 + 切到该服务 tab。
-  // useMemo 稳定引用：api 函数为模块级导入（引用恒定），仅 addProvider
-  // 变化时重建——弹层每秒重渲染（时钟等）不得让轮询定时器被反复清除重建
-  const oauthFlow: CredentialOAuthFlow | undefined = useMemo(
-    () =>
-      addProvider === "kimi"
-        ? {
-            onStart: (region) => startKimiDeviceAuth(region),
-            onPoll: (sessionId) => pollKimiDeviceAuth(sessionId),
-          }
-        : undefined,
-    [addProvider]
-  );
+  const oauthFlow = addProvider === "kimi" ? kimiOAuthFlow : undefined;
   const handleOAuthSuccess = (provider: CredentialAgentId) => {
     enableAgentByCredential(provider);
     notifyCredentialsChanged(provider);

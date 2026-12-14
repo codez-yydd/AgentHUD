@@ -8,7 +8,7 @@
 //! OAuth 端点与 client_id）。
 //!
 //! 与参考实现的差异（本项目工程惯例）：
-//! - **单次轮询**：poll 命令只打一次 token 端点立即返回（pending/success/
+//! - **单次轮询**：poll 命令只打一次 token 端点立即返回（pending/slow_down/success/
 //!   denied/expired/error），由前端按 interval 定时再调——不在 command 里
 //!   做长轮询循环，避免长时间占用阻塞线程池线程；
 //! - **device_code 不出后端**：前端只持 session_id，device_code 存后端内存
@@ -25,7 +25,6 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -41,7 +40,7 @@ const DEVICE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_code";
 /// 服务端未给 expires_in 时的本地会话过期兜底（与 CLI 一致按 15 分钟）。
 const DEFAULT_EXPIRES_SECS: u64 = 15 * 60;
 /// 会话表容量上限（防御异常情况下无限增长；正常同时最多 1-2 个登录流程，
-/// 达上限时清掉最旧的——登录是低频交互，简单策略即可）。
+/// 达上限时保留其他窗口正在进行的会话）。
 const MAX_SESSIONS: usize = 32;
 
 // ============================================================
@@ -66,6 +65,7 @@ pub struct KimiDeviceAuthInfo {
 
 /// 单次轮询结果。status 语义：
 /// - "pending"：等待用户在浏览器确认（前端按 interval 继续轮询）；
+/// - "slow_down"：本次及后续轮询间隔增加 5 秒；
 /// - "success"：登录成功，凭证已保存（前端关闭弹层并刷新凭证列表）；
 /// - "denied"：用户拒绝了授权（终止轮询）；
 /// - "expired"：设备码过期 / 会话不存在（终止轮询，引导重新发起）；
@@ -76,6 +76,9 @@ pub struct KimiDevicePollResult {
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// HTTP Retry-After 指定的下次请求最短等待秒数。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after: Option<u64>,
 }
 
 /// 设备授权端点响应（snake_case；全 Option 容错，缺失字段由调用方判错）。
@@ -112,15 +115,11 @@ fn device_sessions() -> &'static Mutex<HashMap<String, DeviceAuthSession>> {
     DEVICE_AUTH_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// 会话 id 生成序号（与毫秒时间戳组合避免同毫秒碰撞）。
-static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// 生成会话 id：毫秒时间戳 36 进制 + 原子序号（与 provider_credentials 的
-/// new_entry_id 同思路；仅内存会话键，非安全场景够用）。
-fn new_session_id() -> String {
-    let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
-    let now_ms = chrono::Utc::now().timestamp_millis();
-    format!("{:x}-{:x}", now_ms, seq & 0xfff)
+/// 只取消指定弹层的会话。与 finish_login 在同一把锁下取走会话，
+/// 已经发出的 HTTP 请求即使随后成功，也不能再领取已取消的会话。
+#[tauri::command]
+pub fn cancel_kimi_device_auth(session_id: String) {
+    remove_session(&session_id);
 }
 
 // ============================================================
@@ -139,7 +138,7 @@ fn auth_host_for_region(region: Option<&str>) -> &'static str {
 
 /// token 端点轮询错误分类（照 KimiCodeBar 参考实现）：
 /// - Pending：authorization_pending，按当前间隔继续；
-/// - SlowDown：slow_down，应加大间隔（本项目前端固定 interval，按 pending 处理）；
+/// - SlowDown：slow_down，延长本次与后续轮询间隔；
 /// - Expired：expired_token → 终止并提示重新发起；
 /// - Denied：access_denied → 终止并提示被拒绝；
 /// - Api：其余错误码 → error（带 HTTP 状态码）。
@@ -214,6 +213,7 @@ fn finish_login(
         return KimiDevicePollResult {
             status: "expired".into(),
             message: Some("登录会话不存在或已失效，请重新发起网页登录".into()),
+            retry_after: None,
         };
     };
     let response = serde_json::from_str::<serde_json::Value>(body).unwrap_or_default();
@@ -225,6 +225,7 @@ fn finish_login(
         return KimiDevicePollResult {
             status: "error".into(),
             message: Some("授权服务返回了无效的响应（缺少 refresh_token）".into()),
+            retry_after: None,
         };
     };
     let access = WebAccess::from_device_response(&response, chrono::Utc::now().timestamp_millis());
@@ -232,10 +233,12 @@ fn finish_login(
         Ok(()) => KimiDevicePollResult {
             status: "success".into(),
             message: None,
+            retry_after: None,
         },
         Err(e) => KimiDevicePollResult {
             status: "error".into(),
             message: Some(format!("登录成功但保存凭证失败: {e}")),
+            retry_after: None,
         },
     }
 }
@@ -346,10 +349,24 @@ fn windows_os_version() -> Option<(u32, u32, u32)> {
 // HTTP（ureq 同步；10s 超时 + 代理复用 build_kimi_agent）
 // ============================================================
 
-/// POST 表单（带 X-Msh-* 设备身份头），返回 (HTTP 状态码, 响应体)。
+fn retry_seconds(header: &str, now: i64) -> Option<u64> {
+    let value = header.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(seconds);
+    }
+    let until = chrono::DateTime::parse_from_rfc2822(value)
+        .ok()?
+        .timestamp();
+    u64::try_from(until.saturating_sub(now)).ok()
+}
+
+/// POST 表单（带 X-Msh-* 设备身份头），返回状态码、响应体与建议等待秒数。
 /// 4xx/5xx 也展平为 Ok（错误分类按状态码 + body error 字段分支）；
 /// 网络层彻底失败返回 Err（中文原因）。
-fn auth_post_form(url: &str, params: &[(&str, &str)]) -> Result<(u16, String), String> {
+fn auth_post_form(
+    url: &str,
+    params: &[(&str, &str)],
+) -> Result<(u16, String, Option<u64>), String> {
     let mut request = build_kimi_agent()
         .post(url)
         .set("Content-Type", "application/x-www-form-urlencoded")
@@ -363,11 +380,14 @@ fn auth_post_form(url: &str, params: &[(&str, &str)]) -> Result<(u16, String), S
             let body = resp
                 .into_string()
                 .map_err(|e| format!("读取授权响应失败: {e}"))?;
-            Ok((status, body))
+            Ok((status, body, None))
         }
         Err(ureq::Error::Status(status, resp)) => {
+            let retry = resp
+                .header("Retry-After")
+                .and_then(|v| retry_seconds(v, chrono::Utc::now().timestamp()));
             let body = resp.into_string().unwrap_or_default();
-            Ok((status, body))
+            Ok((status, body, retry))
         }
         Err(e) => Err(format!("网络错误或服务不可用: {e}")),
     }
@@ -390,7 +410,7 @@ pub async fn start_kimi_device_auth(
 
 fn start_device_auth(region: Option<String>) -> Result<KimiDeviceAuthInfo, String> {
     let auth_host = auth_host_for_region(region.as_deref());
-    let (status, body) = auth_post_form(
+    let (status, body, _) = auth_post_form(
         &format!("{auth_host}{DEVICE_AUTHORIZATION_PATH}"),
         &[("client_id", KIMI_OAUTH_CLIENT_ID)],
     )?;
@@ -429,13 +449,16 @@ fn start_device_auth(region: Option<String>) -> Result<KimiDeviceAuthInfo, Strin
         }
     }
 
-    let expires_in = resp.expires_in.unwrap_or(DEFAULT_EXPIRES_SECS).max(60);
+    let expires_in = resp.expires_in.unwrap_or(DEFAULT_EXPIRES_SECS);
+    let expires_at = Instant::now()
+        .checked_add(Duration::from_secs(expires_in))
+        .filter(|deadline| *deadline > Instant::now())
+        .ok_or("授权码有效期无效，请重新发起网页登录")?;
     // 轮询间隔兜底 5 秒（RFC 8628 建议默认；服务端未给时的合理值）
     let interval = resp.interval.unwrap_or(5).max(1);
 
-    // 入会话表：顺手清理过期会话防膨胀；达容量上限时整体清空（低频交互，
-    // 丢会话的代价只是让用户重新发起登录，不会损坏任何数据）
-    let session_id = new_session_id();
+    // 仅清理已过期的会话，不能中断其他窗口的授权。
+    let session_id = uuid::Uuid::new_v4().to_string();
     {
         let mut sessions = device_sessions()
             .lock()
@@ -443,14 +466,14 @@ fn start_device_auth(region: Option<String>) -> Result<KimiDeviceAuthInfo, Strin
         let now = Instant::now();
         sessions.retain(|_, s| s.expires_at > now);
         if sessions.len() >= MAX_SESSIONS {
-            sessions.clear();
+            return Err("正在进行的登录过多，请结束其他登录后重试".into());
         }
         sessions.insert(
             session_id.clone(),
             DeviceAuthSession {
                 device_code,
                 region,
-                expires_at: now + Duration::from_secs(expires_in),
+                expires_at,
             },
         );
     }
@@ -485,6 +508,7 @@ fn poll_device_auth(session_id: &str) -> Result<KimiDevicePollResult, String> {
             return Ok(KimiDevicePollResult {
                 status: "expired".to_string(),
                 message: Some("登录会话不存在或已失效，请重新发起网页登录".to_string()),
+                retry_after: None,
             });
         };
         if session.expires_at <= Instant::now() {
@@ -492,13 +516,14 @@ fn poll_device_auth(session_id: &str) -> Result<KimiDevicePollResult, String> {
             return Ok(KimiDevicePollResult {
                 status: "expired".to_string(),
                 message: Some("授权码已过期，请重新发起网页登录".to_string()),
+                retry_after: None,
             });
         }
         (session.device_code.clone(), session.region.clone())
     };
 
     let auth_host = auth_host_for_region(region.as_deref());
-    let (status, body) = auth_post_form(
+    let (status, body, retry_after) = auth_post_form(
         &format!("{auth_host}{TOKEN_PATH}"),
         &[
             ("client_id", KIMI_OAUTH_CLIENT_ID),
@@ -517,21 +542,40 @@ fn poll_device_auth(session_id: &str) -> Result<KimiDevicePollResult, String> {
     }
 
     // 4xx/5xx：按 body 的 error 字段分类（网络层失败在 auth_post_form 已变 Err）
-    Ok(poll_error(session_id, status, &body))
+    Ok(poll_error(session_id, status, &body, retry_after))
 }
 
-fn poll_error(session_id: &str, status: u16, body: &str) -> KimiDevicePollResult {
+fn poll_error(
+    session_id: &str,
+    status: u16,
+    body: &str,
+    retry_after: Option<u64>,
+) -> KimiDevicePollResult {
     let code = extract_error_code(body);
-    match classify_poll_error(code.as_deref()) {
-        PollAction::Pending | PollAction::SlowDown => KimiDevicePollResult {
+    let action = match (status, code.as_deref()) {
+        (
+            429,
+            None | Some("authorization_pending" | "rate_limit_exceeded" | "too_many_requests"),
+        ) => PollAction::SlowDown,
+        (_, code) => classify_poll_error(code),
+    };
+    match action {
+        PollAction::SlowDown => KimiDevicePollResult {
+            status: "slow_down".into(),
+            message: None,
+            retry_after,
+        },
+        PollAction::Pending => KimiDevicePollResult {
             status: "pending".to_string(),
             message: None,
+            retry_after,
         },
         PollAction::Expired => {
             remove_session(session_id);
             KimiDevicePollResult {
                 status: "expired".to_string(),
                 message: Some("授权码已过期，请重新发起网页登录".to_string()),
+                retry_after: None,
             }
         }
         PollAction::Denied => {
@@ -539,11 +583,13 @@ fn poll_error(session_id: &str, status: u16, body: &str) -> KimiDevicePollResult
             KimiDevicePollResult {
                 status: "denied".to_string(),
                 message: Some("已拒绝授权，如需登录请重新发起并确认".to_string()),
+                retry_after: None,
             }
         }
         PollAction::Api => KimiDevicePollResult {
             status: "error".to_string(),
             message: Some(auth_error(status)),
+            retry_after: None,
         },
     }
 }
@@ -640,7 +686,7 @@ mod tests {
             r#"{"access_token":"test-access","refresh_token":"test-refresh"}"#,
             "test-raw-response",
         ] {
-            let result = poll_error("missing", 503, body);
+            let result = poll_error("missing", 503, body, None);
             assert_eq!(result.status, "error");
             let message = result.message.unwrap();
             assert!(message.contains("503"));
@@ -668,6 +714,56 @@ mod tests {
                 expires_at: Instant::now() + Duration::from_secs(60),
             },
         )]))
+    }
+
+    #[test]
+    fn cancelled_poll_cannot_save_or_interrupt_a_second_window() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let other = uuid::Uuid::new_v4().to_string();
+        for key in [&id, &other] {
+            let session = pending_login()
+                .into_inner()
+                .unwrap()
+                .remove("session")
+                .unwrap();
+            device_sessions()
+                .lock()
+                .unwrap()
+                .insert(key.clone(), session);
+        }
+        cancel_kimi_device_auth(id.clone());
+        cancel_kimi_device_auth(id.clone());
+        let body = r#"{"refresh_token":"fixture"}"#;
+        let late = finish_login(device_sessions(), &id, body, |_, _, _| panic!("cancelled"));
+        assert_eq!(late.status, "expired");
+        let second = finish_login(device_sessions(), &other, body, |_, _, _| Ok(()));
+        assert_eq!(second.status, "success");
+    }
+
+    #[test]
+    fn backoff_distinguishes_throttling_from_denial_and_expiry() {
+        for (status, body) in [
+            (400, r#"{"error":"slow_down"}"#),
+            (429, "busy"),
+            (429, r#"{"error":"rate_limit_exceeded"}"#),
+        ] {
+            let result = poll_error("missing", status, body, Some(22));
+            assert_eq!(
+                serde_json::to_value(result).unwrap(),
+                serde_json::json!({"status":"slow_down", "retryAfter":22})
+            );
+        }
+        for (code, expected) in [
+            ("access_denied", "denied"),
+            ("expired_token", "expired"),
+            ("invalid_grant", "error"),
+        ] {
+            let body = serde_json::json!({"error":code}).to_string();
+            assert_eq!(poll_error("missing", 429, &body, None).status, expected);
+        }
+        assert_eq!(retry_seconds(" 15 ", 0), Some(15));
+        assert_eq!(retry_seconds("Thu, 01 Jan 1970 00:01:00 GMT", 45), Some(15));
+        assert_eq!(retry_seconds("invalid", 0), None);
     }
 
     #[test]

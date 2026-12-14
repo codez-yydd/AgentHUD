@@ -18,16 +18,16 @@
  * 会让主窗口为两个导出拉进整棵面板组件树（打包耦合），故移到这个两窗
  * 都会引用的内核模块。
  */
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import type { MessageKey } from "./i18n";
 import { useI18n } from "./i18n";
 import type {
   CredentialKind,
   KimiDeviceAuthInfo,
-  KimiDevicePollResult,
   ProviderCredentialMeta,
 } from "./types";
+import { startDeviceLogin, type CredentialOAuthFlow } from "./deviceLogin";
 import { DropdownMenu } from "./DropdownMenu";
 
 /** region 下拉选项（仅区分站点的 provider 传入；sgp = 新加坡站，目前 MiMo 用） */
@@ -36,17 +36,7 @@ export interface CredentialRegionOption {
   label: string;
 }
 
-/**
- * 可选的 OAuth 网页登录流程（目前仅 kimi 传入）：设备码登录的两个后端
- * 命令封装。凭证仍在后端落库（成功即已保存），前端只负责发起/轮询/展示，
- * onOAuthSuccess 通知父组件刷新凭证列表与广播联动。
- */
-export interface CredentialOAuthFlow {
-  /** 发起设备码登录（region 为表单当前所选区域；null/空 = 默认站） */
-  onStart: (region: string | null) => Promise<KimiDeviceAuthInfo>;
-  /** 单次轮询（弹层按 interval 定时调用，pending 外状态自动停止） */
-  onPoll: (sessionId: string) => Promise<KimiDevicePollResult>;
-}
+export type { CredentialOAuthFlow } from "./deviceLogin";
 
 /** 凭证类型徽章配色（sky=API Key / amber=Cookie / violet=Token）。
  *  导出供添加服务浮层（AddServiceMenu）与主窗口手动凭证区复用同一套
@@ -280,8 +270,21 @@ export function useCredentialForm({
   // 确认码复制反馈：成功/失败短暂展示后回退
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
 
+  const [slowed, setSlowed] = useState(false);
+  const cancelLogin = useRef<(() => void) | null>(null);
+  useLayoutEffect(() => {
+    const stop = () => cancelLogin.current?.();
+    window.addEventListener("pagehide", stop);
+    return () => {
+      window.removeEventListener("pagehide", stop);
+      stop();
+    };
+  }, [oauth]);
+
   const startOauth = () => {
     if (!oauth) return;
+    cancelLogin.current?.();
+    setSlowed(false);
     setOauthView(true);
     setOauthInfo(null);
     setOauthPhase("starting");
@@ -291,20 +294,22 @@ export function useCredentialForm({
     const trimmedRegion = region.trim();
     const effectiveRegion = trimmedRegion.length > 0 ? trimmedRegion : null;
     setOauthRegion(effectiveRegion);
-    oauth
-      .onStart(effectiveRegion)
-      .then((info) => {
+    cancelLogin.current = startDeviceLogin(oauth, effectiveRegion, {
+      ready(info) {
         setOauthInfo(info);
         setOauthPhase("waiting");
-      })
-      .catch((e) => {
-        setOauthPhase("error");
-        setOauthMessage(String(e));
-      });
+      },
+      slowed: () => setSlowed(true),
+      done(status, message) {
+        setOauthPhase(status);
+        setOauthMessage(message ?? null);
+        if (status === "success") onOAuthSuccess?.();
+      },
+    });
   };
 
   const backToForm = () => {
-    // effect cleanup 会随 oauthInfo 清空停掉轮询定时器
+    cancelLogin.current?.();
     setOauthView(false);
     setOauthInfo(null);
     setOauthPhase("starting");
@@ -335,52 +340,6 @@ export function useCredentialForm({
       done("failed");
     }
   };
-
-  // 设备码轮询：waiting 态按 interval（最小 2s 防误配）定时单次轮询，
-  // pending 继续、其余状态终止（success 落凭证后由下方 effect 收尾）
-  useEffect(() => {
-    if (oauthPhase !== "waiting" || !oauthInfo || !oauth) return;
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const tick = () => {
-      oauth
-        .onPoll(oauthInfo.sessionId)
-        .then((result) => {
-          if (cancelled) return;
-          if (result.status === "pending") {
-            timer = setTimeout(tick, Math.max(oauthInfo.interval, 2) * 1000);
-            return;
-          }
-          if (result.status === "success") {
-            // 凭证已落库：立即通知父组件（刷新列表 + 广播联动），不随
-            // 900ms 关闭延迟——延迟窗口内的操作不应造成「已保存但 UI 不感知」
-            onOAuthSuccess?.();
-            setOauthPhase("success");
-            return;
-          }
-          // denied / expired 原样呈现；其余归为 error
-          setOauthPhase(
-            result.status === "denied" || result.status === "expired"
-              ? result.status
-              : "error"
-          );
-          setOauthMessage(result.message ?? null);
-        })
-        .catch((e) => {
-          if (cancelled) return;
-          setOauthPhase("error");
-          setOauthMessage(String(e));
-        });
-    };
-    timer = setTimeout(tick, Math.max(oauthInfo.interval, 2) * 1000);
-    return () => {
-      cancelled = true;
-      if (timer) clearTimeout(timer);
-    };
-    // onOAuthSuccess 有意不进依赖：调用方多为普通函数（每次渲染变化），
-    // 列入会让定时器随渲染反复重建（H1）；回调内只用 setState 与当次值，安全
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [oauthPhase, oauthInfo, oauth]);
 
   // 登录成功：父组件通知已在轮询回调里即时完成，这里仅短暂展示成功提示
   // 后自动关闭弹层（success 态下操作按钮已隐藏，无需担心窗口内误操作）
@@ -425,6 +384,7 @@ export function useCredentialForm({
     oauth,
     oauthView,
     oauthInfo,
+    slowed,
     oauthPhase,
     oauthMessage,
     oauthRegion,
@@ -683,7 +643,7 @@ function OAuthDeviceView({
       )}
       {phase === "waiting" && (
         <p className={`${cls}__hint ${cls}__hint--pulse ${cls}__hint--warn`}>
-          {t("credentials.oauthWaiting")}
+          {t(form.slowed ? "credentials.oauthSlowed" : "credentials.oauthWaiting")}
           {info && info.expiresIn > 0
             ? ` ${t("credentials.oauthValidFor", {
                 minutes: Math.max(1, Math.round(info.expiresIn / 60)),

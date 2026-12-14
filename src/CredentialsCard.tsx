@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { MessageKey } from "./i18n";
 import { useI18n } from "./i18n";
@@ -9,10 +9,8 @@ import type {
 import {
   addProviderCredential,
   isCredResettableError,
-  pollKimiDeviceAuth,
   removeProviderCredential,
   resetProviderCredentials,
-  startKimiDeviceAuth,
   updateProviderCredential,
 } from "./api";
 import { useDataCache } from "./DataCache";
@@ -39,6 +37,7 @@ import {
   type CredentialRegionOption,
 } from "./CredentialFormFields";
 import { PanelOverlayContext } from "./panelOverlay";
+import { kimiOAuthFlow } from "./deviceLogin";
 import { usePanelStickyWhile } from "./usePanelStickyWhile";
 
 // 凭证体系的共享元数据（类型徽章 / 区域选项 / OAuth 流程类型）已收进表单
@@ -140,19 +139,7 @@ export function CredentialsCard({
 
   // OAuth 网页登录流程（目前仅 kimi 提供）：成功后凭证已在后端落库，
   // 这里只负责刷新列表 + 广播（DataCache 额度补刷 / App「有凭证自动显示」）。
-  // useMemo 稳定引用：api 函数为模块级导入（引用恒定），仅 provider 变化
-  // 时重建——父组件每秒重渲染（时钟等）不得让轮询定时器被反复清除重建，
-  // 否则 5s 轮询间隔永远等不到，授权成功无法感知。
-  const oauthFlow: CredentialOAuthFlow | undefined = useMemo(
-    () =>
-      provider === "kimi"
-        ? {
-            onStart: (region) => startKimiDeviceAuth(region),
-            onPoll: (sessionId) => pollKimiDeviceAuth(sessionId),
-          }
-        : undefined,
-    [provider]
-  );
+  const oauthFlow = provider === "kimi" ? kimiOAuthFlow : undefined;
   const handleOAuthSuccess = useCallback(() => {
     showFlash(t("credentials.oauthDone"));
     refreshCredentials(provider).catch(() => {});

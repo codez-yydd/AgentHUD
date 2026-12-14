@@ -19,6 +19,10 @@ let cursorPeriod = null;
 let geminiRow = null;
 let kimiUsed = 42;
 let visible = false;
+let loginStarts = 0;
+const cancelledLogins = [];
+const polls = [];
+let signedIn = false;
 let error;
 window.isTauri = true;
 window.addEventListener("error", event => { error = event.message; });
@@ -36,6 +40,35 @@ function assert(ok, message) {
 }
 mockWindows(dashboard ? "main-window" : "panel");
 mockIPC(async (cmd, args) => {
+  if (cmd === "list_accounts") return { current: null, accounts: [] };
+  if (cmd === "fetch_credential_overview") return [];
+  if (dashboard && cmd === "list_provider_credentials") {
+    return args.provider === "kimi" && signedIn
+      ? [{ id: "fixture", kind: "token", label: "Kimi test account", maskedSecret: "••••" }]
+      : [];
+  }
+  if (cmd === "start_kimi_device_auth") {
+    const sessionId = String(++loginStarts);
+    if (sessionId === "1") await pause(500);
+    return { sessionId, userCode: "DEMO-" + sessionId, verificationUri: "https://example.invalid", expiresIn: sessionId === "4" ? 1 : 120, interval: 2 };
+  }
+  if (cmd === "cancel_kimi_device_auth") {
+    cancelledLogins.push(args.sessionId);
+    return;
+  }
+  if (cmd === "poll_kimi_device_auth") {
+    polls.push([args.sessionId, Date.now()]);
+    if (args.sessionId === "2") {
+      await pause(500);
+      return { status: "success" };
+    }
+    const n = polls.filter(([id]) => id === args.sessionId).length;
+    if (n === 1) return { status: "slow_down", retryAfter: 9 };
+    if (n === 2) return { status: "pending" };
+    if (n === 3) return { status: "slow_down" };
+    signedIn = true;
+    return { status: "success" };
+  }
   if (cmd === "get_cursor_usage_period") return null;
   if (cmd.endsWith("_usage") || cmd === "get_compare_tokens_for_agent") usageReads++;
   if (dashboard && cmd === "get_compare_tokens_for_agent") {
@@ -328,6 +361,68 @@ async function checkGeminiReports(shell, page) {
   geminiRow = null;
 }
 
+async function checkDeviceLogin(shell) {
+  await emit("zbar://dashboard-navigate", "accounts");
+  await pause(500);
+  const button = selector => {
+    const node = shell.querySelector(selector);
+    assert(node, "Missing " + selector);
+    node.click();
+  };
+  const add = ".db-manual-credentials .db-btn--primary";
+  const start = ".db-cred__oauth button";
+  button(add);
+  await pause(100);
+  const bounds = shell.querySelector(".db-confirm--form").getBoundingClientRect();
+  assert(bounds.top >= 0 && bounds.bottom <= innerHeight, "Credential form exceeds the window");
+  button(start);
+  await pause(100);
+  button(".db-cred__acts .db-btn");
+  await pause(100);
+  button(start);
+  await pause(2150);
+  assert(shell.querySelector(".db-cred__codetext")?.textContent === "DEMO-2", "Late start replaced the new session");
+  assert(polls.length === 1 && polls[0][0] === "2", "Unexpected poll before closing");
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+  await pause(100);
+  button(add);
+  await pause(100);
+  button(start);
+  await pause(600);
+  assert(cancelledLogins.join(",") === "1,2", "Missing session cancellation");
+  assert(shell.querySelector(".db-cred__codetext")?.textContent === "DEMO-3", "Late success closed the new form");
+  assert(!shell.querySelector(".db-confirm__actions"), "Manual save still enabled during OAuth");
+  await pause(30300);
+  const times = polls.filter(([id]) => id === "3").map(([, time]) => time);
+  assert(times.length === 4 && times[1] - times[0] >= 9000 && times[2] - times[1] >= 7000 &&
+    times[3] - times[2] >= 12000, "Backoff did not persist across polls");
+  assert(!shell.querySelector(".db-cred") && shell.textContent.includes("Kimi test account"),
+    "Successful login did not refresh saved accounts");
+  assert(cancelledLogins.join(",") === "1,2", "Completed login was cancelled");
+
+  // With Kimi already saved the next dialog defaults to a different service.
+  button(add);
+  await pause(100);
+  assert(!shell.querySelector(start), "Web login leaked into a different service");
+  const choose = async name => {
+    button(".db-cred__service button");
+    await pause(100);
+    const option = [...shell.querySelectorAll(".db-cred__service [role=option]")]
+      .find(node => node.textContent.toLowerCase().includes(name));
+    assert(option, "Missing service " + name);
+    option.click();
+    await pause(100);
+  };
+  await choose("kimi");
+  button(start);
+  await pause(1250);
+  assert(cancelledLogins.includes("4") && !polls.some(([id]) => id === "4"), "Polled an expired code");
+  button(".db-cred__acts .db-btn--primary");
+  await pause(100);
+  await choose("grok");
+  assert(cancelledLogins.includes("5") && !shell.querySelector(start), "Service switch left the old login active");
+}
+
 async function run() {
   if (dashboard) await import("../src/dashboard-main");
   else await import("../src/main");
@@ -346,6 +441,7 @@ async function run() {
     await checkCliRefresh(shell);
     await checkGeminiReports(shell, "overview");
     await checkGeminiReports(shell, "compare");
+    await checkDeviceLogin(shell);
   } else {
     assert(shell.querySelector(".p-tabs") && ranges.length === 1, "Unexpected first request count");
     show(false);

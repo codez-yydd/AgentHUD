@@ -202,6 +202,7 @@ export const credentials = {
   "credentials.oauthCopyFail": "复制失败，请手动复制",
   "credentials.oauthStarting": "正在发起登录…",
   "credentials.oauthWaiting": "等待授权中，请在新打开的页面完成确认…",
+  "credentials.oauthSlowed": "授权服务要求放慢查询，应用会自动重试。",
   "credentials.oauthValidFor": "（确认码 {minutes} 分钟内有效）",
   "credentials.oauthSuccess": "登录成功，凭证已保存",
   "credentials.oauthDenied": "已拒绝授权，如需登录请重新发起",

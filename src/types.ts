@@ -863,11 +863,13 @@ export interface KimiDeviceAuthInfo {
   interval: number;
 }
 
-/** 单次轮询结果：pending=等待确认（继续轮询）/ success=成功（凭证已保存）/
+/** 单次轮询结果：pending=等待确认 / slow_down=延长轮询间隔 / success=已保存 /
  *  denied=用户拒绝 / expired=设备码过期（重新发起）/ error=其他错误 */
 export interface KimiDevicePollResult {
-  status: "pending" | "success" | "denied" | "expired" | "error";
+  status: "pending" | "slow_down" | "success" | "denied" | "expired" | "error";
   message?: string;
+  /** HTTP Retry-After 给出的最短等待秒数。 */
+  retryAfter?: number;
 }
 
 // ===== Codex 用量统计（与 Rust codex 模块结构一一对应）=====

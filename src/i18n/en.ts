@@ -1351,6 +1351,7 @@ export const en: typeof zh = {
     "credentials.oauthCopyFail": "Copy failed — please copy manually",
     "credentials.oauthStarting": "Starting sign-in…",
     "credentials.oauthWaiting": "Waiting for authorization — please confirm in the newly opened page…",
+    "credentials.oauthSlowed": "The authorization service asked us to slow down. We’ll retry automatically.",
     "credentials.oauthValidFor": "(code valid for {minutes} min)",
     "credentials.oauthSuccess": "Signed in, credential saved",
     "credentials.oauthDenied": "Authorization denied; start again if you want to sign in",

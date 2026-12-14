@@ -1263,8 +1263,11 @@ export async function startKimiDeviceAuth(
   });
 }
 
-/** 单次轮询设备码授权结果（前端按 interval 定时调用；success 时后端已
- *  把 refresh_token 落为一条凭证，pending 之外的状态均应停止轮询） */
+export async function cancelKimiDeviceAuth(sessionId: string): Promise<void> {
+  return invoke<void>("cancel_kimi_device_auth", { sessionId });
+}
+
+/** 除 pending 和 slow_down 外均为终态，success 时凭证已保存。 */
 export async function pollKimiDeviceAuth(
   sessionId: string
 ): Promise<KimiDevicePollResult> {

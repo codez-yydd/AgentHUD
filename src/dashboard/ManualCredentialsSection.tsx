@@ -17,14 +17,14 @@
  *   缓存、两窗重探「有凭证自动显示」，与在悬浮窗里操作走同一条链路。
  *
  * 数据纪律同 AccountsPage：主窗口无 DataCache，本区自管列表（挂载拉一次、
- * 增删改后重拉）；列表只有掩码元数据，明文 secret 永不下发。Kimi 的 OAuth
- * 网页登录入口不在此提供（设备码流程面向面板内弹层），Kimi 仍可手动填
- * API Key / Token。
+ * 增删改后重拉）；列表只有掩码元数据，明文 secret 永不下发。
+ * Kimi 添加态与悬浮窗共用设备码登录，也可手动填写 API Key / Token。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useI18n, type MessageKey, type TFn } from "../i18n";
 import { AlertBanner } from "../layout";
 import { Card, Skeleton } from "./primitives";
+import { kimiOAuthFlow } from "../deviceLogin";
 import { DropdownMenu } from "../DropdownMenu";
 import type { CredentialKind, ProviderCredentialMeta } from "../types";
 import {
@@ -57,8 +57,7 @@ import {
   type CredentialRegionOption,
 } from "../CredentialFormFields";
 
-/** 主窗口按钮变体（db-btn 系）：mini / oauthEntry 只服务 OAuth 设备码视图，
- *  主窗口不提供该流程，仅为满足内核的槽位契约 */
+/** 主窗口凭证表单和网页登录共用的按钮样式。 */
 const DASHBOARD_CREDENTIAL_BUTTONS: CredentialButtonVariants = {
   primary: "db-btn db-btn--primary",
   secondary: "db-btn",
@@ -268,6 +267,7 @@ export function ManualCredentialsSection() {
   return (
     <>
       <Card
+        className="db-manual-credentials"
         title={t("dashboard.accounts.manualTitle")}
         sub={
           loading ? undefined : t("dashboard.accounts.manualSub", { count: rows.length })
@@ -425,6 +425,12 @@ export function ManualCredentialsSection() {
           busy={busy}
           error={actionError}
           onClose={closeDialog}
+          onOAuthSuccess={() => {
+            closeDialog();
+            setFlash(t("credentials.oauthDone"));
+            notifyCredentialsChanged("kimi");
+            void load();
+          }}
           onSubmit={(service, form) => void handleDialogSubmit(service, form)}
         />
       )}
@@ -465,6 +471,7 @@ function CredentialDialog({
   busy,
   error,
   onClose,
+  onOAuthSuccess,
   onSubmit,
 }: {
   defs: ServiceDef[];
@@ -473,6 +480,7 @@ function CredentialDialog({
   busy: boolean;
   error: string | null;
   onClose: () => void;
+  onOAuthSuccess: () => void;
   onSubmit: (service: ServiceDef, form: CredentialFormSubmitValue) => void;
 }) {
   const { t } = useI18n();
@@ -527,6 +535,7 @@ function CredentialDialog({
           busy={busy}
           error={error}
           onClose={onClose}
+          onOAuthSuccess={onOAuthSuccess}
           onSubmit={onSubmit}
         />
       </div>
@@ -541,6 +550,7 @@ function CredentialFormBody({
   busy,
   error,
   onClose,
+  onOAuthSuccess,
   onSubmit,
 }: {
   service: ServiceDef;
@@ -548,6 +558,7 @@ function CredentialFormBody({
   busy: boolean;
   error: string | null;
   onClose: () => void;
+  onOAuthSuccess: () => void;
   onSubmit: (service: ServiceDef, form: CredentialFormSubmitValue) => void;
 }) {
   const { t } = useI18n();
@@ -560,6 +571,8 @@ function CredentialFormBody({
     kindSelectable: traits.kindSelectable,
     kindOptions: traits.kindOptions,
     regionKinds: traits.regionKinds,
+    oauth: service.id === "kimi" && !editing ? kimiOAuthFlow : undefined,
+    onOAuthSuccess,
     busy,
     error,
     onCancel: onClose,
@@ -576,21 +589,23 @@ function CredentialFormBody({
           btn={DASHBOARD_CREDENTIAL_BUTTONS}
           form={form}
         />
-        <p className="db-cred__hint">{t(guideKey)}</p>
+        {!form.oauthView && <p className="db-cred__hint">{t(guideKey)}</p>}
       </div>
-      <div className="db-confirm__actions">
-        <button type="button" className="db-btn" onClick={onClose} disabled={busy}>
-          {t("common.cancel")}
-        </button>
-        <button
-          type="button"
-          className="db-btn db-btn--primary"
-          disabled={!form.valid || busy}
-          onClick={form.submit}
-        >
-          {busy ? t("common.saving") : t("common.confirm")}
-        </button>
-      </div>
+      {!form.oauthView && (
+        <div className="db-confirm__actions">
+          <button type="button" className="db-btn" onClick={onClose} disabled={busy}>
+            {t("common.cancel")}
+          </button>
+          <button
+            type="button"
+            className="db-btn db-btn--primary"
+            disabled={!form.valid || busy}
+            onClick={form.submit}
+          >
+            {busy ? t("common.saving") : t("common.confirm")}
+          </button>
+        </div>
+      )}
     </>
   );
 }

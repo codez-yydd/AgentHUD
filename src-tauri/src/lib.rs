@@ -4393,6 +4393,7 @@ pub fn run() {
             credential_overview::fetch_credential_overview,
             kimi_oauth::start_kimi_device_auth,
             kimi_oauth::poll_kimi_device_auth,
+            kimi_oauth::cancel_kimi_device_auth,
             // 「Agent 与 Skill」页（agent_assets，工作包 A）：本地发现/检查/打包 +
             // 自托管服务端资源库（列表/上传/更新/删除/版本/下载）。
             agent_assets::agent_assets_capabilities,
