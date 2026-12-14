@@ -13,9 +13,8 @@
 //!   做长轮询循环，避免长时间占用阻塞线程池线程；
 //! - **device_code 不出后端**：前端只持 session_id，device_code 存后端内存
 //!   会话表（锁内只做查改，网络请求在锁外）；
-//! - 成功落凭证复用 provider_credentials::add_entry（同一存储、同一校验、
-//!   同一原子写护栏），单独保存网页登录返回的 refresh_token，
-//!   凭证链路额度查询时按需换新 access_token（见 kimi.rs 凭证区块）。
+//! - 成功后加密保存 refresh_token。可用的 access_token 仅保留在对应登录的
+//!   内存缓存中，供额度和翻译复用。
 //!
 //! 安全护栏：
 //! - 验证地址是远端可控字符串、会在系统浏览器打开：必须 https 且落在
@@ -30,7 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::kimi::{build_kimi_agent, kimi_code_root, KIMI_OAUTH_CLIENT_ID};
+use crate::kimi::{build_kimi_agent, kimi_code_root, WebAccess, KIMI_OAUTH_CLIENT_ID};
 use crate::provider_credentials;
 
 /// 设备授权端点路径（拼接在 auth 主机后）。
@@ -143,7 +142,7 @@ fn auth_host_for_region(region: Option<&str>) -> &'static str {
 /// - SlowDown：slow_down，应加大间隔（本项目前端固定 interval，按 pending 处理）；
 /// - Expired：expired_token → 终止并提示重新发起；
 /// - Denied：access_denied → 终止并提示被拒绝；
-/// - Api：其余错误码 → error（带服务端消息）。
+/// - Api：其余错误码 → error（带 HTTP 状态码）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PollAction {
     Pending,
@@ -184,27 +183,14 @@ fn is_trusted_verification_uri(uri: &str) -> bool {
         || host.ends_with(".kimi.ai")
 }
 
-/// 按优先级抽取错误消息：error_description > message > detail > error > 原文
-/// （服务端错误形态不统一，多层兜底保证用户能看到可读原因）。超长截断到
-/// 200 字符（对齐 provider_credentials::record_check 的口径），防止异常
-/// 响应把超长原文透传到前端。
-fn extract_error_message(body: &str) -> Option<String> {
-    let mut message: Option<String> = None;
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
-        for key in ["error_description", "message", "detail", "error"] {
-            if let Some(s) = value.get(key).and_then(|v| v.as_str()) {
-                message = Some(s.to_string());
-                break;
-            }
-        }
-    }
-    if message.is_none() {
-        let text = body.trim();
-        if !text.is_empty() {
-            message = Some(text.to_string());
-        }
-    }
-    message.map(|m| m.chars().take(200).collect())
+/// 授权错误可能回显请求内容。只向前端提供状态码和本地提示。
+fn auth_error(status: u16) -> String {
+    let message = match status {
+        429 => "授权请求过于频繁，请稍后重试",
+        500..=599 => "授权服务暂时不可用，请稍后重试",
+        _ => "授权失败，请重新发起网页登录",
+    };
+    format!("{message}（HTTP {status}）")
 }
 
 /// 抽取 error 字段（轮询错误分类用）。
@@ -213,17 +199,45 @@ fn extract_error_code(body: &str) -> Option<String> {
     value.get("error")?.as_str().map(str::to_string)
 }
 
-/// 解析 token 端点成功响应中的 refresh_token（trim 后非空才有效）。
-/// 本流程只存 refresh_token（access_token 15 分钟短效，由凭证链路按需
-/// 换新，不在登录时保存）。
-fn extract_refresh_token(body: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(body).ok()?;
-    value
-        .get("refresh_token")?
+/// 成功响应只允许消费一次。保存前释放设备会话锁，区域以原会话为准。
+fn finish_login(
+    sessions: &Mutex<HashMap<String, DeviceAuthSession>>,
+    session_id: &str,
+    body: &str,
+    save: impl FnOnce(&str, Option<&str>, Option<WebAccess>) -> Result<(), String>,
+) -> KimiDevicePollResult {
+    let session = sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(session_id);
+    let Some(session) = session.filter(|s| s.expires_at > Instant::now()) else {
+        return KimiDevicePollResult {
+            status: "expired".into(),
+            message: Some("登录会话不存在或已失效，请重新发起网页登录".into()),
+        };
+    };
+    let response = serde_json::from_str::<serde_json::Value>(body).unwrap_or_default();
+    let Some(refresh) = response["refresh_token"]
         .as_str()
         .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(str::to_string)
+        .filter(|s| !s.is_empty())
+    else {
+        return KimiDevicePollResult {
+            status: "error".into(),
+            message: Some("授权服务返回了无效的响应（缺少 refresh_token）".into()),
+        };
+    };
+    let access = WebAccess::from_device_response(&response, chrono::Utc::now().timestamp_millis());
+    match save(refresh, session.region.as_deref(), access) {
+        Ok(()) => KimiDevicePollResult {
+            status: "success".into(),
+            message: None,
+        },
+        Err(e) => KimiDevicePollResult {
+            status: "error".into(),
+            message: Some(format!("登录成功但保存凭证失败: {e}")),
+        },
+    }
 }
 
 // ============================================================
@@ -381,9 +395,7 @@ fn start_device_auth(region: Option<String>) -> Result<KimiDeviceAuthInfo, Strin
         &[("client_id", KIMI_OAUTH_CLIENT_ID)],
     )?;
     if !(200..300).contains(&status) {
-        let message = extract_error_message(&body)
-            .unwrap_or_else(|| format!("HTTP {status}"));
-        return Err(format!("发起设备码登录失败: {message}"));
+        return Err(auth_error(status));
     }
     let resp: DeviceAuthResponse = serde_json::from_str(&body)
         .map_err(|_| "授权服务返回了无法解析的响应".to_string())?;
@@ -496,68 +508,43 @@ fn poll_device_auth(session_id: &str) -> Result<KimiDevicePollResult, String> {
     )?;
 
     if (200..300).contains(&status) {
-        // 成功：refresh_token 落凭证 → 移除会话。落凭证失败（磁盘错误等）
-        // 返回 error：前端轮询到 error 即终止、没有「同一会话重试」的入口
-        //（重新发起会创建新会话），残留会话由本地过期后的清理逻辑回收
-        //（保留无害，不产生重复凭证）。
-        let Some(refresh_token) = extract_refresh_token(&body) else {
-            return Ok(KimiDevicePollResult {
-                status: "error".to_string(),
-                message: Some("授权服务返回了无效的响应（缺少 refresh_token）".to_string()),
-            });
-        };
-        // 备注默认「网页登录」（用户可在凭证卡修改），region 随发起时选择
-        if let Err(e) = provider_credentials::add_entry(
-            "kimi",
-            "网页登录",
-            "token",
-            &refresh_token,
-            region.as_deref(),
-        ) {
-            return Ok(KimiDevicePollResult {
-                status: "error".to_string(),
-                message: Some(format!("登录成功但保存凭证失败: {e}")),
-            });
-        }
-        device_sessions()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(session_id);
-        return Ok(KimiDevicePollResult {
-            status: "success".to_string(),
-            message: None,
-        });
+        return Ok(finish_login(
+            device_sessions(),
+            session_id,
+            &body,
+            provider_credentials::add_kimi_web_login,
+        ));
     }
 
     // 4xx/5xx：按 body 的 error 字段分类（网络层失败在 auth_post_form 已变 Err）
-    let code = extract_error_code(&body);
-    let message = extract_error_message(&body);
+    Ok(poll_error(session_id, status, &body))
+}
+
+fn poll_error(session_id: &str, status: u16, body: &str) -> KimiDevicePollResult {
+    let code = extract_error_code(body);
     match classify_poll_error(code.as_deref()) {
-        PollAction::Pending | PollAction::SlowDown => Ok(KimiDevicePollResult {
+        PollAction::Pending | PollAction::SlowDown => KimiDevicePollResult {
             status: "pending".to_string(),
             message: None,
-        }),
+        },
         PollAction::Expired => {
             remove_session(session_id);
-            Ok(KimiDevicePollResult {
+            KimiDevicePollResult {
                 status: "expired".to_string(),
                 message: Some("授权码已过期，请重新发起网页登录".to_string()),
-            })
+            }
         }
         PollAction::Denied => {
             remove_session(session_id);
-            Ok(KimiDevicePollResult {
+            KimiDevicePollResult {
                 status: "denied".to_string(),
                 message: Some("已拒绝授权，如需登录请重新发起并确认".to_string()),
-            })
+            }
         }
-        PollAction::Api => Ok(KimiDevicePollResult {
+        PollAction::Api => KimiDevicePollResult {
             status: "error".to_string(),
-            message: Some(format!(
-                "授权服务返回错误: {}",
-                message.unwrap_or_else(|| format!("HTTP {status}"))
-            )),
-        }),
+            message: Some(auth_error(status)),
+        },
     }
 }
 
@@ -646,23 +633,19 @@ mod tests {
         }
     }
 
-    /// 错误消息抽取优先级：error_description > message > detail > error > 原文。
     #[test]
-    fn extract_error_message_priority() {
-        assert_eq!(
-            extract_error_message(r#"{"error":"access_denied","error_description":"用户拒绝"}"#),
-            Some("用户拒绝".to_string())
-        );
-        assert_eq!(
-            extract_error_message(r#"{"message":"m","detail":"d","error":"e"}"#),
-            Some("m".to_string())
-        );
-        assert_eq!(
-            extract_error_message(r#"{"error":"access_denied"}"#),
-            Some("access_denied".to_string())
-        );
-        assert_eq!(extract_error_message("plain text"), Some("plain text".to_string()));
-        assert_eq!(extract_error_message(""), None);
+    fn poll_errors_never_echo_token_responses() {
+        for body in [
+            r#"{"error":"server_error","error_description":"test-device"}"#,
+            r#"{"access_token":"test-access","refresh_token":"test-refresh"}"#,
+            "test-raw-response",
+        ] {
+            let result = poll_error("missing", 503, body);
+            assert_eq!(result.status, "error");
+            let message = result.message.unwrap();
+            assert!(message.contains("503"));
+            assert!(!message.contains("test-"));
+        }
     }
 
     /// error 字段抽取：存在读值、缺失 / 脏 JSON 返回 None。
@@ -676,22 +659,84 @@ mod tests {
         assert_eq!(extract_error_code("not json"), None);
     }
 
-    /// refresh_token 提取：正常值 / 带空白 trim / 空串与缺失与脏 JSON 为 None。
+    fn pending_login() -> Mutex<HashMap<String, DeviceAuthSession>> {
+        Mutex::new(HashMap::from([(
+            "session".into(),
+            DeviceAuthSession {
+                device_code: "test-device".into(),
+                region: Some("global".into()),
+                expires_at: Instant::now() + Duration::from_secs(60),
+            },
+        )]))
+    }
+
     #[test]
-    fn refresh_token_extraction() {
+    fn login_consumes_one_session_and_returns_no_tokens() {
+        let sessions = pending_login();
+        let response =
+            r#"{"access_token":"test-access","refresh_token":" test-refresh ","expires_in":900}"#;
+        let result = finish_login(&sessions, "session", response, |refresh, region, access| {
+            assert_eq!(refresh, "test-refresh");
+            assert_eq!(region, Some("global"));
+            assert!(access.is_some());
+            assert!(sessions.try_lock().unwrap().is_empty());
+            Ok(())
+        });
         assert_eq!(
-            extract_refresh_token(r#"{"access_token":"at","refresh_token":"rt","expires_in":900}"#)
-                .as_deref(),
-            Some("rt")
+            serde_json::to_value(result).unwrap(),
+            serde_json::json!({"status":"success"})
         );
-        assert_eq!(
-            extract_refresh_token(r#"{"refresh_token":"  rt  "}"#).as_deref(),
-            Some("rt")
-        );
-        assert_eq!(extract_refresh_token(r#"{"refresh_token":""}"#), None);
-        assert_eq!(extract_refresh_token(r#"{"refresh_token":"  "}"#), None);
-        assert_eq!(extract_refresh_token(r#"{"access_token":"at"}"#), None);
-        assert_eq!(extract_refresh_token(r#"{"refresh_token":123}"#), None);
-        assert_eq!(extract_refresh_token("not json"), None);
+        let duplicate = finish_login(&sessions, "session", response, |_, _, _| {
+            panic!("duplicate save")
+        });
+        assert_eq!(duplicate.status, "expired");
+    }
+
+    #[test]
+    fn refresh_token_is_required_but_initial_access_is_optional() {
+        for body in [
+            r#"{"refresh_token":""}"#,
+            r#"{"refresh_token":"  "}"#,
+            r#"{"access_token":"at","expires_in":900}"#,
+            r#"{"refresh_token":123}"#,
+            "not json",
+        ] {
+            let result = finish_login(&pending_login(), "session", body, |_, _, _| {
+                panic!("invalid grant")
+            });
+            assert_eq!(result.status, "error");
+        }
+        for body in [
+            r#"{"refresh_token":"  rt  "}"#,
+            r#"{"refresh_token":"rt","access_token":"at","expires_in":"bad"}"#,
+            r#"{"refresh_token":"rt","access_token":true,"expires_in":900}"#,
+        ] {
+            let result = finish_login(&pending_login(), "session", body, |refresh, _, access| {
+                assert_eq!(refresh, "rt");
+                assert!(access.is_none());
+                Ok(())
+            });
+            assert_eq!(result.status, "success");
+        }
+    }
+
+    #[test]
+    fn delayed_or_failed_sign_in_cannot_report_success() {
+        let sessions = pending_login();
+        let body =
+            r#"{"refresh_token":"test-refresh","access_token":"test-access","expires_in":900}"#;
+        sessions
+            .lock()
+            .unwrap()
+            .get_mut("session")
+            .unwrap()
+            .expires_at = Instant::now();
+        let result = finish_login(&sessions, "session", body, |_, _, _| panic!("expired"));
+        assert_eq!(result.status, "expired");
+        let failed = finish_login(&pending_login(), "session", body, |_, _, _| {
+            Err("disk".into())
+        });
+        assert_eq!(failed.status, "error");
+        assert!(!serde_json::to_string(&failed).unwrap().contains("test-"));
     }
 }

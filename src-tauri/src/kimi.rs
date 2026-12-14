@@ -1912,7 +1912,7 @@ fn scan_cli_credentials(root: &Path) -> Result<KimiCredential, String> {
 }
 
 mod web_login;
-pub(crate) use web_login::retain_web_logins;
+pub(crate) use web_login::{retain_web_logins, Access as WebAccess};
 use web_login::{resolve_credential_token, CredentialTokenFailure};
 mod login;
 use login::Scoped;

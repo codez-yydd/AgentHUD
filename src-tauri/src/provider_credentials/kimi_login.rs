@@ -42,20 +42,35 @@ pub(super) fn prepare_web_logins(file: &mut ProviderFile) -> bool {
     changed
 }
 
+fn entry_key(entry: &CredentialEntry) -> Key {
+    kimi_key(
+        &entry.id,
+        &entry.kind,
+        entry.region.as_deref(),
+        &entry.secret,
+        entry.quota_period.as_deref(),
+    )
+}
+
+pub(crate) fn add_kimi_web_login(
+    secret: &str,
+    region: Option<&str>,
+    access: Option<crate::kimi::WebAccess>,
+) -> Result<(), String> {
+    super::add_entry("kimi", "网页登录", "token", secret, region, |entry| {
+        if let Some(access) = access {
+            access.cache_for_login(entry_key(entry));
+        }
+    })?;
+    Ok(())
+}
+
 pub(super) fn prune(file: &ProviderFile) {
     let active = file
         .entries
         .iter()
         .filter(|entry| entry.kind == "token" && entry.quota_period.is_some())
-        .map(|entry| {
-            kimi_key(
-                &entry.id,
-                &entry.kind,
-                entry.region.as_deref(),
-                &entry.secret,
-                entry.quota_period.as_deref(),
-            )
-        })
+        .map(entry_key)
         .collect();
     crate::kimi::retain_web_logins(&active);
 }
@@ -137,13 +152,7 @@ impl Saved {
             return None;
         };
         Some(Self {
-            login: kimi_key(
-                &entry.id,
-                &entry.kind,
-                entry.region.as_deref(),
-                &entry.secret,
-                entry.quota_period.as_deref(),
-            ),
+            login: entry_key(entry),
             sealed: Sha256::digest(sealed).into(),
         })
     }

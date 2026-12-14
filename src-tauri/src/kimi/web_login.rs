@@ -30,9 +30,53 @@ struct Response {
     refresh_token: Option<String>,
 }
 
-struct Access {
+pub(crate) struct Access {
     token: Zeroizing<String>,
     expires_ms: i64,
+}
+
+impl Access {
+    /// First sign-in can still succeed with only a refresh token. Use the
+    /// optional bearer only when the response establishes its lifetime.
+    pub(crate) fn from_device_response(value: &serde_json::Value, now: i64) -> Option<Self> {
+        let token = value["access_token"].as_str()?.trim();
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return None;
+        }
+        if let Some(kind) = value.get("token_type") {
+            if !kind.as_str()?.eq_ignore_ascii_case("bearer") {
+                return None;
+            }
+        }
+        let lifetime = &value["expires_in"];
+        let seconds = lifetime
+            .as_i64()
+            .or_else(|| lifetime.as_str()?.parse::<i64>().ok())?;
+        let expires_ms = now.checked_add(seconds.checked_mul(1000)?)?;
+        token_usable(expires_ms, now).then(|| Self {
+            token: Zeroizing::new(token.to_owned()),
+            expires_ms,
+        })
+    }
+
+    pub(crate) fn cache_for_login(self, login: Key) {
+        self.seed(&SESSIONS, login);
+    }
+
+    fn seed(self, sessions: &Sessions, login: Key) {
+        // Called while the vault is locked. Never lock an existing session
+        // here or overwrite a newer bearer or a pending rotation.
+        sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(login)
+            .or_insert_with(|| {
+                Arc::new(Mutex::new(Session {
+                    access: Some(self),
+                    ..Session::default()
+                }))
+            });
+    }
 }
 
 struct Grant {
@@ -268,6 +312,105 @@ mod tests {
         }
         .grant(chrono::Utc::now().timestamp_millis())
         .unwrap()
+    }
+
+    #[test]
+    fn initial_access_requires_a_usable_bearer_with_known_expiry() {
+        use serde_json::json;
+        let now = 123_456;
+        let mut response =
+            json!({"access_token":"  first  ","token_type":"Bearer","expires_in":"61"});
+        let access = Access::from_device_response(&response, now).unwrap();
+        assert_eq!(access.token.as_str(), "first");
+        assert_eq!(access.expires_ms, now + 61_000);
+        for invalid in [
+            json!(60),
+            json!(0),
+            json!(-1),
+            json!(null),
+            json!("bad"),
+            json!(i64::MAX),
+        ] {
+            response["expires_in"] = invalid;
+            assert!(Access::from_device_response(&response, now).is_none());
+        }
+        response["expires_in"] = json!(900);
+        response["token_type"] = json!("other");
+        assert!(Access::from_device_response(&response, now).is_none());
+        response["token_type"] = json!("bearer");
+        for invalid in ["", "  ", "bad token", "bad\r\nheader"] {
+            response["access_token"] = json!(invalid);
+            assert!(Access::from_device_response(&response, now).is_none());
+        }
+        assert!(Access::from_device_response(&json!({"access_token":"test"}), now).is_none());
+    }
+
+    #[test]
+    fn initial_bearer_is_shared_only_for_the_saved_login_until_invalidation() {
+        let sessions = Sessions::default();
+        let login = |region: &str, period: &str| {
+            crate::provider_credentials::kimi_key(
+                "one",
+                "token",
+                Some(region),
+                "refresh",
+                Some(period),
+            )
+        };
+        let key = login("global", "first");
+        let now = chrono::Utc::now().timestamp_millis();
+        for token in ["initial", "late"] {
+            Access::from_device_response(
+                &serde_json::json!({"access_token":token,"expires_in":900}),
+                now,
+            )
+            .unwrap()
+            .seed(&sessions, key);
+        }
+        for _ in 0..3 {
+            let token = resolve_with(
+                &sessions,
+                key,
+                || Ok("refresh".into()),
+                |_| panic!("premature renewal"),
+                |_, _| panic!("unexpected write"),
+            )
+            .unwrap();
+            assert_eq!(token, "initial");
+        }
+        let removed = resolve_with(
+            &sessions,
+            key,
+            || Err("removed".into()),
+            |_| panic!("deleted login"),
+            |_, _| panic!("unexpected write"),
+        );
+        assert_eq!(removed, Err(Network("removed".into())));
+        for other in [login("cn", "first"), login("global", "second")] {
+            let token = resolve_with(
+                &sessions,
+                other,
+                || Ok("other".into()),
+                |_| Ok(grant("other-access", None)),
+                |_, _| Ok(()),
+            )
+            .unwrap();
+            assert_eq!(token, "other-access");
+        }
+        let slot = sessions.lock().unwrap()[&key].clone();
+        slot.lock().unwrap().invalidate("initial");
+        let next = resolve_with(
+            &sessions,
+            key,
+            || Ok("refresh".into()),
+            |_| Ok(grant("renewed", Some("rotated"))),
+            |old, new| {
+                assert_eq!((old, new), ("refresh", "rotated"));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(next, "renewed");
     }
 
     #[test]

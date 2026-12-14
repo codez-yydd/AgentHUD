@@ -20,7 +20,9 @@
 
 mod vault;
 mod kimi_login;
-pub(crate) use kimi_login::{active_kimi_key, kimi_key, current_kimi_secret, rotate_kimi_secret};
+pub(crate) use kimi_login::{
+    active_kimi_key, add_kimi_web_login, current_kimi_secret, kimi_key, rotate_kimi_secret,
+};
 
 use crate::pricing::config_dir;
 use serde::{Deserialize, Serialize};
@@ -442,15 +444,15 @@ fn has_credentials_at(path: &Path) -> bool {
     }
 }
 
-/// 添加一条凭证的内部内核（command 与 kimi_oauth 设备码登录共用）：
-/// kind/region/secret 全量校验后持锁写入。pub(crate)：kimi_oauth 登录
-/// 成功后经此落凭证，与手动添加路径共用同一存储护栏与原子写。
-pub(crate) fn add_entry(
+/// 手动添加和设备码登录共用。保存成功后、释放凭证锁前初始化内存状态，
+/// 避免首次查询抢先续期。回调不得读写凭证库、等待单个登录的锁或发起网络请求。
+fn add_entry(
     provider: &str,
     label: &str,
     kind: &str,
     secret: &str,
     region: Option<&str>,
+    after_save: impl FnOnce(&CredentialEntry),
 ) -> Result<CredentialMeta, String> {
     if !valid_kind(kind) {
         return Err("无效的凭证类型".to_string());
@@ -477,10 +479,12 @@ pub(crate) fn add_entry(
         updated_at: now_ms(),
         last_check: None,
     };
-    let meta = CredentialMeta::from(&entry);
+    let index = file.entries.len();
     file.entries.push(entry);
     save_credential_change(provider, &mut file)?;
-    Ok(meta)
+    let saved = &file.entries[index];
+    after_save(saved);
+    Ok(CredentialMeta::from(saved))
 }
 
 /// 仅当该 provider 尚无任何条目时添加一条凭证（判断与写入在同一锁窗口内
@@ -835,7 +839,7 @@ pub async fn add_provider_credentials(
     region: Option<String>,
 ) -> Result<CredentialMeta, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        add_entry(&provider, &label, &kind, &secret, region.as_deref())
+        add_entry(&provider, &label, &kind, &secret, region.as_deref(), |_| {})
     })
     .await
     .map_err(|e| format!("添加凭证任务失败: {e}"))?
@@ -977,7 +981,7 @@ mod tests {
     fn add_rejects_unknown_region_before_io() {
         // 非法区域值仍报错；region 校验位于 secret 校验与文件 IO 之前
         // （secret 传空串即证明未触达 normalize_secret 之后的写盘路径）
-        let err = add_entry("deepseek", "x", "apiKey", "", Some("xx")).unwrap_err();
+        let err = add_entry("deepseek", "x", "apiKey", "", Some("xx"), |_| {}).unwrap_err();
         assert_eq!(err, "无效的区域值");
     }
 
