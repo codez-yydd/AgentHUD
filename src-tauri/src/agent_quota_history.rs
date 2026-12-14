@@ -279,7 +279,7 @@ pub(crate) fn collect_history(
     Ok(out)
 }
 
-// Codex, Cursor and Gemini also check the local credential key. No network requests here.
+// Codex, Cursor, Gemini and Kimi also check the local credential key. No network requests here.
 // Recheck after scanning so a switch cannot publish the old account.
 #[derive(Default, Serialize)]
 pub(crate) struct Periods {

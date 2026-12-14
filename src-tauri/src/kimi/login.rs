@@ -48,13 +48,12 @@ impl Login for Account {
     fn key(&self) -> Key {
         match self {
             Self::Cli(cred, endpoints) => cli_key(cred, *endpoints),
-            Self::Saved(s) => digest(&[
-                "saved",
+            Self::Saved(s) => crate::provider_credentials::kimi_key(
                 &s.id,
                 &s.kind,
-                s.region.as_deref().unwrap_or("cn"),
+                s.region.as_deref(),
                 &s.secret,
-            ]),
+            ),
         }
     }
     fn changed() -> Failure {
@@ -73,11 +72,11 @@ impl Login for Account {
 
 fn select(
     cli: Result<KimiCredential, String>,
-    endpoints: KimiEndpoints,
+    endpoints: impl FnOnce() -> Result<KimiEndpoints, String>,
     saved: impl FnOnce() -> Result<Vec<CredentialQuerySnapshot>, String>,
 ) -> Result<Account, Failure> {
     match cli {
-        Ok(cred) => Ok(Account::Cli(cred, endpoints)),
+        Ok(cred) => Ok(Account::Cli(cred, endpoints()?)),
         Err(reason) => {
             // Only an unambiguous saved account may stand in for an absent CLI.
             // Auth and network errors on a known login must never switch accounts.
@@ -94,9 +93,21 @@ fn select(
 }
 
 fn load() -> Result<Account, Failure> {
-    select(scan_cli_credentials(), kimi_endpoints(), || {
-        crate::provider_credentials::load_query_snapshots("kimi")
-    })
+    let root = kimi_code_root();
+    select(
+        scan_cli_credentials(&root),
+        || kimi_endpoints(&root),
+        || crate::provider_credentials::load_query_snapshots("kimi"),
+    )
+}
+
+// Follow the live query's CLI-first choice, without opening the system vault,
+// refreshing a token or falling back when the CLI region is unreadable.
+fn local_key(root: &Path, saved: impl FnOnce() -> Option<Key>) -> Option<Key> {
+    match scan_cli_credentials(root) {
+        Ok(cred) => Some(cli_key(&cred, kimi_endpoints(root).ok()?)),
+        Err(_) => saved(),
+    }
 }
 
 fn query(account: &Account) -> Result<Option<KimiRateLimits>, Failure> {
@@ -125,16 +136,27 @@ fn query(account: &Account) -> Result<Option<KimiRateLimits>, Failure> {
 static CACHE: OnceLock<LiveCache<Account>> = OnceLock::new();
 
 pub(super) fn period() -> Option<String> {
-    CACHE.get().and_then(LiveCache::period)
+    CACHE.get()?.checked_period_key(|| {
+        local_key(
+            &kimi_code_root(),
+            crate::provider_credentials::active_kimi_key,
+        )
+    })
 }
 
 pub(super) fn get() -> Result<(Option<KimiRateLimits>, bool), String> {
-    CACHE
+    let result = CACHE
         .get_or_init(Default::default)
         .get(load, query)
         .map_err(|e| match e {
             Failure::Rejected(s) | Failure::Other(s) => s,
-        })
+        })?;
+    if let (Some(limits), _) = &result {
+        if limits.login_period.is_none() || limits.login_period != period() {
+            return Err("Kimi 登录或区域已变更，请刷新额度".into());
+        }
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -168,7 +190,7 @@ mod tests {
 
     #[test]
     fn local_login_precedes_saved_and_ambiguous_accounts_remain_separate() {
-        let region = endpoints_for_region("cn");
+        let region = || Ok(endpoints_for_region("cn"));
         let login = select(Ok(KimiCredential::Plain("demo".into())), region, || {
             panic!("must not read saved logins")
         });
@@ -237,6 +259,102 @@ mod tests {
         ] {
             assert!(token.for_key(login.key()).is_none());
         }
+    }
+
+    #[test]
+    fn local_checks_retire_monthly_history_on_region_switch_rotation_and_logout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dir = root.join("credentials");
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("kimi-code.json");
+        let region = root.join("region");
+        let original = r#"{"access_token":"demo-a","refresh_token":"demo-r","expires_at":1}"#;
+        std::fs::write(&file, original).unwrap();
+        let cache = LiveCache::<Account>::default();
+        let load = || {
+            select(
+                scan_cli_credentials(root),
+                || kimi_endpoints(root),
+                || Ok(vec![]),
+            )
+        };
+        let check = || cache.checked_period_key(|| local_key(root, || None));
+        let read = || {
+            cache
+                .get(load, |_| {
+                    Ok(Some(KimiRateLimits {
+                        monthly_pct: Some(82.),
+                        monthly_reset_at: Some(1893456000000),
+                        plan_type: Some("demo".into()),
+                        ..Default::default()
+                    }))
+                })
+                .ok()
+                .unwrap()
+                .0
+                .unwrap()
+        };
+        assert!(cache
+            .checked_period_key(|| panic!("no prior login"))
+            .is_none());
+        let cn = read();
+        let snapshot = cn.history_snapshot(1);
+        assert_eq!(snapshot.windows[0].key, "monthly");
+        assert_eq!(snapshot.windows[0].used_pct, 82.);
+        assert_eq!(snapshot.windows[0].reset_at, Some(1893456000000));
+        assert!(!serde_json::to_string(&snapshot).unwrap().contains("demo-"));
+        std::fs::write(&region, "mainland-cn").unwrap();
+        assert_eq!(check(), cn.login_period);
+        std::fs::write(&region, " global\n").unwrap();
+        assert!(check().is_none());
+        let global = read();
+        assert_ne!(cn.login_period, global.login_period);
+        cache.expire();
+        assert!(cache
+            .get(load, |_| Err(Failure::Other("offline".into())))
+            .is_err());
+        assert_eq!(check(), global.login_period);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        std::fs::write(&file, r#"{"apiKey":"other"}"#).unwrap();
+        assert!(check().is_none());
+        let other = read();
+        std::fs::remove_file(&region).unwrap();
+        std::fs::create_dir(&region).unwrap();
+        assert!(local_key(root, || panic!("region error cannot switch to saved")).is_none());
+        assert!(check().is_none());
+        std::fs::remove_dir(&region).unwrap();
+        assert_ne!(read().login_period, other.login_period);
+        std::fs::remove_file(&file).unwrap();
+        assert!(check().is_none());
+        assert!(!file.exists() && !region.exists());
+    }
+
+    #[test]
+    fn saved_fallback_stops_when_ambiguous_or_cli_appears() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cache = LiveCache::<Account>::default();
+        let login = || Ok(Account::Saved(saved("one", "global", "value")));
+        let saved_key = login().ok().unwrap().key();
+        let read = || {
+            cache
+                .get(login, |_| usage(55., "test"))
+                .ok()
+                .unwrap()
+                .0
+                .unwrap()
+        };
+        let check = |key| cache.checked_period_key(|| local_key(root, || key));
+        let first = read();
+        assert_eq!(check(Some(saved_key)), first.login_period);
+        assert!(check(None).is_none());
+        assert_ne!(read().login_period, first.login_period);
+        let dir = root.join("credentials");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("kimi-code.json"), r#"{"token":"value"}"#).unwrap();
+        assert!(check(Some(saved_key)).is_none());
+        assert!(local_key(root, || panic!("CLI wins")).is_some());
     }
 
     #[test]

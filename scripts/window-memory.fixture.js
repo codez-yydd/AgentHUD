@@ -17,6 +17,7 @@ let forecastReads = 0;
 let suspended = false;
 let cursorPeriod = null;
 let geminiRow = null;
+let kimiUsed = 42;
 let visible = false;
 let error;
 window.isTauri = true;
@@ -38,12 +39,12 @@ mockIPC(async (cmd, args) => {
   if (cmd === "get_cursor_usage_period") return null;
   if (cmd.endsWith("_usage") || cmd === "get_compare_tokens_for_agent") usageReads++;
   if (dashboard && cmd === "get_compare_tokens_for_agent") {
-    return args.periods.map(([reset_at, end_at]) => ({ reset_at, end_at, total_tokens: 731, requests: 3 }));
+    return args.periods.map(([reset_at, end_at]) => ({ reset_at, end_at, total_tokens: args.source === "kimi" ? 541 : 731, requests: 3 }));
   }
-  if (dashboard && cmd === "get_gemini_usage") {
+  if (dashboard && (cmd === "get_gemini_usage" || cmd === "get_kimi_usage")) {
     const today = new Date();
     const label = [today.getMonth() + 1, today.getDate()].map(n => String(n).padStart(2, "0")).join("-");
-    return { trend: [{ label, total_tokens: 731, requests: 3, cost_usd: 1, cost_cny: 7 }] };
+    return { trend: [{ label, total_tokens: cmd === "get_kimi_usage" ? 541 : 731, requests: 3, cost_usd: 1, cost_cny: 7 }] };
   }
   if (cmd === "get_codex_usage") ranges.push(args.req.to_ms - args.req.from_ms);
   if (/^get_(codex|claude|kimi)_usage$/.test(cmd)) cliQueries.push(cmd);
@@ -71,7 +72,7 @@ mockIPC(async (cmd, args) => {
       source, login_period, ts: Date.now() - 10, plan_type: "pro",
       windows: [{
         key: { codex: "codex_30d", claude: "opus_weekly", kimi: "monthly" }[source],
-        used_pct: { codex: 22, claude: 32, kimi: 42 }[source],
+        used_pct: { codex: 22, claude: 32, kimi: kimiUsed }[source],
         reset_at: Date.now() + 86400000,
       }],
     }));
@@ -85,7 +86,7 @@ mockIPC(async (cmd, args) => {
       windows: [{ key: "cursor_total", used_pct: 25, reset_at: Date.now() + 86400000 }],
     }, ...cli] : cli;
   }
-  if (cmd === "get_agent_quota_periods") return { cursor: cursorPeriod, gemini: geminiRow?.login_period ?? null, ...cliPeriods, codex_forecast_suspended: suspended };
+  if (cmd === "get_agent_quota_periods") return { cursor: cursorPeriod, kimi: null, gemini: geminiRow?.login_period ?? null, ...cliPeriods, codex_forecast_suspended: suspended };
   if (["refresh_cursor_quota", "get_cursor_usage", "get_cursor_usage_events"].includes(cmd)) {
     cursorQueries.push(cmd);
     if (cmd === "refresh_cursor_quota") {
@@ -278,6 +279,52 @@ async function checkGeminiReports(shell, page) {
   window.dispatchEvent(new Event("focus"));
   await pause(300);
   assert(gauge() === "88%" && cliQueries.length === live, page + " unrelated event changed Gemini");
+  // Kimi has a separate month total and a login/region independent of Gemini.
+  cliPeriods.kimi = "cn";
+  kimiUsed = 42;
+  const showKimi = async kimi => {
+    saveAgentVisibility({ ...loadAgentVisibility(), kimi });
+    window.dispatchEvent(new Event(AGENT_VISIBILITY_EVENT));
+    await pause(450);
+  };
+  await showKimi(true);
+  const gauges = () => Array.from(shell.querySelectorAll(overview ? ".db-quota__pct" : ".db-qcell__pct"),
+    el => el.textContent).sort().join();
+  assert(gauges() === "58%,88%", page + " lost a login: " + gauges());
+  const usageBeforeSwitch = usageReads;
+  const readsBeforeSwitch = scopedHistory.length;
+  const notifyKimi = () => emit("zbar://provider-history-updated", { provider: "kimi" });
+  delayNextHistory = 550;
+  kimiUsed = 72;
+  await notifyKimi();
+  await pause(100);
+  await update("gemini-b", 37);
+  await pause(550);
+  assert(gauges() === "28%,63%", page + " overlapping updates canceled each other: " + gauges());
+  cliPeriods.kimi = "global";
+  kimiUsed = 100;
+  window.dispatchEvent(new Event("focus"));
+  await pause(300);
+  assert(gauges() === "0%,63%", page + " missed Kimi region change: " + gauges());
+  delayNextHistory = 600;
+  kimiUsed = 7;
+  await notifyKimi();
+  await pause(100);
+  delete cliPeriods.kimi;
+  window.dispatchEvent(new Event("focus"));
+  await pause(750);
+  assert(gauges() === "63%", page + " restored Kimi after logout");
+  assert(usageReads === usageBeforeSwitch, page + " reloaded usage on Kimi change");
+  const scopedReads = scopedHistory.slice(readsBeforeSwitch);
+  assert(scopedReads.map(req => req.source).join() === "kimi,gemini,kimi,kimi,kimi" &&
+    scopedReads.every(req => req.latest_per_source === overview), page + " wrong subscription query");
+  const totals = document.querySelector(tokens)?.textContent;
+  assert(totals.includes("541") && totals.includes("731"), page + " lost independent usage");
+  await showKimi(false);
+  const beforeHidden = historyModes.length;
+  await notifyKimi();
+  await pause(200);
+  assert(historyModes.length === beforeHidden && gauges() === "63%", page + " queried hidden Kimi");
   geminiRow = null;
 }
 

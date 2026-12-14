@@ -111,9 +111,14 @@ impl<L: Login> LiveCache<L> {
     /// History and focus checks must notice account changes before the next
     /// request. Never retire a newer login that completed during local I/O.
     pub(crate) fn checked_period(&self, read: impl FnOnce() -> Result<L, L::Error>) -> Option<String> {
+        self.checked_period_key(|| read().ok().map(|login| login.key()))
+    }
+
+    // Saved logins can verify ownership without decrypting a vault again.
+    pub(crate) fn checked_period_key(&self, read: impl FnOnce() -> Option<Key>) -> Option<String> {
         let previous = self.period()?;
-        if let Ok(login) = read() {
-            if let Some(period) = self.period_for(login.key()) {
+        if let Some(key) = read() {
+            if let Some(period) = self.period_for(key) {
                 return Some(period);
             }
         }

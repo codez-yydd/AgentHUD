@@ -47,7 +47,7 @@ import {
   remoteUsage,
 } from "../../api";
 import type { AgentVisibility } from "../../agentVisibility";
-import { useGeminiHistory } from "../useGeminiHistory";
+import { hasIndependentHistory, useLocalQuotaHistory } from "../useLocalQuotaHistory";
 import { useLoginChange } from "../useLoginChange";
 import { mergeAgentQuotaSnapshots } from "../../agentQuota";
 import { useI18n } from "../../i18n";
@@ -231,7 +231,9 @@ export function useCompareData(
   const [deviceFilter, setDeviceFilter] = useState<string>("all");
   const [nonce, setNonce] = useState(0);
   const local = deviceFilter === "all" || deviceFilter === "local";
-  const gemini = useGeminiHistory(local && visibility.gemini, historyStartMs, "all");
+  const subscriptions = useLocalQuotaHistory(
+    { kimi: local && visibility.kimi, gemini: local && visibility.gemini }, historyStartMs, "all",
+  );
   // 自定义区间键（""=未选自定义）：作为代际依赖与缓存复用判定，避免对象字面量
   // 每次渲染都变导致代际重建
   const customKey = customKeyOf(custom);
@@ -449,7 +451,7 @@ export function useCompareData(
           })
         );
         localTasks.push(
-          gemini.readHistory(historyFromMs, now + 1)
+          subscriptions.readHistory(historyFromMs, now + 1)
             .then((history) => {
               g.agentHistory = history;
             })
@@ -563,7 +565,7 @@ export function useCompareData(
       setRemotePending(false);
       setLastUpdatedAt(Date.now());
     },
-    [customKey, deviceFilter, ensureRemoteWindow, publish, t, visibility, gemini.readHistory]
+    [customKey, deviceFilter, ensureRemoteWindow, publish, t, visibility, subscriptions.readHistory]
   );
 
   useEffect(() => {
@@ -592,16 +594,16 @@ export function useCompareData(
   }, []);
 
   useLoginChange(changed => {
-    if (!changed || changed.has("gemini")) gemini.invalidate();
-    if (!changed || [...changed].some(id => id !== "gemini")) reload();
-    else if (changed.has("gemini")) gemini.refresh();
-  }, true, "quota", gemini.displayed);
+    const full = !changed || [...changed].some(id => !hasIndependentHistory(id));
+    subscriptions.recheck(changed, full);
+    if (full) reload();
+  }, true, "quota", subscriptions.displayed);
 
   const display = useMemo(() => {
-    if (!data || !local || !visibility.gemini || !gemini.rows.length) return data;
-    const timelines = buildQuotaTimelines([], mergeAgentQuotaSnapshots(gemini.rows), ["gemini"], null);
+    if (!data || !local || !subscriptions.rows.length) return data;
+    const timelines = buildQuotaTimelines([], mergeAgentQuotaSnapshots(subscriptions.rows), ["kimi", "gemini"], null);
     return { ...data, timelines: [...data.timelines, ...timelines] };
-  }, [data, local, visibility.gemini, gemini.rows]);
+  }, [data, local, subscriptions.rows]);
 
   return {
     data: display,

@@ -1742,6 +1742,16 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
   const [claudeLive, fetchLocalClaude] = useLoginUsage(fetchClaudeUsage);
   const [kimiLive, fetchLocalKimi] = useLoginUsage(fetchKimiUsage);
 
+  // The primary Kimi card is updated by the CLI usage request. Notify other
+  // windows on changes, including sign-out, without broadcasting account data.
+  const lastKimiReading = useRef<string>("null");
+  useEffect(() => {
+    const reading = JSON.stringify(kimiLive?.rate_limits ?? null);
+    if (lastKimiReading.current === reading) return;
+    lastKimiReading.current = reading;
+    void emit(PROVIDER_HISTORY_UPDATED, { provider: "kimi" }).catch(() => {});
+  }, [kimiLive]);
+
   const refreshClaudeRange = useCallback(
     (
       df: string,

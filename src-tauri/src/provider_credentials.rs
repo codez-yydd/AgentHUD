@@ -19,6 +19,8 @@
 //! 一一对应，参照 agent_theme 模块的 rename_all 先例）。
 
 mod vault;
+mod kimi_login;
+pub(crate) use kimi_login::{active_kimi_key, kimi_key};
 
 use crate::pricing::config_dir;
 use serde::{Deserialize, Serialize};

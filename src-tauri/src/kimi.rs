@@ -1813,11 +1813,6 @@ pub(crate) fn kimi_code_root() -> PathBuf {
         .join(".kimi-code")
 }
 
-/// Kimi Code CLI 的 credentials 目录。
-fn credentials_dir() -> PathBuf {
-    kimi_code_root().join("credentials")
-}
-
 /// Kimi API 域名组（按 CLI 的 region 文件分流，两个端点共用）。
 #[derive(Debug, Clone, Copy)]
 struct KimiEndpoints {
@@ -1843,10 +1838,13 @@ fn endpoints_for_region(region: &str) -> KimiEndpoints {
     }
 }
 
-/// 读 ~/.kimi-code/region 决定域名；文件缺失/读取失败按大陆默认 .com。
-fn kimi_endpoints() -> KimiEndpoints {
-    let region = std::fs::read_to_string(kimi_code_root().join("region")).unwrap_or_default();
-    endpoints_for_region(&region)
+/// 缺少 region 沿用 CLI 的默认站点。读取失败时不要把国际站登录发往默认站点。
+fn kimi_endpoints(root: &Path) -> Result<KimiEndpoints, String> {
+    match std::fs::read_to_string(root.join("region")) {
+        Ok(region) => Ok(endpoints_for_region(&region)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(endpoints_for_region("cn")),
+        Err(_) => Err("无法读取 Kimi Code 区域，请检查 region 文件".into()),
+    }
 }
 
 /// 从凭据 JSON 中多键名容错探测 token：
@@ -1917,8 +1915,8 @@ enum KimiCredential {
 /// 最新修改的，旧文件可能已被替换；mtime 读取失败的排在最后）识别凭据：
 /// 每个文件先按 OAuth 结构识别（可续期），失败再降级多键名容错探测
 /// （Kimi Code CLI 不同版本/登录方式的字段名不统一）。
-fn scan_cli_credentials() -> Result<KimiCredential, String> {
-    let dir = credentials_dir();
+fn scan_cli_credentials(root: &Path) -> Result<KimiCredential, String> {
+    let dir = root.join("credentials");
     if !dir.is_dir() {
         return Err("未找到 Kimi 凭据：请先登录 Kimi Code CLI（运行一次 kimi 命令），或在应用内添加网页登录凭证".into());
     }
@@ -2996,15 +2994,16 @@ pub(crate) fn fetch_quota_entries(
 
 /// 翻译链路：本机 Kimi Code CLI 登录态是否可用于翻译（只读文件探测，不刷新）。
 pub(crate) fn has_local_translation_login() -> bool {
-    scan_cli_credentials().is_ok()
+    scan_cli_credentials(&kimi_code_root()).is_ok()
 }
 
 /// 翻译链路：读取本机 CLI 登录态的 Bearer 与区域（api.kimi.ai → Some("global")）。
 /// 复用 resolve_request_token 的既有内存缓存/换新/熔断逻辑；错误为中文且不含
 /// secret。刷新失败时沿既有口径回退文件旧 token，由实际翻译请求的 401 兜底。
 pub(crate) fn local_translation_bearer() -> Result<(String, Option<String>), String> {
-    let endpoints = kimi_endpoints();
-    let token = resolve_request_token(&scan_cli_credentials()?, endpoints)?;
+    let root = kimi_code_root();
+    let endpoints = kimi_endpoints(&root)?;
+    let token = resolve_request_token(&scan_cli_credentials(&root)?, endpoints)?;
     let region = (endpoints.api_base == "https://api.kimi.ai/coding/v1")
         .then(|| "global".to_string());
     Ok((token, region))

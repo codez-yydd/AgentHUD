@@ -1,6 +1,6 @@
 //! Encrypt the whole provider file, including labels and check messages. System
 //! stores only hold fixed-size keys, even for multi-account files and large cookies.
-use super::{atomic_write, ProviderFile};
+use super::{atomic_write, kimi_login, ProviderFile};
 use aes_gcm::{
     aead::{Aead, Payload},
     Aes256Gcm, KeyInit, Nonce,
@@ -127,7 +127,7 @@ fn initialize(
     provider: &str,
     data: &[u8],
     store: &impl KeyStore,
-) -> Result<Key, String> {
+) -> Result<(Key, String), String> {
     let id = format!("{provider}-{}", uuid::Uuid::new_v4());
     let secret = Zeroizing::new(random::<32>()?);
     store.put(&id, secret.as_ref())?;
@@ -139,8 +139,9 @@ fn initialize(
         if key.secret.as_slice() != secret.as_ref() {
             return Err(UNAVAILABLE.into());
         }
-        atomic_write(path, &seal(provider, &key, data)?)?;
-        Ok(key)
+        let sealed = seal(provider, &key, data)?;
+        atomic_write(path, &sealed)?;
+        Ok((key, sealed))
     })();
     if result.is_err() {
         store.remove(&id);
@@ -164,7 +165,9 @@ fn open(path: &Path, provider: &str, store: &impl KeyStore) -> Result<ProviderFi
         let mut file: ProviderFile = serde_json::from_slice(&raw).map_err(|_| malformed())?;
         if !file.entries.is_empty() {
             // Preserve the original bytes and verify them before replacing v1.
-            file.key = Some(initialize(path, provider, &raw, store)?);
+            let (key, sealed) = initialize(path, provider, &raw, store)?;
+            file.key = Some(key);
+            kimi_login::remember(provider, &file, sealed.as_bytes());
         }
         return Ok(file);
     }
@@ -187,6 +190,7 @@ fn open(path: &Path, provider: &str, store: &impl KeyStore) -> Result<ProviderFi
         id: envelope.key_id,
         secret,
     });
+    kimi_login::remember(provider, &file, &raw);
     Ok(file)
 }
 
@@ -199,21 +203,30 @@ fn write(
     if file.entries.is_empty() {
         // No secrets: keep presence checks cheap and avoid a keychain prompt.
         atomic_write(path, r#"{"version":1,"entries":[]}"#)?;
+        kimi_login::remember(provider, file, &[]);
         if let Some(key) = &file.key {
             store.remove(&key.id);
         }
         return Ok(());
     }
     let data = Zeroizing::new(serde_json::to_vec(file).map_err(|_| "序列化凭证失败")?);
-    if let Some(key) = &file.key {
-        atomic_write(path, &seal(provider, key, &data)?)
+    let sealed = if let Some(key) = &file.key {
+        let sealed = seal(provider, key, &data)?;
+        atomic_write(path, &sealed)?;
+        sealed
     } else {
-        initialize(path, provider, &data, store).map(|_| ())
-    }
+        initialize(path, provider, &data, store)?.1
+    };
+    kimi_login::remember(provider, file, sealed.as_bytes());
+    Ok(())
 }
 
 pub(super) fn load(path: &Path, provider: &str) -> Result<ProviderFile, String> {
-    open(path, provider, &SystemStore)
+    let result = open(path, provider, &SystemStore);
+    if provider == "kimi" && !matches!(&result, Ok(file) if !file.entries.is_empty()) {
+        kimi_login::forget();
+    }
+    result
 }
 
 pub(super) fn save(path: &Path, provider: &str, file: &ProviderFile) -> Result<(), String> {
@@ -277,6 +290,32 @@ mod tests {
         {"id":"one","label":"private-user","kind":"apiKey","secret":"fixture-key","created_at":1,"updated_at":2},
         {"id":"two","label":"备用","kind":"cookie","secret":"fixture-cookie","region":"cn","created_at":3,"updated_at":4,"last_check":{"status":"ok","at":5}}
     ]}"#;
+
+    #[test]
+    fn kimi_fallback_tracks_the_verified_envelope_without_using_the_key_store_on_focus() {
+        let f = Fixture::new();
+        let store = Fake::default();
+        let mut file: ProviderFile = serde_json::from_str(LEGACY).unwrap();
+        file.entries.truncate(1);
+        fs::write(&f.0, serde_json::to_vec(&file).unwrap()).unwrap();
+        let mut file = open(&f.0, "kimi", &store).unwrap();
+        let current = || kimi_login::active_at(&f.0);
+        let first = current().unwrap();
+        let original = fs::read(&f.0).unwrap();
+        file.entries[0].label = "New label".into();
+        write(&f.0, "kimi", &file, &store).unwrap();
+        assert_eq!(current(), Some(first));
+        file.entries[0].region = Some("global".into());
+        write(&f.0, "kimi", &file, &store).unwrap();
+        assert_ne!(current().unwrap(), first);
+        fs::write(&f.0, original).unwrap();
+        assert_eq!(current(), None);
+        open(&f.0, "kimi", &store).unwrap();
+        assert_eq!(current(), Some(first));
+        file.entries.clear();
+        write(&f.0, "kimi", &file, &store).unwrap();
+        assert_eq!(current(), None);
+    }
 
     #[test]
     fn duplicate_labels_survive_encrypted_reload_deletion_and_literal_suffixes() {
