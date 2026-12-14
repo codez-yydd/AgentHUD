@@ -1035,19 +1035,25 @@ async function checkDashboardGrokDiscovery(shell) {
   const originalHistory = providerHistory;
   const originalPresent = grokPresent;
   const originalDisabled = isAgentManuallyDisabled("grok");
+  const originalFailGrokQuota = failGrokQuota;
+  const originalGrokQuotaEntries = grokQuotaEntries;
+  const originalCursorPeriod = cursorPeriod;
+  const originalCursorHistoryMode = cursorHistoryMode;
   const now = Date.now();
   const grokRow = (login_period, label, used_pct) => ({
     source: "grok", login_period, ts: now - 20, plan_type: null, label,
     plan_name: null, balance: null, message: null,
     windows: [{ key: "weekly", used_pct, reset_at: now + 86400000 }],
   });
-  const setGrokVisible = async visible => {
+  const setVisible = async sources => {
+    const enabled = new Set(sources);
     saveAgentVisibility(Object.fromEntries(
-      Object.keys(loadAgentVisibility()).map(id => [id, id === "grok" && visible])
+      Object.keys(loadAgentVisibility()).map(id => [id, enabled.has(id)])
     ));
     window.dispatchEvent(new Event(AGENT_VISIBILITY_EVENT));
     await pause(150);
   };
+  const setGrokVisible = visible => setVisible(visible ? ["grok"] : []);
   const cardFor = label => [...shell.querySelectorAll(".db-qc-instrument")].find(
     node => node.querySelector(".db-qc-instrument__title")?.textContent === label
   );
@@ -1058,6 +1064,19 @@ async function checkDashboardGrokDiscovery(shell) {
     window.dispatchEvent(new CustomEvent(CREDENTIALS_CHANGED_EVENT, {
       detail: { provider: "grok" },
     }));
+  const zh = document.documentElement.lang.toLowerCase().startsWith("zh");
+  const copy = {
+    grokHint: zh
+      ? "点击「刷新」查询 Grok 额度。首次使用请运行 grok login 或添加 Token。"
+      : "Choose Refresh to check Grok quota. First time? Run grok login or add a Token.",
+    genericHint: zh
+      ? "点击「刷新」可更新支持历史记录的来源。"
+      : "Choose Refresh to update sources that support history.",
+    retry: zh
+      ? "有额度未能更新，请稍后点击「刷新」重试。"
+      : "did not update. Choose Refresh to try again later.",
+    noCard: /账号卡片|account card/i,
+  };
 
   try {
     clearAgentManuallyDisabled("grok");
@@ -1124,9 +1143,125 @@ async function checkDashboardGrokDiscovery(shell) {
       "Manually closed Grok was reopened or its hidden history resurrected it");
     assert(liveReads() === closedReads,
       "Manually closed Grok discovery issued a live query");
+
+    // 只开启 Grok 且本地空历史：首次给出登录或 Token 引导，不自动查询。
+    clearAgentManuallyDisabled("grok");
+    providerHistory = [];
+    grokPresent = true;
+    const emptyReads = liveReads();
+    await setGrokVisible(true);
+    const emptyText = shell.textContent ?? "";
+    assert(emptyText.includes(copy.grokHint) &&
+      emptyText.includes(zh ? "暂无 Grok 额度历史" : "No Grok quota history yet") &&
+      !emptyText.includes(copy.genericHint),
+      "Only-Grok empty history missed its login-or-Token guide");
+    assert(liveReads() === emptyReads,
+      "Grok empty guide issued a live query");
+
+    // 混合来源仍使用通用空态，不把 Grok 引导套给其他来源。
+    cursorPeriod = null;
+    cursorHistoryMode = null;
+    await setVisible(["grok", "cursor"]);
+    const mixedText = shell.textContent ?? "";
+    assert(mixedText.includes(copy.genericHint) &&
+      !mixedText.includes(copy.grokHint),
+      "Mixed-source empty history lost the generic guide");
+    await setGrokVisible(true);
+
+    // 手动刷新失败：提示按来源重试，不引导查看不存在的卡片，也不泄露原始错误。
+    failGrokQuota = true;
+    const failureCalls = grokQuotaCalls;
+    shell.querySelector(".db-qc-header .db-btn")?.click();
+    await pause(350);
+    const failureText = shell.textContent ?? "";
+    assert(grokQuotaCalls === failureCalls + 1 &&
+      failureText.includes(copy.retry) &&
+      !copy.noCard.test(failureText) &&
+      !failureText.includes("Grok quota unavailable") &&
+      !shell.querySelector(".db-qc-instrument"),
+      "Failed Grok refresh guided to a missing card or leaked its error");
+
+    // 成功重试：读取有效本地历史，保留采样时间并清除失败提示。
+    failGrokQuota = false;
+    grokQuotaEntries = [{
+      credentialId: "local", label: "Grok refresh", status: "ok",
+      updatedAt: Date.now(),
+      windows: [{ key: "weekly", title: "Weekly", usedPercent: 37, resetsAt: now + 86400000 }],
+    }];
+    providerHistory = [grokRow("grok-refresh", "Grok refresh", 37)];
+    const successCalls = grokQuotaCalls;
+    shell.querySelector(".db-qc-header .db-btn")?.click();
+    await pause(400);
+    const refreshed = cardFor("Grok·Grok refresh");
+    assert(grokQuotaCalls === successCalls + 1 &&
+      refreshed?.textContent.includes("63%") &&
+      refreshed.querySelector(".db-qc-instrument__meta")?.getAttribute("title") &&
+      Boolean(shell.querySelector(".db-qc-live__time")?.textContent.trim()) &&
+      !(shell.textContent ?? "").includes(copy.retry),
+      "Successful Grok retry lost local history/time or left the failure banner");
+
+    // 模拟页面已打开一段时间：刷新重读一份真实已过期的快照，挂载时钟不能
+    // 再把它当作当前窗口；失败告警与历史趋势仍保留。
+    await pause(1100);
+    const expiredAt = Date.now() - 1000;
+    grokQuotaEntries = [{
+      credentialId: "local", label: "Grok refresh", status: "ok",
+      updatedAt: Date.now(),
+      windows: [{ key: "weekly", title: "Weekly", usedPercent: 5, resetsAt: expiredAt }],
+    }];
+    providerHistory = [
+      ...providerHistory,
+      {
+        source: "grok", login_period: "grok-refresh", ts: Date.now(),
+        plan_type: null, label: "Grok refresh", plan_name: null, balance: null, message: null,
+        windows: [{ key: "weekly", used_pct: 5, reset_at: expiredAt }],
+      },
+    ];
+    const expiredCalls = grokQuotaCalls;
+    shell.querySelector(".db-qc-header .db-btn")?.click();
+    await pause(450);
+    const retained = cardFor("Grok·Grok refresh");
+    assert(grokQuotaCalls === expiredCalls + 1 &&
+      retained &&
+      !retained.querySelector(".db-qc-gauge") &&
+      !retained.textContent.includes("95%") &&
+      retained.querySelector(".db-qc-instrument__meta")?.getAttribute("title") &&
+      retained.querySelector("svg.db-qc-spark") &&
+      shell.querySelector(".db-qc-trend .db-linechart") &&
+      (shell.textContent ?? "").includes(copy.retry) &&
+      !copy.noCard.test(shell.textContent ?? ""),
+      "An expired Grok snapshot stayed current after local history reload");
+
+    // 有其他来源卡片但失败源没有卡片时，仍只显示可重试的通用提示。
+    providerHistory = [];
+    failGrokQuota = true;
+    cursorPeriod = "cursor-grok-fail";
+    cursorHistoryMode = "weekly";
+    await setVisible(["grok", "cursor"]);
+    const cursorCard = cardFor("Cursor");
+    assert(cursorCard && ![...shell.querySelectorAll(".db-qc-instrument")].some(
+      node => node.querySelector(".db-qc-instrument__title")?.textContent?.startsWith("Grok")
+    ), "Other-source setup left a missing Grok card");
+    const otherCalls = grokQuotaCalls;
+    shell.querySelector(".db-qc-header .db-btn")?.click();
+    await pause(450);
+    const otherText = shell.textContent ?? "";
+    assert(grokQuotaCalls === otherCalls + 1 &&
+      cardFor("Cursor")?.querySelector(".db-qc-instrument__meta")?.getAttribute("title") &&
+      otherText.includes(copy.retry) &&
+      !otherText.includes("Grok quota unavailable") &&
+      !copy.noCard.test(otherText) &&
+      ![...shell.querySelectorAll(".db-qc-instrument")].some(
+        node => node.querySelector(".db-qc-instrument__title")?.textContent?.startsWith("Grok")
+      ),
+      "Failed Grok refresh was not generic when only other source cards existed");
   } finally {
     if (originalDisabled) markAgentManuallyDisabled("grok");
     else clearAgentManuallyDisabled("grok");
+    failGrokQuota = originalFailGrokQuota;
+    grokQuotaEntries = originalGrokQuotaEntries;
+    cursorPeriod = originalCursorPeriod;
+    cursorHistoryMode = originalCursorHistoryMode;
     providerHistory = originalHistory;
     grokPresent = originalPresent;
     saveAgentVisibility(originalVisibility);

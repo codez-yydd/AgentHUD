@@ -342,6 +342,40 @@ try {
   assert(providerRefreshFailed([official, plan("b", { credits: undefined })], true));
   assert(!providerRefreshFailed([plan("a", { credits: 0 })], true));
   assert(!providerRefreshFailed([{ ...plan("a", {}), balance: { amount: 0 } }], true));
+  const grokNow = 10_000;
+  const grokRefreshEntry = (windows, extras = {}) => ({
+    credentialId: "grok", label: "Grok", status: "ok", updatedAt: 1, windows, ...extras,
+  });
+  const grokRefreshWindow = (usedPercent, resetsAt) => ({
+    key: "weekly", title: "Weekly", usedPercent,
+    ...(resetsAt === undefined ? {} : { resetsAt }),
+  });
+  assert(providerRefreshFailed(
+    [grokRefreshEntry([grokRefreshWindow(37, grokNow - 1)])], true, "grok", grokNow
+  ));
+  assert(providerRefreshFailed(
+    [grokRefreshEntry([grokRefreshWindow(37, grokNow)])], true, "grok", grokNow
+  ));
+  assert(!providerRefreshFailed(
+    [grokRefreshEntry([grokRefreshWindow(37, grokNow + 1)])], true, "grok", grokNow
+  ));
+  assert(!providerRefreshFailed(
+    [grokRefreshEntry([grokRefreshWindow(37)])], true, "grok", grokNow
+  ));
+  assert(!providerRefreshFailed(
+    [grokRefreshEntry([
+      grokRefreshWindow(37, grokNow - 1),
+      grokRefreshWindow(20, grokNow + 1),
+    ])], true, "grok", grokNow
+  ));
+  assert(!providerRefreshFailed(
+    [grokRefreshEntry([grokRefreshWindow(37, grokNow - 1)], {
+      balance: { amount: 0, currency: "USD" },
+    })], true, "grok", grokNow
+  ));
+  assert(!providerRefreshFailed(
+    [grokRefreshEntry([grokRefreshWindow(37, grokNow - 1)])], true, "gemini", grokNow
+  ));
   const mixed = mergeAgentQuotaSnapshots([
     { ...snapshot("codex", 1000, "weekly", 98), login_period: "x" },
     { ...snapshot("codex", 2000, "codex_30d", 0), login_period: "x" },

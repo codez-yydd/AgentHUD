@@ -1788,6 +1788,9 @@ export const en: typeof zh = {
     "dashboard.quota.emptyTitle": "No quota history yet",
     "dashboard.quota.emptyHint":
       "Choose Refresh to update sources that support history.",
+    "dashboard.quota.grokEmptyTitle": "No Grok quota history yet",
+    "dashboard.quota.grokEmptyHint":
+      "Choose Refresh to check Grok quota. First time? Run grok login or add a Token.",
     // Local history channel names (joined in the partial-failure banner)
     "dashboard.quota.channelZai": "Z.ai",
     "dashboard.quota.channelProvider": "credential-based providers",
@@ -1798,7 +1801,7 @@ export const en: typeof zh = {
       "Update enabled sources that support history and save local samples. Check Copilot separately.",
     "dashboard.quota.refreshing": "Querying…",
     "dashboard.quota.refreshFailed":
-      "Some quotas for {names} could not be refreshed. Check the time on each account card.",
+      "Some quota for {names} did not update. Choose Refresh to try again later.",
     // Freshness pill in the header
     "dashboard.quota.liveLabel": "Latest sample",
     "dashboard.quota.sampleSpan": "Current readings were sampled between {oldest} and {newest}.",

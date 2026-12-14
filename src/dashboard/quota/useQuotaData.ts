@@ -13,6 +13,7 @@
  *   「暂无历史数据」），不拖垮其他通道；已开启的通道全部失败才是整页
  *   硬错误（db-errorstate 重试态）；
  * - live 刷新逐源容错：失败源名收进 refreshFailures 弱提示，其余源照常；
+ *   失败时保留已有本地历史及其采样时间，成功重试后清除失败提示；
  * - 账号列表（zai 系列命名用）读取失败静默：系列标签退化为指纹前 6 位。
  *
  * 历史、展示和手动刷新共用设置里开启的来源。凭证型查询前再次检查本机凭证或登录数据。
@@ -33,6 +34,7 @@ import {
   listAccounts,
 } from "../../api";
 import { CREDENTIALS_CHANGED_EVENT, PROVIDER_HISTORY_UPDATED } from "../../agentVisibility";
+import { isExpiredProviderQuotaWindow } from "../../agentQuota";
 import { useLoginChange } from "../useLoginChange";
 import { useI18n } from "../../i18n";
 import {
@@ -46,18 +48,23 @@ import {
 /** 历史取数窗口：与对比页 COMPARE_HISTORY_DAYS 一致（快照保留期即 90 天） */
 export const QUOTA_COCKPIT_DAYS = 90;
 
-/** Commands can succeed while one credential fails. Report only the service name. */
+/** Commands can succeed while one credential fails. Report only the service name.
+ *  A Grok window already at or past its reset boundary cannot confirm a fresh reading. */
 export function providerRefreshFailed(
-  entries: ProviderQuotaEntry[], expected: boolean, source?: QuotaCockpitSource
+  entries: ProviderQuotaEntry[],
+  expected: boolean,
+  source?: QuotaCockpitSource,
+  nowMs: number = Date.now()
 ) {
   if (!entries.length) return expected;
   return entries.some(entry => {
     if (entry.status !== "ok") return expected || entry.status !== "pending";
     if (!expected || Number.isFinite(entry.balance?.amount)) return false;
     // Fuel is supplemental. It cannot confirm that the main quota was refreshed.
-    return !entry.windows.some(({ key, usedPercent: pct }) =>
+    return !entry.windows.some(({ key, usedPercent: pct, resetsAt }) =>
       (source !== "longcat" || key === "quota") &&
-      pct != null && Number.isFinite(pct) && pct >= 0 && pct <= 100
+      pct != null && Number.isFinite(pct) && pct >= 0 && pct <= 100 &&
+      !isExpiredProviderQuotaWindow(source, resetsAt, nowMs)
     );
   });
 }

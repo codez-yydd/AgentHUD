@@ -24,8 +24,8 @@ import { usesLoginPeriod } from "../agentQuota";
  * 触发各源 live 查询（Rust 侧有 TTL 缓存），live 成功自然写入历史采样后
  * 重读本地刷新整页。见 quota/useQuotaData.ts 头注释。
  *
- * 页面内每 30s 刷新一次 nowMs，让重置倒计时 / 「x 分钟前」跟着走，
- * 不触发任何取数。
+ * 页面内每 30s 与每次数据重读完成时更新 nowMs，让重置倒计时 / 「x 分钟前」
+ * 跟着走，不触发任何取数。
  */
 import { useEffect, useMemo, useState } from "react";
 import { useI18n } from "../i18n";
@@ -61,7 +61,7 @@ import {
 import type { AgentVisibility } from "../agentVisibility";
 import { quotaTone } from "./quota/tone";
 
-/** 页面内计时器：每 intervalMs 更新一次 nowMs（倒计时 / 相对时间跟随） */
+/** 页面内计时器：每 intervalMs 触发一次时间重算（倒计时 / 相对时间跟随） */
 function useNow(intervalMs: number): number {
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
@@ -111,7 +111,8 @@ export function QuotaPage({ onOpenTask, agentVisibility }: {
   const scope = useMemo(() => quotaScope(agentVisibility), [agentVisibility]);
   const state = useQuotaData(scope);
   const hasSources = scope.sources.length > 0;
-  const nowMs = useNow(30_000);
+  const tick = useNow(30_000);
+  const nowMs = useMemo(() => Date.now(), [tick, state.data]);
 
   // ---- 趋势选择器状态（系列 + 窗口；数据刷新后按 id 尽量保序保持选中） ----
   const [seriesId, setSeriesId] = useState("");
@@ -170,6 +171,8 @@ export function QuotaPage({ onOpenTask, agentVisibility }: {
     : startOfTrendWindow(nowMs);
 
   const hasAnyData = series.length > 0;
+  const onlyGrok =
+    scope.sources.length === 1 && scope.sources[0] === "grok";
 
   return (
     <div className="db-page db-qc-page">
@@ -282,10 +285,19 @@ export function QuotaPage({ onOpenTask, agentVisibility }: {
         </>
       ) : !hasAnyData ? (
         /* 空态：还没有任何额度记录（不是错误）。用通用 EmptyState 引导 +
-           刷新按钮触发 live 查询（与页头刷新同一逻辑，含 busy 防重） */
+           刷新按钮触发 live 查询（与页头刷新同一逻辑，含 busy 防重）；
+           仅开启 Grok 时给出本地登录或 Token 的针对性说明，不主动探测。 */
         <EmptyState
-          title={t("dashboard.quota.emptyTitle")}
-          hint={t("dashboard.quota.emptyHint")}
+          title={t(
+            onlyGrok
+              ? "dashboard.quota.grokEmptyTitle"
+              : "dashboard.quota.emptyTitle"
+          )}
+          hint={t(
+            onlyGrok
+              ? "dashboard.quota.grokEmptyHint"
+              : "dashboard.quota.emptyHint"
+          )}
           action={
             <button
               type="button"

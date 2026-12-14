@@ -352,6 +352,9 @@ export const dashboard = {
   "dashboard.quota.emptyTitle": "暂无额度历史",
   "dashboard.quota.emptyHint":
     "点击「刷新」可更新支持历史记录的来源。",
+  "dashboard.quota.grokEmptyTitle": "暂无 Grok 额度历史",
+  "dashboard.quota.grokEmptyHint":
+    "点击「刷新」查询 Grok 额度。首次使用请运行 grok login 或添加 Token。",
   // 本地历史读取通道名（单通道失败的弱提示拼接用）
   "dashboard.quota.channelZai": "智谱（Z.ai）",
   "dashboard.quota.channelProvider": "凭证型 Provider",
@@ -362,7 +365,7 @@ export const dashboard = {
     "查询已开启且支持历史记录的来源，保存本机采样。Copilot 需单独查询。",
   "dashboard.quota.refreshing": "查询中…",
   "dashboard.quota.refreshFailed":
-    "{names} 的部分额度未能刷新。请查看各账号卡片上的采样时间。",
+    "{names} 有额度未能更新，请稍后点击「刷新」重试。",
   // 页头新鲜度胶囊
   "dashboard.quota.liveLabel": "最新采样",
   "dashboard.quota.sampleSpan": "各项当前读数的采样时间为 {oldest} 至 {newest}。",
