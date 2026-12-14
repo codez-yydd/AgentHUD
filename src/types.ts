@@ -637,6 +637,7 @@ export interface CursorModelDailyEntry extends CursorModelStat {
 
 /** Usage-only Cursor views do not receive account details or plan information. */
 export interface CursorEventUsage {
+  events_incomplete: boolean;
   events: CursorEventsSummary;
   daily: CursorDailyEntry[];
   by_model: CursorModelStat[];
@@ -651,6 +652,7 @@ export interface CursorSnapshot {
   error: string | null;
   /** events 拉取失败时的错误信息（套餐数据可能仍可用） */
   events_error: string | null;
+  events_incomplete: boolean;
   account_email: string | null;
   account_name: string | null;
   membership_type: string | null;

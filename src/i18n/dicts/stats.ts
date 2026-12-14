@@ -177,6 +177,7 @@ export const stats = {
   "cursor.selectedRange": "所选时间范围",
   "cursor.byModel": "按模型",
   "cursor.eventsFailed": "Token 明细拉取失败：{msg}",
+  "cursor.eventsIncomplete": "Cursor 用量明细不完整，统计仅包含已读取的记录。",
   "cursor.noEvents": "所选时间范围内暂无 Token 使用明细",
 };
 

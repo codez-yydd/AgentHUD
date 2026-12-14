@@ -9,7 +9,9 @@
 //!    - GET /api/auth/me        账户身份
 //!    - POST /api/dashboard/get-filtered-usage-events  token 花费明细（分页）
 
+mod events;
 mod login;
+use events::{fetch_events_cached, EventBatch};
 pub(crate) use login::{current_period, usage_period};
 
 use base64::Engine;
@@ -17,8 +19,8 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 use chrono::{Local, TimeZone};
 
 use crate::db;
@@ -28,11 +30,6 @@ use crate::provider_quota::{ProviderQuotaBalance, ProviderQuotaEntry, ProviderQu
 const CURSOR_BASE: &str = "https://cursor.com";
 /// Cursor 应用的 state.vscdb 相对于 config_dir 的路径（跨平台通用）
 const CURSOR_DB_REL: &str = "Cursor/User/globalStorage/state.vscdb";
-/// events API 的分页上限，防止分页 bug 死循环（200 页 × 1000 = 20 万条）
-const MAX_PAGES: usize = 200;
-const PAGE_SIZE: usize = 1000;
-/// events 结果缓存 TTL（2 分钟，与前端刷新间隔对齐）
-const EVENTS_CACHE_TTL: Duration = Duration::from_secs(120);
 
 // ============================================================
 // 配置
@@ -411,7 +408,7 @@ struct EventsPage {
 /// 单条 usage event
 /// 注意：必须加 rename_all = "camelCase"，否则 tokenUsage/chargedCents 等
 /// 多词字段会按 snake_case 匹配（token_usage），全部解析为 None。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct UsageEvent {
     #[serde(default, deserialize_with = "opt_i64")]
@@ -427,7 +424,7 @@ struct UsageEvent {
     charged_cents: Option<f64>,
 }
 
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct EventTokenUsage {
     #[serde(default, deserialize_with = "opt_i64")]
@@ -665,67 +662,6 @@ fn map_http_error(
     }
 }
 
-/// POST /api/dashboard/get-filtered-usage-events（分页拉取全部事件）
-fn fetch_usage_events(cookie: &str, from_ms: i64, to_ms: i64) -> Result<Vec<UsageEvent>, String> {
-    let url = format!("{CURSOR_BASE}/api/dashboard/get-filtered-usage-events");
-    let agent = http_agent();
-
-    let start_str = from_ms.to_string();
-    let end_str = to_ms.to_string();
-
-    let mut all_events: Vec<UsageEvent> = Vec::new();
-    let mut expected_total: Option<i64> = None;
-
-    for page in 1..=MAX_PAGES {
-        let body = serde_json::json!({
-            "page": page,
-            "pageSize": PAGE_SIZE,
-            "startDate": start_str,
-            "endDate": end_str,
-        });
-
-        let resp = agent
-            .post(&url)
-            .set("Content-Type", "application/json")
-            .set("Accept", "application/json")
-            .set("Cookie", cookie)
-            // Cursor 对 POST 端点做 CSRF 校验，必须带匹配的 Origin
-            .set("Origin", CURSOR_BASE)
-            .send_json(body);
-
-        let resp = map_http_error(resp, "events")?;
-        let page_data: EventsPage = resp
-            .into_json::<EventsPage>()
-            .map_err(|e| format!("解析 events 响应失败: {e}"))?;
-
-        if let Some(total) = page_data.total_usage_events_count {
-            expected_total = Some(total);
-        }
-
-        let page_events = page_data.usage_events_display;
-        let count = page_events.len();
-        if count == 0 {
-            break;
-        }
-        all_events.extend(page_events);
-
-        // 不足一页 → 已到末尾
-        if count < PAGE_SIZE {
-            break;
-        }
-    }
-
-    // 与 Cursor 报告的总数校验：少于期望数说明分页不完整
-    if let Some(expected) = expected_total {
-        if expected > 0 && (all_events.len() as i64) < expected {
-            // 不阻断：返回已获取的部分（避免因边界重复条目导致永远报错）
-            // 但在日志中记录差异（这里简单忽略，前端展示已获取数据）
-        }
-    }
-
-    Ok(all_events)
-}
-
 // ============================================================
 // 聚合
 // ============================================================
@@ -957,76 +893,6 @@ fn aggregate_events(events: &[UsageEvent]) -> (
 }
 
 // ============================================================
-// events 缓存
-// ============================================================
-
-/// 缓存槽位上限：前端每 180s 轮刷 today/1d/7d/30d 四个不同窗口，
-/// 单槽会互相踢出（命中率≈0），多槽共存让各窗口独立命中；超上限淘汰最旧的。
-const EVENTS_CACHE_SLOTS: usize = 8;
-
-/// key → (事件列表, 拉取时间)。事件列表用 Arc 共享：
-/// 命中路径只克隆引用计数，不再深拷贝几万条事件。
-type EventsCache = HashMap<(crate::login_cache::Key, i64, i64), (Arc<Vec<UsageEvent>>, Instant)>;
-static EVENTS_CACHE: OnceLock<Mutex<EventsCache>> =
-    OnceLock::new();
-
-fn events_cache() -> &'static Mutex<EventsCache> {
-    EVENTS_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// 将毫秒时间戳向下取整到 10 分钟刻度，作为缓存 key 的一部分。
-/// 原因：today/1d/7d/30d 预设的 to_ms = Date.now()，每次调用都不同，
-/// 直接用作 key 会导致缓存永远不命中。取整后同一 10 分钟窗口内复用缓存。
-fn round_for_cache(ms: i64) -> i64 {
-    const INTERVAL: i64 = 600_000; // 10 分钟
-    (ms / INTERVAL) * INTERVAL
-}
-
-/// 带缓存的 events 拉取：相同时间窗口（取整后）在 TTL 内复用。
-/// 返回 Arc 共享的事件列表（命中/未命中路径均无深拷贝），
-/// 调用侧聚合函数吃 &[UsageEvent]，Arc deref 即可只读借用。
-fn fetch_events_cached(
-    cookie: &str,
-    from_ms: i64,
-    to_ms: i64,
-) -> Result<Arc<Vec<UsageEvent>>, String> {
-    // 取整后构建 key，避免 to_ms=Date.now() 导致每次 miss
-    let key = (
-        crate::login_cache::digest(&[cookie]),
-        round_for_cache(from_ms),
-        round_for_cache(to_ms)
-    );
-    {
-        let cache = events_cache().lock().map_err(|e| format!("缓存锁失败: {e}"))?;
-        if let Some((events, at)) = cache.get(&key) {
-            if at.elapsed() < EVENTS_CACHE_TTL {
-                // Arc clone（仅引用计数 +1，不复制底层数据）
-                return Ok(Arc::clone(events));
-            }
-        }
-    }
-
-    let events = Arc::new(fetch_usage_events(cookie, from_ms, to_ms)?);
-
-    let mut cache = events_cache().lock().map_err(|e| format!("缓存锁失败: {e}"))?;
-    // 先清掉已过期的槽位，腾出空间的同时避免过期数据长期占内存
-    cache.retain(|_, (_, at)| at.elapsed() < EVENTS_CACHE_TTL);
-    // 槽位已满时淘汰最旧的（按拉取时间），保证多窗口共存
-    if cache.len() >= EVENTS_CACHE_SLOTS && !cache.contains_key(&key) {
-        if let Some(oldest) = cache
-            .iter()
-            .min_by_key(|(_, (_, at))| *at)
-            .map(|(k, _)| k.clone())
-        {
-            cache.remove(&oldest);
-        }
-    }
-    cache.insert(key, (Arc::clone(&events), Instant::now()));
-
-    Ok(events)
-}
-
-// ============================================================
 // 对外快照结构
 // ============================================================
 
@@ -1086,15 +952,22 @@ pub struct CursorOnDemandInfo {
 /// Event aggregates for usage-only views. No account, plan or billing fields.
 #[derive(Serialize)]
 pub struct CursorEventUsage {
+    events_incomplete: bool,
     events: CursorEventsSummary,
     daily: Vec<CursorDailyEntry>,
     by_model: Vec<CursorModelStat>,
     by_model_daily: Vec<CursorModelDailyEntry>,
 }
 
-fn event_usage(events: &[UsageEvent]) -> CursorEventUsage {
-    let (events, daily, by_model, by_model_daily) = aggregate_events(events);
-    CursorEventUsage { events, daily, by_model, by_model_daily }
+fn event_usage(batch: &EventBatch) -> CursorEventUsage {
+    let (events, daily, by_model, by_model_daily) = aggregate_events(&batch.rows);
+    CursorEventUsage {
+        events_incomplete: batch.incomplete,
+        events,
+        daily,
+        by_model,
+        by_model_daily,
+    }
 }
 
 pub fn fetch_cursor_usage_events(from_ms: i64, to_ms: i64) -> Result<CursorEventUsage, String> {
@@ -1113,6 +986,7 @@ pub struct CursorSnapshot {
     pub error: Option<String>,
     /// events 拉取失败时的错误信息（套餐数据可能仍可用）
     pub events_error: Option<String>,
+    pub events_incomplete: bool,
     pub account_email: Option<String>,
     pub account_name: Option<String>,
     pub membership_type: Option<String>,
@@ -1296,17 +1170,23 @@ pub fn fetch_cursor_snapshot(from_ms: i64, to_ms: i64) -> Result<CursorSnapshot,
     // events 可能较慢 / 失败，不阻断套餐展示，但透传错误信息
     let mut events_error: Option<String> = None;
     let range_events = fetch_events_cached(&cookie, from_ms, to_ms);
-    let today_events = if from_ms <= local_day_start_ms() {
+    let events_incomplete = range_events.as_ref().is_ok_and(|batch| batch.incomplete);
+    // Historical windows and partial pages cannot establish a baseline for today.
+    let day_start = local_day_start_ms();
+    let today_events = if to_ms <= day_start || plan.is_none() {
+        None
+    } else if from_ms <= day_start {
         range_events.as_ref().ok().cloned()
     } else {
-        fetch_events_cached(&cookie, local_day_start_ms(), to_ms).ok()
+        fetch_events_cached(&cookie, day_start, to_ms).ok()
     };
     let today_quota = today_events
-        .as_deref()
+        .as_ref()
+        .and_then(EventBatch::complete_rows)
         .and_then(|events| plan.as_ref().map(|quota| calculate_today_quota(events, quota)));
     // 最近使用模型：范围内最新一条带模型名的有效事件（须在 match 移动 range_events 前计算）
-    let current_model = range_events.as_ref().ok().and_then(|events| {
-        events
+    let current_model = range_events.as_ref().ok().and_then(|batch| {
+        batch.rows
             .iter()
             .filter_map(|ev| {
                 let ts = ev.timestamp.filter(|t| *t > 0)?;
@@ -1321,11 +1201,11 @@ pub fn fetch_cursor_snapshot(from_ms: i64, to_ms: i64) -> Result<CursorSnapshot,
             })
     });
     let (events_summary, daily, by_model, by_model_daily) = match range_events {
-        Ok(events) => {
-            if events.is_empty() {
+        Ok(batch) => {
+            if batch.rows.is_empty() {
                 (None, Vec::new(), Vec::new(), Vec::new())
             } else {
-                let (s, d, m, md) = aggregate_events(&events);
+                let (s, d, m, md) = aggregate_events(&batch.rows);
                 (Some(s), d, m, md)
             }
         }
@@ -1352,6 +1232,7 @@ pub fn fetch_cursor_snapshot(from_ms: i64, to_ms: i64) -> Result<CursorSnapshot,
         logged_in: true,
         error: None,
         events_error,
+        events_incomplete,
         account_email: auth.email,
         account_name: auth.name,
         membership_type: summary.membership_type.clone(),
@@ -1372,8 +1253,12 @@ pub fn fetch_cursor_snapshot(from_ms: i64, to_ms: i64) -> Result<CursorSnapshot,
 /// 只走 events（带 120s 缓存），不拉 summary/auth，避免 30s 定时器狂发请求。
 /// 返回 (API 标价花费 USD, 总 token)。未配置/未登录/网络失败时返回 Err，调用方静默降级。
 pub fn fetch_cursor_usage_totals(from_ms: i64, to_ms: i64) -> Result<(f64, i64), String> {
-    let summary = fetch_cursor_usage_events(from_ms, to_ms)?.events;
-    Ok((summary.total_cost_usd, summary.total_tokens))
+    login::with_event_login(|cookie| {
+        let batch = events::fetch_today_cached(cookie, from_ms, to_ms)?;
+        let rows = batch.complete_rows().ok_or("Cursor 用量明细不完整")?;
+        let summary = aggregate_events(rows).0;
+        Ok((summary.total_cost_usd, summary.total_tokens))
+    })
 }
 
 /// 按指定周期聚合 Cursor Token。
@@ -1389,7 +1274,8 @@ pub fn fetch_cursor_period_buckets(
     }
     login::with_event_login(|cookie| {
         let events = fetch_events_cached(cookie, from_ms, to_ms)?;
-        Ok(period_buckets(&events, periods))
+        let rows = events.complete_rows().ok_or("Cursor 用量明细不完整")?;
+        Ok(period_buckets(rows, periods))
     })
 }
 
@@ -1420,12 +1306,13 @@ fn period_buckets(events: &[UsageEvent], periods: &[(i64, i64)]) -> Vec<crate::d
         if tokens <= 0 {
             continue;
         }
-        if let Some(index) = periods
-            .iter()
-            .position(|&(reset_at, end_at)| ts >= reset_at && ts < end_at)
-        {
-            buckets[index].total_tokens += tokens;
-            buckets[index].requests += 1;
+        // Today and the rolling 24 hours overlap. Each requested interval is
+        // an independent total, just like db::query_period_buckets.
+        for bucket in &mut buckets {
+            if ts >= bucket.reset_at && ts < bucket.end_at {
+                bucket.total_tokens += tokens;
+                bucket.requests += 1;
+            }
         }
     }
     buckets
@@ -1627,15 +1514,21 @@ mod tests {
             event(day1, "m2", 50, 0, 50.0),
             event(day2, "m1", 10, 0, 10.0),
         ];
-        let usage = event_usage(&events);
+        let usage = event_usage(&EventBatch {
+            rows: events.clone().into(),
+            incomplete: false,
+        });
         let payload = serde_json::to_value(&usage).unwrap();
-        assert_eq!(payload.as_object().unwrap().len(), 4);
+        assert_eq!(payload.as_object().unwrap().len(), 5);
+        assert_eq!(payload["events_incomplete"], false);
         for field in ["events", "daily", "by_model", "by_model_daily"] {
             assert!(payload.get(field).is_some());
         }
         let buckets = period_buckets(&events, &[(day1, day2), (day2, day2 + 1)]);
         assert_eq!((buckets[0].total_tokens, buckets[1].total_tokens), (160, 10));
-        let CursorEventUsage { events: summary, daily, by_model, by_model_daily } = usage;
+        let CursorEventUsage {
+            events: summary, daily, by_model, by_model_daily, ..
+        } = usage;
         assert_eq!(summary.total_tokens, 170);
         assert_eq!(summary.requests, 3);
         assert_eq!(daily.len(), 2);

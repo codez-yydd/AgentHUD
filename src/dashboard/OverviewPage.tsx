@@ -417,6 +417,9 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
           {t("dashboard.overview.errorBanner", { error })}
         </AlertBanner>
       )}
+      {data?.cursorIncomplete && !hardError && (
+        <AlertBanner type="warning">{t("cursor.eventsIncomplete")}</AlertBanner>
+      )}
       {data != null && data.failures.length > 0 && !hardError && (
         <AlertBanner type="warning">
           {t("dashboard.overview.partialFailures", {

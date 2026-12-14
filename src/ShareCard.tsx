@@ -374,6 +374,7 @@ interface ShareTexts {
   topModels: string;
   heatTitle: string;
   footer: string;
+  warning?: string;
   /** Wrapped 长图专属文案（标准卡不渲染这些区块） */
   highlightsTitle: string;
   hiBusiest: string;
@@ -422,7 +423,7 @@ function drawShareCard(
   if (showModels)
     contentH += SECTION_GAP + 44 + view.models.length * ROW_H + 18;
   if (showHeat) contentH += SECTION_GAP + 44 + heatGridH + 44;
-  const H = contentH + 96;
+  const H = contentH + 96 + (texts.warning ? 44 : 0);
 
   canvas.width = CARD_W * CARD_SCALE;
   canvas.height = Math.round(H * CARD_SCALE);
@@ -686,6 +687,13 @@ function drawShareCard(
     y += 44;
   }
 
+  if (texts.warning) {
+    setFont(ctx, 22, 500);
+    ctx.fillStyle = "#fcd34d";
+    ctx.textAlign = "left";
+    ctx.fillText(texts.warning, CARD_PAD, H - CARD_PAD - 15, CARD_W - 2 * CARD_PAD);
+  }
+
   // ===== 底部落款 =====
   ctx.strokeStyle = "rgba(148, 163, 184, 0.16)";
   ctx.lineWidth = 1;
@@ -743,6 +751,7 @@ export function ShareCardModal({
       topModels: t("share.topModels"),
       heatTitle: t("share.heatTitle"),
       footer: t("share.footer"),
+      warning: report.warnings?.join(" "),
       highlightsTitle: t("share.highlightsTitle"),
       hiBusiest: t("share.hiBusiest"),
       hiPriciest: t("share.hiPriciest"),
@@ -750,7 +759,7 @@ export function ShareCardModal({
       streakUnit: t("share.streakUnit"),
       hiEmpty: t("share.hiEmpty"),
     }),
-    [t, wrapped]
+    [t, wrapped, report.warnings]
   );
 
   // 数据/文案就绪后重绘（数据同步来自 props，打开即出图）

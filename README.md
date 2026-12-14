@@ -61,6 +61,8 @@ Usage reports read Codex, Claude Code and Kimi Code session logs without request
 
 Cursor usage still requires online events. Reports and the Overview with Cursor quota hidden skip the extra profile and plan requests. Reports show daily model usage and list costs for the current local login. Selecting another device excludes these events. Opening a report clears older report caches, and new report caches omit Cursor data.
 
+If Cursor returns incomplete usage records, Overview, the floating panel summary and reports flag the partial totals. Markdown exports and share cards include the same warning. Background daily totals, period comparisons and daily quota estimates skip incomplete records. Refresh to retry.
+
 | 30-day trends and activity heatmap | Cache hits, latency, speed and status by request |
 | --- | --- |
 | ![Usage overview](doc/img/en/dashboard-overview.png) | ![Request logs](doc/img/en/dashboard-logs.png) |

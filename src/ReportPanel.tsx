@@ -95,6 +95,7 @@ interface Props {
  *  （修复打开分享慢的问题），热力图/模型/Agent 区块直接复用本结构。
  *  bucket/fxRate 供模型切片聚合与花费折算（与页面同口径）。 */
 export interface ShareReportData {
+  warnings?: string[];
   fromMs: number;
   toMs: number;
   bucket: TrendBucket;
@@ -741,7 +742,8 @@ export function assembleReport(args: {
       fxRate,
       agents,
       trend: mergeReportTrends(trendAgents, bucket, fromMs, toMs),
-      warnings: [],
+      warnings: agentVisibility.cursor && local.cursor?.events_incomplete
+        ? [t("cursor.eventsIncomplete")] : [],
       notes,
     },
     cache: {
@@ -1020,7 +1022,8 @@ export function ReportContent({
   const load = useCallback(async () => {
     const reqId = ++loadReqId.current;
     // Never carry a previous account's model rows into another device scope or login.
-    setReport(previous => previous?.agents.some(agent => agent.id === "cursor") ? null : previous);
+    setReport(previous => previous?.warnings.length || previous?.agents.some(agent => agent.id === "cursor")
+      ? null : previous);
     // 口径固定全量：from = 89 天收敛下限、to = 现在（热力图与报告共用同一次查询）
     const { fromMs, toMs, bucket } = fixedReportRange();
     const wantLocal = deviceFilter === "all" || deviceFilter === "local";
@@ -1886,7 +1889,7 @@ export function ReportContent({
             }
           />
         ) : !report || report.agents.length === 0 ? (
-          <SectionCard className="report-card">
+          report?.warnings.length ? null : <SectionCard className="report-card">
             <div className="py-6 text-center">
               <div className="text-sm text-slate-800/80">{t("report.emptyTitle")}</div>
               <div className="text-[10px] report-sub leading-relaxed mt-1.5">{t("report.emptyHint")}</div>
@@ -2283,6 +2286,7 @@ export function ReportContent({
           onClose={() => setShareOpen(false)}
           pricing={pricing}
           report={{
+            warnings: report.warnings,
             fromMs: report.from_ms,
             toMs: report.to_ms,
             bucket: report.bucket,
@@ -2680,6 +2684,7 @@ function buildMarkdown(
   const now = Date.now();
   const title = t("report.md.custom");
   if (!report || report.agents.length === 0) {
+    if (report?.warnings.length) return report.warnings.join("\n");
     return (
       "📊 AgentHUD " + title + " · " + localDateStr(now) + "\n\n" + t("report.md.noData")
     );

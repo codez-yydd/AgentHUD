@@ -1585,6 +1585,9 @@ export function SummaryTab({
     <div className="panel-body">
       <PageLayoutEditProvider editor={editor}>
         {editor.editing && <LayoutEditorBar editor={editor} thumb />}
+        {cursor?.events_incomplete && (
+          <div className="p-pageerror" role="status">{t("cursor.eventsIncomplete")}</div>
+        )}
 
         {editor.allHidden && !editor.editing && (
           <div className="card-base rounded-2xl px-4 py-6 text-center">

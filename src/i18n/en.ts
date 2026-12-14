@@ -288,6 +288,7 @@ export const en: typeof zh = {
     "cursor.selectedRange": "Selected range",
     "cursor.byModel": "By model",
     "cursor.eventsFailed": "Failed to load token usage: {msg}",
+    "cursor.eventsIncomplete": "Cursor usage is incomplete. Totals include only the records received.",
     "cursor.noEvents": "No token usage in the selected range",
   } satisfies typeof stats),
 

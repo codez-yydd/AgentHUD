@@ -215,31 +215,6 @@ export function selectedWindow(
   return { fromMs: rangeStartMs(range, nowMs), toMs: nowMs };
 }
 
-/**
- * 把若干窗口的并集拆成互不重叠的相邻段（升序），只保留真正落在某个窗口内的段。
- *
- * 仅 Cursor 需要（见 useCompareData.loadLocalTokenTotals）：其后端把事件归属到
- * 「首个命中的区间」（cursor.rs 按 periods 顺序 position 匹配），重叠区间会互相
- * 截断。用互斥段一次取回后，按「段完整落在窗口内」累加即可还原各窗口合计。
- * 四个预设档全是「以此刻结尾的嵌套窗口」（today ⊂ 7d ⊂ 30d ⊂ 90d），本函数
- * 输出的分段与改动前的手工相邻区间写法完全一致。
- */
-export function disjointSegments(windows: CompareWindow[]): CompareWindow[] {
-  const points = [
-    ...new Set(windows.flatMap((win) => [win.fromMs, win.toMs])),
-  ].sort((a, b) => a - b);
-  const segments: CompareWindow[] = [];
-  for (let i = 0; i + 1 < points.length; i++) {
-    const fromMs = points[i];
-    const toMs = points[i + 1];
-    if (toMs <= fromMs) continue;
-    if (windows.some((win) => win.fromMs <= fromMs && toMs <= win.toMs)) {
-      segments.push({ fromMs, toMs });
-    }
-  }
-  return segments;
-}
-
 // ===== 额度系列与采样 =====
 
 /** 一个额度数据系列：Z.ai 每账号一个，其余 Agent 各一个（与窄窗同结构） */
@@ -514,20 +489,6 @@ export interface TokenComparison {
   remoteTokens: number;
   localRequests: number;
   remoteRequests: number;
-}
-
-/** 本地「按 Agent 聚合」结果（单周期调用时只有一个桶）求和。 */
-export function sumBuckets(buckets: WeeklyTokenBucket[]): {
-  tokens: number;
-  requests: number;
-} {
-  let tokens = 0;
-  let requests = 0;
-  for (const bucket of buckets) {
-    tokens += bucket.total_tokens;
-    requests += bucket.requests;
-  }
-  return { tokens, requests };
 }
 
 /** 本地「多窗口一次取数」结果 → 窗口键（`${起点}|${终点}`）→ 合计。

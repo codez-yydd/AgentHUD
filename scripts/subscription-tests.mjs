@@ -30,7 +30,7 @@ try {
   const [
     { agentQuotasFrom, overviewLedger, codexQuotaFromRate, overviewQuotaSources, loadOverview },
     { providerQuotaFrom, zaiQuotaFrom }, { changedLoginSources }, { buildAgentRows, scopeView },
-    { reusableLocalTotals }, { matchingCodexAnalysis, providerRefreshFailed, providerRefreshTargets }, { codexSampleInfo },
+    { reusableLocalTotals, loadLocalTokenTotals }, { matchingCodexAnalysis, providerRefreshFailed, providerRefreshTargets }, { codexSampleInfo },
   ] = await Promise.all([
     "/src/dashboard/overview/useOverviewData.ts", "/src/dashboard/overview/useAccountQuota.ts",
     "/src/dashboard/useLoginChange.ts", "/src/dashboard/overview/derive.ts", "/src/dashboard/compare/useCompareData.ts",
@@ -64,6 +64,7 @@ try {
     cache_read_tokens: 2, cost_usd: 1.25,
   };
   const cursorUsage = {
+    events_incomplete: false,
     events: { requests: 2, total_tokens: 84, total_cost_usd: 2.5 },
     daily: ["12-31", "01-01"].map(date => ({ date, requests: 1, total_tokens: 42, cost_usd: 1.25 })),
     by_model: [{ ...cursorModel, requests: 2, total_tokens: 84, cost_usd: 2.5 }],
@@ -76,6 +77,14 @@ try {
   });
   const report = cursorReport(cursorUsage);
   assert.deepEqual(report.cache, { sources: {} });
+  const partial = { ...cursorUsage, events_incomplete: true };
+  assert.deepEqual(report.data.warnings, []);
+  assert.ok(zh["cursor.eventsIncomplete"] && en["cursor.eventsIncomplete"]);
+  assert.deepEqual(cursorReport(partial).data.warnings, [zh["cursor.eventsIncomplete"]]);
+  assert.equal(cursorReport(partial).data.agents[0].total_tokens, 84);
+  assert.deepEqual(cursorReport(partial).cache, { sources: {} });
+  assert.deepEqual(cursorReport(partial, false).data.warnings, []);
+  assert.deepEqual(cursorReport({ ...partial, daily: [] }).data.warnings, [zh["cursor.eventsIncomplete"]]);
   assert.equal(report.data.agents.length, 1);
   const cursorRow = report.data.agents[0];
   assert.deepEqual([cursorRow.id, cursorRow.total_tokens, cursorRow.requests, cursorRow.cost_cny],
@@ -105,9 +114,16 @@ try {
   try {
     globalThis.window = { __TAURI_INTERNALS__: { invoke: async (command, args) => {
       requests.set(command, args?.req);
+      if (command === "get_compare_tokens_for_agent") {
+        assert.equal(args.source, "cursor");
+        assert.deepEqual(args.periods, [[100, 120], [90, 120], [90, 110]]);
+        return args.periods.map(([reset_at, end_at]) => ({
+          reset_at, end_at, total_tokens: (end_at - reset_at) / 2, requests: (end_at - reset_at) / 10,
+        })).reverse();
+      }
       if (command === "load_fx_rate") return 7;
       if (command === "get_trend") return [];
-      if (command === "get_cursor_usage" || command === "get_cursor_usage_events") return cursorUsage;
+      if (command === "get_cursor_usage" || command === "get_cursor_usage_events") return partial;
       if (command === "get_agent_quota_history") return cli.map(source => ({
         source, login_period: "current", ts: 10, windows: [{ key: "weekly", used_pct: 25 }],
       }));
@@ -117,6 +133,12 @@ try {
       };
       return {};
     } } };
+    const windows = [[100, 120], [90, 120], [90, 110], [100, 120]].map(([fromMs, toMs]) => ({ fromMs, toMs }));
+    const totals = await loadLocalTokenTotals("cursor", windows);
+    assert.equal(totals.size, 3);
+    assert.deepEqual(totals.get("100|120"), { tokens: 10, requests: 2 });
+    assert.deepEqual(totals.get("90|120"), { tokens: 15, requests: 3 });
+    assert.deepEqual(totals.get("90|110"), { tokens: 10, requests: 2 });
     for (const [show, enabled] of [[false, [...cli, "cursor"]], [true, []], [true, ["claude"]], [true, [...cli, "cursor"]]]) {
       requests.clear();
       const selection = overviewQuotaSources(Object.fromEntries(enabled.map(id => [id, true])), show);
@@ -134,6 +156,8 @@ try {
       assert.equal(requests.has("get_agent_quota_history"), selection.size > 0);
       assert.equal(requests.has("get_cursor_config"), false);
       assert.equal(result.fxRate, 7);
+      assert.equal(result.cursorIncomplete, true);
+      assert.equal(overviewLedger(result).cursorIncomplete, false);
       const cursorQuota = show && enabled.includes("cursor");
       assert.equal(requests.has("get_cursor_usage"), cursorQuota);
       assert.equal(requests.has("get_cursor_usage_events"), !cursorQuota);

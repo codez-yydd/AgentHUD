@@ -60,12 +60,10 @@ import {
   bucketTotalsByWindow,
   buildQuotaTimelines,
   compareWindows,
-  disjointSegments,
   historyStartMs,
   mergeQuotaSnapshots,
   selectedWindow,
   remoteSourceOf,
-  sumBuckets,
   sumRemoteUsageIn,
   toQuotaSnapshot,
   windowKeyOf,
@@ -194,44 +192,14 @@ function remoteKeyOf(agent: CompareAgent, win: CompareWindow): string {
 
 /** 本机某 Agent 在全部窗口（预设档 + 可选自定义区间）下的 Token 合计
  *  （一次请求带回全部区间，按窗口键对号入座）。 */
-async function loadLocalTokenTotals(
+export async function loadLocalTokenTotals(
   agent: CompareAgent,
   windows: CompareWindow[]
 ): Promise<Map<string, { tokens: number; requests: number }>> {
-  if (agent === "cursor") {
-    // Cursor 后端把事件归属到「首个命中的区间」（cursor.rs 用 periods 顺序
-    // position 匹配），重叠区间会互相截断（7 天的用量不会再计入 30/90 天桶），
-    // 因此把全部窗口的并集改写成互不重叠的相邻段一次取回（自定义区间可能
-    // 不以「此刻」结尾，故用通用的并集拆分；对四个嵌套预设档结果完全等价），
-    // 再按「段完整落在窗口内」累加还原各窗口合计。
-    const segments = disjointSegments(windows);
-    const buckets = await getCompareTokensForAgent(
-      LOCAL_COMPARE_SOURCE[agent],
-      segments.map((segment): [number, number] => [
-        segment.fromMs,
-        segment.toMs,
-      ])
-    );
-    const totals = new Map<string, { tokens: number; requests: number }>();
-    for (const win of windows) {
-      totals.set(
-        windowKeyOf(win),
-        sumBuckets(
-          buckets.filter(
-            (bucket) =>
-              bucket.reset_at >= win.fromMs && bucket.end_at <= win.toMs
-          )
-        )
-      );
-    }
-    return totals;
-  }
-  // 传的是后端来源名（opencodego → "opencode"），不是 AgentId；其余来源都是
-  // 逐区间独立聚合，可以直接传全部窗口（含自定义区间）
-  const periods: [number, number][] = windows.map((win) => [
-    win.fromMs,
-    win.toMs,
-  ]);
+  // Every source counts overlapping windows independently. Send an identical
+  // preset and custom interval only once so their shared key cannot double up.
+  const unique = new Map(windows.map(win => [windowKeyOf(win), win]));
+  const periods: [number, number][] = Array.from(unique.values(), win => [win.fromMs, win.toMs]);
   return bucketTotalsByWindow(
     await getCompareTokensForAgent(LOCAL_COMPARE_SOURCE[agent], periods)
   );

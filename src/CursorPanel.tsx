@@ -273,6 +273,9 @@ function CursorPanelContent({
       />
 
       {/* 部分报错（events 拉取失败等；套餐数据可能仍可用） */}
+      {snapshot.events_incomplete && (
+        <div className="p-pageerror" role="status">{t("cursor.eventsIncomplete")}</div>
+      )}
       {partialError && <div className="p-pageerror">{partialError}</div>}
 
       {/* 当前模型（没有当前模型时不渲染） */}
@@ -369,7 +372,7 @@ function CursorPanelContent({
       )}
 
       {/* 无 events 数据但已登录：出错原因或「暂无数据」 */}
-      {!events && (
+      {!events && !snapshot.events_incomplete && (
         <section className="p-card--frame p-emptynote">
           <p>
             {snapshot.events_error

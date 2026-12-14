@@ -186,6 +186,7 @@ export function overviewLedger(data: OverviewRaw): OverviewRaw {
     remotePerAgent: data.remotePerAgent.filter(row => row.id !== "cursor"),
     merged: mergeDayMaps(perAgent.map(row => row.days)),
     cursorByModelByDay: new Map(),
+    cursorIncomplete: false,
     quotas: new Map(),
     failures: [],
   };
@@ -255,6 +256,7 @@ export interface CursorModelAgg {
 
 /** 单 Agent 本地取数结果：按日聚合 + Cursor 专有的范围内模型聚合旁路 */
 interface AgentLocalLoad {
+  cursorIncomplete?: boolean;
   codexRate?: CodexRateLimits | null;
   days: Map<string, DayAgg>;
   /** 仅 Cursor 非空：日键 → 该日按模型聚合（其余 Agent 的 by_model 已逐日
@@ -264,6 +266,7 @@ interface AgentLocalLoad {
 
 /** 页面一次性取数结果（范围/数据范围切换时只读它做切片聚合） */
 export interface OverviewRaw {
+  cursorIncomplete: boolean;
   /** 取数窗口日键（365 天，升序，"MM-DD"，末位为今天）；指标卡/趋势/表格
    *  按 90 天切片、热力图取最近 52 周 */
   dayKeys: string[];
@@ -448,7 +451,7 @@ async function loadAgentDays(
           costUsd: model.cost_usd,
         });
       }
-      break;
+      return { days, cursorModelsByDay, cursorIncomplete: snapshot.events_incomplete };
     }
   }
   return { days, cursorModelsByDay };
@@ -679,6 +682,7 @@ export async function loadOverview(
     merged: mergeDayMaps(perAgent.map((entry) => entry.days)),
     perAgent,
     cursorByModelByDay,
+    cursorIncomplete: results.some(row => row.value?.cursorIncomplete),
     remotePerAgent: [],
     quotas,
     fxRate,
