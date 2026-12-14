@@ -1022,6 +1022,24 @@ export interface ClaudeSnapshot {
   rate_limits_error?: string | null;
 }
 
+export interface CopilotQuotaMeter {
+  key: "premium_interactions" | "chat" | "completions";
+  unlimited: boolean;
+  remainingPct: number | null;
+  used: number | null;
+  total: number | null;
+  overage: number | null;
+  usageAfterLimit: boolean | null;
+  overageAllowed: boolean | null;
+  resetsAt: number | null;
+  resetDate: string | null;
+}
+
+export interface CopilotQuota {
+  sampledAt: number;
+  meters: CopilotQuotaMeter[];
+}
+
 /** 本地用量与趋势。字段中不含订阅余额。 */
 export interface LocalUsageSnapshot {
   stats: Stats;

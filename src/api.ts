@@ -31,6 +31,7 @@ import type {
   ModelSpeedScope,
   ModelSpeedWindow,
   ModelsdevSyncResult,
+  CopilotQuota,
   LocalUsageSnapshot,
   OpencodeSnapshot,
   PricingConfig,
@@ -668,6 +669,11 @@ export async function fetchDshUsage(
   return invoke<DshSnapshot>("get_dsh_usage", {
     req: { from_ms: fromMs, to_ms: toMs, bucket },
   });
+}
+
+/** User-initiated read of the local CLI account, separate from session history. */
+export function fetchCopilotQuota() {
+  return invoke<CopilotQuota>("get_copilot_quota");
 }
 
 /** Local Copilot CLI session accounting only. No quota or remote endpoint. */

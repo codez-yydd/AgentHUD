@@ -21,6 +21,7 @@ import { CodexPanel } from "./CodexPanel";
 import { ClaudePanel } from "./ClaudePanel";
 import { CursorPanel } from "./CursorPanel";
 import { KimiPanel } from "./KimiPanel";
+import { CopilotQuotaSection } from "./CopilotQuotaSection";
 import { AgentUsagePanel } from "./AgentUsagePanel";
 import { DshPanel } from "./DshPanel";
 import { OpencodePanel } from "./OpencodePanel";
@@ -956,7 +957,8 @@ export function StatsPanel({
         />
       ) : tab === "copilot" ? (
         <AgentUsagePanel
-          snapshot={copilot ? { ...copilot, rate_limits: null } : null}
+          before={<CopilotQuotaSection />}
+          snapshot={copilot?.stats.earliest_ms != null ? { ...copilot, rate_limits: null } : null}
           loading={!copilot && !copilotError}
           error={copilotError}
           currency={currency}

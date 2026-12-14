@@ -4050,6 +4050,7 @@ pub fn run() {
             dsh::has_dsh_platform_grant,
             get_opencode_usage,
             get_copilot_usage,
+            copilot::quota::get_copilot_quota,
             get_gemini_usage,
             get_opencode_debug,
             get_minimaxcode_usage,

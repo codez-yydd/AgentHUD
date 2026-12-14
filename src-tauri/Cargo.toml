@@ -42,7 +42,8 @@ ureq = { version = "2", features = ["json", "socks-proxy"] }
 # 灵动岛邮件检查：通过隐式 TLS 只读查询 IMAP 收件箱。
 async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-tokio = { version = "1", features = ["net", "rt", "time"] }
+tokio = { version = "1", features = ["net", "rt", "time", "process", "io-util", "sync"] }
+tempfile = "3"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1"
 base64 = "0.22"

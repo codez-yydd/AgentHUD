@@ -81,7 +81,7 @@
 | ZCode / Z.ai、Kimi Code | 本地用量、速度、套餐余量与重置时间。GLM Coding Plan 可查看 MCP 月额度，Kimi 可查看加油包 |
 | Cursor | 套餐用量、模型明细与花费。有 Auto 或 API 分项时分别显示。付费套餐只返回总百分比时，托盘面板显示套餐总额度 |
 | OpenCode、MiniMax Code、DeepSeek Harness | 本地请求与 Token 统计，另可查询 OpenCode Go、MiniMax 套餐或 DeepSeek 开放平台余额 |
-| GitHub Copilot CLI（实验性） | 本机 Token 用量、模型、逐次请求与会话。旧版退出时的汇总只计入用量统计，不生成虚构的请求明细 |
+| GitHub Copilot CLI（实验性） | 本机 Token 用量、模型、逐次请求与会话，可手动查询 Copilot 账号额度 |
 | Gemini CLI | 本机会话用量（实验性），OAuth 登录后可按服务返回的数据查看 Pro、Flash 和 Flash Lite 额度 |
 | Kilo Code、Synthetic（实验性） | Kilo 个人余额及 Kilo Pass 当期用量，Synthetic 订阅与搜索额度。需手动添加 API Key |
 | Grok、Qoder、LongCat、MiMo、百炼、通义灵码、StepFun 等 | 通过本机登录态或手动凭证查询对应服务的额度、积分或余额 |
@@ -105,6 +105,7 @@
 - **ZCode** 只读访问 `~/.zcode/cli/db/db.sqlite`，环境变量 `ZBAR_DB` 可指定其他数据库。Coding Plan 优先读取 `credentials.json` 中的账号级凭证，再回退到 `config.json` 的 provider。Z.ai 也支持手动 API Key。
 - **Codex、Claude Code、Kimi Code** 分别从 `~/.codex/sessions`、`~/.claude/projects`、`~/.kimi-code/sessions` 等默认目录读取会话记录。Kimi 也支持 OAuth 登录或 API Key。Cursor 需要本机登录或受支持的 Cookie。
 - **GitHub Copilot CLI** 自动读取 `~/.copilot/session-state/*/events.jsonl`，也支持将 `COPILOT_HOME` 指向配置根目录。使用后在「用量总览」或「请求日志」筛选 Copilot。若托盘中未出现，可在「设置」开启该来源。新版按调用去重，旧版按每次退出的增量归到退出当天，未记录的请求数不会补猜。只在本机保存统计字段、模型、会话标识和项目路径，不读取浏览器登录态、不上传明细。费用按本地价格表估算，不代表 GitHub 账单或订阅余量。不含编辑器内聊天与 OpenTelemetry 日志。
+- **Copilot 订阅额度** 无需本地会话记录。在终端运行 `copilot login` 登录，打开 Copilot 页并点击「查询额度」。AgentHUD 通过本机 CLI 调用 [Copilot SDK 额度接口](https://github.com/github/copilot-sdk/blob/main/docs/features/usage-and-billing.md)。请使用 PATH 中支持此功能的 `copilot`，或用 `COPILOT_CLI_PATH` 指定可执行文件的绝对路径。点击查询时 CLI 才会向 GitHub 请求额度。根据当前账号返回的数据，分别展示高级请求、聊天和代码补全，区分不限量、缺少上限和超额用量，不推算组织预算或账单。读数只在当前页展示，不写入历史或同步。切换账号后请刷新额度。
 - **Gemini CLI** 从 `~/.gemini/tmp/*/chats/` 下的 JSON、JSONL 会话和下一级子代理目录读取用量。在「用量总览」和「请求日志」中选择 Gemini CLI 即可查看。用量按带 Token 统计和时间戳的模型回复计数。缓存读取包含在输入中，思考 Token 包含在输出中。项目路径来自 `.project_root`。本地索引不保存对话正文和工具结果，不上传明细。费用是本地价格表的估算值。官方额度单独查询，需要 Gemini CLI 的 Google OAuth 登录。使用自定义目录时，`ZBAR_GEMINI_HOME` 指向配置目录本身，优先于 `GEMINI_CLI_HOME/.gemini`。
 - **Codex 订阅** 登录后即使没有本地会话也能查看 5 小时、周和固定 30 天额度。切换登录后请刷新。能确认账号 ID 和套餐时，切回同一账号或更新凭证后仍可查看本机对应的趋势。检测到套餐变化会重新分段，缺少账号或套餐标识时只展示本次连续登录的读数。当天的日志补录只使用可核对账号、套餐和额度池的记录。其他设备和无归属的旧样本不参与本机额度对比和增量计算。原有额度同步保留，随机历史标记仅存本机。Token 用量统计仍按来源汇总。
 - **Codex 额度来源** 详情页和汇总页显示原始采样时间。实时查询暂时失败时，只显示当前账号仍未过期的本机日志读数，并标注来源。日志回退不会新增实时采样。预测需要先核对当前登录和套餐，查询恢复后点击「刷新」即可重新核对。

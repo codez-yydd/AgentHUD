@@ -382,10 +382,9 @@ fn has_credentials(provider: &str) -> Result<bool, String> {
     if provider == "gemini" {
         return Ok(crate::gemini::has_local_data() || crate::gemini_usage::has_local_data());
     }
-    // DeepSeek Harness 同为纯本地型（读 ~/.dsh 会话日志，无凭证体系）：
-    // presence = 会话目录存在，装了 DSH 的用户 tab 自动出现；没装则不出现。
+    // File discovery only. Opening the app never starts the Copilot runtime.
     if provider == "copilot" {
-        return Ok(crate::copilot::has_local_data());
+        return Ok(crate::copilot::has_local_data() || crate::copilot::quota::installed());
     }
     if provider == "dsh" {
         return Ok(crate::dsh::has_local_data());

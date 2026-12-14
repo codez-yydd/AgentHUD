@@ -1202,7 +1202,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
    *  （≤120s）；改为登记补刷，当前查询完成后再补一轮（每轮只消费一次登记）。 */
   const refreshProviderQuota = useCallback(
     (provider: string, opts?: { force?: boolean }): Promise<void> => {
-      // Copilot presence 表示本地会话目录存在，不触发凭证查询。
+      // Copilot 只检测 CLI 或会话目录，账号额度由用户手动查询。
       if (provider === "copilot") return Promise.resolve();
       if (opts?.force) {
         setProviderQuotaErrors(prev => {
@@ -1884,7 +1884,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     [refreshLocalCollectRange]
   );
 
-  // Copilot CLI has no sync source or quota endpoint.
+  // Copilot usage stays local. Range refreshes must never start the CLI.
   const refreshCopilotRange = useCallback(
     (df: string, key: string, from: number, to: number, bucket: TrendBucket) =>
       refreshLocalCollectRange(

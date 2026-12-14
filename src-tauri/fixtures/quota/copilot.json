@@ -1,0 +1,26 @@
+[
+  {
+    "input": {"quotaSnapshots": {
+      "premium_interactions": {"remainingPercentage": 99.5, "entitlementRequests": 200, "usedRequests": 1, "resetDate": "2030-01-01T00:00:00Z"},
+      "chat": {"isUnlimitedEntitlement": true, "entitlementRequests": -1}
+    }},
+    "usedPercent": {"premium_interactions": 0.5},
+    "resetMs": {"premium_interactions": 1893456000000}
+  },
+  {
+    "input": {"quotaSnapshots": {"chat": {"remainingPercentage": 0, "usageAllowedWithExhaustedQuota": true, "overageAllowedWithExhaustedQuota": false, "resetDate": "2030-01-01"}, "completions": {"usedRequests": 15, "entitlementRequests": 60}}},
+    "usedPercent": {"chat": 100, "completions": 25}
+  },
+  {
+    "input": {"quotaSnapshots": {"premium_interactions": {"usedRequests": 202, "entitlementRequests": 200, "overage": 2}}},
+    "usedPercent": {"premium_interactions": 100}
+  },
+  {
+    "input": {"quotaSnapshots": {"completions": {"entitlementRequests": -1, "remainingPercentage": 100}}},
+    "usedPercent": {}
+  },
+  {
+    "input": {"quotaSnapshots": {"chat": {"usedRequests": 3}, "premium_interactions": {"entitlementRequests": 0, "remainingPercentage": 100, "overage": 2}}},
+    "usedPercent": {}
+  }
+]

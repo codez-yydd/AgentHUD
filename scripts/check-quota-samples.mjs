@@ -64,7 +64,19 @@ const mimoResponse = data => fields({ code: oneOf(0), data: fields(data) });
 const longcatLot = fields({ status: oneOf("ACTIVE", "EXPIRED"), totalToken: amount, consumedToken: amount });
 const longcatUsage = { totalToken: amount, usedToken: amount, availableToken: amount };
 const stepTime = value => timestamp(value) || oneOf(0, 1893456000, 1893456000000)(value);
+const copilotMeter = fields({
+  isUnlimitedEntitlement: oneOf(true, false), entitlementRequests: v => v === -1 || amount(v),
+  usedRequests: amount, remainingPercentage: pct, overage: amount,
+  resetDate: value => timestamp(value) || value === "2030-01-01",
+  usageAllowedWithExhaustedQuota: oneOf(true, false), overageAllowedWithExhaustedQuota: oneOf(true, false),
+});
 const providers = {
+  copilot: {
+    windows: ["premium_interactions", "chat", "completions"],
+    input: fields({ quotaSnapshots: fields({
+      premium_interactions: copilotMeter, chat: copilotMeter, completions: copilotMeter,
+    }) }),
+  },
   longcat: {
     windows: ["quota", "fuel"],
     input: fields({
@@ -271,6 +283,9 @@ for (const [name, provider] of Object.entries(providers)) {
 
 // Test the guard independently of the checked-in examples.
 for (const [provider, input] of [
+  [providers.copilot, { login: "example", quotaSnapshots: {} }],
+  [providers.copilot, { quotaSnapshots: { chat: { remainingPercentage: 101 } } }],
+  [providers.copilot, { quotaSnapshots: { premium_interactions: { gitHubToken: "example" } } }],
   [providers.longcat, { summary: { data: { currentLot: { token: "example" } } } }],
   [providers.longcat, { fuel: { data: { list: [{ availableToken: -1 }] } } }],
   [providers.stepfun, { weekly_usage_left_rate: 50 }],

@@ -1,6 +1,8 @@
 //! GitHub Copilot CLI session-state importer. Only read local accounting events.
 //! Format reference: ccusage/ccusage rust/adapters/copilot/src/parser/session_state.rs.
 //! Detailed logs see receipts only. Legacy shutdown deltas also feed the overview.
+pub(crate) mod quota;
+
 use crate::projects;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;

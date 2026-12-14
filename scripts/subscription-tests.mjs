@@ -321,6 +321,38 @@ try {
     server.ssrLoadModule("/src/i18n/index.tsx"),
     server.ssrLoadModule("/src/QuotaEntryCard.tsx"),
   ]);
+  const { CopilotQuotaSection, CopilotQuotaReading, copilotErrorCode } =
+    await server.ssrLoadModule("/src/CopilotQuotaSection.tsx");
+  const renderCopilot = (meters) => renderToStaticMarkup(
+    createElement(I18nProvider, null, meters
+      ? createElement(CopilotQuotaReading, { snapshot: { sampledAt: 1000, meters } })
+      : createElement(CopilotQuotaSection))
+  );
+  assert.match(renderCopilot(), /查询额度|Check quota/);
+  assert.equal(copilotErrorCode("signIn"), "signIn");
+  assert.equal(copilotErrorCode("private CLI output"), "unavailable");
+  const cpQuota = renderCopilot([
+    { key: "premium_interactions", remainingPct: 99.5, used: 1, total: 200, resetsAt: 1893456000000 },
+    { key: "completions", remainingPct: 0, overage: 2 },
+  ]);
+  assert.match(cpQuota, /99\.5%/);
+  assert.match(cpQuota, />0%/);
+  assert.match(cpQuota, /1 \/ 200/);
+  assert.match(cpQuota, /超额 2|Overage 2/);
+  assert.doesNotMatch(cpQuota, /仍可使用|Usage can continue|暂停使用|Usage paused/);
+  const exhausted = renderCopilot([{
+    key: "chat", remainingPct: 0, usageAfterLimit: true, overageAllowed: false, resetDate: "2030-01-01",
+  }]);
+  assert.match(exhausted, /仍可使用|Usage can continue/);
+  assert.match(exhausted, /不允许超额请求|Overage disabled/);
+  assert.match(exhausted, /2030-01-01/);
+  const cpQuiet = renderCopilot([
+    { key: "chat", remainingPct: 100, unlimited: true },
+    { key: "premium_interactions", remainingPct: null, used: 20 },
+  ]);
+  assert.match(cpQuiet, /不限量|Unlimited/);
+  assert.match(cpQuiet, /已用 20|Used 20/);
+  assert.doesNotMatch(cpQuiet, /p-qbar|100%|stats\.copilotQuota/);
   const renderClaude = (used, total, other = []) => renderToStaticMarkup(
     createElement(I18nProvider, null, createElement(QuotaEntryCard, {
       accent: "#d97948",
