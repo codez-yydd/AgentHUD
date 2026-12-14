@@ -6,6 +6,7 @@ import type {
   TrendBucket,
 } from "./types";
 import { AgentUsagePanel } from "./AgentUsagePanel";
+import { codexSampleInfo } from "./agentQuota";
 import { formatCodexPlan } from "./format";
 import { useI18n } from "./i18n";
 
@@ -30,6 +31,7 @@ export function CodexPanel(props: Props) {
   return (
     <AgentUsagePanel
       {...props}
+      quotaSample={codexSampleInfo(props.snapshot?.rate_limits, t)}
       planLabel={formatCodexPlan(props.snapshot?.rate_limits?.plan_type)}
       empty={{
         name: "Codex",

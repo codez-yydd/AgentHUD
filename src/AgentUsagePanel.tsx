@@ -100,6 +100,7 @@ interface Props {
    *  做分母，否则比率会远超 100%） */
   cacheRateMode: "included" | "separate";
   planLabel?: string | null;
+  quotaSample?: { label: string; warning: string | null } | null;
   /** 周额度今日增量；仅周窗口显示。 */
   agentQuotaDelta?: AgentQuotaDelta;
   monthlyDelta?: AgentQuotaDelta;
@@ -127,6 +128,7 @@ export function AgentUsagePanel({
   empty,
   cacheRateMode,
   planLabel,
+  quotaSample,
   agentQuotaDelta,
   monthlyDelta,
   thirtyDayDelta,
@@ -411,6 +413,8 @@ export function AgentUsagePanel({
               ) : undefined
             }
             rows={quotaRows}
+            meta={quotaSample && !quotaSample.warning ? quotaSample.label : undefined}
+            notice={quotaSample?.warning ? { tone: "warn", text: quotaSample.warning } : undefined}
           />
         )
       )}

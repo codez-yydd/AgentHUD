@@ -22,10 +22,8 @@
  *    范围放大），只取「当前」额度剩余，取不到则单元格回落 "--"；额度不合并
  *    远端（额度对比属于对比页的口径）。额度快照体系之外的 Agent（OpenCode
  *    Go / MiniMax Code）另走 provider quota 通道，映射为同一 QuotaInfo；
- *  - 双层缓存：最近一次完整结果同时存在模块变量与 localStorage（仅当天有效，
- *    跨天丢弃），再次进入页面（侧栏切页 / 窗口重开 / 进程重启）立即用缓存
- *    渲染、不出现加载态；缓存超过 60 秒才在后台静默刷新（不阻塞界面，完成后
- *    整份替换），手动刷新按钮永远强制重取；
+ *  - 缓存只恢复按来源统计的用量。账号额度、Cursor 明细和包含它的合计
+ *    在每次进入页面时重新核对，避免其他登录的额度或用量短暂上屏。
  *  - 模型用量表的数据来源：各 Agent 日聚合的 by_model（本机 + 远端逐日已合并
  *    进 DayAgg.byModel）、Cursor 的按「日 + 模型」聚合旁路
  *    （cursorByModelByDay）与本机价格表（pricing，统一折算模型成本，与远端
@@ -45,6 +43,7 @@
  *    一并取回，切范围不重新取数、不进入加载态（loading 只在首载与手动刷新
  *    出现）。
  */
+import { useLoginChange } from "../useLoginChange";
 import { currentQuotaKey, dashboardQuotaKind, type DashboardQuotaKind } from "../../agentQuota";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
@@ -52,6 +51,7 @@ import type {
   AgentQuotaSource,
   AgentQuotaWindowKey,
   AgentQuotaSnapshot,
+  CodexRateLimits,
   PricingConfig,
   ProviderQuotaEntry,
   ProviderQuotaWindow,
@@ -106,21 +106,16 @@ import {
 /** 日桶粒度（趋势/热力图/指标卡共用；不随范围切换，避免重复取数） */
 const TREND_BUCKET: TrendBucket = "day";
 
-/** 模块级结果缓存：主窗口切页（条件渲染 = 卸载）后重进即刻渲染，无加载态。
- *  只存在于本窗口的 JS 模块内存里，不落盘；进程退出即失效。 */
+/** 页面之间只复用已去除账号额度和 Cursor 明细的用量。 */
 let overviewCache: { data: OverviewRaw; at: number } | null = null;
 
 /** 缓存新鲜期：超过则在后台静默刷新（不阻塞界面，完成后替换数据） */
 const CACHE_FRESH_MS = 60_000;
 
 // ===== 持久化快照（localStorage）=====
-// 模块变量只能活到页面重载：主窗口 WebView 冷启动、开发态热重载都会清空它，
-// 于是每次打开都要重新等「本机 1s + 远端 2s」两段数据，指标卡先小后大跳一次。
-// 这里把上一次**完整**结果落盘，重开时同步恢复、直接按完整口径上屏；后台
-// 刷新完成后整份替换。只接受同一天（windowStartMs 与今天对齐）的快照，跨天
-// 直接丢弃——「今日」卡片与 24h 趋势不能拿昨天的数据冒充。
+// 只恢复当天的分来源统计。旧版本包含登录相关数据，不再载入。
 const OVERVIEW_CACHE_KEY = "zbar-dashboard-overview-cache";
-const OVERVIEW_CACHE_VERSION = 5;
+const OVERVIEW_CACHE_VERSION = 6;
 /** Map → 可 JSON 序列化的标记键（OverviewRaw 里 merged/quotas/byModel 都是 Map） */
 const MAP_MARK = "__zbarMap";
 
@@ -151,8 +146,11 @@ function loadPersistedOverview(): { data: OverviewRaw; at: number } | null {
       at?: number;
       data?: OverviewRaw;
     };
+    if (saved?.version !== OVERVIEW_CACHE_VERSION) {
+      localStorage.removeItem(OVERVIEW_CACHE_KEY);
+      return null;
+    }
     if (
-      saved?.version !== OVERVIEW_CACHE_VERSION ||
       typeof saved.at !== "number" ||
       !saved.data
     ) {
@@ -174,13 +172,28 @@ function loadPersistedOverview(): { data: OverviewRaw; at: number } | null {
     ) {
       return null;
     }
-    return { data, at: saved.at };
+    return { data: overviewLedger(data), at: saved.at };
   } catch {
     return null;
   }
 }
 
-/** 落盘完整快照；配额 / 序列化失败静默（缓存只是锦上添花） */
+/** Recompute the combined heatmap as well. Dropping just the Cursor row would
+ * still leave the previous account's totals in the summary and chart. */
+export function overviewLedger(data: OverviewRaw): OverviewRaw {
+  const perAgent = data.perAgent.filter(row => row.id !== "cursor");
+  return {
+    ...data,
+    perAgent,
+    remotePerAgent: data.remotePerAgent.filter(row => row.id !== "cursor"),
+    merged: mergeDayMaps(perAgent.map(row => row.days)),
+    cursorByModelByDay: new Map(),
+    quotas: new Map(),
+    failures: [],
+  };
+}
+
+
 function savePersistedOverview(data: OverviewRaw, at: number): void {
   try {
     localStorage.setItem(
@@ -215,6 +228,7 @@ export interface QuotaInfo {
   resetAt: number | null;
   /** 窗口语义：weekly = 周额度；billing = 账单周期（Cursor） */
   window: DashboardQuotaKind;
+  codexSample?: Pick<CodexRateLimits, "origin" | "observed_at">;
   /** 5 小时窗口剩余（快照 / provider quota 有该窗口时给出，否则 null） */
   hour5?: Hour5Info | null;
   /** Additional allowance shown beneath the primary quota. */
@@ -242,6 +256,7 @@ export interface CursorModelAgg {
 
 /** 单 Agent 本地取数结果：按日聚合 + Cursor 专有的范围内模型聚合旁路 */
 interface AgentLocalLoad {
+  codexRate?: CodexRateLimits | null;
   days: Map<string, DayAgg>;
   /** 仅 Cursor 非空：日键 → 该日按模型聚合（其余 Agent 的 by_model 已逐日
    *  并入 days 的 DayAgg.byModel） */
@@ -371,7 +386,7 @@ async function loadAgentDays(
         const day = days.get(label);
         if (day) day.codexModes = modes;
       }
-      break;
+      return { days, cursorModelsByDay, codexRate: snapshot.rate_limits };
     }
     case "claude": {
       addTrendDays((await fetchClaudeUsage(fromMs, toMs, TREND_BUCKET)).trend, days);
@@ -547,6 +562,26 @@ export function agentQuotasFrom(
   return out;
 }
 
+/** Project the current reading without recording a fallback as a new sample. */
+export function codexQuotaFromRate(rate: CodexRateLimits): QuotaInfo | null {
+  const fixed = rate.secondary_pct == null;
+  const pct = fixed ? rate.thirty_day_pct : rate.secondary_pct;
+  if (pct == null || !Number.isFinite(pct)) return null;
+  return {
+    window: fixed ? "codex_30d" : "weekly",
+    remainingPct: clampPct(100 - pct),
+    resetAt: (fixed ? rate.thirty_day_reset_at : rate.secondary_reset_at) ?? null,
+    hour5: rate.primary_pct == null ? null : {
+      remainingPct: clampPct(100 - rate.primary_pct), resetAt: rate.primary_reset_at,
+    },
+    fixed30: fixed || rate.thirty_day_pct == null ? null : {
+      remainingPct: clampPct(100 - rate.thirty_day_pct), resetAt: rate.thirty_day_reset_at ?? null,
+    },
+    monthly: null,
+    codexSample: { origin: rate.origin, observed_at: rate.observed_at },
+  };
+}
+
 // ===== provider quota 通道（额度不在快照体系内的 Agent）=====
 
 /**
@@ -662,7 +697,8 @@ async function loadProviderQuotas(): Promise<Map<UsageAgentId, QuotaInfo>> {
 async function loadOverview(
   syncPromise: Promise<SyncConfig | null>,
   publish: (payload: OverviewPublish) => void,
-  eager: boolean
+  eager: boolean,
+  reusable?: OverviewRaw
 ): Promise<void> {
   const now = Date.now();
   const toMs = now;
@@ -688,7 +724,6 @@ async function loadOverview(
   // 额度快照（Z.ai 与 Codex/Claude/Kimi/Cursor）与用量取数互相独立，同时发起
   const quotaFromMs = startOfLocalDay(addLocalDays(now, -QUOTA_LOOKBACK_DAYS));
   const zaiQuotaPromise = settle(() => getQuotaHistory(false, quotaFromMs));
-  const agentQuotaPromise = settle(() => getAgentQuotaHistory(quotaFromMs, now, "latestPerSource"));
   const providerQuotaPromise = loadProviderQuotas();
 
   // 各 Agent 独立容错：先并发取回结果，再按 USAGE_AGENT_IDS 的固定顺序消费——
@@ -699,7 +734,13 @@ async function loadOverview(
   const results = await Promise.all(
     USAGE_AGENT_IDS.map(async (id) => ({
       id,
-      ...(await settle(() => loadAgentDays(id, now, fxPromise))),
+      ...(await settle(async (): Promise<AgentLocalLoad> => {
+        // These sources also validate the active login during their usage query.
+        const cached = !["codex", "claude", "kimi", "cursor"].includes(id)
+          ? reusable?.perAgent.find(row => row.id === id) : undefined;
+        return cached ? { days: cached.days, cursorModelsByDay: new Map() }
+          : loadAgentDays(id, now, fxPromise);
+      })),
     }))
   );
   const perAgent: AgentDays[] = [];
@@ -725,7 +766,8 @@ async function loadOverview(
   // 额度快照：失败静默，单元格回落 "--"
   const [zaiHistory, agentHistory] = await Promise.all([
     zaiQuotaPromise,
-    agentQuotaPromise,
+    // Read after the usage calls so new login periods and first samples are visible.
+    settle(() => getAgentQuotaHistory(quotaFromMs, Date.now() + 1, "latestPerSource")),
   ]);
   const quotas = new Map<UsageAgentId, QuotaInfo>();
   if (zaiHistory.value) {
@@ -736,6 +778,15 @@ async function loadOverview(
     for (const [id, quota] of agentQuotasFrom(agentHistory.value)) {
       quotas.set(id, quota);
     }
+  }
+
+  const codex = results.find(row => row.id === "codex")?.value?.codexRate;
+  // An old historical row cannot stand in for the current login's live response.
+  quotas.delete("codex");
+  if (codex?.origin === "rollout" || (codex?.origin === "live" && codex.login_period &&
+    agentHistory.value?.some(row => row.source === "codex" && row.login_period === codex.login_period))) {
+    const info = codexQuotaFromRate(codex);
+    if (info) quotas.set("codex", info);
   }
 
   // 排序稳定：按 USAGE_AGENT_IDS 的既定顺序输出（表格自身再按用量降序）
@@ -764,7 +815,7 @@ async function loadOverview(
     remoteDegraded: false,
   };
 
-  // 全部 Agent 失败：没有任何可展示数据，直接以最终错误态发布（不再等第二阶段）
+  // 所有来源加载失败时直接发布错误。
   if (fatalError) {
     publish({ data: { ...state }, fatalError, partial: false });
     return;
@@ -839,11 +890,13 @@ async function loadOverview(
 }
 
 export function useOverviewData(): OverviewDataState {
-  // 持久化快照只读一次：首帧即按上次完整口径渲染（无骨架、无「先少后多」）；
+  // 首帧仅恢复按来源汇总的用量。账号相关字段须等本次查询完成。
   // 模块缓存还在时直接复用、不重复解析 localStorage；跨天 / 结构不符时
   // loadPersistedOverview 返回 null，退回正常首载流程
   const initial = useRef<ReturnType<typeof loadPersistedOverview> | undefined>(undefined);
   if (initial.current === undefined) {
+    const expected = startOfLocalDay(addLocalDays(Date.now(), -(WINDOW_DAYS - 1)));
+    if (overviewCache?.data.windowStartMs !== expected) overviewCache = null;
     initial.current = overviewCache ?? loadPersistedOverview();
   }
   const persisted = initial.current;
@@ -894,8 +947,7 @@ export function useOverviewData(): OverviewDataState {
     };
   }, []);
 
-  // 取数：范围 / 数据范围切换不进入这里（纯视图切片），只有首载与手动刷新
-  // 才重新取数；命中且未过期的缓存时完全不取数（同步配置仍重读一次）。
+  // 每次挂载和手动刷新重新核对登录。范围切换只做视图切片。
   useEffect(() => {
     const reqId = ++reqIdRef.current;
     let cancelled = false;
@@ -925,14 +977,10 @@ export function useOverviewData(): OverviewDataState {
       setSyncReady(true);
     });
 
-    // 缓存还在新鲜期内：不取数，只让上面的配置读取跑完（切页/重进即刻渲染）
-    if (cached && !manual && Date.now() - cached.at < CACHE_FRESH_MS) {
-      setLoading(false);
-      setRemotePending(false);
-      return () => {
-        cancelled = true;
-      };
-    }
+    if (!cached && dataRef.current) setData(overviewLedger(dataRef.current));
+    const reusable = cached && Date.now() >= cached.at && Date.now() - cached.at < CACHE_FRESH_MS &&
+      cached.data.windowStartMs === startOfLocalDay(addLocalDays(Date.now(), -(WINDOW_DAYS - 1)))
+      ? cached : null;
 
     // 无任何可显示数据时才有骨架；手动刷新要转圈，但已有内容不遮挡
     if (!hasVisible || manual) setLoading(true);
@@ -961,14 +1009,16 @@ export function useOverviewData(): OverviewDataState {
             setData(payload.data);
             const at = Date.now();
             setLastUpdatedAt(at);
-            overviewCache = { data: payload.data, at };
+            const ledger = overviewLedger(payload.data);
+            // Do not extend the lifetime of the cached totals on each page visit.
+            overviewCache = { data: ledger, at: reusable?.at ?? at };
             // 完整结果替换旧快照后，不再保留首屏那份全年数据。
             initial.current = null;
-            savePersistedOverview(payload.data, at);
+            savePersistedOverview(ledger, overviewCache.at);
           }
           setRemotePending(false);
           setLoading(false);
-        }, !hasVisible);
+        }, !hasVisible, reusable?.data);
       } catch (e) {
         if (isCurrent()) {
           setError(shortError(e));
@@ -987,6 +1037,8 @@ export function useOverviewData(): OverviewDataState {
     manualRef.current = true;
     setNonce((n) => n + 1);
   }, []);
+
+  useLoginChange(reload);
 
   // 数据范围切换是纯视图选择（远端数据随加载一并取回），只持久化偏好
   const setScope = useCallback((next: OverviewScope) => {

@@ -1,3 +1,4 @@
+import { formatResetStamp } from "./format";
 import type { TFn } from "./i18n";
 import type {
   AgentQuotaDelta,
@@ -7,8 +8,26 @@ import type {
   AgentQuotaWindow,
   AgentQuotaWindowKey,
   ClaudeRateLimits,
+  CodexRateLimits,
   CursorPlanInfo,
 } from "./types";
+
+/** A cached response keeps the original sample time. Missing metadata must
+ * not be interpreted as a fresh observation. */
+export function codexSampleInfo(
+  rate: Pick<CodexRateLimits, "observed_at" | "origin"> | null | undefined, t: TFn
+) {
+  if (!rate || (rate.origin !== "rollout" && rate.origin !== "live")) return null;
+  const at = rate.observed_at;
+  const time = at && at > 0 && Number.isFinite(new Date(at).getTime()) ? formatResetStamp(at) : "";
+  if (rate.origin === "live") {
+    return time ? { label: t("stats.codexSample", { time }), warning: null } : null;
+  }
+  return {
+    label: time ? t("stats.codexLocalSample", { time }) : t("stats.codexLocalOnly"),
+    warning: time ? t("stats.codexFallback", { time }) : t("stats.codexFallbackUnknown"),
+  };
+}
 
 /** Never combine a plan-wide reading with the Auto or API pool. */
 export function cursorTotalOnly(plan?: CursorPlanInfo | null): number | null {

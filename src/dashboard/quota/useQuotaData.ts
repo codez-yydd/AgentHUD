@@ -23,7 +23,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import type { AccountMeta, CodexQuotaAnalysis } from "../../types";
+import type { AccountMeta, AgentQuotaSnapshot, CodexQuotaAnalysis } from "../../types";
 import {
   fetchClaudeUsage,
   fetchCodexUsage,
@@ -39,6 +39,7 @@ import {
   listAccounts,
 } from "../../api";
 import { loadAgentVisibility, type AgentId } from "../../agentVisibility";
+import { useLoginChange } from "../useLoginChange";
 import { useI18n } from "../../i18n";
 import {
   QUOTA_COCKPIT_SOURCES,
@@ -99,9 +100,19 @@ function shortError(error: unknown): string {
   return text.length > 120 ? text.slice(0, 117) + "…" : text;
 }
 
+/** Separate requests can straddle a login or plan change. */
+export function matchingCodexAnalysis(
+  analysis: CodexQuotaAnalysis | null,
+  reading?: Pick<AgentQuotaSnapshot, "login_period" | "plan_type">
+) {
+  if (!analysis?.login_period || analysis.login_period !== reading?.login_period) return null;
+  return analysis.plan === reading.plan_type ? analysis : null;
+}
+
 export function useQuotaData(): QuotaCockpitState {
   const { t } = useI18n();
   const [data, setData] = useState<QuotaCockpitRaw | null>(null);
+  const codexReading = useRef<AgentQuotaSnapshot | undefined>(undefined);
   const [codexAnalysis, setCodexAnalysis] = useState<CodexQuotaAnalysis | null>(null);
   const [codexAnalysisStatus, setCodexAnalysisStatus] = useState<QuotaCockpitState["codexAnalysisStatus"]>("loading");
   const [loading, setLoading] = useState(true);
@@ -114,10 +125,6 @@ export function useQuotaData(): QuotaCockpitState {
   const loadReqId = useRef(0);
   /** 上一轮 live 刷新时 provider 历史里出现过的来源（live 目标并集的一半） */
   const historySourcesRef = useRef<Set<QuotaCockpitSource>>(new Set());
-  /** 是否已成功发布过数据（三路全失败时区分「无任何数据」与「有旧数据」，
-   *  用 ref 而非 state 依赖，保持 loadLocal 引用稳定） */
-  const hasDataRef = useRef(false);
-
   const loadCodex = useCallback((reqId: number) => {
     const isCurrent = () => reqId === loadReqId.current;
     if (loadAgentVisibility().codex === false) {
@@ -127,7 +134,7 @@ export function useQuotaData(): QuotaCockpitState {
       void getCodexQuotaAnalysis().then(
         (analysis) => {
           if (!isCurrent()) return;
-          setCodexAnalysis(analysis);
+          setCodexAnalysis(matchingCodexAnalysis(analysis, codexReading.current));
           setCodexAnalysisStatus("loaded");
         },
         () => {
@@ -145,11 +152,12 @@ export function useQuotaData(): QuotaCockpitState {
     const isCurrent = () => reqId === loadReqId.current;
     const nowMs = Date.now();
     const fromMs = startOfDaysAgo(QUOTA_COCKPIT_DAYS, nowMs);
-    loadCodex(reqId);
+    setCodexAnalysis(null);
+    setCodexAnalysisStatus(loadAgentVisibility().codex === false ? "hidden" : "loading");
 
     const [zaiRes, agentRes, providerRes, accountsRes] = await Promise.allSettled([
       getQuotaHistory(true, fromMs),
-      getAgentQuotaHistory(fromMs, nowMs),
+      getAgentQuotaHistory(fromMs, nowMs + 1),
       getProviderQuotaHistory(fromMs, nowMs),
       listAccounts(),
     ]);
@@ -157,6 +165,12 @@ export function useQuotaData(): QuotaCockpitState {
 
     const zai = zaiRes.status === "fulfilled" ? zaiRes.value : [];
     const agent = agentRes.status === "fulfilled" ? agentRes.value : [];
+    // History is ordered oldest first. Use the latest sample as the plan guard.
+    codexReading.current = undefined;
+    for (const row of agent) {
+      if (row.source === "codex") codexReading.current = row;
+    }
+    loadCodex(reqId);
     const provider = providerRes.status === "fulfilled" ? providerRes.value : [];
     const accounts: AccountMeta[] | null =
       accountsRes.status === "fulfilled" ? accountsRes.value.accounts : null;
@@ -170,24 +184,10 @@ export function useQuotaData(): QuotaCockpitState {
     }
     setPartialFailures(failures.length > 0 ? failures : null);
 
-    // 三路历史全部失败的两种处置：
-    // - 尚无任何已发布数据：整页硬错误（db-errorstate 重试态）；
-    // - 已有旧数据：保留旧数据不清空（弱提示已由 partialFailures 表达）。
-    const allFailed =
-      zaiRes.status === "rejected" &&
-      agentRes.status === "rejected" &&
-      providerRes.status === "rejected";
-    if (allFailed) {
-      if (!hasDataRef.current) {
-        const first = [zaiRes, agentRes, providerRes].find(
-          (r) => r.status === "rejected"
-        );
-        setError(
-          first != null && first.status === "rejected"
-            ? shortError(first.reason)
-            : String(t("dashboard.quota.errorTitle"))
-        );
-      }
+    // A failed reload cannot verify the owner of a previous subscription.
+    if (zaiRes.status === "rejected" && agentRes.status === "rejected" && providerRes.status === "rejected") {
+      setError(shortError(agentRes.reason));
+      setData(null);
       setLoading(false);
       return;
     }
@@ -205,7 +205,6 @@ export function useQuotaData(): QuotaCockpitState {
         }
       }
     }
-    hasDataRef.current = true;
     setData({ series, latestSampleAt, sourcesWithData });
     setLoading(false);
   }, [t, loadCodex]);
@@ -215,6 +214,10 @@ export function useQuotaData(): QuotaCockpitState {
   const refreshLive = useCallback(async () => {
     const reqId = ++loadReqId.current;
     setRefreshing(true);
+    setCodexAnalysis(null);
+    setCodexAnalysisStatus(loadAgentVisibility().codex === false ? "hidden" : "loading");
+    setData(null);
+    setLoading(true);
     setRefreshFailures(null);
     const failures: string[] = [];
     const now = Date.now();
@@ -229,7 +232,11 @@ export function useQuotaData(): QuotaCockpitState {
     if (enabled("codex")) {
       tasks.push({
         name: sourceLabelOf("codex"),
-        run: () => fetchCodexUsage(from, now, "day"),
+        run: async () => {
+          const reading = await fetchCodexUsage(from, now, "day");
+          // Local fallback and an empty result do not refresh historical samples.
+          if (reading.rate_limits?.origin !== "live") failures.push(sourceLabelOf("codex"));
+        },
       });
     }
     if (enabled("claude")) {
@@ -311,6 +318,13 @@ export function useQuotaData(): QuotaCockpitState {
     }, Math.max(0, pendingUntil - Date.now()) + 250);
     return () => window.clearTimeout(timer);
   }, [pendingUntil, refreshing, loadCodex]);
+
+  useLoginChange(() => {
+    setData(null);
+    setLoading(true);
+    setRefreshFailures(null);
+    void loadLocal();
+  });
 
   // 首载：纯本地读取（零 HTTP）
   useEffect(() => {

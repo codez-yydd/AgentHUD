@@ -1,4 +1,4 @@
-import { isGeminiModel } from "../../agentQuota";
+import { codexSampleInfo, isGeminiModel } from "../../agentQuota";
 /**
  * Agent 统计表：每个 Agent 一行——图标/名称、今日 Token、范围内 Token、
  * 范围内成本、周额度剩余%（取不到显示 "--"）、5 小时窗口剩余%（无该窗口
@@ -255,12 +255,14 @@ function QuotaCell({ row }: { row: AgentRow }) {
     return <span className="db-table__dash num">--</span>;
   }
   const { remainingPct, resetAt, window, fixed30 } = row.quota;
+  const sample = codexSampleInfo(row.quota.codexSample, t);
   const monthly = fixed30 ?? row.quota.monthly;
   const showReset = resetAt != null && resetAt > Date.now();
   const monthlyResetAt = monthly?.resetAt ?? null;
   const showMonthlyReset = monthlyResetAt != null && monthlyResetAt > Date.now();
   return (
-    <div className="db-quota">
+    <div className="db-quota" title={sample?.warning ?? sample?.label}>
+      {sample?.warning && <div className="db-quota__label">{sample.label}</div>}
       <div className="db-quota__row">
         <span
           className="db-quota__pct num"

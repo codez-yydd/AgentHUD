@@ -914,6 +914,7 @@ export interface CodexQuotaChange {
 }
 
 export interface CodexQuotaAnalysis {
+  login_period: string;
   changes: CodexQuotaChange[] | null;
   changes_pending_until: number | null;
   plan: string | null;
@@ -941,6 +942,8 @@ export interface CodexQuotaAnalysis {
 
 /** Codex（OpenAI Codex CLI）速率限制（解析本地 ~/.codex 会话得到） */
 export interface CodexRateLimits {
+  origin?: "live" | "rollout";
+  observed_at?: number;
   login_period?: string;
   /** 套餐类型："plus" / "pro" 等 */
   plan_type: string | null;

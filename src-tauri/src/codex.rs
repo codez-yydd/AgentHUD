@@ -24,7 +24,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 mod login;
-pub(crate) use login::{backfill, confirmed, current_key, current_period, fetch_live_rate_limits, panel_limits};
+pub(crate) use login::{
+    backfill, confirmed, current_key, current_period, fetch_live_rate_limits, forecast_scope,
+    panel_limits, verified_live_period,
+};
 
 use crate::agent_quota_history;
 use crate::codex_quota_analysis::{account_scope, QuotaContext};
@@ -474,9 +477,21 @@ fn latest_model_before_offset(path: &Path, before_offset: u64) -> Result<String,
     Ok(latest)
 }
 
+/// The sample time belongs to the upstream observation, never the UI refresh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaOrigin {
+    Live,
+    Rollout,
+}
+
 /// 查询用的最新额度快照（resets_at 已转为毫秒）
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CodexRateLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<QuotaOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_period: Option<String>,
     pub plan_type: Option<String>,
@@ -2582,15 +2597,17 @@ fn scoped_limits_at(
     let row = conn
         .query_row(
             "SELECT s.plan_type, s.primary_pct, s.primary_reset_at, s.secondary_pct,
-                s.secondary_reset_at, d.used_pct, d.reset_at
+                s.secondary_reset_at, d.used_pct, d.reset_at, s.observed_at
          FROM codex_scoped_rollout_limits s LEFT JOIN codex_scoped_30d d
            ON s.account_scope=d.account_scope AND s.observed_at=d.observed_at
          LEFT JOIN codex_quota_periods p ON p.account_scope=s.account_scope
-         WHERE s.account_scope=?1
+         WHERE s.account_scope=?1 AND s.observed_at > 0 AND s.observed_at <= ?2
            AND (p.period IS NULL OR (s.plan_type=p.plan_type AND s.observed_at>=p.started_at))",
-            [account],
+            rusqlite::params![account, now],
             |row| {
                 Ok(CodexRateLimits {
+                    origin: Some(QuotaOrigin::Rollout),
+                    observed_at: Some(row.get(7)?),
                     login_period: None,
                     plan_type: row.get(0)?,
                     primary_pct: row.get(1)?,
@@ -3150,6 +3167,8 @@ fn parse_live_limits(
     Vec<crate::codex_quota_analysis::Observation>,
 ) {
     let mut limits = CodexRateLimits {
+        origin: Some(QuotaOrigin::Live),
+        observed_at: Some(observed_at),
         plan_type: resp.plan_type,
         ..Default::default()
     };
@@ -3267,6 +3286,8 @@ mod tests {
         }});
         let (limits, observations) = parse_live_limits(serde_json::from_value(raw).unwrap(), 1);
         assert_eq!(limits.thirty_day_pct, Some(0.0));
+        assert_eq!(limits.origin, Some(QuotaOrigin::Live));
+        assert_eq!(limits.observed_at, Some(1));
         assert_eq!(limits.secondary_pct, Some(80.0));
         assert_eq!(observations.len(), 2);
         assert_eq!(observations[0].window_minutes, 43200);
@@ -3285,6 +3306,10 @@ mod tests {
         save_scoped_limits(&conn, "a", 45, &CodexRateLimits::default()).unwrap();
         assert!(scoped_limits_at(&conn, "b", 0).unwrap().is_none());
         let cached = scoped_limits_at(&conn, "a", 2_000_000).unwrap().unwrap();
+        assert_eq!(cached.origin, Some(QuotaOrigin::Rollout));
+        assert_eq!(cached.observed_at, Some(50));
+        assert!(cached.login_period.is_none());
+        assert!(scoped_limits_at(&conn, "a", 49).unwrap().is_none());
         assert_eq!(cached.secondary_pct, None);
         assert_eq!(cached.thirty_day_reset_at, Some(3_000_000));
         assert!(scoped_limits_at(&conn, "a", 3_000_000).unwrap().is_none());

@@ -27,7 +27,61 @@ try {
   assert.equal(hasRemoteUsage({ overall: { requests: 0, total_tokens: 100 } }), true);
   const { cursorTotalOnly, claudeModelWindows, claudeSpending } = await server.ssrLoadModule("/src/agentQuota.ts");
   const { mergeAgentQuotaSnapshots, calculateAgentQuotaDeltas, currentLoginDeltas } = await server.ssrLoadModule("/src/agentQuota.ts");
-  const { agentQuotasFrom } = await server.ssrLoadModule("/src/dashboard/overview/useOverviewData.ts");
+  const [
+    { agentQuotasFrom, overviewLedger, codexQuotaFromRate },
+    { reusableLocalTotals }, { matchingCodexAnalysis }, { codexSampleInfo },
+  ] = await Promise.all([
+    "/src/dashboard/overview/useOverviewData.ts", "/src/dashboard/compare/useCompareData.ts",
+    "/src/dashboard/quota/useQuotaData.ts", "/src/agentQuota.ts",
+  ].map(path => server.ssrLoadModule(path)));
+
+  // A cached dashboard may contain Cursor tokens in three different places.
+  const day = (total) => new Map([["12-14", { ...overview.emptyDay(), total }]]);
+  const original = {
+    perAgent: [{ id: "codex", days: day(5) }, { id: "cursor", days: day(91) }],
+    remotePerAgent: [], merged: day(96), cursorByModelByDay: new Map([["12-14", "previous"]]),
+    quotas: new Map([["codex", { remainingPct: 99 }], ["cursor", { remainingPct: 66 }]]),
+    failures: [],
+  };
+  const ledger = overviewLedger(original);
+  assert.equal(ledger.merged.get("12-14").total, 5);
+  assert.equal(ledger.cursorByModelByDay.size, 0);
+  assert.equal(ledger.quotas.size, 0);
+  assert.equal(original.quotas.size, 2);
+  assert.equal(original.merged.get("12-14").total, 96);
+  assert.deepEqual(ledger.perAgent.map(row => row.id), ["codex"]);
+  const local = new Map([["cursor", day(91)], ["codex", day(5)]]);
+  assert.deepEqual([...reusableLocalTotals(local).keys()], ["codex"]);
+  assert.equal(local.size, 2);
+
+  const forecast = { login_period: "first", plan: "pro" };
+  assert.equal(matchingCodexAnalysis(forecast, { login_period: "first", plan_type: "pro" }), forecast);
+  assert.equal(matchingCodexAnalysis(forecast, { login_period: "second", plan_type: "pro" }), null);
+  assert.equal(matchingCodexAnalysis(forecast, { login_period: "first", plan_type: "plus" }), null);
+  assert.equal(matchingCodexAnalysis(forecast), null);
+  assert.equal(matchingCodexAnalysis({ plan: "pro" }, { plan_type: "pro" }), null);
+
+  const observed_at = new Date(2026, 11, 14, 9, 7).getTime();
+  const offline = { origin: "rollout", observed_at, thirty_day_pct: 0, thirty_day_reset_at: observed_at + 5000 };
+  const info = codexQuotaFromRate(offline);
+  assert.equal(info.window, "codex_30d");
+  assert.equal(info.remainingPct, 100);
+  assert.equal(info.codexSample.observed_at, observed_at);
+  assert.equal(codexQuotaFromRate({ ...offline, secondary_pct: 80 }).fixed30.remainingPct, 100);
+  assert.equal(codexQuotaFromRate({ primary_pct: 55 }), null);
+  for (const lang of [zh, en]) {
+    const translate = (key, values) => lang[key].replace("{time}", values?.time ?? "");
+    const log = codexSampleInfo(info.codexSample, translate);
+    assert(log.warning.includes("12-14 09:07"));
+    assert(log.label.includes("12-14 09:07"));
+    const live = codexSampleInfo({ origin: "live", observed_at }, translate);
+    assert(live.label.includes("12-14 09:07"));
+    assert.equal(live.warning, null);
+    assert.equal(codexSampleInfo({}, translate), null);
+    assert.equal(codexSampleInfo({ origin: "live" }, translate), null);
+    assert.equal(codexSampleInfo({ origin: "rollout", observed_at: NaN }, translate).warning,
+      lang["stats.codexFallbackUnknown"]);
+  }
   const { windowLabel } = await server.ssrLoadModule("/src/dashboard/quota/format.ts");
   const snapshot = (source, ts, key, used_pct) => ({
     source, ts, plan_type: null, windows: [{ key, used_pct, reset_at: 90000 }],

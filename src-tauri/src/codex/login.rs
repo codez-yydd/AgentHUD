@@ -66,6 +66,19 @@ pub(crate) fn current_period() -> Option<String> {
     CACHE.get()?.period_for(current_key()?)
 }
 
+pub(crate) fn verified_live_period() -> Option<String> {
+    CACHE.get()?.successful_period_for(current_key()?)
+}
+
+/// Read the credential once so the account and cached period refer to the
+/// same login. Only the random period may be sent to a webview.
+pub(crate) fn forecast_scope() -> Option<(String, String)> {
+    let auth = load_codex_auth().ok()?;
+    let account = account_scope(auth.account_id.as_deref()?);
+    let period = CACHE.get()?.successful_period_for(auth.key())?;
+    Some((account, period))
+}
+
 // Reuse the same random local marker across token rotation and account switches.
 // A plan change closes the prior period, including a downgrade back to an old tier.
 fn account_period(
@@ -401,6 +414,32 @@ mod tests {
         assert!(scoped_limits_at(&conn, "a", 450).unwrap().is_none());
         save_scoped_limits(&conn, "a", 500, &limits).unwrap();
         assert!(scoped_limits_at(&conn, "a", 550).unwrap().is_some());
+    }
+
+    #[test]
+    fn network_fallback_preserves_history_but_suspends_forecasts() {
+        let cache = LiveCache::<CodexAuth>::default();
+        let load = || {
+            Ok(CodexAuth {
+                account_id: Some("a".into()),
+                access_token: "token".into(),
+            })
+        };
+        let key = load().unwrap().key();
+        cache
+            .get(load, |_| Ok(Some(sample(Some("first")))))
+            .unwrap();
+        assert_eq!(cache.successful_period_for(key).as_deref(), Some("first"));
+        assert!(cache.successful_period_for([0; 32]).is_none());
+        cache.expire();
+        assert!(cache.get(load, |_| Err(Failure::Unavailable)).is_err());
+        assert_eq!(cache.period_for(key).as_deref(), Some("first"));
+        assert!(cache.successful_period_for(key).is_none());
+        cache.expire();
+        cache
+            .get(load, |_| Ok(Some(sample(Some("second")))))
+            .unwrap();
+        assert_eq!(cache.successful_period_for(key).as_deref(), Some("second"));
     }
 
     #[test]

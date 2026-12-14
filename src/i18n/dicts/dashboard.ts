@@ -58,7 +58,7 @@ export const dashboard = {
   "dashboard.codexQuota.model": "预测模型",
   "dashboard.codexQuota.loading": "正在读取本机额度样本…",
   "dashboard.codexQuota.error": "额度分析读取失败，请刷新重试。",
-  "dashboard.codexQuota.signIn": "使用可识别账号的 Codex 订阅登录后，可开始本机校准。",
+  "dashboard.codexQuota.signIn": "请确认 Codex 已登录，然后点击刷新，核对当前账号和套餐。",
   "dashboard.codexQuota.noObservation": "点击页面上方的刷新，采集当前账号的额度快照。",
   "dashboard.codexQuota.official": "Fast 官方参考 {value}×",
   "dashboard.codexQuota.profile": "最近 7 天 · 输入缓存命中率 {cache} · 输出占比 {output}",

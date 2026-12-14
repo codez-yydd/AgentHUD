@@ -3,7 +3,7 @@
 mod backtest;
 mod changes;
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -506,6 +506,7 @@ fn rollout_samples(
     conn: &Connection,
     account: &str,
     latest: Observation,
+    cutoff: i64,
     plan: &str,
     requests: &[Request],
     now: i64,
@@ -523,7 +524,7 @@ fn rollout_samples(
             params![
                 account,
                 latest.window_minutes,
-                latest.reset_at - latest.window_minutes * MINUTE_MS,
+                cutoff.max(latest.reset_at - latest.window_minutes * MINUTE_MS),
                 latest.observed_at,
                 latest.reset_at - RESET_JITTER_MS,
                 latest.reset_at + RESET_JITTER_MS,
@@ -612,6 +613,7 @@ fn fitted_rate(
 
 #[derive(Serialize)]
 pub(crate) struct QuotaAnalysis {
+    login_period: String,
     changes: Option<Vec<changes::Change>>,
     changes_pending_until: Option<i64>,
     plan: Option<String>,
@@ -690,6 +692,27 @@ fn estimate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forecast_excludes_a_previous_plan_even_with_no_intermediate_samples() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE codex_quota_periods (
+            account_scope TEXT, plan_type TEXT, period TEXT, started_at INTEGER);
+            CREATE TABLE codex_quota_observations (
+            account_scope TEXT, window_minutes INTEGER, observed_at INTEGER, reset_at INTEGER,
+            plan_type TEXT, used_pct REAL);
+            INSERT INTO codex_quota_periods VALUES ('a','pro','returned',500);
+            INSERT INTO codex_quota_observations VALUES
+                ('a',300,200,9000,'pro',55), ('a',300,510,9000,'pro',10),
+                ('b',300,530,9000,'pro',90);").unwrap();
+        assert!(forecast_period(&conn, "b", "returned").unwrap().is_none());
+        assert!(forecast_period(&conn, "a", "old").unwrap().is_none());
+        let (plan, cutoff) = forecast_period(&conn, "a", "returned").unwrap().unwrap();
+        let rows = load_observations(&conn, "a", cutoff, 600).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0.used_pct, 10.);
+        assert_eq!(rows[0].1, plan);
+    }
 
     #[test]
     fn fork_uses_session_metadata_id_for_settings_events() {
@@ -1048,8 +1071,24 @@ fn load_observations(
     rows.collect()
 }
 
+// A plan switch can be observed even when the provider omits the reset
+// timestamp and no training observation is recorded. The stored period is
+// authoritative in that gap, including a switch back to the original plan.
+fn forecast_period(
+    conn: &Connection,
+    account: &str,
+    period: &str,
+) -> rusqlite::Result<Option<(String, i64)>> {
+    conn.query_row(
+        "SELECT plan_type, started_at FROM codex_quota_periods
+         WHERE account_scope=?1 AND period=?2",
+        params![account, period],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()
+}
+
 pub(crate) fn analyze() -> Result<Option<QuotaAnalysis>, String> {
-    let Some(account) = crate::codex::current_quota_account() else {
+    let Some((account, login_period)) = crate::codex::forecast_scope() else {
         return Ok(None);
     };
     if crate::codex::sessions_dir().is_ok() {
@@ -1057,10 +1096,15 @@ pub(crate) fn analyze() -> Result<Option<QuotaAnalysis>, String> {
     }
     let conn = crate::codex::open_codex_db()?;
     let now = chrono::Utc::now().timestamp_millis();
-    let cutoff = training_cutoff(now);
+    let Some((active_plan, started_at)) = forecast_period(&conn, &account, &login_period)
+        .map_err(|e| e.to_string())? else { return Ok(None) };
+    let cutoff = training_cutoff(now).max(started_at);
     let observations =
         load_observations(&conn, &account, cutoff, now).map_err(|e| e.to_string())?;
-    let plan = observations.last().map(|(_, plan)| plan.clone());
+    if observations.last().is_some_and(|(_, plan)| plan != &active_plan) {
+        return Ok(None);
+    }
+    let plan = Some(active_plan);
     let fast_reference = plan
         .as_deref()
         .is_some_and(|plan| {
@@ -1123,7 +1167,7 @@ pub(crate) fn analyze() -> Result<Option<QuotaAnalysis>, String> {
                 used_changed,
             });
             let reference = if fast_reference.is_some() {
-                rollout_samples(&conn, &account, *latest, observed_plan, &requests, now)
+                rollout_samples(&conn, &account, *latest, request_cutoff, observed_plan, &requests, now)
                     .map_err(|e| e.to_string())?
             } else {
                 HashMap::new()
@@ -1196,10 +1240,13 @@ pub(crate) fn analyze() -> Result<Option<QuotaAnalysis>, String> {
         .filter(|time| *time > now);
     // A refresh running concurrently with a login change must not publish
     // anything computed using the previous account.
-    if crate::codex::current_quota_account().as_deref() != Some(account.as_str()) {
+    if !crate::codex::forecast_scope()
+        .is_some_and(|(id, period)| id == account && period == login_period)
+    {
         return Ok(None);
     }
     Ok(Some(QuotaAnalysis {
+        login_period,
         changes,
         changes_pending_until,
         plan,

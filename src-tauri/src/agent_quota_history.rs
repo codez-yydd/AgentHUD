@@ -281,8 +281,8 @@ pub(crate) fn collect_history(
 
 // Codex also checks the local credential key. No network requests here.
 // Recheck after scanning so a switch cannot publish the old account.
-#[derive(Default)]
-struct Periods {
+#[derive(Default, Serialize)]
+pub(crate) struct Periods {
     codex: Option<String>,
     gemini: Option<String>,
     cursor: Option<String>,
@@ -292,8 +292,18 @@ struct Periods {
 
 impl Periods {
     fn current() -> Self {
+        Self::with_codex(crate::codex::current_period())
+    }
+
+    // A transient outage preserves history but suspends the forecast. A
+    // foreground window must notice both loss and recovery of verification.
+    pub(crate) fn dashboard() -> Self {
+        Self::with_codex(crate::codex::verified_live_period())
+    }
+
+    fn with_codex(codex: Option<String>) -> Self {
         Self {
-            codex: crate::codex::current_period(),
+            codex,
             claude: crate::claude::current_period(),
             kimi: crate::kimi::current_period(),
             gemini: crate::gemini::current_period(),

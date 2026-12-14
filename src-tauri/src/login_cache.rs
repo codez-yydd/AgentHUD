@@ -82,6 +82,21 @@ impl<L: Login> LiveCache<L> {
         }
     }
 
+    /// Only a successful live result can authorize a forecast. An outage can
+    /// preserve history continuity without vouching for the current plan.
+    pub(crate) fn successful_period_for(&self, key: Key) -> Option<String> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let reading = state.cached.as_ref()?;
+        if reading.key != key || !matches!(&reading.value, Ok(Some(_))) {
+            return None;
+        }
+        state
+            .period
+            .as_ref()
+            .filter(|p| p.login == key)
+            .map(|p| p.id.clone())
+    }
+
     pub(crate) fn period_for(&self, key: Key) -> Option<String> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state

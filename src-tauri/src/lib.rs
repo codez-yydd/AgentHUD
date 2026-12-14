@@ -701,6 +701,15 @@ struct AgentQuotaHistoryRequest {
     latest_per_source: bool,
 }
 
+/// Opaque markers only. A dashboard returning to the foreground can check
+/// whether the login changed without querying any subscription service.
+#[tauri::command]
+async fn get_agent_quota_periods() -> Result<agent_quota_history::Periods, String> {
+    tauri::async_runtime::spawn_blocking(agent_quota_history::Periods::dashboard)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn get_agent_quota_history(
     req: AgentQuotaHistoryRequest,
@@ -4012,6 +4021,7 @@ pub fn run() {
             get_weekly_compare,
             get_weekly_compare_for_snapshots,
             get_today_delta,
+            get_agent_quota_periods,
             get_agent_quota_history,
             get_codex_quota_analysis,
             get_provider_quota_history,

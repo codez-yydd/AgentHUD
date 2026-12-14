@@ -24,9 +24,7 @@
  *  - 各来源独立容错：单个 Agent 的 Token 取数失败按 0 处理（矩阵与折线不受影响），
  *    远端历史在汇总模式下降级为「仅本机」并置 remoteDegraded（弱提示条），
  *    指定设备时明确报错；
- *  - 模块级缓存：最近一次完整结果 + 设备筛选 + 自定义区间键 + 生成它的中间态
- *    一起存在模块顶层变量里，再次进入页面立即用缓存渲染（无加载态，切范围懒取
- *    照常可用）；缓存超过 60 秒才后台静默刷新，手动刷新永远强制重取；
+ *  - 跨页面只复用同日同区间的本机 Token 汇总。账号额度与 Cursor 明细每次重读。
  *    generation 序号守卫：筛选变化 / 刷新 / 卸载后的旧结果一律丢弃。
  */
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -50,6 +48,7 @@ import {
   remoteUsage,
 } from "../../api";
 import { loadAgentVisibility } from "../../agentVisibility";
+import { useLoginChange } from "../useLoginChange";
 import { mergeAgentQuotaSnapshots } from "../../agentQuota";
 import { useI18n } from "../../i18n";
 import type { CustomRangeValue } from "../CustomRangeMenu";
@@ -162,21 +161,20 @@ interface Generation {
   cleanup: (() => void) | null;
 }
 
-/** 模块级结果缓存（含设备筛选、自定义区间键、设备列表与 generation 中间态）：
- *  切页（条件渲染 = 卸载）后重进即刻渲染，无加载态；中间态让命中缓存后的范围
- *  切换仍能懒取远端补全（否则重建视图时会丢掉本机部分）。只存在于本窗口的 JS
- *  模块内存，不落盘。 */
-let compareCache: {
-  data: CompareRaw;
+// Keep only source-level local usage. The current login owns Cursor event
+// totals, all quota timelines and the account list.
+type LocalTotalsCache = {
   at: number;
-  deviceFilter: string;
-  /** 生成该缓存时的自定义区间键（""=当时未选自定义）：缓存复用判定用，
-   *  避免不同自定义区间命中同一份中间态（窗口键对不上会得到空 Token） */
   customKey: string;
-  /** 设备筛选选项（同步开启时缓存，命中缓存后筛选下拉不闪空） */
-  devices: DeviceInfo[];
-  state: Generation;
-} | null = null;
+  totals: Generation["localTotals"];
+};
+let localCache: LocalTotalsCache | null = null;
+
+export function reusableLocalTotals(totals: Generation["localTotals"]) {
+  const result = new Map(totals);
+  result.delete("cursor");
+  return result;
+}
 
 /** 错误信息截断（与总览页同款：长中文提示只展示摘要） */
 function shortError(error: unknown): string {
@@ -278,15 +276,6 @@ export function useCompareData(
   // 快照，渲染期同步即可保证 run() 读到的是最新值）
   const customRef = useRef(custom);
   customRef.current = custom;
-  // 最近一次发布的结果（缓存写入用）
-  const publishedRef = useRef<CompareRaw | null>(null);
-  // 设备列表（写进缓存，命中缓存后筛选下拉不闪空；不参与 generation 依赖）
-  const devicesRef = useRef<DeviceInfo[]>([]);
-  const applyDevices = useCallback((list: DeviceInfo[]) => {
-    devicesRef.current = list;
-    setDevices(list);
-  }, []);
-
   /** 用当前 generation 的中间结果重建视图并发布（各阶段就绪即调用） */
   const publish = useCallback(
     (g: Generation) => {
@@ -345,7 +334,6 @@ export function useCompareData(
       }
 
       const next: CompareRaw = { timelines, tokensByRange };
-      publishedRef.current = next;
       setData(next);
     },
     [t]
@@ -399,13 +387,20 @@ export function useCompareData(
 
   // 主取数：本地阶段 + 远端阶段（配置就绪后），各自就绪即发布
   const run = useCallback(
-    async (): Promise<void> => {
+    async (manual: boolean): Promise<void> => {
       const gen = ++genRef.current;
       genStateRef.current?.cleanup?.();
       const isCurrent = () => gen === genRef.current;
 
-      const nowMs = Date.now();
-      const historyFromMs = historyStartMs(nowMs);
+      const now = Date.now();
+      const cached = !manual && (deviceFilter === "all" || deviceFilter === "local") &&
+        localCache && localCache.customKey === customKey &&
+        now >= localCache.at && now - localCache.at < CACHE_FRESH_MS &&
+        new Date(now).toDateString() === new Date(localCache.at).toDateString()
+        ? localCache : null;
+      // Reuse the original window endpoints for cached Token totals only.
+      const nowMs = cached?.at ?? now;
+      const historyFromMs = historyStartMs(now);
       // 本次代际覆盖的窗口：预设档 + 当前自定义区间（从 ref 取渲染期最新值）
       const custom = customRef.current;
       const windows = compareWindows(custom, nowMs);
@@ -427,7 +422,7 @@ export function useCompareData(
         remoteHistory: [],
         agentHistory: [],
         accounts: null,
-        localTotals: new Map(),
+        localTotals: wantLocal && cached ? new Map(cached.totals) : new Map(),
         remoteUsage: new Map(),
         remoteInflight: new Set(),
         syncConfig: null,
@@ -437,6 +432,11 @@ export function useCompareData(
       };
       genStateRef.current = g;
 
+      setData(null);
+      setLastUpdatedAt(null);
+      setDevices([]);
+      setSyncConfig(null);
+      setLoading(true);
       setError(null);
       setRemoteDegraded(false);
       setQuotaPending(true);
@@ -461,7 +461,7 @@ export function useCompareData(
         if (config?.enabled && config.device_token) {
           listRemoteDevices()
             .then((list) => {
-              if (isCurrent()) applyDevices(list);
+              if (isCurrent()) setDevices(list);
             })
             .catch(() => {
               /* 静默：设备列表读不到时筛选只留本机口径 */
@@ -479,7 +479,7 @@ export function useCompareData(
           })
         );
         localTasks.push(
-          getAgentQuotaHistory(historyFromMs, nowMs)
+          getAgentQuotaHistory(historyFromMs, now + 1)
             .then((history) => {
               g.agentHistory = history;
             })
@@ -488,6 +488,7 @@ export function useCompareData(
             })
         );
         for (const agent of enabledAgents) {
+          if (g.localTotals.has(agent)) continue;
           localTasks.push(
             loadLocalTokenTotals(
               agent,
@@ -527,6 +528,9 @@ export function useCompareData(
         return;
       }
       if (!isCurrent()) return;
+      if (wantLocal) {
+        localCache = { at: nowMs, customKey, totals: reusableLocalTotals(g.localTotals) };
+      }
       publish(g);
       setLastUpdatedAt(Date.now());
       setQuotaPending(!wantLocal);
@@ -542,14 +546,6 @@ export function useCompareData(
         setQuotaPending(false);
         setTokensPending(false);
         setRemotePending(false);
-        compareCache = {
-          data: publishedRef.current ?? { timelines: [], tokensByRange: {} },
-          at: Date.now(),
-          deviceFilter,
-          customKey: customKeyOf(custom),
-          devices: devicesRef.current,
-          state: g,
-        };
         return;
       }
       g.syncConfig = config;
@@ -562,7 +558,7 @@ export function useCompareData(
       setRemotePending(true);
       const remoteTasks: Promise<unknown>[] = [];
       remoteTasks.push(
-        remoteSnapshots(historyFromMs, nowMs, snapshotOpts)
+        remoteSnapshots(historyFromMs, now, snapshotOpts)
           .then((history) => {
             g.remoteHistory = history;
           })
@@ -596,70 +592,19 @@ export function useCompareData(
       setTokensPending(false);
       setRemotePending(false);
       setLastUpdatedAt(Date.now());
-      compareCache = {
-        data: publishedRef.current ?? { timelines: [], tokensByRange: {} },
-        at: Date.now(),
-        deviceFilter,
-        customKey: customKeyOf(custom),
-        devices: devicesRef.current,
-        state: g,
-      };
     },
-    [applyDevices, customKey, deviceFilter, ensureRemoteWindow, publish, t]
+    [customKey, deviceFilter, ensureRemoteWindow, publish, t]
   );
 
-  // 设备筛选 / 自定义区间 / 手动刷新触发新 generation；命中可用缓存时完全不取数。
-  // 自定义区间是代际输入（本机 Token 与远端 usage 都按窗口取数），故纳入依赖；
-  // 预设档切换不重建代际（懒取远端 + 本地已有全部预设窗口）。
   useEffect(() => {
     const manual = manualRef.current;
     manualRef.current = false;
-    const cached = manual ? null : compareCache;
-    const reusable =
-      cached != null &&
-      cached.deviceFilter === deviceFilter &&
-      // 未选自定义时可直接复用任意缓存（预设窗口都在里面）；选了自定义则要求
-      // 缓存正是同一个自定义区间——否则窗口键对不上，Token 会算成 0
-      (customKey === "" || cached.customKey === customKey);
-    if (reusable && cached) {
-      // 缓存命中：立即渲染（无加载态）；同时恢复中间态与设备列表，范围切换的
-      // 远端懒取仍能补全（否则重建视图会丢掉本机部分）
-      const gen = ++genRef.current;
-      genStateRef.current = {
-        ...cached.state,
-        gen,
-        cleanup: null,
-        remoteInflight: new Set(),
-      };
-      publishedRef.current = cached.data;
-      setData(cached.data);
-      setLastUpdatedAt(cached.at);
-      setError(null);
-      setSyncConfig(cached.state.syncConfig);
-      devicesRef.current = cached.devices;
-      setDevices(cached.devices);
-      setLoading(false);
-      setQuotaPending(false);
-      setTokensPending(false);
-      setRemotePending(false);
-      if (Date.now() - cached.at < CACHE_FRESH_MS) {
-        // 新鲜期内不取数；返回清理函数让卸载/切换时作废恢复出来的 generation
-        // （在途的远端懒取结果随之丢弃）
-        return () => {
-          genRef.current += 1;
-        };
-      }
-    } else if (!manual) {
-      // 首载：等首个结果到达前显示整页骨架
-      setLoading(true);
-    }
-    void run();
+    void run(manual);
     return () => {
-      // 卸载 / 重新触发：作废当前 generation
       genRef.current += 1;
       genStateRef.current?.cleanup?.();
     };
-  }, [customKey, deviceFilter, nonce, run]);
+  }, [nonce, run]);
 
   // 范围切换：未取过的窗口懒取远端 usage（已有窗口命中缓存不重取）。
   // 预设窗口的起止取本代际的 nowMs（与 run / publish 的窗口键一致，否则
@@ -675,6 +620,8 @@ export function useCompareData(
     manualRef.current = true;
     setNonce((n) => n + 1);
   }, []);
+
+  useLoginChange(reload);
 
   return {
     data,

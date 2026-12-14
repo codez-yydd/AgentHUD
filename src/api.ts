@@ -293,7 +293,11 @@ export async function remoteSnapshots(
   });
 }
 
-/** 读取本地 Codex / Claude / Cursor 额度快照。 */
+export function getAgentQuotaPeriods() {
+  return invoke<Record<AgentQuotaSnapshot["source"], string | null>>("get_agent_quota_periods");
+}
+
+/** 读取当前登录的本机额度快照。 */
 export async function getAgentQuotaHistory(
   fromMs: number,
   toMs: number,

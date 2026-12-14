@@ -1,4 +1,4 @@
-import { claudeModelWindows, claudeSpending, cursorTotalOnly } from "./agentQuota";
+import { claudeModelWindows, claudeSpending, codexSampleInfo, cursorTotalOnly } from "./agentQuota";
 import type {
   AccountQuotaEntry,
   AgentQuotaDelta,
@@ -712,6 +712,7 @@ export function SummaryTab({
 
   // Codex 花费 & token：花费对趋势桶求和（与后端口径一致）
   const codexRate = codex?.rate_limits ?? null;
+  const codexSample = codexSampleInfo(codexRate, t);
   const codexCostRaw = (codex?.trend ?? []).reduce(
     (s, p) => s + (currency === "cny" ? p.cost_cny : p.cost_usd),
     0
@@ -1775,6 +1776,11 @@ export function SummaryTab({
                   {a.badge && (
                     <span className="p-tag" title={a.badge}>
                       {a.badge}
+                    </span>
+                  )}
+                  {a.id === "codex" && codexSample && (
+                    <span className="p-qs__meta num" title={codexSample.warning ?? codexSample.label}>
+                      {codexSample.label}
                     </span>
                   )}
                   {/* 当前模型名不再显示（任务 Q：一行放不下，来源页的
