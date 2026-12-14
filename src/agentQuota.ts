@@ -56,7 +56,7 @@ export const ANCHOR_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 const AGENT_QUOTA_WINDOWS: Record<AgentQuotaSource, ReadonlySet<AgentQuotaWindowKey>> = {
   codex: new Set(["hour5", "weekly", "codex_30d"]),
-  claude: new Set(["hour5", "weekly"]),
+  claude: new Set(["hour5", "weekly", "opus_weekly", "sonnet_weekly", "claude_budget"]),
   cursor: new Set(["cursor_auto", "cursor_api", "cursor_total"]),
   kimi: new Set(["hour5", "weekly"]),
 };
@@ -93,13 +93,34 @@ function isValidWindow(
   );
 }
 
+// Claude snapshots from older clients or sync lack proof of a continuous
+// local login. Never combine them with local data, even in the same second.
+export function currentClaudeHistory(rows: AgentQuotaSnapshot[]): AgentQuotaSnapshot[] {
+  let latest: AgentQuotaSnapshot | undefined;
+  for (const row of rows) {
+    if (row.source === "claude" && row.claude_period && Number.isFinite(row.ts)
+        && (!latest || row.ts >= latest.ts)) latest = row;
+  }
+  return rows.filter(row => row.source !== "claude" ||
+    (latest && row.claude_period === latest.claude_period && row.plan_type === latest.plan_type));
+}
+
+/** Also guard the render between a live refresh and the next history reload. */
+export function currentLoginDeltas(deltas: AgentQuotaDeltaMap, period?: string): AgentQuotaDeltaMap {
+  if (!deltas.claude) return deltas;
+  if (period && Object.values(deltas.claude).every(d => d.claude_period === period)) return deltas;
+  const copy = { ...deltas };
+  delete copy.claude;
+  return copy;
+}
+
 /** 同一时刻多设备采样合并：额度百分比不相加，取较高值避免低估。 */
 export function mergeAgentQuotaSnapshots(
   local: AgentQuotaSnapshot[],
   remote: RemoteAgentQuotaSnapshot[]
 ): AgentQuotaSnapshot[] {
   const byKey = new Map<string, AgentQuotaSnapshot>();
-  for (const snapshot of [...local, ...remote]) {
+  for (const snapshot of [...currentClaudeHistory(local), ...remote.filter(s => s.source !== "claude")]) {
     if (!Number.isFinite(snapshot.ts) || !isAgentQuotaSource(snapshot.source)) continue;
     const validWindows = snapshot.windows.filter((window) =>
       isValidWindow(snapshot.source, window)
@@ -113,6 +134,7 @@ export function mergeAgentQuotaSnapshots(
         source: snapshot.source,
         ts: snapshot.ts,
         plan_type: snapshot.plan_type,
+        ...(snapshot.source === "claude" ? { claude_period: snapshot.claude_period } : {}),
         windows: validWindows.map((window) => ({ ...window })),
       });
       continue;
@@ -224,11 +246,17 @@ export function calculateAgentQuotaDeltas(
   nowMs = Date.now()
 ): AgentQuotaDeltaMap {
   const grouped = new Map<string, { ts: number; window: AgentQuotaWindow }[]>();
-  const anchors = latestQuotaAnchors(snapshots, dayStartMs);
-  for (const snapshot of snapshots) {
-    if (snapshot.ts < dayStartMs || snapshot.ts > nowMs || !isAgentQuotaSource(snapshot.source)) continue;
+  // Cached pre-midnight anchors may belong to a previous login. Restrict
+  // them together with today's readings before picking a per-window baseline.
+  const eligible = currentClaudeHistory(snapshots.filter(s => s.ts <= nowMs));
+  const anchors = latestQuotaAnchors(eligible, dayStartMs);
+  const claudePeriod = eligible.find(s => s.source === "claude")?.claude_period;
+  for (const snapshot of eligible) {
+    if (snapshot.ts < dayStartMs || !isAgentQuotaSource(snapshot.source)) continue;
     for (const window of snapshot.windows) {
       if (!isValidWindow(snapshot.source, window)) continue;
+      // A spending ratio has neither a reliable reset nor a fixed denominator.
+      if (window.key === "claude_budget") continue;
       const key = `${snapshot.source}:${window.key}`;
       const items = grouped.get(key) ?? [];
       items.push({ ts: snapshot.ts, window });
@@ -275,6 +303,7 @@ export function calculateAgentQuotaDeltas(
     sourceResult[windowKey] = {
       pct: Math.round(deltaPct * 100) / 100,
       samples: items.length,
+      ...(source === "claude" ? { claude_period: claudePeriod } : {}),
     } satisfies AgentQuotaDelta;
     result[source] = sourceResult;
   }

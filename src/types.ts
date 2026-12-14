@@ -393,7 +393,10 @@ export type AgentQuotaWindowKey =
   | "cursor_auto"
   | "cursor_api"
   | "cursor_total"
-  | "codex_30d";
+  | "codex_30d"
+  | "opus_weekly"
+  | "sonnet_weekly"
+  | "claude_budget";
 
 export interface AgentQuotaWindow {
   key: AgentQuotaWindowKey;
@@ -403,6 +406,8 @@ export interface AgentQuotaWindow {
 
 /** Agent 实时额度采样（本地 JSONL 与同步协议共用）。 */
 export interface AgentQuotaSnapshot {
+  /** Local login period, independent of the account and credential. */
+  claude_period?: string;
   source: AgentQuotaSource;
   ts: number;
   plan_type: string | null;
@@ -447,6 +452,8 @@ export interface ProviderQuotaHistorySnapshot {
 
 /** 某个来源/窗口的今日增量。 */
 export interface AgentQuotaDelta {
+  /** Local login period, independent of the account and credential. */
+  claude_period?: string;
   pct: number;
   samples: number;
 }
@@ -958,6 +965,8 @@ export interface CodexSnapshot {
 
 /** Claude（Anthropic Claude Code）订阅额度（OAuth 实时接口获取） */
 export interface ClaudeRateLimits {
+  /** Local login period, independent of the account and credential. */
+  claude_period?: string;
   /** 订阅类型："pro" / "max" / "Max 5x" 等（第三方中转模式为 null） */
   plan_type: string | null;
   /** 5 小时会话窗口已用百分比（0-100） */
@@ -986,6 +995,7 @@ export interface ClaudeRateLimits {
 /** Claude 用量快照（get_claude_usage 返回）。
  *  stats / trend 与 z.ai 同构；rate_limits 仅订阅登录的机器上有值。 */
 export interface ClaudeSnapshot {
+  no_local_logs?: boolean;
   stats: Stats;
   trend: TrendPoint[];
   /** 订阅额度（未登录 claude.ai 订阅 / 第三方中转模式为 null） */

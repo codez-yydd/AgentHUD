@@ -170,6 +170,8 @@ export const en: typeof zh = {
     "quota.extraUsedOf": "{used} of {limit} used",
     "quota.extraLimitOnly": "Limit {limit}",
     "stats.claudeMonthlySpend": "Monthly budget",
+    "stats.claudeNoLogs": "No Claude Code logs on this device yet",
+    "stats.claudeNoLogsHint": "Subscription limits are available separately. Refresh after your first Claude Code session to see local usage.",
     "quota.extraUsedOnly": "{used} used",
     "quota.expand": "Show",
     "quota.collapse": "Hide",
@@ -1711,6 +1713,7 @@ export const en: typeof zh = {
 
     // ---- Cockpit deck: overall reserve / risk split / situation readings ----
     "dashboard.quota.deckEyebrow": "Overall reserve",
+    "dashboard.quota.deckSubOne": "Remaining across 1 quota window",
     "dashboard.quota.deckSub": "Mean remaining across {count} quota windows",
     "dashboard.quota.deckStatusHealthy": "Reserve healthy",
     "dashboard.quota.deckStatusWarningCount": "{count} windows low",
@@ -1733,11 +1736,15 @@ export const en: typeof zh = {
     "dashboard.quota.fleetSub": "{count} accounts / credentials · tightest first",
     "dashboard.quota.fleetSubOne": "1 account / credential · tightest first",
     // Instrument-card footer: sparkline caption + hover hint on the line itself
+    "dashboard.quota.claudePeriod": "{window} · current login",
+    "dashboard.quota.loginRange": "Current login",
+    "dashboard.quota.claudePeriodHint": "Local readings only. History starts over after a restart, a credential change or a plan change.",
     "dashboard.quota.sparkLabel": "{window} · remaining, last 90 days",
     "dashboard.quota.sparkHint":
       "Remaining-ratio trend across quota samples, for direction only; current values are the gauges above.",
+    "dashboard.quota.windowUnitOne": "window",
     "dashboard.quota.windowUnit": "windows",
-    "dashboard.quota.windowNoReset": "No reset",
+    "dashboard.quota.windowNoReset": "Reset time unavailable",
     "dashboard.quota.updatedAgo": "Updated {time}",
     "dashboard.quota.staleData": "stale",
 
@@ -1778,7 +1785,7 @@ export const en: typeof zh = {
 
     // Footer scope note (data source / granularity / retention / risk bins)
     "dashboard.quota.footnote":
-      "Data comes from local quota history samples (kept for the last 90 days): Z.ai per account fingerprint, credential-based providers per credential label, Codex / Claude / Cursor / Kimi per source. Pay-as-you-go balance-only services (e.g. DeepSeek) only report an account balance with no periodic quota windows and are not shown on this page. Refresh queries every source live and updates the samples. Overall reserve is the arithmetic mean of all window remaining percentages; ≤20% is marked Critical and 20–50% Low.",
+      "Local quota samples are kept for 90 days. Claude shows only the current uninterrupted login. Z.ai groups samples by account fingerprint, credential providers by label, and Codex, Cursor and Kimi by source. Balance-only services are omitted. Refresh updates live readings. Overall reserve is the mean remaining percentage across windows. Up to 20% is Critical, and above 20% through 50% is Low.",
 
     // ===== Sync & devices page (wide window): local status card / device
     // table / server data management =====

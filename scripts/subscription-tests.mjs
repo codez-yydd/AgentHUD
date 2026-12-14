@@ -22,7 +22,7 @@ try {
     )
   );
   const { cursorTotalOnly, claudeModelWindows, claudeSpending } = await server.ssrLoadModule("/src/agentQuota.ts");
-  const { mergeAgentQuotaSnapshots, calculateAgentQuotaDeltas } = await server.ssrLoadModule("/src/agentQuota.ts");
+  const { mergeAgentQuotaSnapshots, calculateAgentQuotaDeltas, currentLoginDeltas } = await server.ssrLoadModule("/src/agentQuota.ts");
   const { agentQuotasFrom } = await server.ssrLoadModule("/src/dashboard/overview/useOverviewData.ts");
   const { windowLabel } = await server.ssrLoadModule("/src/dashboard/quota/format.ts");
   const snapshot = (source, ts, key, used_pct) => ({
@@ -68,6 +68,47 @@ try {
   assert.equal(cursorTotalOnly({ api_pct: 10, total_pct: 80 }), null);
   assert.equal(cursorTotalOnly({ enabled: false, total_pct: 100 }), null);
   assert.equal(cursorTotalOnly({ total_pct: NaN }), null);
+  const claudeReading = (claude_period, ts, pct, key = "weekly") => ({
+    ...snapshot("claude", ts, key, pct), claude_period, plan_type: "pro",
+  });
+  // Same plan, reset and second. An earlier login and a remote device
+  // claiming the local period must not raise the baseline.
+  const previous = claudeReading("one", 2100, 92);
+  const first = claudeReading("two", 2200, 10);
+  const second = claudeReading("two", 3800, 14);
+  const otherDevice = { ...claudeReading("two", 2250, 99), device_id: "demo" };
+  const localOnly = mergeAgentQuotaSnapshots([second, previous, first], [otherDevice]);
+  assert.deepEqual(localOnly, [first, second]);
+  assert.deepEqual(mergeAgentQuotaSnapshots([], [otherDevice]), []);
+  assert.deepEqual(mergeAgentQuotaSnapshots([snapshot("claude", 100, "weekly", 55)], []), []);
+  const yesterday = claudeReading("one", 900, 2);
+  const measured = calculateAgentQuotaDeltas([yesterday, first, second], 1000, 4000);
+  assert.deepEqual(measured.claude.weekly, { pct: 4, samples: 2, claude_period: "two" });
+  assert.deepEqual(currentLoginDeltas(measured, "one"), {});
+  assert.deepEqual(currentLoginDeltas(measured, undefined), {});
+  assert.equal(currentLoginDeltas(measured, "two"), measured);
+  assert.deepEqual(calculateAgentQuotaDeltas([yesterday, first], 1000, 4000), {});
+  assert.equal(calculateAgentQuotaDeltas([
+    { ...yesterday, claude_period: "two" }, first, claudeReading("future", 5000, 90),
+  ], 1000, 4000).claude.weekly.pct, 8);
+  assert.deepEqual(calculateAgentQuotaDeltas([
+    first, { ...second, plan_type: "max" },
+  ], 1000, 4000), {});
+  assert.deepEqual(calculateAgentQuotaDeltas([
+    first, { ...second, windows: [{ ...second.windows[0], reset_at: 100000 }] },
+  ], 1000, 4000), {});
+  const budgetHistory = [claudeReading("two", 4000, 10, "claude_budget"), claudeReading("two", 6000, 20, "claude_budget")];
+  assert.deepEqual(calculateAgentQuotaDeltas(budgetHistory, 1000, 7000), {});
+  const modelOnly = claudeReading("two", 4400, 0, "opus_weekly");
+  const claudeSeries = agent => model.buildCockpitSeries({ zai: [], agent, provider: [], accounts: null });
+  assert.deepEqual(claudeSeries([previous, first, modelOnly])[0].windows.map(w => w.key), ["opus_weekly"]);
+  assert.deepEqual(claudeSeries([previous, ...budgetHistory])[0].windows.map(w => w.key), ["claude_budget"]);
+  assert.equal(claudeSeries([previous, first, second])[0].windows[0].samples.length, 2);
+  for (const lang of [zh, en]) {
+    for (const key of ["opus_weekly", "sonnet_weekly", "claude_budget"]) {
+      assert.notEqual(windowLabel(k => lang[k], key), key);
+    }
+  }
   const scoped = claudeModelWindows({ opus_weekly_pct: 0, sonnet_weekly_pct: 25 });
   assert.deepEqual(scoped.map((w) => w.pct), [0, 25]);
   for (const lang of [zh, en]) {

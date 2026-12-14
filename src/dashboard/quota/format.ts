@@ -18,6 +18,12 @@ export function windowLabel(t: TFn, key: string): string {
       return t("credentials.windowTitle.search_hourly");
     case "hour5":
       return t("dashboard.quota.win.hour5");
+    case "opus_weekly":
+      return t("stats.claudeOpusWeekly");
+    case "sonnet_weekly":
+      return t("stats.claudeSonnetWeekly");
+    case "claude_budget":
+      return t("stats.claudeMonthlySpend");
     case "weekly":
       return t("dashboard.quota.win.weekly");
     case "monthly":

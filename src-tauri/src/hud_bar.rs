@@ -1033,36 +1033,13 @@ fn build_usage(
         );
     }
     if let Some(limits) = claude {
-        let mut windows = rate_limit_windows(
-            limits.primary_pct,
-            limits.primary_reset_at,
-            limits.secondary_pct,
-            limits.secondary_reset_at,
-            None,
-        );
-        windows.extend(quota_window(
-            "opus_weekly",
-            limits.opus_weekly_pct,
-            limits.opus_weekly_reset_at,
-        ));
-        windows.extend(quota_window(
-            "sonnet_weekly",
-            limits.sonnet_weekly_pct,
-            limits.sonnet_weekly_reset_at,
-        ));
-        // Optional spending must not make a healthy subscription look exhausted.
-        if windows.is_empty() {
-            let pct = limits.extra_pct.or_else(|| {
-                let cap = limits.extra_limit.filter(|n| *n > 0.)?;
-                Some((limits.extra_used? / cap * 100.).clamp(0., 100.))
-            });
-            windows.extend(quota_window("claude_budget", pct, None));
-        }
         push_agent(
             &mut agents,
             "claude",
             plan_of(limits.plan_type.as_deref()),
-            windows,
+            limits.windows().into_iter()
+                .filter_map(|w| quota_window(&w.key, Some(w.used_pct), w.reset_at))
+                .collect(),
         );
     }
     if let Some(limits) = kimi {

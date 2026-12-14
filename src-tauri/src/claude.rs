@@ -2733,6 +2733,8 @@ pub fn query_project_sessions(
 /// 时 None 直接省略），旧响应与现有渲染完全不受影响。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClaudeRateLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_period: Option<String>,
     pub plan_type: Option<String>,
     pub primary_pct: Option<f64>,
     /// 5 小时会话窗口重置时间（毫秒时间戳）
@@ -2935,6 +2937,11 @@ pub(crate) use usage::parse_usage_response;
 mod live_cache;
 static LIVE_LIMITS_CACHE: OnceLock<live_cache::LiveCache> = OnceLock::new();
 
+/// Reading local history must never trigger a credential lookup or HTTP.
+pub(crate) fn current_period() -> Option<String> {
+    LIVE_LIMITS_CACHE.get().and_then(live_cache::LiveCache::period)
+}
+
 /// OAuth 额度端点（Claude Code CLI 内部同款；需 claude.ai 订阅 OAuth 登录，
 /// 需带 anthropic-beta: oauth-2025-04-20 头）。
 const OAUTH_USAGE_ENDPOINT: &str = "https://api.anthropic.com/api/oauth/usage";
@@ -2955,9 +2962,16 @@ pub fn fetch_live_rate_limits() -> Result<Option<ClaudeRateLimits>, String> {
 /// 同一轮的采样由 leader 完成一次即可，避免并发命令各自重复写入历史。
 pub fn fetch_live_rate_limits_with_freshness(
 ) -> Result<(Option<ClaudeRateLimits>, bool), ClaudeUsageFailure> {
-    LIVE_LIMITS_CACHE
+    let result = LIVE_LIMITS_CACHE
         .get_or_init(Default::default)
-        .get(load_claude_auth, fetch_live_rate_limits_uncached)
+        .get(load_claude_auth, fetch_live_rate_limits_uncached)?;
+    // The HUD can win the request. Record here so a subsequent cache hit
+    // from the main window neither skips the sample nor duplicates it.
+    if let (Some(limits), true) = &result {
+        let snapshot = limits.history_snapshot(chrono::Utc::now().timestamp_millis());
+        crate::agent_quota_history::append_snapshot(&snapshot);
+    }
+    Ok(result)
 }
 
 /// 用指定 OAuth access token 请求 usage 端点（本地登录态链路与手动凭证

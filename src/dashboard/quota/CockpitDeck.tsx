@@ -191,7 +191,7 @@ export function CockpitDeck({
         <div className="db-qc-hero__copy">
           <div className="db-qc-hero__status">{statusText}</div>
           <p className="db-qc-hero__sub">
-            {t("dashboard.quota.deckSub", { count: summary.windowCount })}
+            {t(summary.windowCount === 1 ? "dashboard.quota.deckSubOne" : "dashboard.quota.deckSub", { count: summary.windowCount })}
           </p>
           <div className="db-qc-legend">
             {RISKS.map((risk) => (

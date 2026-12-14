@@ -367,6 +367,7 @@ export const dashboard = {
 
   // ---- 驾驶舱控制台：整体余量 / 风险分布 / 态势读数 ----
   "dashboard.quota.deckEyebrow": "整体余量",
+  "dashboard.quota.deckSubOne": "1 个额度窗口的剩余比例",
   "dashboard.quota.deckSub": "全部 {count} 个额度窗口的平均剩余",
   "dashboard.quota.deckStatusHealthy": "余量充足",
   "dashboard.quota.deckStatusWarningCount": "{count} 个窗口偏低",
@@ -389,11 +390,15 @@ export const dashboard = {
   "dashboard.quota.fleetTitle": "额度仪表",
   "dashboard.quota.fleetSub": "{count} 个账号 / 凭证 · 按最紧余量排序",
   "dashboard.quota.fleetSubOne": "{count} 个账号 / 凭证 · 按最紧余量排序",
+  "dashboard.quota.windowUnitOne": "个窗口",
   "dashboard.quota.windowUnit": "个窗口",
-  "dashboard.quota.windowNoReset": "无重置",
+  "dashboard.quota.windowNoReset": "未提供重置时间",
   "dashboard.quota.updatedAgo": "更新 {time}",
   "dashboard.quota.staleData": "数据较旧",
   // 卡底 90 天迷你剩余曲线：标题行文案 + 折线容器的悬停说明
+  "dashboard.quota.claudePeriod": "{window} · 本次登录走势",
+  "dashboard.quota.loginRange": "本次登录",
+  "dashboard.quota.claudePeriodHint": "仅显示本机连续登录期间的读数。重启应用、凭证更新或套餐变化后重新开始。",
   "dashboard.quota.sparkLabel": "{window} · 近 90 天剩余走势",
   "dashboard.quota.sparkHint":
     "每次额度采样连成的剩余比例走势，只表达趋势；当前值见上方仪表",
@@ -433,7 +438,7 @@ export const dashboard = {
 
   // 页脚口径说明（数据来源 / 粒度 / 保留期 / 风险分级）
   "dashboard.quota.footnote":
-    "数据来自本机额度历史采样（保留近 90 天）：智谱按账号指纹、凭证型 provider 按凭证备注名、Codex / Claude / Cursor / Kimi 为源级粒度。按量付费的余额型服务（如 DeepSeek）只有账户余额、无周期额度窗口，不在此页展示。「刷新」会实时查询各源并更新采样。「整体余量」为全部额度窗口剩余百分比的算术平均；≤20% 标为「告急」、20–50% 标为「偏低」。",
+    "本机保留近 90 天的额度采样。Claude 仅展示本次连续登录期间的读数，智谱按账号指纹分组，其他凭证按备注名分组，Codex、Cursor 和 Kimi 按来源分组。仅提供按量付费余额的服务不在此页展示。点击「刷新」可更新采样。整体余量取各窗口剩余百分比的平均值，剩余不超过 20% 标为「告急」，超过 20% 且不超过 50% 标为「偏低」。",
 
   // ===== 同步与设备页（大窗）：本机状态卡 / 设备表 / 数据管理 =====
   // 相对时间（沿面板 sync.* 同款措辞，键独立以兼顾本页语境）

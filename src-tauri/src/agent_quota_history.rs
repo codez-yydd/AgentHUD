@@ -21,7 +21,8 @@ const CLEANUP_INTERVAL: Duration = Duration::from_secs(24 * 3600);
 
 static LAST_CLEANUP: OnceLock<Mutex<Option<SystemTime>>> = OnceLock::new();
 static APPEND_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-static LAST_TS_BY_SOURCE: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
+type SampleStamp = (i64, Option<String>);
+static LAST_TS_BY_SOURCE: OnceLock<Mutex<HashMap<String, SampleStamp>>> = OnceLock::new();
 /// 本进程已按计费周期清理过失真 Cursor 样本的标记：(reset_at, 当时的周期已用百分比)。
 static INFLATED_CURSOR_CLEANED: OnceLock<Mutex<Option<(Option<i64>, f64)>>> = OnceLock::new();
 
@@ -43,6 +44,10 @@ pub struct AgentQuotaWindow {
 /// 时按 serde 默认解出 None，读写双向兼容。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AgentQuotaSnapshot {
+    /// Random local login period. Never a token, account identifier or fingerprint.
+    /// Removed at the sync boundary. Missing on old and non-Claude snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_period: Option<String>,
     /// 数据来源：codex / claude / cursor / kimi / 各 provider 名。
     pub source: String,
     /// 采样时间（毫秒）。
@@ -106,22 +111,24 @@ fn try_append(snapshot: &AgentQuotaSnapshot) -> Result<(), String> {
     }
 
     let seen = LAST_TS_BY_SOURCE.get_or_init(|| {
-        let mut values: HashMap<String, i64> = HashMap::new();
+        let mut values: HashMap<String, SampleStamp> = HashMap::new();
         let _ = visit_history(&path, |old| {
             values
                 .entry(old.source)
-                .and_modify(|ts| *ts = (*ts).max(old.ts))
-                .or_insert(old.ts);
+                .and_modify(|stamp| {
+                    if old.ts >= stamp.0 {
+                        *stamp = (old.ts, old.claude_period.clone());
+                    }
+                })
+                .or_insert((old.ts, old.claude_period));
         });
         Mutex::new(values)
     });
     let mut seen = seen
         .lock()
         .map_err(|_| "Agent 额度快照去重锁已中毒".to_string())?;
-    if let Some(last_ts) = seen.get(&snapshot.source) {
-        if same_second(*last_ts, snapshot.ts) {
-            return Ok(());
-        }
+    if seen.get(&snapshot.source).is_some_and(|stamp| duplicate(stamp, snapshot)) {
+        return Ok(());
     }
 
     let line =
@@ -132,10 +139,14 @@ fn try_append(snapshot: &AgentQuotaSnapshot) -> Result<(), String> {
         .open(&path)
         .map_err(|e| format!("打开 Agent 额度快照文件失败: {e}"))?;
     writeln!(file, "{line}").map_err(|e| format!("写入 Agent 额度快照失败: {e}"))?;
-    seen.entry(snapshot.source.clone())
-        .and_modify(|last_ts| *last_ts = (*last_ts).max(snapshot.ts))
-        .or_insert(snapshot.ts);
+    if seen.get(&snapshot.source).is_none_or(|stamp| snapshot.ts >= stamp.0) {
+        seen.insert(snapshot.source.clone(), (snapshot.ts, snapshot.claude_period.clone()));
+    }
     Ok(())
+}
+
+fn duplicate(last: &SampleStamp, snapshot: &AgentQuotaSnapshot) -> bool {
+    last.1 == snapshot.claude_period && same_second(last.0, snapshot.ts)
 }
 
 fn same_second(left_ms: i64, right_ms: i64) -> bool {
@@ -377,7 +388,20 @@ pub(crate) fn collect_history(
 }
 
 pub fn load_range(from_ms: i64, to_ms: i64) -> Result<Vec<AgentQuotaSnapshot>, String> {
-    collect_history(&history_path()?, |s| (from_ms..to_ms).contains(&s.ts))
+    let period = crate::claude::current_period();
+    let mut rows = collect_history(&history_path()?, |s| {
+        (from_ms..to_ms).contains(&s.ts) && visible(s, period.as_deref())
+    })?;
+    if period != crate::claude::current_period() {
+        rows.retain(|s| s.source != "claude");
+    }
+    Ok(rows)
+}
+
+// Apply before selecting a latest reading. An old login must not fill in
+// missing windows, even if the requested range ends before the new login.
+fn visible(s: &AgentQuotaSnapshot, period: Option<&str>) -> bool {
+    s.source != "claude" || (period.is_some() && s.claude_period.as_deref() == period)
 }
 
 /// 总览只显示各来源最新快照。乱序补录不能覆盖较新的采样，同毫秒沿用文件首条。
@@ -386,14 +410,19 @@ pub(crate) fn latest_by_source(
     from_ms: i64,
     to_ms: i64,
 ) -> Result<Vec<AgentQuotaSnapshot>, String> {
+    let period = crate::claude::current_period();
     let mut latest = HashMap::<String, AgentQuotaSnapshot>::new();
     visit_history(path, |s| {
         if (from_ms..to_ms).contains(&s.ts)
+            && visible(&s, period.as_deref())
             && latest.get(&s.source).is_none_or(|previous| s.ts > previous.ts)
         {
             latest.insert(s.source.clone(), s);
         }
     })?;
+    if period != crate::claude::current_period() {
+        latest.remove("claude");
+    }
     let mut rows: Vec<_> = latest.into_values().collect();
     rows.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.source.cmp(&b.source)));
     Ok(rows)
@@ -435,6 +464,7 @@ mod tests {
 
     fn sample(ts: i64, pct: f64, reset_at: Option<i64>) -> AgentQuotaSnapshot {
         AgentQuotaSnapshot {
+            claude_period: None,
             source: "codex".into(),
             ts,
             plan_type: Some("pro".into()),
@@ -467,6 +497,26 @@ mod tests {
         assert_eq!(tail.len(), 1);
         assert_eq!(tail[0].ts, 4000);
         assert!(collect_history(&path, |_| true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn claude_history_requires_a_known_period_and_deduplicates_within_it() {
+        let mut row = sample(1234, 60., Some(9000));
+        assert!(visible(&row, None));
+        row.source = "claude".into();
+        let legacy = serde_json::to_string(&row).unwrap();
+        assert!(!legacy.contains("claude_period"));
+        assert!(!visible(&row, None));
+        assert!(!visible(&row, Some("new")));
+        row.claude_period = Some("new".into());
+        assert!(!visible(&row, None));
+        assert!(!visible(&row, Some("old")));
+        assert!(visible(&row, Some("new")));
+        assert!(!duplicate(&(1200, Some("old".into())), &row));
+        assert!(duplicate(&(1200, Some("new".into())), &row));
+        assert!(!duplicate(&(2200, Some("new".into())), &row));
+        let encoded = serde_json::to_string(&row).unwrap();
+        assert_eq!(serde_json::from_str::<AgentQuotaSnapshot>(&encoded).unwrap(), row);
     }
 
     #[test]
@@ -548,6 +598,7 @@ mod tests {
 
     fn cursor_sample(ts: i64, key: &str, pct: f64, reset_at: Option<i64>) -> AgentQuotaSnapshot {
         AgentQuotaSnapshot {
+            claude_period: None,
             source: "cursor".into(),
             ts,
             plan_type: Some("pro".into()),

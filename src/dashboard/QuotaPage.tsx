@@ -129,6 +129,14 @@ export function QuotaPage({ onOpenTask }: { onOpenTask: (target: TaskReminder) =
     [selected, effWindowKey]
   );
   const stats = useMemo(() => trendStatsOf(points), [points]);
+  const claudePeriod = selected?.source === "claude";
+  const trendRange = t(claudePeriod ? "dashboard.quota.loginRange" : "dashboard.overview.range.90d");
+  // A new login can have just one measurement. Keep the point at the
+  // right edge and give the time labels at least a minute of separation.
+  const trendEnd = Math.max(nowMs, points[points.length - 1]?.ts ?? 0);
+  const trendStart = claudePeriod && points.length
+    ? Math.min(points[0].ts, trendEnd - 5 * 60_000)
+    : startOfTrendWindow(nowMs);
 
   const hasAnyData = series.length > 0;
 
@@ -277,7 +285,7 @@ export function QuotaPage({ onOpenTask }: { onOpenTask: (target: TaskReminder) =
                 </div>
                 <span className="db-qc-section-meta num">
                   {summary.windowCount}
-                  <small>{t("dashboard.quota.windowUnit")}</small>
+                  <small>{t(summary.windowCount === 1 ? "dashboard.quota.windowUnitOne" : "dashboard.quota.windowUnit")}</small>
                 </span>
               </div>
 
@@ -312,7 +320,7 @@ export function QuotaPage({ onOpenTask }: { onOpenTask: (target: TaskReminder) =
               <Card
                 title={t("dashboard.quota.trendTitle")}
                 sub={t("dashboard.quota.trendRangeSub", {
-                  range: t("dashboard.overview.range.90d"),
+                  range: trendRange,
                 })}
               >
                 {selected ? (
@@ -344,7 +352,7 @@ export function QuotaPage({ onOpenTask }: { onOpenTask: (target: TaskReminder) =
                         onChange={setWindowKey}
                       />
                       <span className="db-qc-trend-range num">
-                        {t("dashboard.overview.range.90d")}
+                        {trendRange}
                       </span>
                     </div>
 
@@ -396,8 +404,9 @@ export function QuotaPage({ onOpenTask }: { onOpenTask: (target: TaskReminder) =
 
                     <RemainingTrendCard
                       points={points}
-                      fromMs={startOfTrendWindow(nowMs)}
-                      toMs={nowMs}
+                      fromMs={trendStart}
+                      toMs={trendEnd}
+                      footnote={claudePeriod ? t("dashboard.quota.claudePeriodHint") : undefined}
                       color={quotaTone(stats?.current ?? 100)}
                     />
                   </>

@@ -42,6 +42,7 @@ import {
  *  Agent 可选不强制提供。rate_limits_error 仅 Claude 授权类失败产出
  *  （网络类失败静默），Codex 后端不产出该字段。 */
 export interface AgentUsageSnapshot {
+  no_local_logs?: boolean;
   stats: Stats;
   trend: TrendPoint[];
   rate_limits: {
@@ -413,7 +414,9 @@ export function AgentUsagePanel({
 
       {/* 总花费卡：大数字 + 「时间范围 · 总 Token」+ 指标条（请求 / 缓存率 /
           输出 / 平均速度 / 最快请求 / 首字） */}
-      <SpendCard
+      {snapshot.no_local_logs ? (
+        <EmptyState title={t("stats.claudeNoLogs")} hint={t("stats.claudeNoLogsHint")} />
+      ) : <SpendCard
         value={formatCost(totalCost, currency)}
         sub={
           <>
@@ -421,7 +424,7 @@ export function AgentUsagePanel({
           </>
         }
         metrics={spendMetrics}
-      />
+      />}
 
       {/* 当前模型（没有当前模型时不渲染） */}
       {model && modelWhen && (
@@ -447,7 +450,7 @@ export function AgentUsagePanel({
       )}
 
       {/* Token 构成（分段堆叠条 + 图例，四段算法见上方注释） */}
-      <TokenStackCard segments={stackSegments} />
+      {!snapshot.no_local_logs && <TokenStackCard segments={stackSegments} />}
 
       {/* 模型用量：卡头 = 标题 + 排序切换（请求 / Token / 花费），下面逐行 */}
       {stats.by_model.length > 0 && (

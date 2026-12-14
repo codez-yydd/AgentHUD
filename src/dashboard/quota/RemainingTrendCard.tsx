@@ -39,6 +39,7 @@ export function RemainingTrendCard({
   fromMs,
   toMs,
   color,
+  footnote,
   pending = false,
 }: {
   /** 升序采样点（剩余 % 口径，model.remainingPointsOf 的输出） */
@@ -47,6 +48,7 @@ export function RemainingTrendCard({
   toMs: number;
   /** 系列色（AGENT_COLOR 的源色） */
   color: string;
+  footnote?: string;
   /** 本地历史未就绪（首屏骨架） */
   pending?: boolean;
 }) {
@@ -61,6 +63,12 @@ export function RemainingTrendCard({
   );
 
   const span = Math.max(1, toMs - fromMs);
+  const axisLabel = (ts: number) => {
+    if (span >= 4 * 86_400_000) return dateLabel(ts);
+    const time = new Date(ts).toTimeString().slice(0, 5);
+    return new Date(fromMs).toDateString() === new Date(toMs).toDateString()
+      ? time : `${dateLabel(ts)} ${time}`;
+  };
   const xOf = (ts: number) => PAD_L + ((ts - fromMs) / span) * PLOT_W;
   const yOf = (pct: number) =>
     PAD_T + (1 - Math.min(Math.max(pct, 0), 100) / 100) * PLOT_H;
@@ -180,7 +188,7 @@ export function RemainingTrendCard({
                 textAnchor={isEdge ? (i === 0 ? "start" : "end") : "middle"}
                 className="db-linechart__label num"
               >
-                {dateLabel(ts)}
+                {axisLabel(ts)}
               </text>
             );
           })}
@@ -289,7 +297,7 @@ export function RemainingTrendCard({
         )}
       </div>
 
-      <p className="db-linechart__foot">{t("dashboard.quota.trendFootnote")}</p>
+      <p className="db-linechart__foot">{footnote ?? t("dashboard.quota.trendFootnote")}</p>
     </div>
   );
 }

@@ -76,7 +76,7 @@ pub struct ModelStat {
 }
 
 /// 整体统计（时间范围内汇总）
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OverallStat {
     pub requests: i64,
     pub input_tokens: i64,
@@ -99,7 +99,7 @@ pub struct CurrentModelStat {
 }
 
 /// get_stats 命令返回的完整结构
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Stats {
     pub from_ms: i64,
     pub to_ms: i64,

@@ -58,6 +58,8 @@ export const stats = {
   "quota.extraUsedOf": "已用 {used} / {limit}",
   "quota.extraLimitOnly": "上限 {limit}",
   "stats.claudeMonthlySpend": "月度预算",
+  "stats.claudeNoLogs": "本机还没有 Claude Code 会话日志",
+  "stats.claudeNoLogsHint": "订阅额度可以单独查看。首次使用 Claude Code 后刷新，即可查看本机用量。",
   "quota.extraUsedOnly": "已用 {used}",
   "quota.expand": "展开",
   "quota.collapse": "收起",

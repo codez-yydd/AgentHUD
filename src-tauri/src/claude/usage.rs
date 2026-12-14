@@ -98,6 +98,70 @@ pub(crate) fn parse_usage_response(body: &str) -> Result<ClaudeRateLimits, Claud
     Ok(limits)
 }
 
+impl ClaudeRateLimits {
+    pub(crate) fn windows(&self) -> Vec<crate::agent_quota_history::AgentQuotaWindow> {
+        use crate::agent_quota_history::AgentQuotaWindow;
+        let mut windows: Vec<_> = [
+            ("hour5", self.primary_pct, self.primary_reset_at),
+            ("weekly", self.secondary_pct, self.secondary_reset_at),
+            (
+                "opus_weekly",
+                self.opus_weekly_pct,
+                self.opus_weekly_reset_at,
+            ),
+            (
+                "sonnet_weekly",
+                self.sonnet_weekly_pct,
+                self.sonnet_weekly_reset_at,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(key, used, reset_at)| {
+            Some(AgentQuotaWindow {
+                key: key.into(),
+                used_pct: used?,
+                reset_at,
+            })
+        })
+        .collect();
+        if windows.is_empty() {
+            if let Some(used_pct) = self.budget_percent() {
+                windows.push(AgentQuotaWindow {
+                    key: "claude_budget".into(),
+                    used_pct,
+                    reset_at: None,
+                });
+            }
+        }
+        windows
+    }
+
+    pub(crate) fn history_snapshot(
+        &self,
+        ts: i64,
+    ) -> crate::agent_quota_history::AgentQuotaSnapshot {
+        use crate::agent_quota_history::AgentQuotaSnapshot;
+        AgentQuotaSnapshot {
+            source: "claude".into(),
+            ts,
+            claude_period: self.claude_period.clone(),
+            plan_type: self.plan_type.clone(),
+            windows: self.windows(),
+            label: None,
+            plan_name: None,
+            balance: None,
+            message: None,
+        }
+    }
+
+    fn budget_percent(&self) -> Option<f64> {
+        self.extra_pct.or_else(|| {
+            let cap = self.extra_limit.filter(|n| *n > 0.)?;
+            Some((self.extra_used? / cap * 100.).clamp(0., 100.))
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

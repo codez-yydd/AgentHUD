@@ -88,6 +88,7 @@ import { CREDENTIALS_CHANGED_EVENT } from "./agentVisibility";
 import {
   ANCHOR_MAX_AGE_MS,
   calculateAgentQuotaDeltas,
+  currentLoginDeltas,
   filterInflatedRemoteCursorSnapshots,
   mergeAgentQuotaSnapshots,
   latestQuotaAnchors,
@@ -310,6 +311,7 @@ function buildCursorQuotaAnchors(
 /** Codex / Claude 快照的公共形状（两者结构完全一致，TS 结构化类型互通，
  *  各自的名义类型可直接赋给本接口）。 */
 interface AgentSnapshot {
+  no_local_logs?: boolean;
   stats: Stats;
   trend: TrendPoint[];
   rate_limits: {
@@ -1057,7 +1059,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
       for (const entry of Object.values(raw)) {
         if (entry.snapshot) {
           const { stats, trend } = entry.snapshot;
-          entry.snapshot = { stats, trend, rate_limits: null };
+          entry.snapshot = entry.snapshot.no_local_logs ? null : { stats, trend, rate_limits: null };
           entry.ts = 0;
         }
       }
@@ -1763,9 +1765,9 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
   const fetchLocalClaude = useCallback(async (from: number, to: number, bucket: TrendBucket) => {
     const id = ++claudeLiveRequest.current;
     try {
-      const { stats, trend, rate_limits, rate_limits_error } = await fetchClaudeUsage(from, to, bucket);
+      const { stats, trend, rate_limits, rate_limits_error, no_local_logs } = await fetchClaudeUsage(from, to, bucket);
       if (id === claudeLiveRequest.current) setClaudeLive({ rate_limits, rate_limits_error });
-      return { stats, trend, rate_limits: null };
+      return { stats, trend, no_local_logs, rate_limits: null };
     } catch (error) {
       if (id === claudeLiveRequest.current) setClaudeLive(null);
       throw error;
@@ -2924,7 +2926,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
       fxRate,
       quota,
       todayDelta: todayDeltaMerged,
-      agentQuotaDeltas,
+      agentQuotaDeltas: currentLoginDeltas(agentQuotaDeltas, claudeLive?.rate_limits?.claude_period),
       quotaError,
       accountQuotas: accountQuotasMerged,
       refreshAccountQuotas,

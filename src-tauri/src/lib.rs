@@ -1383,10 +1383,29 @@ struct ClaudeUsageRequest {
 struct ClaudeSnapshot {
     stats: db::Stats,
     trend: Vec<TrendBucket>,
+    no_local_logs: bool,
     rate_limits: Option<claude::ClaudeRateLimits>,
     /// 授权类额度失败的明确提示（OAuth 凭证缺失 / token 被拒 401/403，
     /// 用户可自助修复）；网络类失败与成功路径为 None（保持既有静默降级）。
     rate_limits_error: Option<String>,
+}
+
+// A new login may have a valid subscription but no projects directory yet.
+// Keep missing logs distinct from a measured zero and from a database error.
+fn claude_quota_only(
+    req: &ClaudeUsageRequest,
+    live: Result<(Option<claude::ClaudeRateLimits>, bool), claude::ClaudeUsageFailure>,
+) -> Result<ClaudeSnapshot, String> {
+    let Ok((Some(limits), _)) = live else {
+        return Err("未找到 Claude 会话目录或可用的订阅额度".into());
+    };
+    Ok(ClaudeSnapshot {
+        stats: db::Stats { from_ms: req.from_ms, to_ms: req.to_ms, ..Default::default() },
+        trend: Vec::new(),
+        no_local_logs: true,
+        rate_limits: Some(limits),
+        rate_limits_error: None,
+    })
 }
 
 /// 拉取 Claude 用量快照（本地 projects jsonl 增量导入 + 聚合查询）。
@@ -1401,36 +1420,32 @@ async fn get_claude_usage(req: ClaudeUsageRequest) -> Result<ClaudeSnapshot, Str
         // 额度拉取与 stats/trend/花费折算无数据依赖：先起线程发 HTTP，
         // 本线程继续本地查询，最后 join 取结果（同 get_codex_usage 模式）。
         let live_handle = std::thread::spawn(claude::fetch_live_rate_limits_with_freshness);
+        let finish_live = || {
+            let result = live_handle.join().unwrap_or_else(|_| {
+                Err(claude::ClaudeUsageFailure::Other("实时额度线程异常退出".into()))
+            });
+            // The HUD can detect a new login while this command imports logs.
+            if let Ok((Some(limits), _)) = &result {
+                if limits.claude_period != claude::current_period() {
+                    return Err(claude::ClaudeUsageFailure::Other("Claude 登录已变更".into()));
+                }
+            }
+            result
+        };
+        if matches!(claude::projects_dir_path().try_exists(), Ok(false)) {
+            return claude_quota_only(&req, finish_live());
+        }
         let stats = claude::query_stats(req.from_ms, req.to_ms)?;
-        let buckets = claude::query_trend(req.from_ms, req.to_ms, &req.bucket)?;
+        let buckets = if stats.earliest_ms.is_none() {
+            Vec::new()
+        } else {
+            claude::query_trend(req.from_ms, req.to_ms, &req.bucket)?
+        };
         let pricing = load_pricing().unwrap_or_default();
-
-        let live_rate_limits = live_handle
-            .join()
-            .unwrap_or_else(|_| Err(claude::ClaudeUsageFailure::Other("实时额度线程异常退出".into())));
-        let (rate_limits, rate_limits_error) = match &live_rate_limits {
-            Ok((live, _)) => (live.clone(), None),
+        let (rate_limits, rate_limits_error) = match finish_live() {
+            Ok((live, _)) => (live, None),
             Err(f) => (None, f.user_message()),
         };
-        if let Ok((Some(live), true)) = live_rate_limits {
-            let mut windows = Vec::new();
-            if let Some(used_pct) = live.primary_pct {
-                windows.push(agent_quota_history::AgentQuotaWindow {
-                    key: "hour5".into(),
-                    used_pct,
-                    reset_at: live.primary_reset_at,
-                });
-            }
-            if let Some(used_pct) = live.secondary_pct {
-                windows.push(agent_quota_history::AgentQuotaWindow {
-                    key: "weekly".into(),
-                    used_pct,
-                    reset_at: live.secondary_reset_at,
-                });
-            }
-            append_agent_quota_snapshot("claude", live.plan_type.clone(), windows);
-        }
-
         // 花费计算与 get_trend 完全同款：桶内按模型聚合后用 cost_for 求和。
         // 只存美元价：人民币花费 = 美元花费 × 当前汇率（实时折算）
         let fx = load_fx_rate();
@@ -1454,6 +1469,7 @@ async fn get_claude_usage(req: ClaudeUsageRequest) -> Result<ClaudeSnapshot, Str
             .collect();
 
         Ok(ClaudeSnapshot {
+            no_local_logs: stats.earliest_ms.is_none() && rate_limits.is_some(),
             stats,
             trend,
             rate_limits,
@@ -1823,6 +1839,7 @@ fn append_agent_quota_snapshot_at(
     windows: Vec<agent_quota_history::AgentQuotaWindow>,
 ) {
     agent_quota_history::append_snapshot(&agent_quota_history::AgentQuotaSnapshot {
+        claude_period: None,
         source: source.to_string(),
         ts,
         plan_type,
@@ -4363,6 +4380,21 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_quota_without_logs_keeps_only_confirmed_live_readings() {
+        let req = ClaudeUsageRequest { from_ms: 10, to_ms: 20, bucket: "hour".into() };
+        let limits = claude::parse_usage_response(
+            r#"{"seven_day_sonnet":{"utilization":0},"seven_day":{"utilization":42}}"#,
+        ).unwrap();
+        let snapshot = claude_quota_only(&req, Ok((Some(limits), false))).unwrap();
+        assert!(snapshot.no_local_logs);
+        assert_eq!(snapshot.rate_limits.unwrap().secondary_pct, Some(42.));
+        assert!(snapshot.trend.is_empty() && snapshot.stats.by_model.is_empty());
+        assert_eq!((snapshot.stats.from_ms, snapshot.stats.to_ms), (10, 20));
+        assert!(claude_quota_only(&req, Ok((None, true))).is_err());
+        assert!(claude_quota_only(&req, Err(claude::ClaudeUsageFailure::TokenRejected)).is_err());
+    }
 
     fn info(provider: &str, model: &str) -> db::ModelInfo {
         db::ModelInfo {

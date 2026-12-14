@@ -113,6 +113,7 @@ fn entry_to_snapshot(provider: &str, entry: &ProviderQuotaEntry) -> AgentQuotaSn
         None
     };
     AgentQuotaSnapshot {
+        claude_period: None,
         source: provider.to_string(),
         ts: entry.updated_at,
         plan_type: None,
@@ -445,6 +446,7 @@ mod tests {
         assert!(balance_only.balance.is_some());
         // append_snapshot 的防御门不会拒绝它（这里只验证判定逻辑本身）
         let no_payload = AgentQuotaSnapshot {
+            claude_period: None,
             source: "moonshot".into(),
             ts: 1,
             plan_type: None,
@@ -496,6 +498,7 @@ mod tests {
     #[test]
     fn filter_range_is_half_open() {
         let snap = |ts: i64| AgentQuotaSnapshot {
+            claude_period: None,
             source: "deepseek".into(),
             ts,
             plan_type: None,
@@ -561,6 +564,7 @@ mod tests {
                 .replace(':', "_")
         ));
         let expired = AgentQuotaSnapshot {
+            claude_period: None,
             source: "deepseek".into(),
             ts: Local::now().timestamp_millis() - RETENTION_MS - 1,
             plan_type: None,
