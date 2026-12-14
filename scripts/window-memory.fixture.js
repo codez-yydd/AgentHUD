@@ -6,6 +6,8 @@ const dashboard = TEST_SURFACE === "dashboard";
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const ranges = [];
 const historyModes = [];
+const cursorQueries = [];
+let cursorPeriod = null;
 let visible = false;
 let error;
 window.isTauri = true;
@@ -25,7 +27,21 @@ function assert(ok, message) {
 mockWindows(dashboard ? "main-window" : "panel");
 mockIPC(async (cmd, args) => {
   if (cmd === "get_codex_usage") ranges.push(args.req.to_ms - args.req.from_ms);
-  if (cmd === "get_agent_quota_history") historyModes.push(args.req.latest_per_source);
+  if (cmd === "get_agent_quota_history") {
+    historyModes.push(args.req.latest_per_source);
+    return cursorPeriod ? [{
+      source: "cursor", ts: Date.now() - 10, login_period: cursorPeriod, plan_type: "pro",
+      windows: [{ key: "cursor_total", used_pct: 25, reset_at: Date.now() + 86400000 }],
+    }] : [];
+  }
+  if (cmd === "get_agent_quota_periods") return { cursor: cursorPeriod };
+  if (["refresh_cursor_quota", "get_cursor_usage", "get_cursor_usage_events"].includes(cmd)) {
+    cursorQueries.push(cmd);
+    if (cmd === "refresh_cursor_quota") {
+      cursorPeriod = "current";
+      return true;
+    }
+  }
   if (cmd === "plugin:window|is_visible") return visible;
   if (cmd === "take_pending_dashboard_page") return "settings";
   if (cmd === "get_sync_config") return { enabled: false, device_token: "" };
@@ -57,6 +73,25 @@ async function checkQuotaAnchors() {
     "Incorrect midnight or reset delta");
 }
 
+async function checkCursorRefresh(shell) {
+  cursorQueries.length = 0;
+  await emit("zbar://dashboard-navigate", "quota");
+  await pause(500);
+  const { loadAgentVisibility, saveAgentVisibility, AGENT_VISIBILITY_EVENT } = await import("../src/agentVisibility");
+  saveAgentVisibility(Object.fromEntries(Object.keys(loadAgentVisibility()).map(id => [id, id === "cursor"])));
+  window.dispatchEvent(new Event(AGENT_VISIBILITY_EVENT));
+  await pause(300);
+  assert(!cursorQueries.length, "Opening the cockpit queried Cursor");
+  shell.querySelector(".db-qc-header .db-btn").click();
+  await pause(500);
+  assert(cursorQueries.join() === "refresh_cursor_quota", "Cockpit should refresh only the plan");
+  assert(shell.textContent.includes("75%"), "Missing Cursor quota");
+  cursorPeriod = null;
+  window.dispatchEvent(new Event("focus"));
+  await pause(500);
+  assert(!shell.textContent.includes("75%") && cursorQueries.length === 1, "Stale quota after logout");
+}
+
 async function run() {
   if (dashboard) await import("../src/dashboard-main");
   else await import("../src/main");
@@ -71,6 +106,7 @@ async function run() {
     await pause(2000);
     assert(ranges.length === 1, "Expected one overview request");
     assert(historyModes.length === 1 && historyModes[0], "Overview requested full quota history");
+    await checkCursorRefresh(shell);
   } else {
     assert(shell.querySelector(".p-tabs") && ranges.length === 1, "Unexpected first request count");
     show(false);

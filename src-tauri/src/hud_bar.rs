@@ -1074,8 +1074,8 @@ fn build_usage(
 /// Cursor 没有 5h/周窗口，只有套餐 Auto/API 百分比；billing_cycle_end 是
 /// RFC3339 字符串，这里转成毫秒时间戳供注入条/HUD 倒计时。未登录/无套餐
 /// 返回 None（该 Agent 本轮不出现）。
-fn cursor_agent(summary: crate::cursor::HudPlan) -> Option<(HudBarAgent, String)> {
-    let crate::cursor::HudPlan { plan, membership, cycle_end, period } = summary;
+fn cursor_agent(summary: crate::cursor::PlanReading) -> Option<(HudBarAgent, String)> {
+    let crate::cursor::PlanReading { plan, membership, cycle_end, period, .. } = summary;
     // 免费账号（membership = free / hobby）在 usage-summary 里同样返回 plan，
     // 且 auto/api/total 恒 0、limit 0——单看「有没有百分比」会把免费档当成
     // 订阅，于是没订阅、当天也没用过的 Cursor 常驻在条上。这里按
@@ -1084,20 +1084,11 @@ fn cursor_agent(summary: crate::cursor::HudPlan) -> Option<(HudBarAgent, String)
     if !crate::cursor::plan_is_paid(membership.as_deref(), &plan) {
         return None;
     }
-    let reset = cycle_end
-        .as_deref()
-        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
-        .map(|value| value.timestamp_millis());
-    let mut quotas = Vec::new();
-    if let Some(window) = quota_window("cursor_total", plan.total_only_pct(), reset) {
-        quotas.push(window);
-    }
-    if let Some(window) = quota_window("cursor_auto", plan.auto_pct, reset) {
-        quotas.push(window);
-    }
-    if let Some(window) = quota_window("cursor_api", plan.api_pct, reset) {
-        quotas.push(window);
-    }
+    let quotas: Vec<_> = plan
+        .quota_windows(cycle_end.as_deref())
+        .into_iter()
+        .filter_map(|w| quota_window(&w.key, Some(w.used_pct), w.reset_at))
+        .collect();
     if quotas.is_empty() {
         None
     } else {
@@ -1118,7 +1109,7 @@ fn enabled_cursor_agent() -> Option<(HudBarAgent, String)> {
     if !crate::agent_visibility::is_visible("cursor") {
         return None;
     }
-    cursor_agent(crate::cursor::hud_plan()?)
+    crate::cursor::fetch_plan().ok().flatten().and_then(cursor_agent)
 }
 
 // ============================================================

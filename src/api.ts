@@ -609,6 +609,11 @@ export async function fetchCursorUsage(
   });
 }
 
+/** Refresh the plan only. The cockpit reads the verified sample from history. */
+export function refreshCursorQuota(): Promise<boolean> {
+  return invoke<boolean>("refresh_cursor_quota");
+}
+
 export function fetchCursorUsageEvents(fromMs: number, toMs: number) {
   return invoke<CursorEventUsage>("get_cursor_usage_events", {
     req: { from_ms: fromMs, to_ms: toMs },

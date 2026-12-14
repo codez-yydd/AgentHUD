@@ -17,9 +17,15 @@ async function readPeriods(watch: Watch): Promise<Periods> {
 }
 
 // Only report source names. An unavailable marker set requires a full recheck.
-export function changedLoginSources(previous: Periods | null, next: Periods | null) {
+export function changedLoginSources(
+  previous: Periods | null,
+  next: Periods | null,
+  displayed?: Periods,
+) {
   if (!previous || !next) return undefined;
-  const { providers: before, ...oldCli } = previous;
+  // Manual refresh can establish a login after the last focus check. Compare
+  // the period of the actual displayed sample when one is available.
+  const { providers: before, ...oldCli } = { ...previous, ...displayed };
   const { providers: after, ...newCli } = next;
   const changed = new Set<string>();
   const compare = (a: Record<string, string | null> = {}, b: Record<string, string | null> = {}) => {
@@ -38,7 +44,10 @@ export function useLoginChange(
   onChange: (changed?: ReadonlySet<string>) => void,
   enabled = true,
   watch: Watch = "quota",
+  displayed?: Periods,
 ) {
+  const visible = useRef(displayed);
+  visible.current = displayed;
   const callback = useRef(onChange);
   callback.current = onChange;
   useEffect(() => {
@@ -49,7 +58,7 @@ export function useLoginChange(
       const id = ++generation;
       const periods = await readPeriods(watch).catch(() => null);
       if (id !== generation) return;
-      const changed = changedLoginSources(last, periods);
+      const changed = changedLoginSources(last, periods, visible.current);
       last = periods;
       if (!initial && (!changed || changed.size)) callback.current(changed);
     };

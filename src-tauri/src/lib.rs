@@ -1155,6 +1155,34 @@ async fn get_cursor_usage_period() -> Result<Option<String>, String> {
         .map_err(|e| e.to_string())
 }
 
+/// 额度驾驶舱刷新后重读本机历史。仅返回是否取得有效的个人额度窗口。
+#[tauri::command]
+async fn refresh_cursor_quota() -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let Some(reading) = cursor::fetch_plan()? else {
+            return Ok(false);
+        };
+        if cursor::current_period().as_ref() != Some(&reading.period) {
+            return Err("Cursor 登录已变更，请刷新额度".into());
+        }
+        let windows = reading.plan.quota_windows(reading.cycle_end.as_deref());
+        if windows.is_empty() {
+            return Ok(false);
+        }
+        // A cache hit must retain the original sampling time.
+        append_agent_quota_snapshot_at(
+            "cursor",
+            reading.membership,
+            reading.observed_at,
+            windows,
+            Some(reading.period),
+        );
+        Ok(true)
+    })
+    .await
+    .map_err(|e| format!("Cursor 额度查询失败: {e}"))?
+}
+
 /// 拉取 Cursor 用量快照（套餐额度 + events 明细）。
 /// async + spawn_blocking：内部为同步 HTTP（ureq），必须卸载到阻塞线程池，
 /// 避免网络 I/O 冻结 Tauri 主线程（托盘、窗口事件循环）。
@@ -1173,40 +1201,13 @@ async fn get_cursor_usage(req: CursorUsageRequest) -> Result<cursor::CursorSnaps
                 .unwrap_or(false);
             if has_today_quota {
                 append_cursor_today_quota_snapshot(snapshot);
-            } else {
-                let mut windows = Vec::new();
-                if let Some(plan) = &snapshot.plan {
-                    if let Some(used_pct) = plan.total_only_pct() {
-                        windows.push(agent_quota_history::AgentQuotaWindow {
-                            key: "cursor_total".into(),
-                            used_pct,
-                            reset_at: snapshot.billing_cycle_end.as_deref().and_then(parse_iso_ts_ms),
-                        });
-                    }
-                    if let Some(used_pct) = plan.auto_pct {
-                        windows.push(agent_quota_history::AgentQuotaWindow {
-                            key: "cursor_auto".into(),
-                            used_pct,
-                            reset_at: snapshot
-                                .billing_cycle_end
-                                .as_deref()
-                                .and_then(parse_iso_ts_ms),
-                        });
-                    }
-                    if let Some(used_pct) = plan.api_pct {
-                        windows.push(agent_quota_history::AgentQuotaWindow {
-                            key: "cursor_api".into(),
-                            used_pct,
-                            reset_at: snapshot
-                                .billing_cycle_end
-                                .as_deref()
-                                .and_then(parse_iso_ts_ms),
-                        });
-                    }
-                }
+            } else if let Some(plan) = &snapshot.plan {
                 append_agent_quota_snapshot_at(
-                    "cursor", snapshot.membership_type.clone(), chrono::Local::now().timestamp_millis(),
-                    windows, Some(snapshot.login_period.clone()),
+                    "cursor",
+                    snapshot.membership_type.clone(),
+                    chrono::Local::now().timestamp_millis(),
+                    plan.quota_windows(snapshot.billing_cycle_end.as_deref()),
+                    Some(snapshot.login_period.clone()),
                 );
             }
         }
@@ -4063,6 +4064,7 @@ pub fn run() {
             get_agent_token_summary,
             save_agent_visibility,
             get_cursor_usage,
+            refresh_cursor_quota,
             get_cursor_usage_events,
             get_cursor_usage_period,
             load_fx_rate,

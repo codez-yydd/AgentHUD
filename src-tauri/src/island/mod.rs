@@ -4147,8 +4147,12 @@ pub async fn island_backdrop(
 
 /// 额度首帧快照：前端窗口可能晚于数据线程启动，单靠事件会错过首拍。
 #[tauri::command]
-pub fn island_quota_snapshot() -> Option<crate::hud_bar::HudBarUsage> {
-    crate::hud_bar::latest_usage()
+pub async fn island_quota_snapshot() -> Option<crate::hud_bar::HudBarUsage> {
+    // Revalidating cached quotas may read Cursor's local SQLite database.
+    tauri::async_runtime::spawn_blocking(crate::hud_bar::latest_usage)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// 今日 token / 预估花费首帧快照（托盘标题线程算完后缓存）。

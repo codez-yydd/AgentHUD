@@ -43,6 +43,8 @@ The tray panel covers today, the last 24 hours, 7 days, 30 days or a custom rang
 
 **Quota cockpit** puts the tightest limits first and lists upcoming resets in time order. Hide a source in Settings to exclude it from this page’s cards, totals, trends, reset timeline and refresh requests. This leaves local collection and sync unchanged. After switching Z.ai accounts the cockpit rereads local history. Choose **Refresh** for a new reading.
 
+For Cursor, the cockpit requests only the personal plan limits and billing cycle. It skips profile and usage event requests. Cached readings keep their original sample time. Returning to the window after switching accounts or signing out hides the previous login’s readings.
+
 For a signed-in Codex subscription, compare how many tokens the same remaining allowance might cover in Standard or Fast mode. These are alternative scenarios. Expand each estimate to see the range and sample count. The panel flags stale or insufficient observations.
 
 In **Codex quota changes and local usage**, select a drop from the past 72 hours to see matching local sessions, requests and tokens. Click a session to open its task timeline. The comparison uses consecutive readings up to 30 minutes apart for the same account, plan and reset cycle. Fixed 30-day readings start accumulating after the upgrade and are available for review only. Windows can overlap, so avoid adding their totals. Other devices, concurrent tasks and reporting delays make it impossible to assign the drop to an individual task.

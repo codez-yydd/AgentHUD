@@ -30,7 +30,7 @@ export function useOrderedAgents(order: string[] | undefined): HudBarAgent[] {
     let alive = true;
     getQuotaSnapshot()
       .then((snapshot) => {
-        if (alive && snapshot) setUsage(snapshot);
+        if (alive && snapshot) setUsage(current => current ?? snapshot);
       })
       .catch(() => {
         /* 静默：拿不到快照时排序分区显示空态，其它分区不受影响 */

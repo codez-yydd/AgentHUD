@@ -1,6 +1,7 @@
 //! One subscription lookup per login across concurrent date-range requests.
 use super::*;
 use crate::login_cache::{digest, Key, LiveCache, Login};
+use std::sync::Arc;
 
 struct Session {
     cookie: String,
@@ -19,9 +20,29 @@ fn load() -> Result<Session, String> {
 #[derive(Clone)]
 pub(super) struct Subscription {
     key: Key,
-    pub auth: AuthMe,
+    // All ranges using the same live reading share one optional profile request.
+    auth: Arc<OnceLock<AuthMe>>,
+    pub observed_at: i64,
     pub summary: UsageSummary,
     pub period: String,
+}
+
+impl Subscription {
+    fn new(key: Key, summary: UsageSummary) -> Self {
+        Self {
+            key,
+            auth: Default::default(),
+            observed_at: Local::now().timestamp_millis(),
+            summary,
+            period: String::new(),
+        }
+    }
+
+    pub(super) fn profile(&self, fetch: impl FnOnce() -> Result<AuthMe, String>) -> AuthMe {
+        self.auth
+            .get_or_init(|| fetch().unwrap_or_default())
+            .clone()
+    }
 }
 
 impl Login for Session {
@@ -104,21 +125,45 @@ pub(super) fn with_event_login<T>(
 static CACHE: OnceLock<LiveCache<Session>> = OnceLock::new();
 
 pub(crate) fn current_period() -> Option<String> {
-    CACHE.get().and_then(LiveCache::period)
+    checked_period(CACHE.get()?, load)
+}
+
+// History and focus checks must notice account changes before the next HTTP
+// request. Invalidate only the period observed before reading the local login.
+fn checked_period(
+    cache: &LiveCache<Session>,
+    read: impl FnOnce() -> Result<Session, String>,
+) -> Option<String> {
+    let previous = cache.period()?;
+    if let Ok(session) = read() {
+        if let Some(period) = cache.period_for(session.key) {
+            return Some(period);
+        }
+    }
+    cache.invalidate_period(&previous);
+    None
+}
+
+fn read_summary(
+    cache: &LiveCache<Session>,
+    read: impl Fn() -> Result<Session, String>,
+    query: impl Fn(&str) -> Result<UsageSummary, String>,
+) -> Result<Subscription, String> {
+    let (result, _) = cache.get(read, |session| {
+        Ok(Some(Subscription::new(
+            session.key,
+            query(&session.cookie)?,
+        )))
+    })?;
+    result.ok_or_else(Session::changed)
 }
 
 pub(super) fn subscription() -> Result<(Subscription, String), String> {
-    let (result, _) = CACHE.get_or_init(Default::default).get(load, |session| {
-        let summary = fetch_usage_summary(&session.cookie)?;
-        let auth = fetch_auth_me(&session.cookie).unwrap_or_default();
-        Ok(Some(Subscription {
-            key: session.key,
-            summary,
-            auth,
-            period: String::new(),
-        }))
-    })?;
-    let info = result.ok_or_else(Session::changed)?;
+    let info = read_summary(
+        CACHE.get_or_init(Default::default),
+        load,
+        fetch_usage_summary,
+    )?;
     let cookie = verify(&info)?;
     Ok((info, cookie))
 }
@@ -138,6 +183,81 @@ pub(super) fn verify(info: &Subscription) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn session(key: u8) -> Result<Session, String> {
+        Ok(Session {
+            key: [key; 32],
+            cookie: "mock".into(),
+        })
+    }
+
+    #[test]
+    fn plan_only_reads_share_a_summary_without_fetching_a_profile() {
+        let cache = LiveCache::<Session>::default();
+        let plan = read_summary(&cache, || session(1), |_| Ok(UsageSummary::default())).unwrap();
+        assert!(plan.auth.get().is_none());
+        let full = read_summary(&cache, || session(1), |_| panic!("duplicate summary")).unwrap();
+        assert_eq!(plan.observed_at, full.observed_at);
+        assert_eq!(plan.period, full.period);
+        assert!(full.auth.get().is_none());
+        let profile = full.profile(|| {
+            Ok(AuthMe {
+                name: Some("Example".into()),
+                ..Default::default()
+            })
+        });
+        assert_eq!(profile.name.as_deref(), Some("Example"));
+        assert_eq!(
+            plan.profile(|| panic!("duplicate profile")).name,
+            profile.name
+        );
+        let other = read_summary(&cache, || session(2), |_| Ok(UsageSummary::default())).unwrap();
+        assert_ne!(other.period, plan.period);
+        assert!(other.auth.get().is_none());
+        assert!(other.profile(|| Err("offline".into())).name.is_none());
+        assert_eq!(cache.period(), Some(other.period));
+    }
+
+    #[test]
+    fn local_checks_retire_history_after_switch_or_logout_without_a_new_query() {
+        let cache = LiveCache::<Session>::default();
+        assert!(checked_period(&cache, || panic!("no prior reading")).is_none());
+        let read = || read_summary(&cache, || session(1), |_| Ok(UsageSummary::default())).unwrap();
+        let first = read().period;
+        assert_eq!(checked_period(&cache, || session(1)), Some(first.clone()));
+        assert_eq!(checked_period(&cache, || session(2)), None);
+        assert!(cache.period().is_none());
+        let second = read().period;
+        assert_ne!(first, second);
+        assert_eq!(checked_period(&cache, || Err("signed out".into())), None);
+        assert_ne!(read().period, second);
+        // An older check cannot retire the other account's successful refresh.
+        assert_eq!(
+            checked_period(&cache, || {
+                read_summary(&cache, || session(2), |_| Ok(UsageSummary::default())).unwrap();
+                session(1)
+            }),
+            None
+        );
+        assert!(checked_period(&cache, || session(2)).is_some());
+    }
+
+    #[test]
+    fn plan_response_from_an_earlier_login_is_rejected() {
+        let cache = LiveCache::<Session>::default();
+        let owner = std::cell::Cell::new(1);
+        let result = read_summary(
+            &cache,
+            || session(owner.get()),
+            |_| {
+                owner.set(2);
+                Ok(UsageSummary::default())
+            },
+        );
+        assert_eq!(result.err(), Some(Session::changed()));
+        assert_eq!(cache.period(), None);
+    }
+
     #[test]
     fn event_reads_recheck_login_without_a_subscription() {
         use std::cell::{Cell, RefCell};
@@ -193,15 +313,13 @@ mod tests {
                         })
                     },
                     |s| {
-                        Ok(Some(Subscription {
-                            key: s.key,
-                            period: String::new(),
-                            auth: Default::default(),
-                            summary: UsageSummary {
+                        Ok(Some(Subscription::new(
+                            s.key,
+                            UsageSummary {
                                 membership_type: Some(membership.into()),
                                 ..Default::default()
                             },
-                        }))
+                        )))
                     },
                 )
                 .unwrap()

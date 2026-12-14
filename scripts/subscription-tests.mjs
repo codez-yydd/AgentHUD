@@ -121,6 +121,10 @@ try {
           reset_at, end_at, total_tokens: (end_at - reset_at) / 2, requests: (end_at - reset_at) / 10,
         })).reverse();
       }
+      if (command === "refresh_cursor_quota") {
+        assert.equal(args?.req, undefined);
+        return true;
+      }
       if (command === "load_fx_rate") return 7;
       if (command === "get_trend") return [];
       if (command === "get_cursor_usage" || command === "get_cursor_usage_events") return partial;
@@ -133,6 +137,8 @@ try {
       };
       return {};
     } } };
+    assert.equal(await api.refreshCursorQuota(), true);
+    assert.deepEqual([...requests.keys()], ["refresh_cursor_quota"]);
     const windows = [[100, 120], [90, 120], [90, 110], [100, 120]].map(([fromMs, toMs]) => ({ fromMs, toMs }));
     const totals = await loadLocalTokenTotals("cursor", windows);
     assert.equal(totals.size, 3);
@@ -175,6 +181,12 @@ try {
     else globalThis.window = previousWindow;
   }
 
+  // Cockpit opened before first refresh. Logout must still retire the visible reading.
+  const emptyPeriod = { cursor: null };
+  const shown = { cursor: "signed-in" };
+  assert.deepEqual([...changedLoginSources(emptyPeriod, emptyPeriod, shown)], ["cursor"]);
+  assert.deepEqual([...changedLoginSources(emptyPeriod, shown, shown)], []);
+  assert.deepEqual([...changedLoginSources(emptyPeriod, { cursor: "other" }, shown)], ["cursor"]);
   const marker = { codex: "A", claude: null, providers: { minimax: "M", opencodego: "G" } };
   assert.deepEqual([...changedLoginSources({ cursor_usage: "old" }, { cursor_usage: "new" })], ["cursor_usage"]);
   assert.deepEqual([...changedLoginSources({ cursor_usage: "old" }, { cursor_usage: null })], ["cursor_usage"]);

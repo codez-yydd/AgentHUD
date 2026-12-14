@@ -23,7 +23,7 @@ import type { AgentQuotaSnapshot, CodexQuotaAnalysis, ProviderQuotaEntry } from 
 import {
   fetchClaudeUsage,
   fetchCodexUsage,
-  fetchCursorUsage,
+  refreshCursorQuota,
   fetchKimiUsage,
   fetchProviderQuota,
   fetchQuota,
@@ -97,6 +97,7 @@ function startOfDaysAgo(days: number, nowMs: number): number {
 }
 
 export interface QuotaCockpitRaw {
+  cursorPeriod?: string;
   series: CockpitSeries[];
   /** 有历史数据的来源集合（「暂无历史数据」名单 = 全集 − 这份） */
   sourcesWithData: Set<QuotaCockpitSource>;
@@ -200,8 +201,10 @@ export function useQuotaData(scope: QuotaScope): QuotaCockpitState {
     const accounts = accountsRes.status === "fulfilled" ? accountsRes.value : null;
     // History is ordered oldest first. Use the latest sample as the plan guard.
     codexReading.current = undefined;
+    let cursorPeriod: string | undefined;
     for (const row of agent) {
       if (row.source === "codex") codexReading.current = row;
+      if (row.source === "cursor") cursorPeriod = row.login_period;
     }
     loadCodex(reqId);
     // Skipped channels cannot hide a failure of the only enabled channel.
@@ -233,7 +236,7 @@ export function useQuotaData(scope: QuotaScope): QuotaCockpitState {
     for (const row of provider) {
       historySourcesRef.current.add(row.source as QuotaCockpitSource);
     }
-    setData({ series, sourcesWithData });
+    setData({ series, sourcesWithData, cursorPeriod });
     setLoading(false);
   }, [scope, t, loadCodex]);
 
@@ -282,10 +285,7 @@ export function useQuotaData(scope: QuotaScope): QuotaCockpitState {
     if (scope.cli.includes("cursor")) {
       tasks.push({
         name: sourceLabelOf("cursor"),
-        run: async () => {
-          const reading = await fetchCursorUsage(from, now);
-          return !!reading.plan || !hadReading("cursor");
-        },
+        run: async () => (await refreshCursorQuota()) || !hadReading("cursor"),
       });
     }
     if (scope.cli.includes("gemini")) {
@@ -356,7 +356,12 @@ export function useQuotaData(scope: QuotaScope): QuotaCockpitState {
     return () => { loadReqId.current++; };
   }, [resetAndRead]);
 
-  useLoginChange(resetAndRead, scope.cli.length > 0 || scope.providers.length > 0);
+  useLoginChange(
+    resetAndRead,
+    scope.cli.length > 0 || scope.providers.length > 0,
+    "quota",
+    data?.cursorPeriod ? { cursor: data.cursorPeriod } : undefined,
+  );
 
   useEffect(() => {
     let timer: number | undefined;

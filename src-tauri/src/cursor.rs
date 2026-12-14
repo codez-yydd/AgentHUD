@@ -1139,31 +1139,53 @@ impl CursorPlanInfo {
     pub(crate) fn total_only_pct(&self) -> Option<f64> {
         self.total_pct.filter(|_| self.auto_pct.is_none() && self.api_pct.is_none())
     }
+
+    pub(crate) fn quota_windows(
+        &self,
+        cycle_end: Option<&str>,
+    ) -> Vec<crate::agent_quota_history::AgentQuotaWindow> {
+        let reset_at = cycle_end.and_then(crate::parse_iso_ts_ms);
+        [
+            ("cursor_total", self.total_only_pct()),
+            ("cursor_auto", self.auto_pct),
+            ("cursor_api", self.api_pct),
+        ]
+        .into_iter()
+        .filter_map(|(key, pct)| Some(crate::agent_quota_history::AgentQuotaWindow {
+            key: key.into(),
+            used_pct: pct?,
+            reset_at,
+        }))
+        .collect()
+    }
 }
 
-/// The HUD only needs the current plan. Avoid fetching a month of events.
-pub(crate) struct HudPlan {
+/// The quota cockpit and HUD need the subscription only, without the
+/// signed-in user's profile, per-request events or derived daily spending.
+pub(crate) struct PlanReading {
+    pub observed_at: i64,
     pub plan: CursorPlanInfo,
     pub membership: Option<String>,
     pub cycle_end: Option<String>,
     pub period: String,
 }
 
-pub(crate) fn hud_plan() -> Option<HudPlan> {
-    let (subscription, _) = login::subscription().ok()?;
+pub(crate) fn fetch_plan() -> Result<Option<PlanReading>, String> {
+    let (subscription, _) = login::subscription()?;
     let summary = subscription.summary;
-    let plan = plan_from_summary(&summary)?;
-    Some(HudPlan {
+    Ok(plan_from_summary(&summary).map(|plan| PlanReading {
+        observed_at: subscription.observed_at,
         plan,
         membership: summary.membership_type,
         cycle_end: summary.billing_cycle_end,
         period: subscription.period,
-    })
+    }))
 }
 
 /// 拉取 Cursor 完整用量快照（套餐 + events 明细）
 pub fn fetch_cursor_snapshot(from_ms: i64, to_ms: i64) -> Result<CursorSnapshot, String> {
     let (subscription, cookie) = login::subscription()?;
+    let auth = subscription.profile(|| fetch_auth_me(&cookie));
     let summary = &subscription.summary;
     let plan = plan_from_summary(summary);
 
@@ -1226,7 +1248,6 @@ pub fn fetch_cursor_snapshot(from_ms: i64, to_ms: i64) -> Result<CursorSnapshot,
     });
 
     login::verify(&subscription)?;
-    let auth = subscription.auth;
     Ok(CursorSnapshot {
         login_period: subscription.period,
         logged_in: true,
@@ -1479,10 +1500,24 @@ mod tests {
         for case in crate::quota_samples::cases(include_str!("../fixtures/quota/cursor.json")) {
             let summary: UsageSummary = serde_json::from_value(case.input.clone()).unwrap();
             let (windows, _, balance) = quota_parts_from_summary(&summary);
-            case.check(&windows, balance.map(|b| b.amount));
-            let plan = plan_from_summary(&summary).unwrap();
-            assert_eq!(plan.total_only_pct(), windows.iter()
-                .find(|w| w.key == "cursor_total").and_then(|w| w.used_percent));
+            case.check(&windows, balance.as_ref().map(|b| b.amount));
+            let plan = plan_from_summary(&summary);
+            let readings = plan.as_ref()
+                .map(|p| p.quota_windows(summary.billing_cycle_end.as_deref()))
+                .unwrap_or_default();
+            case.check_values(readings.iter().map(|window| {
+                let key = match window.key.as_str() {
+                    "cursor_auto" => "auto",
+                    "cursor_api" => "api",
+                    "cursor_total" => "cursor_total",
+                    key => panic!("unknown window {key}"),
+                };
+                (key, window.used_pct, window.reset_at)
+            }), balance.map(|b| b.amount));
+            assert_eq!(
+                plan.as_ref().and_then(CursorPlanInfo::total_only_pct),
+                windows.iter().find(|w| w.key == "cursor_total").and_then(|w| w.used_percent)
+            );
         }
     }
 

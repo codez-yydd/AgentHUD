@@ -949,7 +949,10 @@ export default function IslandApp() {
         const wantedEdge = previewParams.get("edge");
         setEdge(isIslandEdge(wantedEdge) ? wantedEdge : state.config.edge ?? "top");
         setEnabled(state.enabled);
-        void getQuotaSnapshot().then((data) => alive && data && setUsage(data));
+        void getQuotaSnapshot().then((data) => {
+          // A live update may arrive while the initial login check is pending.
+          if (alive && data) setUsage(current => current ?? data);
+        });
         void getTodayUsage().then((data) => alive && data && setTodayUsage(data));
         void getWeather().then((data) => alive && data && setWeather(data));
         void getStocks().then((data) => alive && data && setStocks(data));

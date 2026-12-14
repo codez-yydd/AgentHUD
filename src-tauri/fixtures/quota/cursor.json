@@ -1,6 +1,24 @@
 [
   {
     "input": {
+      "membershipType": "pro_plus",
+      "billingCycleEnd": "2030-01-01T00:00:00Z",
+      "individualUsage": {
+        "plan": { "enabled": true, "autoPercentUsed": 0, "apiPercentUsed": 100, "totalPercentUsed": 50 }
+      }
+    },
+    "usedPercent": { "auto": 0, "api": 100 },
+    "resetMs": { "auto": 1893456000000, "api": 1893456000000 }
+  },
+  {
+    "input": {
+      "membershipType": "team",
+      "teamUsage": { "pooled": { "remaining": 900 } }
+    },
+    "usedPercent": {}
+  },
+  {
+    "input": {
       "membershipType": "pro",
       "individualUsage": {
         "plan": { "totalPercentUsed": 12.5 },
