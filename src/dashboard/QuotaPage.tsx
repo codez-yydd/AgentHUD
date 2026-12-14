@@ -354,7 +354,7 @@ export function QuotaPage({ onOpenTask }: { onOpenTask: (target: TaskReminder) =
                         label={t("dashboard.quota.windowLabel")}
                         options={selected.windows.map((w) => ({
                           value: w.key,
-                          label: windowLabel(t, w.key),
+                          label: windowLabel(t, w.key, selected.source),
                         }))}
                         value={effWindowKey}
                         onChange={setWindowKey}

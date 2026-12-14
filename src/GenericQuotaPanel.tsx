@@ -171,7 +171,7 @@ export function ProviderQuotaSection({
         <div className="p-card--frame p-crednote"><p>{t("credentials.guide.gemini")}</p></div>
       )}
       {quotaEntries.map((entry) => (
-        <QuotaEntryCard key={entry.credentialId} entry={entry} accent={accent} />
+        <QuotaEntryCard key={entry.credentialId} entry={entry} provider={provider} accent={accent} />
       ))}
     </>
   );

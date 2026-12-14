@@ -57,7 +57,10 @@ def _quota_protocol():
     if not _extended_quota_available():
         return 11
     grok = db.AGENT_QUOTA_WINDOWS.get("grok", ())
-    return 13 if {"weekly", "monthly", "credits"}.issubset(grok) else 12
+    if not {"weekly", "monthly", "credits"}.issubset(grok):
+        return 12
+    bailian = db.AGENT_QUOTA_WINDOWS.get("alibabatoken", ())
+    return 14 if {"credits", "hour5", "weekly", "monthly"}.issubset(bailian) else 13
 
 
 def _agent_quota_storage_available():
@@ -318,6 +321,7 @@ def sync():
         "max_snapshot_ts": max_snapshot_ts,
         "accepted_agent_quota_snapshots": accepted_agent_quota_snapshots,
         "max_agent_quota_snapshot_ts": max_agent_quota_snapshot_ts,
+        # 14 adds Alibaba Token Plan personal windows alongside team credits.
         # 13 adds Grok weekly and unspecified-period credit windows.
         # 12 adds Codex fixed 30-day and Cursor total quota windows.
         # 11 adds service tiers. 10 = 明细带请求状态字段（status / error_code /

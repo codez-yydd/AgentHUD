@@ -225,7 +225,7 @@ export function CockpitDeck({
           </div>
           <span className="db-qc-stat__meta" title={worst?.series.label}>
             {worst
-              ? `${worst.series.label} · ${windowLabel(t, worst.windowKey)}`
+              ? `${worst.series.label} · ${windowLabel(t, worst.windowKey, worst.series.source)}`
               : t("dashboard.quota.deckNoSamples")}
           </span>
           <div className="db-qc-stat__bar">

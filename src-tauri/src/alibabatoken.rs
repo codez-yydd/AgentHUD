@@ -13,13 +13,13 @@
 //!   IntlBroadScopeAspnGateway）&product=sfm_bailian&api=zeldaHttp.apikeyMgr.
 //!   /tokenplan/personal/api/v2/{usage,subscription,quota-config}，主机按站
 //!   分流（中国 bailian-cs.console.aliyun.com / 国际
-//!   bailian-singapore-cs.alibabacloud.com）；usage 给 5 小时/7 天滚动窗口
+//!   bailian-singapore-cs.alibabacloud.com）；usage 给 5 小时、7 天和月度窗口
 //!   百分比与重置时间，subscription 给套餐 specCode，quota-config 按套餐码
-//!   给 five_hour/weekly 总量。
+//!   给 five_hour/weekly/monthly 总量。
 //!
-//! 形态探测：先查 Team 订阅摘要——命中订阅（TotalCount>0 或有配额数值）时
+//! 形态探测：先查 Team 订阅摘要——返回有效的团队积分读数时
 //! 展示积分池单窗口；TotalCount==0 或 Team 查询失败时降级为 Personal/Solo
-//! 的 usage 双窗口（判定失败的形态仅 usage 窗口）。
+//! 的 usage 窗口（判定失败的形态仅 usage 窗口）。
 //!
 //! sec_token（Personal 网关部分账号必需，缺失时报
 //! `BailianGateway.Workspace.NotAuthorised`）：按 CodexBar 顺序尽力解析——
@@ -205,12 +205,13 @@ fn fetch_bundle(
     sec_token: Option<&str>,
 ) -> QuotaBundle {
     let team = fetch_team_summary_raw(agent, conf, cookie, csrf, sec_token);
-    let team_hit = parse_raw(&team)
-        .ok()
-        .and_then(|v| parse_team_summary(&v))
-        .map(|t| team_has_subscription(&t))
-        .unwrap_or(false);
-    if team_hit {
+    let stop_after_team = match parse_raw(&team) {
+        Ok(payload) => parse_team_summary(&payload).as_ref().is_some_and(team_has_subscription),
+        // A rejected session is terminal. Do not retry it against the personal APIs.
+        Err(Failure::Expired) => true,
+        Err(_) => false,
+    };
+    if stop_after_team {
         return QuotaBundle {
             team,
             usage: None,
@@ -399,7 +400,7 @@ fn success_payload_without_windows(body: &str) -> bool {
     if classify_payload(&v).is_err() {
         return false;
     }
-    find_first_obj_with_any_key(&v, &["per5HourPercentage", "per1WeekPercentage"]).is_none()
+    personal_usage_object(&v).is_none()
 }
 
 /// sec_token 尽力解析（带进程内缓存）：命中成功值（10 分钟 TTL）或失败记录
@@ -514,7 +515,7 @@ fn expand_json_strings(v: serde_json::Value) -> serde_json::Value {
 /// 弹性数值解析（数字 / 字符串数字，容忍千分位逗号，如 "1,200"）。
 fn num_field(v: &serde_json::Value) -> Option<f64> {
     match v {
-        serde_json::Value::String(s) => s.trim().replace(',', "").parse::<f64>().ok(),
+        serde_json::Value::String(s) => s.trim().replace(',', "").parse::<f64>().ok().filter(|n| n.is_finite()),
         _ => parse_flexible_f64(v),
     }
 }
@@ -942,18 +943,15 @@ const PLAN_NAME_KEYS: [&str; 18] = [
 struct TeamSummary {
     used: Option<f64>,
     total: Option<f64>,
-    remaining: Option<f64>,
     resets_at: Option<i64>,
     total_count: Option<f64>,
     plan_name: Option<String>,
 }
 
-/// Team 形态是否命中有效订阅（TotalCount>0 或存在任一配额数值）。
+/// A subscription count or a placeholder 0/0 alone is not a team reading.
 fn team_has_subscription(t: &TeamSummary) -> bool {
-    t.total_count.map_or(false, |c| c > 0.0)
-        || t.total.is_some()
-        || t.used.is_some()
-        || t.remaining.is_some()
+    t.total_count != Some(0.0)
+        && t.used.is_some_and(|used| used > 0.0 || t.total.is_some_and(|total| total > 0.0))
 }
 
 /// 解析 Team 订阅摘要（对齐源码 findSubscriptionSummary：优先进入 Data/data/
@@ -993,16 +991,13 @@ fn parse_team_summary(v: &serde_json::Value) -> Option<TeamSummary> {
             .and_then(num_field)
             .or_else(|| find_first_num(summary, keys))
     };
-    let total = direct_num(&TOTAL_QUOTA_KEYS);
-    let remaining = direct_num(&REMAINING_QUOTA_KEYS);
-    let mut used = direct_num(&USED_QUOTA_KEYS);
-    // used 缺失时按 total - remaining 回退（clamp 0，对齐源码）
-    if used.is_none() {
-        if let (Some(t), Some(r)) = (total, remaining) {
-            used = Some((t - r).max(0.0));
-        }
-    }
-    let total_count = direct_num(&SUBSCRIPTION_COUNT_KEYS);
+    let total = direct_num(&TOTAL_QUOTA_KEYS).filter(|t| *t >= 0.0);
+    let remaining = direct_num(&REMAINING_QUOTA_KEYS).filter(|r| *r >= 0.0);
+    let used = direct_num(&USED_QUOTA_KEYS).filter(|u| *u >= 0.0).or_else(|| {
+        total.zip(remaining).filter(|(t, r)| r <= t).map(|(t, r)| t - r)
+    });
+    let total_count = direct_num(&SUBSCRIPTION_COUNT_KEYS)
+        .or_else(|| find_first_num(v, &SUBSCRIPTION_COUNT_KEYS));
     let resets_at = RESET_DATE_KEYS
         .iter()
         .find_map(|k| get_any(summary, &[k]))
@@ -1033,14 +1028,13 @@ fn parse_team_summary(v: &serde_json::Value) -> Option<TeamSummary> {
     Some(TeamSummary {
         used,
         total,
-        remaining,
         resets_at,
         total_count,
         plan_name,
     })
 }
 
-// —— Personal/Solo usage 双窗口解析 ——
+// —— Personal/Solo 的滚动窗口与订阅月额度 ——
 
 /// 套餐码展示名（对齐源码 displayPlanName：常见档位首字母大写）。
 fn display_plan_name(plan_code: &str) -> String {
@@ -1059,73 +1053,44 @@ fn optional_payload(raw: Option<&(u16, Option<String>)>) -> Option<serde_json::V
     parse_raw(&Ok((*status, body.clone()))).ok()
 }
 
-/// 解析 Personal/Solo usage（对齐 AlibabaTokenPlanPersonalUsageParser）：
-/// usage 给 per5Hour/per1Week 百分比（0-1 比率）与重置时间；subscription 给
-/// specCode 套餐码；quota-config 按套餐码给 five_hour/weekly 总量。返回
-/// (plan 名, 1-2 个滚动窗口)；usage 无任何窗口字段时 None。
+fn personal_plan_code(raw: Option<&(u16, Option<String>)>) -> Option<String> {
+    let data = optional_payload(raw)?;
+    find_first_str(&data, &["specCode", "spec_code", "planName", "plan_name"])
+        .map(str::to_ascii_lowercase)
+}
+
+fn personal_usage_object(v: &serde_json::Value) -> Option<&serde_json::Value> {
+    find_first_obj_with_any_key(v, &["per5HourPercentage", "per1WeekPercentage", "per1MonthPercentage"])
+}
+
+/// Personal/Solo usage supplies each ratio and reset independently.
+/// Optional subscription metadata may add a plan name and per-tier totals.
 fn parse_personal_usage(
     usage_v: &serde_json::Value,
     subscription_raw: Option<&(u16, Option<String>)>,
     quota_config_raw: Option<&(u16, Option<String>)>,
 ) -> Option<(Option<String>, Vec<ProviderQuotaWindow>)> {
-    // 窗口字段所在对象（深度查找，data 包裹/JSON 字符串形态已展开）
-    let usage = find_first_obj_with_any_key(
-        usage_v,
-        &["per5HourPercentage", "per1WeekPercentage"],
-    )?;
-    let ratio_to_percent = |keys: &[&str]| {
-        get_any(usage, keys)
-            .and_then(num_field)
-            .map(|ratio| (ratio * 100.0).clamp(0.0, 100.0))
-    };
-    let five_percent = ratio_to_percent(&["per5HourPercentage"]);
-    let weekly_percent = ratio_to_percent(&["per1WeekPercentage"]);
-    if five_percent.is_none() && weekly_percent.is_none() {
-        return None;
-    }
-    let five_resets = get_any(usage, &["per5HourResetTime"]).and_then(parse_time_flexible);
-    let weekly_resets = get_any(usage, &["per1WeekResetTime"]).and_then(parse_time_flexible);
-
-    // 套餐码：subscription 载荷中含 specCode/spec_code/planName/plan_name 的
-    // 对象，按键序取第一个非空值并小写（展示时再映射）
-    let plan_code = optional_payload(subscription_raw)
-        .as_ref()
-        .and_then(|sub| find_first_obj_with_any_key(sub, &["specCode", "spec_code", "planName", "plan_name"]))
-        .and_then(|plan| {
-            ["specCode", "spec_code", "planName", "plan_name"]
-                .iter()
-                .find_map(|k| get_any(plan, &[k]))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_ascii_lowercase())
-        });
-    // 总量：quota-config 中以套餐码为键的对象（five_hour|fiveHour / weekly）
-    let totals = plan_code.as_deref().and_then(|code| {
-        optional_payload(quota_config_raw).as_ref().and_then(|cfg| {
-            find_first_value_for_any_key(cfg, &[code]).and_then(|quota| {
-                let five_hour = get_any(quota, &["five_hour", "fiveHour"]).and_then(num_field);
-                let weekly = get_any(quota, &["weekly"]).and_then(num_field);
-                if five_hour.is_none() && weekly.is_none() {
-                    None
-                } else {
-                    Some((five_hour, weekly))
-                }
-            })
-        })
-    });
-    let plan_name = plan_code
-        .map(|c| display_plan_name(&c))
-        .or_else(|| Some("Personal".to_string()));
-
-    // 双窗口：百分比来自 usage，总量来自 quota-config；used = total*percent/100
+    let usage = personal_usage_object(usage_v)?;
+    let plan_code = personal_plan_code(subscription_raw);
+    let config = optional_payload(quota_config_raw);
+    let totals = plan_code.as_deref()
+        .and_then(|code| find_first_value_for_any_key(config.as_ref()?, &[code]));
+    let plan_name = Some(plan_code.as_deref().map(display_plan_name)
+        .unwrap_or_else(|| "Personal".into()));
     let mut windows = Vec::new();
-    for (key, title, percent, total, resets_at) in [
-        ("hour5", "5h", five_percent, totals.and_then(|t| t.0), five_resets),
-        ("weekly", "7天", weekly_percent, totals.and_then(|t| t.1), weekly_resets),
+    for (key, title, ratio_key, reset_key, total_keys) in [
+        ("hour5", "5h", "per5HourPercentage", "per5HourResetTime", &["five_hour", "fiveHour"][..]),
+        ("weekly", "7天", "per1WeekPercentage", "per1WeekResetTime", &["weekly"][..]),
+        ("monthly", "月额度", "per1MonthPercentage", "per1MonthResetTime", &["monthly"][..]),
     ] {
-        let Some(percent) = percent else { continue };
-        let used = total.map(|t| ((t * percent / 100.0) * 100.0).round() / 100.0);
+        let Some(ratio) = usage.get(ratio_key).and_then(num_field).filter(|r| *r >= 0.0) else {
+            continue;
+        };
+        let percent = ratio.min(1.0) * 100.0;
+        let total = totals.and_then(|q| get_any(q, total_keys)).and_then(num_field)
+            .filter(|t| *t > 0.0);
+        let used = total.map(|t| (t * percent).round() / 100.0).filter(|u| u.is_finite());
+        let resets_at = usage.get(reset_key).and_then(parse_time_flexible).filter(|t| *t > 0);
         windows.push(ProviderQuotaWindow {
             key: key.to_string(),
             title: title.to_string(),
@@ -1199,14 +1164,16 @@ fn used_percent(used: Option<f64>, total: Option<f64>) -> Option<f64> {
 }
 
 /// 解析单凭证抓取结果 → 展示条目（纯函数）。
-/// 分支：Team 摘要命中订阅 → 积分池单窗口；TotalCount==0 → 降级 Personal
-/// usage 双窗口，仍无数据 → 「未找到有效的百炼 Token 包订阅」；Team 失败
+/// 分支：Team 摘要命中有效读数 → 积分池单窗口；TotalCount==0 → 降级 Personal
+/// usage 窗口，仍无数据 → 「未找到有效的百炼 Token 包订阅」；Team 失败
 ///（判定失败的形态）→ 降级仅 usage 窗口；401/403、登录标识 → expired；
 /// Workspace.NotAuthorised → 缺 sec_token 专属 error。
 fn entry_from_bundle(cred_id: &str, label: &str, bundle: &QuotaBundle) -> ProviderQuotaEntry {
     match parse_raw(&bundle.team) {
         Ok(team_v) => {
-            if let Some(team) = parse_team_summary(&team_v).filter(team_has_subscription) {
+            let summary = parse_team_summary(&team_v);
+            let no_team = summary.as_ref().is_some_and(|t| t.total_count == Some(0.0));
+            if let Some(team) = summary.filter(team_has_subscription) {
                 // Team 形态：积分池 used/total/remaining 作单窗口
                 return ProviderQuotaEntry {
                     credential_id: cred_id.to_string(),
@@ -1227,8 +1194,8 @@ fn entry_from_bundle(cred_id: &str, label: &str, bundle: &QuotaBundle) -> Provid
                     updated_at: now_ms(),
                 };
             }
-            // Team 成功但无订阅（TotalCount==0 等）→ Personal/Solo 形态
-            personal_entry(cred_id, label, bundle, true, None)
+            // An unreadable or incomplete team summary cannot prove there is no plan.
+            personal_entry(cred_id, label, bundle, no_team, None)
         }
         Err(Failure::Expired) => entry_expired(cred_id, label),
         Err(failure) => {
@@ -1263,9 +1230,7 @@ fn personal_entry(
             {
                 return fail("缺少控制台 sec_token，请从百炼订阅页请求中复制完整 Cookie".to_string());
             }
-            if no_subscription {
-                return fail("未找到有效的百炼 Token 包订阅".to_string());
-            }
+            // A successful empty team response says nothing about a failed personal query.
             // 两侧都失败：优先透传 usage 失败原因，退回 team 失败原因
             let message = failure_message(&failure)
                 .or_else(|| team_failure.as_ref().and_then(failure_message))
@@ -1284,7 +1249,8 @@ fn personal_entry(
                     message: None,
                     updated_at: now_ms(),
                 },
-                None if no_subscription => fail("未找到有效的百炼 Token 包订阅".to_string()),
+                None if no_subscription && personal_usage_object(&usage_v).is_none()
+                    && personal_plan_code(bundle.subscription.as_ref()).is_none() => fail("未找到有效的百炼 Token 包订阅".to_string()),
                 // usage 成功信封但持续无窗口字段（重试后仍瞬态空窗）
                 None => fail("百炼用量暂时不可用，请稍后重试".to_string()),
             }
@@ -1527,6 +1493,70 @@ mod tests {
         assert_eq!(entry.windows[0].used, None);
     }
 
+    #[test]
+    fn community_quota_samples() {
+        for case in crate::quota_samples::cases(include_str!("../fixtures/quota/alibabatoken.json")) {
+            let raw = |key: &str| case.input.get(key).map(|v| ok_tuple(&v.to_string()));
+            let entry = entry_from_bundle(CRED_ID, LABEL, &QuotaBundle {
+                team: Ok(raw("team").unwrap()),
+                usage: raw("usage").map(Ok),
+                subscription: raw("subscription"),
+                quota_config: raw("config"),
+            });
+            assert_eq!(entry.status, "ok");
+            case.check(&entry.windows, None);
+        }
+    }
+
+    #[test]
+    fn monthly_only_is_a_complete_reading_even_without_rolling_limits() {
+        let usage = r#"{"data":{"per1MonthPercentage":0.25,"per1MonthResetTime":1893456000}}"#;
+        assert!(!success_payload_without_windows(usage));
+        let result = entry_from_bundle(CRED_ID, LABEL, &QuotaBundle {
+            team: ok_raw(r#"{"Data":{"TotalCount":0,"usedQuota":0,"totalQuota":0}}"#),
+            subscription: Some(ok_tuple(r#"{"data":{"specCode":"standard"}}"#)),
+            quota_config: Some(ok_tuple(r#"{"standard":{"monthly":"45,000"}}"#)),
+            usage: Some(ok_raw(usage)),
+        });
+        assert_eq!(result.status, "ok");
+        assert_eq!(result.plan_name.as_deref(), Some("Standard"));
+        let window = &result.windows[0];
+        assert_eq!(window.key, "monthly");
+        assert_eq!(window.used, Some(11250.0));
+        assert_eq!(window.total, Some(45000.0));
+        assert_eq!(window.resets_at, Some(1893456000000));
+    }
+
+    #[test]
+    fn known_subscription_without_measurement_is_not_a_missing_plan() {
+        for (team, subscription) in [
+            (r#"{"Data":{"TotalCount":1}}"#, None),
+            (r#"{"Data":{"TotalCount":0}}"#, Some(ok_tuple(r#"{"specCode":"standard"}"#))),
+        ] {
+            let result = entry_from_bundle(CRED_ID, LABEL, &QuotaBundle {
+                team: ok_raw(team),
+                usage: Some(ok_raw(r#"{"data":{}}"#)),
+                subscription,
+                quota_config: None,
+            });
+            assert!(result.windows.is_empty());
+            assert!(result.message.unwrap().contains("暂时不可用"));
+        }
+    }
+
+    #[test]
+    fn team_count_alone_cannot_mask_a_valid_personal_plan() {
+        let result = entry_from_bundle(CRED_ID, LABEL, &QuotaBundle {
+            team: ok_raw(r#"{"Data":{"TotalCount":1}}"#),
+            usage: Some(ok_raw(r#"{"per1WeekPercentage":0,"per5HourPercentage":-1}"#)),
+            subscription: None,
+            quota_config: None,
+        });
+        assert_eq!(result.windows.len(), 1);
+        assert_eq!(result.windows[0].key, "weekly");
+        assert_eq!(result.windows[0].used_percent, Some(0.0));
+    }
+
     /// Team 成功但 TotalCount==0 且 Personal usage 无窗口字段 → error
     /// 「未找到有效的百炼 Token 包订阅」，不画窗口。
     #[test]
@@ -1665,7 +1695,7 @@ mod tests {
         assert!(msg.contains("网络错误或服务不可用"), "{msg}");
         assert!(!msg.contains("Cookie="), "错误消息不得含 Cookie 内容");
 
-        // usage 业务错误信封：Team 明确无订阅时无订阅文案优先（更准确的诊断）
+        // 团队无订阅不能说明个人版也没有订阅。保留个人接口的限流提示。
         let bundle = QuotaBundle {
             team: ok_raw(r#"{"successResponse":true,"Data":{"TotalCount":0}}"#),
             usage: Some(ok_raw(r#"{"successResponse":false,"errorMsg":"rate limited"}"#)),
@@ -1674,7 +1704,7 @@ mod tests {
         };
         let entry = entry_from_bundle(CRED_ID, LABEL, &bundle);
         assert_eq!(entry.status, "error");
-        assert_eq!(entry.message.as_deref(), Some("未找到有效的百炼 Token 包订阅"));
+        assert!(entry.message.unwrap().contains("rate limited"));
 
         // Team 失败（非认证类）+ usage 业务错误信封 → 透传服务端 message
         let bundle = QuotaBundle {

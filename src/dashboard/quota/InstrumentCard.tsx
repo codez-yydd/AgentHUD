@@ -184,11 +184,11 @@ export function InstrumentCard({
                 pct={row.remainingPct}
                 size={size}
                 tone={tone}
-                label={`${series.label} · ${windowLabel(t, row.windowKey)} · ${quotaPercentText(row.remainingPct)}%`}
+                label={`${series.label} · ${windowLabel(t, row.windowKey, series.source)} · ${quotaPercentText(row.remainingPct)}%`}
               />
               <span className="db-qc-gauge__label">
                 <span className="db-qc-gauge__window">
-                  {windowLabel(t, row.windowKey)}
+                  {windowLabel(t, row.windowKey, series.source)}
                 </span>
                 <span
                   className="db-qc-gauge__reset"
@@ -208,7 +208,7 @@ export function InstrumentCard({
         <div className="db-qc-instrument__spark-head">
           <span className="db-qc-instrument__spark-label">
             {t(series.source === "codex" ? "dashboard.quota.codexPeriod" : usesLoginPeriod(series.source) ? "dashboard.quota.loginPeriod" : "dashboard.quota.sparkLabel", {
-              window: windowLabel(t, primaryKey),
+              window: windowLabel(t, primaryKey, series.source),
             })}
           </span>
           <span className={`db-qc-risk db-qc-risk--${risk}`}>

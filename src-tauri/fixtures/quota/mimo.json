@@ -1,0 +1,44 @@
+[
+  {
+    "input": {"api": {
+      "object": "token_plan",
+      "quota": {"total_credits": 1000, "used_credits": 1, "remaining_credits": 999},
+      "period": {"end_at": "2030-01-01T00:00:00Z"}
+    }},
+    "usedPercent": {"credits": 0.1},
+    "resetMs": {"credits": 1893456000000}
+  },
+  {
+    "input": {"api": {"object": "token_plan", "quota": {"total_credits": 100, "used_credits": 105, "remaining_credits": 0}}},
+    "usedPercent": {"credits": 100}
+  },
+  {
+    "input": {
+      "balance": {"code": 0, "data": {"currency": "USD", "balance": 0}},
+      "detail": {"code": 0, "data": {"expired": false, "currentPeriodEnd": "2030-01-01T00:00:00Z"}},
+      "usage": {"code": 0, "data": {"monthUsage": {"items": [{"used": 0, "limit": 20}]}}}
+    },
+    "usedPercent": {"credits": 0},
+    "resetMs": {"credits": 1893456000000},
+    "balanceUsd": 0
+  },
+  {
+    "input": {"usage": {"code": 0, "data": {"monthUsage": {"items": [{"used": 5, "limit": 20}]}}}},
+    "usedPercent": {"credits": 25}
+  },
+  {
+    "input": {
+      "balance": {"code": 0, "data": {"currency": "USD", "balance": 12.5}},
+      "detail": {"code": 0, "data": {"expired": true}},
+      "usage": {"code": 0, "data": {"monthUsage": {"percent": 0.8}}}
+    },
+    "usedPercent": {},
+    "balanceUsd": 12.5
+  },
+  {
+    "input": {"usage": {"code": 0, "data": {"monthUsage": {
+      "percent": 0.6, "items": [{"used": 10, "limit": 10}, {"used": 2, "limit": 10}]
+    }}}},
+    "usedPercent": {"credits": 60}
+  }
+]

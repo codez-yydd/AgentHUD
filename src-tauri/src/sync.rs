@@ -158,6 +158,9 @@ pub struct SyncConfig {
     /// Independent so a newer monthly reading cannot skip credits after upgrade.
     #[serde(default)]
     pub last_uploaded_grok_quota_ts: i64,
+    /// Protocol 14 adds personal windows previously dropped by credits-only servers.
+    #[serde(default)]
+    pub last_uploaded_bailian_quota_ts: i64,
     /// 上次成功同步的毫秒时间戳。
     #[serde(default)]
     pub last_sync_at: i64,
@@ -199,6 +202,7 @@ impl Default for SyncConfig {
             last_uploaded_extended_quota_ts: 0,
             last_uploaded_provider_quota_ts: 0,
             last_uploaded_grok_quota_ts: 0,
+            last_uploaded_bailian_quota_ts: 0,
             last_sync_at: 0,
         }
     }
@@ -584,6 +588,20 @@ fn provider_quota_cursor_after(
 
 const EXTENDED_QUOTA_PROTO: u32 = 12;
 const GROK_QUOTA_PROTO: u32 = 13;
+const BAILIAN_QUOTA_PROTO: u32 = 14;
+
+fn confirm_provider_windows(
+    cfg: &mut SyncConfig,
+    maxima: crate::provider_quota_history::UploadCursors,
+    response_proto: u32,
+) {
+    if let Some(ts) = maxima.grok.filter(|_| response_proto >= GROK_QUOTA_PROTO) {
+        cfg.last_uploaded_grok_quota_ts = ts;
+    }
+    if let Some(ts) = maxima.bailian.filter(|_| response_proto >= BAILIAN_QUOTA_PROTO) {
+        cfg.last_uploaded_bailian_quota_ts = ts;
+    }
+}
 
 #[derive(Default)]
 struct QuotaBatch {
@@ -682,24 +700,18 @@ pub fn upload_incremental() -> Result<SyncOutcome, String> {
     // 来自上一次 /sync 响应的 proto 字段，未知或过期（30 分钟）时重探一轮：
     // 附带发送一次并按响应更新缓存；确认不支持期间跳过附加（零冗余流量），
     // 服务端升级后最长 30 分钟自动恢复上传。
-    let mut pending_provider_quota_snapshots = Vec::new();
-    if should_attach_provider_snapshots() {
-        pending_provider_quota_snapshots =
-            crate::provider_quota_history::load_after(
-                cfg.last_uploaded_provider_quota_ts,
-                (zcode_proto >= GROK_QUOTA_PROTO).then_some(cfg.last_uploaded_grok_quota_ts),
-            ).unwrap_or_default();
-    }
-    let grok_max_ts = pending_provider_quota_snapshots
-        .iter()
-        .filter(|s| crate::provider_quota_history::needs_grok_credits(s))
-        .map(|s| s.ts)
-        .max();
-    let provider_quota_max_ts = pending_provider_quota_snapshots
-        .iter()
-        .filter(|s| !crate::provider_quota_history::needs_grok_credits(s))
-        .map(|snapshot| snapshot.ts)
-        .max();
+    use crate::provider_quota_history::UploadCursors;
+    let mut pending_provider_quota_snapshots = if should_attach_provider_snapshots() {
+        crate::provider_quota_history::load_after(UploadCursors {
+            standard: Some(cfg.last_uploaded_provider_quota_ts),
+            grok: (zcode_proto >= GROK_QUOTA_PROTO).then_some(cfg.last_uploaded_grok_quota_ts),
+            bailian: (zcode_proto >= BAILIAN_QUOTA_PROTO).then_some(cfg.last_uploaded_bailian_quota_ts),
+        }).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let provider_max = UploadCursors::maxima(&pending_provider_quota_snapshots);
+    let provider_quota_max_ts = provider_max.standard;
 
     // ===== 阶段一：zcode 明细（records 固定 source="zcode"）=====
     let has_zcode_db = db::db_path().is_ok();
@@ -799,9 +811,7 @@ pub fn upload_incremental() -> Result<SyncOutcome, String> {
         }
         if first_batch {
             agent_batch.confirm_extended(&mut cfg, resp.proto);
-            if let Some(ts) = grok_max_ts.filter(|_| resp.proto >= GROK_QUOTA_PROTO) {
-                cfg.last_uploaded_grok_quota_ts = ts;
-            }
+            confirm_provider_windows(&mut cfg, provider_max, resp.proto);
         }
         // Agent 额度快照只有 proto >= 3 的服务端真正接收；旧服务端会忽略
         // 新字段，此时保留本地游标，升级服务端后自动补传。
@@ -954,6 +964,7 @@ fn merge_config_for_save(
     merged.last_uploaded_provider_quota_ts = ran.last_uploaded_provider_quota_ts;
     merged.last_uploaded_extended_quota_ts = ran.last_uploaded_extended_quota_ts;
     merged.last_uploaded_grok_quota_ts = ran.last_uploaded_grok_quota_ts;
+    merged.last_uploaded_bailian_quota_ts = ran.last_uploaded_bailian_quota_ts;
     merged.last_sync_at = latest.last_sync_at.max(ran.last_sync_at);
     Some(merged)
 }
@@ -3028,6 +3039,7 @@ mod tests {
         ran.last_uploaded_provider_quota_ts = 16;
         ran.last_uploaded_extended_quota_ts = 17;
         ran.last_uploaded_grok_quota_ts = 18;
+        ran.last_uploaded_bailian_quota_ts = 19;
         ran.last_sync_at = 123_456;
         ran.speed_evidence_version = 1;
         ran.timing_fields_version = 1;
@@ -3068,6 +3080,7 @@ mod tests {
         assert_eq!(merged.last_uploaded_provider_quota_ts, 16);
         assert_eq!(merged.last_uploaded_extended_quota_ts, 17);
         assert_eq!(merged.last_uploaded_grok_quota_ts, 18);
+        assert_eq!(merged.last_uploaded_bailian_quota_ts, 19);
         assert_eq!(merged.last_sync_at, 123_456);
         // 本轮运行结果携带的能力标记也取本轮值（盘上旧值 0 不覆盖）
         assert_eq!(merged.speed_evidence_version, 1);
@@ -3106,12 +3119,13 @@ mod tests {
             "timing_fields_version 应随断开归零（重连旧服务端升级后仍能触发一次）"
         );
         // 额度快照通道的游标不属于「来源明细」，reset_source_cursors 刻意不动
-        const SNAPSHOT_CURSORS: [&str; 5] = [
+        const SNAPSHOT_CURSORS: [&str; 6] = [
             "last_uploaded_snapshot_ts",
             "last_uploaded_agent_quota_snapshot_ts",
             "last_uploaded_provider_quota_ts",
             "last_uploaded_extended_quota_ts",
             "last_uploaded_grok_quota_ts",
+            "last_uploaded_bailian_quota_ts",
         ];
         let mut checked = 0usize;
         for (key, value) in after.iter() {
@@ -3257,10 +3271,20 @@ mod tests {
         assert_eq!(next.legacy_max, Some(15));
     }
 
-    // ===== provider 快照游标门控（proto 7）=====
+    // The protocol can change between the capability probe and the upload.
+    #[test]
+    fn personal_cursor_waits_for_an_acknowledgement_from_a_capable_server() {
+        let mut cfg = SyncConfig::default();
+        let maxima = crate::provider_quota_history::UploadCursors {
+            grok: Some(50), bailian: Some(30), standard: None,
+        };
+        confirm_provider_windows(&mut cfg, maxima, 13);
+        assert_eq!(cfg.last_uploaded_grok_quota_ts, 50);
+        assert_eq!(cfg.last_uploaded_bailian_quota_ts, 0);
+        confirm_provider_windows(&mut cfg, maxima, 14);
+        assert_eq!(cfg.last_uploaded_bailian_quota_ts, 30);
+    }
 
-    /// proto < 7 的服务端会按白名单静默丢弃新 source：此时游标必须原地不动，
-    /// 否则未确认的 provider 快照永久丢失（codex 在 proto < 2 不推进的同款语义）。
     #[test]
     fn provider_cursor_holds_when_proto_below_7() {
         assert_eq!(

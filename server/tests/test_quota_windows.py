@@ -34,14 +34,36 @@ class QuotaWindows(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         return response.json
 
-    def test_protocol_requires_both_windows(self):
+    def test_protocol_requires_all_windows(self):
         for source, key in (("codex", "codex_30d"), ("cursor", "cursor_total")):
             with patch.dict(db.AGENT_QUOTA_WINDOWS, {source: db.AGENT_QUOTA_WINDOWS[source] - {key}}):
                 self.assertEqual(self.send()["proto"], 11)
         for key in ("weekly", "credits", "monthly"):
             with patch.dict(db.AGENT_QUOTA_WINDOWS, {"grok": db.AGENT_QUOTA_WINDOWS["grok"] - {key}}):
                 self.assertEqual(self.send()["proto"], 12)
-        self.assertEqual(self.send()["proto"], 13)
+        for key in ("hour5", "weekly", "monthly", "credits"):
+            windows = db.AGENT_QUOTA_WINDOWS["alibabatoken"] - {key}
+            with patch.dict(db.AGENT_QUOTA_WINDOWS, {"alibabatoken": windows}):
+                self.assertEqual(self.send()["proto"], 13)
+        self.assertEqual(self.send()["proto"], 14)
+
+    def test_personal_windows_replace_empty_legacy_reading_on_replay(self):
+        source = "alibabatoken"
+        personal = {"source": source, "ts": 42, "label": "A", "plan_name": "Standard",
+                    "windows": [{"key": key, "used_pct": pct, "reset_at": 1893456000000}
+                                for key, pct in [("hour5", 0), ("weekly", 0.5), ("monthly", 25)]]}
+        team = {"source": source, "ts": 42, "label": "B",
+                "windows": [{"key": "credits", "used_pct": 80}]}
+        with patch.dict(db.AGENT_QUOTA_WINDOWS, {source: {"credits"}}):
+            self.assertEqual(self.send(personal, team)["proto"], 13)
+        self.assertEqual(self.send(personal)["accepted_agent_quota_snapshots"], 3)
+        self.assertEqual(self.send(personal, team)["accepted_agent_quota_snapshots"], 0)
+        snapshots = self.client.get("/agent-quota-snapshots?source=" + source,
+                                    headers=self.headers).json["snapshots"]
+        self.assertEqual(len(snapshots), 2)
+        by_label = {s["label"]: s["windows"] for s in snapshots}
+        self.assertCountEqual(by_label["A"], personal["windows"])
+        self.assertEqual([w["key"] for w in by_label["B"]], ["credits"])
 
     def test_grok_credits_and_weekly_retry(self):
         rows = [{"source": "grok", "ts": ts, "label": "Grok CLI",

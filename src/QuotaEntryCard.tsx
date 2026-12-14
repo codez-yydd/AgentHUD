@@ -6,7 +6,7 @@
  * 不变：窗口统一按「剩余」展示（条长 / 百分比 / 三档色都按剩余，
  * usedPercent 是已用口径，渲染层取补数），绝对值另起「已用 N / 总量」。
  */
-import { claudeSpending } from "./agentQuota";
+import { claudeSpending, tokenPlanWindowLabel } from "./agentQuota";
 import { useState, type ReactNode } from "react";
 import type { MessageKey } from "./i18n";
 import { useI18n } from "./i18n";
@@ -82,6 +82,7 @@ const WINDOW_TITLE_KEYS: Record<string, MessageKey> = {
  *  - title：卡头标题行的悬浮提示（如账号邮箱）。 */
 export function QuotaEntryCard({
   entry,
+  provider,
   accent,
   compact = false,
   isCurrent = false,
@@ -90,6 +91,7 @@ export function QuotaEntryCard({
   title,
 }: {
   entry: ProviderQuotaEntry;
+  provider?: string;
   accent: string;
   /** compact（任务 Q）：透传 QuotaCard——不画环，标题行 + 单行窗口行
    *  （汇总页 Kimi 凭证分组用）；不传（默认）保持带环卡不变。 */
@@ -132,7 +134,7 @@ export function QuotaEntryCard({
   // 无百分比只有绝对值的窗口不画条，文字照旧显示绝对值本身。
   const rows: QuotaCardRow[] = entry.windows.map((w) => {
     const titleKey = WINDOW_TITLE_KEYS[w.key];
-    const label = titleKey ? t(titleKey) : w.title;
+    const label = tokenPlanWindowLabel(t, provider, w.key) ?? (titleKey ? t(titleKey) : w.title);
     if (w.key === "extra_usage") {
       const spending = claudeSpending({ extra_used: w.used, extra_limit: w.total, extra_pct: w.usedPercent }, t);
       const only = entry.windows.length === 1;
@@ -185,14 +187,18 @@ export function QuotaEntryCard({
   // 是说明文字（中性灰，例：本地估算条目的「本地用量估算，非官方额度数据」、
   // 本地登录条目的「当前账号没有生效的订阅」。这类 message 以前只在
   // error/expired 时渲染，等于静默丢弃了这些说明）。显示条件与改版前一致。
-  const notice = entry.message
+  const noticeText = provider === "mimo" && entry.status === "ok" && entry.message
+    ? t(!entry.balance ? "credentials.mimo.walletUnavailable"
+        : entry.planName ? "credentials.mimo.usageUnavailable" : "credentials.mimo.expiredPlan")
+    : entry.message;
+  const notice = noticeText
     ? isError
       ? {
           tone: "danger" as const,
           text: <>⚠ {entry.message}</>,
           title: entry.message,
         }
-      : { tone: "neutral" as const, text: entry.message, title: entry.message }
+      : { tone: "neutral" as const, text: noticeText, title: noticeText }
     : undefined;
 
   // foot：按量余额（充值型 provider）。「余额」标签 + 金额 + 拆分小字，

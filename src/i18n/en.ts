@@ -1208,6 +1208,12 @@ export const en: typeof zh = {
     //      sent by the Rust provider modules are hardcoded Chinese, translated
     //      here for the English UI. Unknown keys fall back to the Rust title.)
     //      zh picks the most common wording across providers. =====
+    "credentials.tokenPlan.monthly": "Billing month",
+    "credentials.tokenPlan.weekly": "7-day quota",
+    "credentials.tokenPlan.team": "Team credits",
+    "credentials.mimo.walletUnavailable": "Balance unavailable. Showing current plan usage.",
+    "credentials.mimo.usageUnavailable": "Plan usage unavailable. Showing account balance.",
+    "credentials.mimo.expiredPlan": "Plan expired. Showing account balance.",
     "credentials.windowTitle.hour5": "5-hour",
     "credentials.windowTitle.weekly": "Weekly",
     "credentials.windowTitle.monthly": "Monthly",
@@ -1343,11 +1349,11 @@ export const en: typeof zh = {
     "credentials.guide.longcat":
       "Sign in to longcat.chat → open the platform/usage page → copy the Cookie request header of any request (or the whole \"Copy as cURL\") from the F12 Network panel → paste it here; token quota and fuel-package balance will appear automatically.",
     "credentials.guide.mimo":
-      "Either way works: (1) Token Plan API key — get a dedicated tp- key from the Token Plan console of the Xiaomi MiMo platform, choose \"API Key\" as the credential type, and pick the region (China / Singapore) that matches the API host shown in your console; current credit usage and the reset time will appear automatically, no browser needed. (2) Cookie — sign in to the Xiaomi MiMo platform (platform.xiaomimimo.com) → copy the Cookie request header of any request (or the whole \"Copy as cURL\", which must include both api-platform_serviceToken and userId) from the F12 Network panel → paste it here; your account balance and current credit usage will appear automatically.",
+      "Either way works: (1) Token Plan API key — get a dedicated tp- key from the Token Plan console of the Xiaomi MiMo platform, choose \"API Key\" as the credential type, and pick the region (China / Singapore) that matches the API host shown in your console; current credit usage and the reset time will appear automatically, no browser needed. (2) Cookie — sign in to the Xiaomi MiMo platform (platform.xiaomimimo.com) → copy the Cookie request header of any request (or the whole \"Copy as cURL\", which must include both api-platform_serviceToken and userId) from the F12 Network panel → paste it here; AgentHUD displays your balance and plan usage independently.",
     "credentials.guide.alibaba":
       "Create a DashScope API key under \"API-KEY Management\" in the Alibaba Cloud Model Studio console (China: bailian.console.aliyun.com / Global: modelstudio.console.alibabacloud.com — pick the region matching your credential), subscribe to a Coding Plan (Tongyi Lingma), and paste it here; 5-hour/weekly/monthly usage will appear automatically.",
     "credentials.guide.alibabatoken":
-      "Sign in to the Alibaba Cloud Bailian console subscription page (China: bailian.console.aliyun.com / Global: modelstudio.console.alibabacloud.com — pick the region matching your credential) → filter \"tokenplan\" requests in the F12 Network panel → copy the Cookie request header of that request (or the whole \"Copy as cURL\") → paste it here; the Team credit pool or Personal/Solo 5-hour/7-day rolling usage will appear automatically (Personal/Solo needs the Cookie of a request under the quota host bailian-cs.console.aliyun.com / bailian-singapore-cs.alibabacloud.com).",
+      "Sign in to the Alibaba Cloud Bailian console subscription page (China: bailian.console.aliyun.com / Global: modelstudio.console.alibabacloud.com — pick the region matching your credential) → filter \"tokenplan\" requests in the F12 Network panel → copy the Cookie request header of that request (or the whole \"Copy as cURL\") → paste it here; AgentHUD shows the team credit pool or the 5-hour, 7-day and billing-month quotas reported for Personal/Solo (Personal/Solo needs the Cookie of a request under the quota host bailian-cs.console.aliyun.com / bailian-singapore-cs.alibabacloud.com).",
     "credentials.guide.stepfun":
       "Sign in to the StepFun platform (platform.stepfun.com) → find any Dashboard request in the F12 Network panel → copy the Oasis-Token value from the request Cookie and paste it here; 5-hour/weekly usage or subscription/top-up credit balances will appear automatically.",
     "credentials.guide.doubao":

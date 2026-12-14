@@ -2,13 +2,16 @@
  * 额度驾驶舱页的展示格式化小工具：窗口标签 / 相对时间 / 倒计时。
  * 与页面取数、聚合分离，供控制台、仪表卡、重置序列等子组件共用。
  */
+import { tokenPlanWindowLabel } from "../../agentQuota";
 import { formatCountdownCore } from "../../format";
 import type { TFn } from "../../i18n";
 import type { QuotaRisk } from "./model";
 
 /** 窗口档位标签：已知键（含常见的 provider 特有键 credits）走词条，
  *  其余未知键原样展示 */
-export function windowLabel(t: TFn, key: string): string {
+export function windowLabel(t: TFn, key: string, source?: string): string {
+  const planLabel = tokenPlanWindowLabel(t, source, key);
+  if (planLabel) return planLabel;
   switch (key) {
     case "qoder_org":
     case "interval":

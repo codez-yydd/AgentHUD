@@ -180,6 +180,7 @@ export function ProviderAccountsSection({
               <QuotaEntryCard
                 key={entry.credentialId}
                 entry={entry}
+                provider={provider}
                 accent={accent}
               />
             ))}

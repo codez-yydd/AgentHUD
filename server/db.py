@@ -169,7 +169,7 @@ AGENT_QUOTA_WINDOWS = {
     "mimo": {"credits"},
     "stepfun": {"sub_credits", "topup_credits"},
     "grok": {"monthly", "weekly", "credits"},
-    "alibabatoken": {"credits"},
+    "alibabatoken": {"credits", "hour5", "weekly", "monthly"},
 }
 
 SCHEMA_CONFIG = """

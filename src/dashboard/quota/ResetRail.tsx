@@ -77,7 +77,7 @@ export function ResetRail({
                       className="db-qc-reset__meta"
                       title={formatDateTime(item.resetAt)}
                     >
-                      {windowLabel(t, item.windowKey)} ·{" "}
+                      {windowLabel(t, item.windowKey, item.series.source)} ·{" "}
                       {formatResetStamp(item.resetAt)}
                     </span>
                     <div className="db-qc-reset__meter" aria-hidden>

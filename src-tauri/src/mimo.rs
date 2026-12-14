@@ -9,7 +9,7 @@
 //!
 //! A. Cookie 通道端点（对齐 CodexBar MiMoUsageFetcher，单一域名无区域之分，
 //!    该形态下 region 字段被有意忽略）：
-//! - 余额（必需成功）：GET `{BASE}/balance`
+//! - 余额（与套餐用量分别解析）：GET `{BASE}/balance`
 //! - Token 套餐详情（失败静默）：GET `{BASE}/tokenPlan/detail`
 //! - Token 套餐用量（失败静默）：GET `{BASE}/tokenPlan/usage`
 //!   BASE = https://platform.xiaomimimo.com/api/v1
@@ -37,7 +37,7 @@
 //! - tokenPlan/detail：`data{planCode, currentPeriodEnd:"yyyy-MM-dd HH:mm:ss"
 //!   (UTC), expired}`（planCode → plan_name，periodEnd → 窗口重置时间）；
 //! - tokenPlan/usage：`data{monthUsage:{percent(0-1), items:[{name, used,
-//!   limit, percent(0-1)}]}}` 取 items[0] →「当前积分」窗（percent 0-1，
+//!   limit, percent(0-1)}]}}` 单项取该项，多个项目只取月度汇总（percent 0-1，
 //!   usedPercent=percent*100）。
 //!
 //! 错误映射（对齐 CodexBar）：HTTP 401/403 → expired；响应体为 HTML（会话
@@ -71,7 +71,7 @@ const REQUIRED_COOKIES: [&str; 2] = ["api-platform_serviceToken", "userId"];
 // 网络层（ureq 同步；调用方 spawn_blocking）
 // ============================================================
 
-/// 单凭证三端点的抓取结果（balance 必需，detail/usage 失败静默为 None）。
+/// 单凭证三端点的抓取结果（保留余额与用量各自的查询结果）。
 struct QuotaBundle {
     balance: Result<(u16, Option<String>), String>,
     detail: Option<(u16, Option<String>)>,
@@ -133,11 +133,17 @@ fn fetch_cookie_entry(
 /// 抓取单凭证的三端点（balance 失败保留原始 Result 供状态判定；
 /// detail/usage 对齐 CodexBar 的 `try?` 语义，任何失败静默为 None）。
 fn fetch_bundle(agent: &ureq::Agent, cookie: &str) -> QuotaBundle {
-    QuotaBundle {
+    let mut bundle = QuotaBundle {
         balance: fetch_api_raw(agent, "balance", cookie),
-        detail: fetch_api_raw(agent, "tokenPlan/detail", cookie).ok(),
-        usage: fetch_api_raw(agent, "tokenPlan/usage", cookie).ok(),
+        detail: None,
+        usage: None,
+    };
+    if matches!(bundle.balance, Ok((401 | 403, _))) {
+        return bundle;
     }
+    bundle.detail = fetch_api_raw(agent, "tokenPlan/detail", cookie).ok();
+    bundle.usage = fetch_api_raw(agent, "tokenPlan/usage", cookie).ok();
+    bundle
 }
 
 /// 单端点请求（网络层）：GET `{BASE}/{path}`，头为浏览器仿真 + x-timeZone。
@@ -169,8 +175,9 @@ fn fetch_api_raw(
 fn has_required_cookies(cookie: &str) -> bool {
     REQUIRED_COOKIES.iter().all(|required| {
         cookie.split(';').any(|part| {
-            let name = part.split('=').next().unwrap_or("").trim();
-            name.eq_ignore_ascii_case(required)
+            part.split_once('=').is_some_and(|(name, value)| {
+                name.trim().eq_ignore_ascii_case(required) && !value.trim().is_empty()
+            })
         })
     })
 }
@@ -191,13 +198,12 @@ fn envelope_failure(code: f64, message: Option<&str>) -> (String, String) {
     ("error".to_string(), format!("MiMo 平台返回错误: {reason}"))
 }
 
-/// percent（0-1）→ 已用百分比：percent*100，clamp 0-100，保留两位小数
-///（消除浮点尾差，展示口径）；越出 0-1 视为脏值（None）。
+/// Keep tiny nonzero ratios intact until presentation.
 fn used_percent_from_ratio(ratio: f64) -> Option<f64> {
     if !(0.0..=1.0).contains(&ratio) {
         return None;
     }
-    Some(((ratio * 100.0).clamp(0.0, 100.0) * 100.0).round() / 100.0)
+    Some(ratio * 100.0)
 }
 
 /// region → Token Plan API 根（纯函数，便于单测）："sgp" 走新加坡站，其余
@@ -318,8 +324,8 @@ fn entry_from_token_plan(
         vec![ProviderQuotaWindow {
             key: "credits".to_string(),
             title: "当前积分".to_string(),
-            // 已用百分比（保留两位小数，与 Cookie 通道的展示口径一致）
-            used_percent: Some(((plan.used / plan.total) * 100.0 * 100.0).round() / 100.0),
+            // Keep the actual counts, but cap the gauge for history and sync.
+            used_percent: Some((plan.used / plan.total * 100.0).min(100.0)),
             used: Some(plan.used),
             total: Some(plan.total),
             unit: Some("积分".to_string()),
@@ -341,28 +347,8 @@ fn entry_from_token_plan(
     }
 }
 
-/// 解析单凭证抓取结果 → 展示条目（纯函数，网络无关，单测直接构造输入）。
-/// 分支优先级：缺必需 cookie/网络失败(error) > 401/403(expired) > 非 200
-/// (error) > HTML 登录页(expired，会话过期重定向落点) > body 解析失败(error)
-/// > 信封非 0（401/403 → expired，其余 → error）> 缺余额数据(error) >
-/// 成功(ok + 余额 + 可选 Token 套餐窗)。
-fn entry_from_bundle(
-    cred_id: &str,
-    label: &str,
-    bundle: &QuotaBundle,
-) -> ProviderQuotaEntry {
-    // 失败条目构造（windows 恒空；message 承载原因）
-    let fail = |status: &str, message: String| ProviderQuotaEntry {
-        credential_id: cred_id.to_string(),
-        label: label.to_string(),
-        status: status.to_string(),
-        windows: vec![],
-        balance: None,
-        plan_name: None,
-        message: Some(message),
-        updated_at: now_ms(),
-    };
-
+fn parse_balance(bundle: &QuotaBundle) -> Result<ProviderQuotaBalance, (String, String)> {
+    let fail = |status: &str, message: String| Err((status.to_string(), message));
     let Ok((http_status, body)) = &bundle.balance else {
         return fail("error", format!("MiMo 额度{}", bundle.balance.as_ref().unwrap_err()));
     };
@@ -392,7 +378,11 @@ fn entry_from_bundle(
         return fail("error", "MiMo 额度响应解析失败".to_string());
     };
     // 业务信封：code != 0 按语义分流
-    let code = num_any(&v, &["code"]).unwrap_or(0.0);
+    let code = match num_any(&v, &["code"]) {
+        Some(code) => code,
+        None if v.get("code").is_none() => 0.0,
+        None => return fail("error", "MiMo 余额响应状态异常".into()),
+    };
     if code != 0.0 {
         let message = get_any(&v, &["message"]).and_then(|m| m.as_str());
         let (status, reason) = envelope_failure(code, message);
@@ -413,45 +403,70 @@ fn entry_from_bundle(
     else {
         return fail("error", "MiMo 额度响应缺少余额数据".to_string());
     };
-    let balance = ProviderQuotaBalance {
+    Ok(ProviderQuotaBalance {
         amount,
-        currency: currency.clone(),
+        currency,
         // paid/granted 拆分：cashBalance → toppedUp、giftBalance → granted
         granted: num_any(data, &["giftBalance"]),
         topped_up: num_any(data, &["cashBalance"]),
         total_cost: None,
-    };
+    })
+}
 
-    // Token 套餐（非致命）：detail 给 plan 名与周期结束，usage 给当前积分窗
-    let (plan_name, period_end) = bundle
-        .detail
-        .as_ref()
-        .and_then(|(status, body)| parse_token_plan_detail(*status, body.as_deref()))
-        .unwrap_or((None, None));
-
-    let usage_window = bundle.usage.as_ref().and_then(|(status, body)| {
-        parse_token_plan_usage(*status, body.as_deref(), period_end)
-    });
-
-    ProviderQuotaEntry {
-        credential_id: cred_id.to_string(),
-        label: label.to_string(),
-        status: "ok".to_string(),
-        windows: usage_window.into_iter().collect(),
-        balance: Some(balance),
-        plan_name,
+fn entry_from_bundle(cred_id: &str, label: &str, bundle: &QuotaBundle) -> ProviderQuotaEntry {
+    let mut entry = ProviderQuotaEntry {
+        credential_id: cred_id.into(),
+        label: label.into(),
+        status: "ok".into(),
+        windows: vec![],
+        balance: None,
+        plan_name: None,
         message: None,
         updated_at: now_ms(),
+    };
+    let balance_error = match parse_balance(bundle) {
+        Ok(balance) => {
+            entry.balance = Some(balance);
+            None
+        }
+        Err((status, message)) if status == "expired" => {
+            entry.status = status;
+            entry.message = Some(message);
+            return entry;
+        }
+        Err((_, message)) => Some(message),
+    };
+    let (name, reset, expired) = bundle.detail.as_ref()
+        .and_then(|(status, body)| parse_token_plan_detail(*status, body.as_deref()))
+        .unwrap_or_default();
+    if !expired {
+        entry.plan_name = name;
+        if let Some((status, body)) = &bundle.usage {
+            entry.windows.extend(parse_token_plan_usage(*status, body.as_deref(), reset));
+        }
     }
+    if let Some(error) = balance_error {
+        if entry.windows.is_empty() {
+            entry.status = "error".into();
+            entry.message = Some(error);
+        } else {
+            entry.message = Some("MiMo 余额暂不可用，显示本次套餐用量".into());
+        }
+    } else if expired {
+        entry.message = Some("MiMo 套餐已到期，显示当前余额".into());
+    } else if entry.windows.is_empty() && entry.plan_name.is_some() {
+        entry.message = Some("MiMo 套餐用量暂不可用，显示当前余额".into());
+    }
+    entry
 }
 
 /// tokenPlan/detail 解析（纯函数）：200 + code==0 时取
-/// (planCode, currentPeriodEnd)；其余（非 200 / 信封错误 / 结构变化）→ None
+/// (planCode, currentPeriodEnd, expired)；其余（非 200 / 信封错误 / 结构变化）→ None
 ///（详情非致命，静默降级）。
 fn parse_token_plan_detail(
     http_status: u16,
     body: Option<&str>,
-) -> Option<(Option<String>, Option<i64>)> {
+) -> Option<(Option<String>, Option<i64>, bool)> {
     if http_status != 200 {
         return None;
     }
@@ -468,12 +483,11 @@ fn parse_token_plan_detail(
     // currentPeriodEnd："yyyy-MM-dd HH:mm:ss"（UTC 解释）等，弹性解析
     let period_end = get_any(data, &["currentPeriodEnd", "current_period_end"])
         .and_then(parse_time_flexible);
-    Some((plan_code, period_end))
+    Some((plan_code, period_end.filter(|t| *t > 0), data.get("expired").and_then(|v| v.as_bool()) == Some(true)))
 }
 
-/// tokenPlan/usage 解析（纯函数）：200 + code==0 时取 monthUsage.items[0]
-/// 的 used/limit/percent（0-1）→「当前积分」窗；items 取不到时回退
-/// monthUsage.percent（仅百分比）。其余情况 → None（用量非致命）。
+/// A monthly aggregate and an individual item's counters can have different
+/// denominators. Only combine counts from the same item.
 fn parse_token_plan_usage(
     http_status: u16,
     body: Option<&str>,
@@ -490,22 +504,24 @@ fn parse_token_plan_usage(
         .and_then(|d| get_any(d, &["monthUsage", "month_usage"]))?;
     let item = get_any(month, &["items"])
         .and_then(|i| i.as_array())
+        .filter(|items| items.len() == 1)
         .and_then(|items| items.first());
-    let used = item.and_then(|it| num_any(it, &["used"]));
-    let total = item.and_then(|it| num_any(it, &["limit"]));
-    // percent：items[0] 优先，缺失时 monthUsage.percent 回退（均 0-1 口径）
-    let ratio = item
-        .and_then(|it| num_any(it, &["percent"]))
-        .or_else(|| num_any(month, &["percent"]));
-    if used.is_none() && total.is_none() && ratio.is_none() {
+    let used = item.and_then(|it| num_any(it, &["used"])).filter(|n| *n >= 0.0);
+    let total = item.and_then(|it| num_any(it, &["limit"])).filter(|n| *n > 0.0);
+    let ratio = |v: &serde_json::Value| num_any(v, &["percent"]).and_then(used_percent_from_ratio);
+    let item_pct = item.and_then(ratio)
+        .or_else(|| used.zip(total).map(|(u, t)| (u / t * 100.0).min(100.0)));
+    let used_percent = item_pct.or_else(|| ratio(month));
+    if used.is_none() && used_percent.is_none() {
         return None;
     }
+    let aggregate_only = item_pct.is_none() && used_percent.is_some();
     Some(ProviderQuotaWindow {
         key: "credits".to_string(),
         title: "当前积分".to_string(),
-        used_percent: ratio.and_then(used_percent_from_ratio),
-        used,
-        total,
+        used_percent,
+        used: used.filter(|_| !aggregate_only),
+        total: total.filter(|_| !aggregate_only),
         unit: Some("积分".to_string()),
         resets_at,
     })
@@ -671,6 +687,67 @@ mod tests {
         assert_eq!(entry.status, "ok");
         assert!(entry.windows.is_empty());
         assert!(entry.balance.is_some());
+    }
+
+    #[test]
+    fn community_quota_samples() {
+        for case in crate::quota_samples::cases(include_str!("../fixtures/quota/mimo.json")) {
+            let raw = |key: &str| case.input.get(key).map(|v| ok_tuple(&v.to_string()));
+            let entry = if let Some(api) = raw("api") {
+                entry_from_token_plan(CRED_ID, LABEL, Some("sgp"), &Ok(api))
+            } else {
+                entry_from_bundle(CRED_ID, LABEL, &QuotaBundle {
+                    balance: raw("balance").ok_or_else(|| "offline".into()),
+                    detail: raw("detail"),
+                    usage: raw("usage"),
+                })
+            };
+            assert_eq!(entry.status, "ok");
+            if let Some(balance) = &entry.balance {
+                assert_eq!(balance.currency, "USD");
+            }
+            case.check(&entry.windows, entry.balance.map(|b| b.amount));
+        }
+    }
+
+    #[test]
+    fn invalid_or_empty_item_does_not_create_a_quota() {
+        for fields in [
+            serde_json::json!({"used":-1,"limit":100}),
+            serde_json::json!({"limit":100}),
+            serde_json::json!({"percent":"NaN"}),
+            serde_json::json!({"percent":1.5}),
+        ] {
+            let body = serde_json::json!({"code":0,"data":{"monthUsage":{"items":[fields]}}});
+            assert!(parse_token_plan_usage(200, Some(&body.to_string()), None).is_none());
+        }
+    }
+
+    #[test]
+    fn wallet_outage_keeps_usable_counts_but_rejected_login_stays_expired() {
+        let mut bundle = QuotaBundle {
+            balance: Ok((503, None)),
+            detail: None,
+            usage: Some(ok_tuple(r#"{"code":0,"data":{"monthUsage":{"items":[{"used":1,"limit":200}]}}}"#)),
+        };
+        let result = entry_from_bundle(CRED_ID, LABEL, &bundle);
+        assert_eq!(result.status, "ok");
+        assert!(result.balance.is_none());
+        assert!(result.message.is_some());
+        assert_eq!(result.windows[0].used_percent, Some(0.5));
+        bundle.balance = Ok((401, None));
+        let expired = entry_from_bundle(CRED_ID, LABEL, &bundle);
+        assert_eq!(expired.status, "expired");
+        assert!(expired.windows.is_empty());
+    }
+
+    #[test]
+    fn monthly_total_never_uses_one_of_multiple_item_limits() {
+        let body = r#"{"code":0,"data":{"monthUsage":{"percent":0.2,
+            "items":[{"limit":10,"used":9,"percent":0.9},{"limit":100,"used":13}]}}}"#;
+        let window = parse_token_plan_usage(200, Some(body), None).unwrap();
+        assert_eq!(window.used_percent, Some(20.0));
+        assert!(window.used.is_none() && window.total.is_none());
     }
 
     /// 会话过期重定向落点（HTML）→ expired；其他信封非 0 → error 带 message。

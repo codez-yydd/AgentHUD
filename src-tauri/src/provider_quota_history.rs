@@ -5,7 +5,7 @@
 //! minimax / opencodego / alibaba / qoder / longcat / mimo / stepfun / grok /
 //! alibabatoken）和仅限本机的 Kilo / Synthetic，把 provider_quota.rs 每轮查询的归一结果
 //! （ProviderQuotaEntry）采样为快照追加到 ~/.agenthud/provider_quota_history.jsonl，
-//! 供 sync.rs 按 `last_uploaded_provider_quota_ts` 游标增量上传到
+//! 供 sync.rs 按服务端支持的窗口分组增量上传到
 //! agent_quota_snapshots 通道（与 CLI 快照混在同一请求字段里，由 source 区分）。
 //!
 //! 工程纪律（沿用 agent_quota_history.rs 的全部惯例）：
@@ -404,18 +404,46 @@ fn retain_active(rows: &mut Vec<AgentQuotaSnapshot>, active: &HashMap<String, Ha
     });
 }
 
-pub(crate) fn needs_grok_credits(row: &AgentQuotaSnapshot) -> bool {
-    row.source == "grok" && row.windows.iter().any(|w| matches!(w.key.as_str(), "weekly" | "credits"))
+/// New window types must not be skipped when an older server acknowledges
+/// more recent readings from the same provider.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct UploadCursors {
+    pub standard: Option<i64>,
+    pub grok: Option<i64>,
+    pub bailian: Option<i64>,
 }
 
-pub fn load_after(cursor: i64, grok_cursor: Option<i64>) -> Result<Vec<AgentQuotaSnapshot>, String> {
-    load_for_sync(&history_path()?, cursor, grok_cursor)
+impl UploadCursors {
+    fn for_row(&mut self, row: &AgentQuotaSnapshot) -> &mut Option<i64> {
+        let has = |keys: &[&str]| row.windows.iter().any(|w| keys.contains(&w.key.as_str()));
+        match row.source.as_str() {
+            "grok" if has(&["weekly", "credits"]) => &mut self.grok,
+            "alibabatoken" if has(&["hour5", "weekly", "monthly"]) => &mut self.bailian,
+            _ => &mut self.standard,
+        }
+    }
+
+    fn includes(mut self, row: &AgentQuotaSnapshot) -> bool {
+        self.for_row(row).is_some_and(|last| row.ts > last)
+    }
+
+    pub(crate) fn maxima(rows: &[AgentQuotaSnapshot]) -> Self {
+        let mut result = Self::default();
+        for row in rows {
+            let latest = result.for_row(row);
+            *latest = (*latest).max(Some(row.ts));
+        }
+        result
+    }
+}
+
+pub(crate) fn load_after(cursors: UploadCursors) -> Result<Vec<AgentQuotaSnapshot>, String> {
+    load_for_sync(&history_path()?, cursors)
 }
 
 fn load_for_sync(
     path: &std::path::Path,
-    cursor: i64,
-    grok_cursor: Option<i64>,
+    cursors: UploadCursors,
 ) -> Result<Vec<AgentQuotaSnapshot>, String> {
     // 旧服务端不接受未知 source，不能让单个新来源阻塞整批上传。
     let mut rows = crate::agent_quota_history::collect_history(path, |s| {
@@ -423,11 +451,7 @@ fn load_for_sync(
         if s.source == "qoder" && s.windows.iter().any(|w| w.key == "qoder_org") {
             return false;
         }
-        if needs_grok_credits(s) {
-            grok_cursor.is_some_and(|last| s.ts > last)
-        } else {
-            s.ts > cursor && is_sync_source(&s.source)
-        }
+        is_sync_source(&s.source) && cursors.includes(s)
     })?;
     for row in &mut rows {
         // Also redact unsent rows written by older desktop versions.
@@ -460,6 +484,10 @@ pub fn clear_history() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cursors(standard: i64, grok: Option<i64>) -> UploadCursors {
+        UploadCursors { standard: Some(standard), grok, bailian: None }
+    }
 
     fn window(key: &str, used_percent: Option<f64>) -> ProviderQuotaWindow {
         ProviderQuotaWindow {
@@ -643,7 +671,7 @@ mod tests {
         assert!(scoped_snapshot("minimax", &result, &periods, &labels, None).is_none());
         let path = std::env::temp_dir().join(format!("quota-{}.jsonl", uuid::Uuid::new_v4()));
         fs::write(&path, lines.join("\n")).unwrap();
-        let upload = load_for_sync(&path, 0, None).unwrap();
+        let upload = load_for_sync(&path, cursors(0, None)).unwrap();
         fs::remove_file(path).unwrap();
         let names: Vec<_> = upload.iter().filter_map(|s| s.label.as_deref()).collect();
         assert_eq!(names, ["工作", "工作 (2)"]);
@@ -664,6 +692,34 @@ mod tests {
     }
 
     #[test]
+    fn personal_usage_replays_after_team_and_grok_uploads() {
+        let path = std::env::temp_dir().join(format!("bailian-{}.jsonl", uuid::Uuid::new_v4()));
+        let lines = [("alibabatoken", "weekly"), ("alibabatoken", "monthly"),
+            ("alibabatoken", "credits"), ("grok", "weekly")].into_iter().enumerate()
+            .map(|(index, (source, key))| {
+                let mut item = entry("ok");
+                item.windows = vec![window(key, Some(0.0))];
+                let mut row = entry_to_snapshot(source, &item);
+                row.ts = index as i64 + 1;
+                row.login_period = Some("private".into());
+                serde_json::to_string(&row).unwrap()
+            }).collect::<Vec<_>>();
+        fs::write(&path, lines.join("\n")).unwrap();
+        let old = load_for_sync(&path, cursors(0, Some(0))).unwrap();
+        assert_eq!(old.len(), 2);
+        let mut uploaded = UploadCursors::maxima(&old);
+        assert_eq!((uploaded.standard, uploaded.grok, uploaded.bailian), (Some(3), Some(4), None));
+        uploaded.bailian = Some(0);
+        let replay = load_for_sync(&path, uploaded).unwrap();
+        assert_eq!(replay.len(), 2);
+        assert!(replay.iter().all(|s| s.login_period.is_none()));
+        uploaded.bailian = UploadCursors::maxima(&replay).bailian;
+        assert_eq!(uploaded.bailian, Some(2));
+        assert!(load_for_sync(&path, uploaded).unwrap().is_empty());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn qoder_team_windows_never_enter_member_uploads() {
         let path = std::env::temp_dir().join(format!("qoder-{}.jsonl", uuid::Uuid::new_v4()));
         let lines = ["credits", "qoder_org"].map(|key| {
@@ -673,7 +729,7 @@ mod tests {
         });
         fs::write(&path, lines.join("\n")).unwrap();
         assert_eq!(load_matching(&path, |_| true).unwrap().len(), 2);
-        let upload = load_for_sync(&path, 0, Some(0)).unwrap();
+        let upload = load_for_sync(&path, cursors(0, Some(0))).unwrap();
         fs::remove_file(path).unwrap();
         assert_eq!(upload.len(), 1);
         assert_eq!(upload[0].windows[0].key, "credits");
@@ -709,13 +765,13 @@ mod tests {
             serde_json::to_string(&row).unwrap()
         });
         fs::write(&path, lines.join("\n")).unwrap();
-        let before = load_for_sync(&path, 0, None).unwrap();
+        let before = load_for_sync(&path, cursors(0, None)).unwrap();
         assert_eq!(before.len(), 1);
         assert_eq!(before[0].ts, 3);
         assert_eq!(before[0].label.as_deref(), Some("Grok CLI 账号"));
-        let after = load_for_sync(&path, 3, Some(0)).unwrap();
+        let after = load_for_sync(&path, cursors(3, Some(0))).unwrap();
         assert_eq!(after.iter().map(|r| r.ts).collect::<Vec<_>>(), [1, 2]);
-        assert!(load_for_sync(&path, 3, Some(2)).unwrap().is_empty());
+        assert!(load_for_sync(&path, cursors(3, Some(2))).unwrap().is_empty());
         fs::remove_file(path).unwrap();
     }
 
@@ -729,7 +785,7 @@ mod tests {
         });
         fs::write(&path, lines.join("\n")).unwrap();
         let local = load_matching(&path, |_| true).unwrap();
-        let upload = load_for_sync(&path, 0, None).unwrap();
+        let upload = load_for_sync(&path, cursors(0, None)).unwrap();
         fs::remove_file(path).unwrap();
         assert_eq!(local.len(), 3);
         assert_eq!(upload.len(), 1);

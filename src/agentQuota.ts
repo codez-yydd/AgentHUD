@@ -14,6 +14,17 @@ import type {
   ProviderQuotaWindow,
 } from "./types";
 
+/** A billing month or rolling week need not follow the calendar. */
+export function tokenPlanWindowLabel(t: TFn, source: string | undefined, key: string) {
+  if (source !== "alibabatoken") return null;
+  switch (key) {
+    case "monthly": return t("credentials.tokenPlan.monthly");
+    case "weekly": return t("credentials.tokenPlan.weekly");
+    case "credits": return t("credentials.tokenPlan.team");
+    default: return null;
+  }
+}
+
 /** A cached response keeps the original sample time. Missing metadata must
  * not be interpreted as a fresh observation. */
 export function codexSampleInfo(

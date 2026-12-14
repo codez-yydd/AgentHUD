@@ -1,0 +1,39 @@
+[
+  {
+    "input": {
+      "team": {"Data": {"TotalCount": 0}},
+      "usage": {"per1MonthPercentage": 0.25, "per1MonthResetTime": "2030-01-01T00:00:00Z"},
+      "subscription": {"specCode": "standard"},
+      "config": {"standard": {"monthly": 45000}}
+    },
+    "usedPercent": {"monthly": 25},
+    "resetMs": {"monthly": 1893456000000}
+  },
+  {
+    "input": {
+      "team": {"Data": {"TotalCount": 1}},
+      "usage": {"per5HourPercentage": 0, "per1WeekPercentage": 0.005, "per1MonthPercentage": 1}
+    },
+    "usedPercent": {"hour5": 0, "weekly": 0.5, "monthly": 100}
+  },
+  {
+    "input": {
+      "team": {"Data": {"TotalCount": 0, "usedQuota": 0, "totalQuota": 0}},
+      "usage": {"per1WeekPercentage": 0.2, "per1WeekResetTime": "2030-01-01T00:00:00Z", "per1MonthPercentage": null}
+    },
+    "usedPercent": {"weekly": 20},
+    "resetMs": {"weekly": 1893456000000}
+  },
+  {
+    "input": {"team": {"Data": {"TotalCount": 2, "totalQuota": 100, "remainingQuota": 80, "nextRefreshTime": "2030-01-01T00:00:00Z"}}},
+    "usedPercent": {"credits": 20},
+    "resetMs": {"credits": 1893456000000}
+  },
+  {
+    "input": {
+      "team": {"Data": {"TotalCount": 1, "totalQuota": 100, "usedQuota": 0}},
+      "usage": {"per1MonthPercentage": 0.6}
+    },
+    "usedPercent": {"credits": 0}
+  }
+]

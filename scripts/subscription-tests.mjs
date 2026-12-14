@@ -327,6 +327,25 @@ try {
       },
     }))
   );
+  const renderPlan = (provider, values, extras = {}) => renderToStaticMarkup(
+    createElement(I18nProvider, null, createElement(QuotaEntryCard, {
+      provider, accent: "#ff6900",
+      entry: { ...plan("sample", values), updatedAt: 1000, label: "sample", ...extras },
+    }))
+  );
+  const monthlyBailian = renderPlan("alibabatoken", { monthly: 25 });
+  assert.match(monthlyBailian, /75%/);
+  assert.match(monthlyBailian, /订阅月额度|Billing month/);
+  const mimoCredits = renderPlan("mimo", { credits: 0 }, { message: "partial" });
+  assert.match(mimoCredits, /100%/);
+  assert.match(mimoCredits, /余额暂不可用|Balance unavailable/);
+  assert.doesNotMatch(mimoCredits, /p-qbal__num/);
+  const mimoBalance = renderPlan("mimo", {}, {
+    message: "partial", planName: "Plan", balance: { amount: 0, currency: "CNY" },
+  });
+  assert.match(mimoBalance, /套餐用量暂不可用|Plan usage unavailable/);
+  assert.match(mimoBalance, /0\.00/);
+  assert.doesNotMatch(mimoBalance, /p-qcard__ringnum/);
   const renderCredits = used => renderToStaticMarkup(
     createElement(I18nProvider, null, createElement(QuotaEntryCard, {
       accent: "#1d9bf0",
@@ -411,6 +430,18 @@ try {
     for (const lang of [zh, en]) assert.notEqual(windowLabel(k => lang[k], key), key);
   }
   const providerSeries = provider => model.buildCockpitSeries({ zai: [], agent: [], accounts: null, provider });
+  const personal = providerSeries([
+    sample("alibabatoken", 1, "credits", 90),
+    sample("alibabatoken", 2, "monthly", 0),
+  ]);
+  assert.equal(model.worstRemainingOf(personal[0]), 100);
+  assert.deepEqual(personal[0].windows.map(w => w.key), ["monthly"]);
+  for (const lang of [zh, en]) {
+    for (const [key, label] of [["credits", "team"], ["weekly", "weekly"], ["monthly", "monthly"]]) {
+      assert.equal(windowLabel(k => lang[k], key, "alibabatoken"), lang["credentials.tokenPlan." + label]);
+    }
+    assert.equal(windowLabel(k => lang[k], "monthly", "alibaba"), lang["dashboard.quota.win.monthly"]);
+  }
   const teamOnly = providerSeries([
     sample("qoder", 1, "credits", 98), sample("qoder", 2, "qoder_org", 25),
   ]);

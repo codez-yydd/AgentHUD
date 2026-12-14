@@ -59,7 +59,39 @@ const aliFields = { ...aliWindows, codingPlanQuotaInfo: aliQuota, coding_plan_qu
 const aliInstances = list(fields({
   ...aliFields, status: oneOf("ACTIVE", "VALID", "EXPIRED", "STOPPED"),
 }));
+const ratio = v => amount(v) && v <= 1;
+const mimoResponse = data => fields({ code: oneOf(0), data: fields(data) });
 const providers = {
+  alibabatoken: {
+    windows: ["credits", "hour5", "weekly", "monthly"],
+    input: fields({
+      team: fields({ Data: fields({
+        TotalCount: amount, usedQuota: amount, totalQuota: amount,
+        remainingQuota: amount, nextRefreshTime: timestamp,
+      }) }),
+      usage: fields({
+        per5HourPercentage: optional(ratio), per5HourResetTime: timestamp,
+        per1WeekPercentage: optional(ratio), per1WeekResetTime: timestamp,
+        per1MonthPercentage: optional(ratio), per1MonthResetTime: timestamp,
+      }),
+      subscription: fields({ specCode: oneOf("standard") }),
+      config: fields({ standard: fields({ monthly: amount }) }),
+    }),
+  },
+  mimo: {
+    windows: ["credits"],
+    input: fields({
+      api: fields({
+        object: oneOf("token_plan"), period: fields({ end_at: timestamp }),
+        quota: fields({ total_credits: amount, used_credits: amount, remaining_credits: amount }),
+      }),
+      balance: mimoResponse({ currency: oneOf("USD"), balance: amount }),
+      detail: mimoResponse({ expired: oneOf(true, false), currentPeriodEnd: timestamp }),
+      usage: mimoResponse({ monthUsage: fields({
+        percent: ratio, items: list(fields({ used: amount, limit: amount, percent: ratio })),
+      }) }),
+    }),
+  },
   alibaba: {
     windows: ["hour5", "weekly", "monthly"],
     input: fields({ data: fields({
@@ -214,6 +246,10 @@ for (const [name, provider] of Object.entries(providers)) {
 
 // Test the guard independently of the checked-in examples.
 for (const [provider, input] of [
+  [providers.alibabatoken, { usage: { per1MonthPercentage: 25 } }],
+  [providers.alibabatoken, { team: { Data: { name: "example" } } }],
+  [providers.mimo, { usage: { data: { monthUsage: { percent: -1 } } } }],
+  [providers.mimo, { api: { quota: { token: "example" } } }],
   [providers.alibaba, { data: { codingPlanInstanceInfos: [{ accountId: 1 }] } }],
   [providers.alibaba, { data: { codingPlanQuotaInfo: { perWeekUsedQuota: -1 } } }],
   [providers.qoder, { member: { totalQuota: { quotaSummary: { usagePercentage: 101 } } } }],

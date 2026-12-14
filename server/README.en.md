@@ -276,6 +276,10 @@ Backup: just copy the `zbar-data/` directory.
 - **Auth**: Master Token for registration admission, Device Token for daily auth (server stores only hashes).
 - **Privacy**: usage records can include model names, token counts, timestamps, project and session identifiers. Quota snapshots can include display labels, plans, usage, balances and status messages. Keep sensitive information out of labels.
 
+## Protocol 14 Alibaba Cloud Token Plan
+
+Update both app.py and db.py and restart the server. Personal five-hour, seven-day and billing-month windows use hour5, weekly and monthly. Team usage keeps the credits key. Independent checkpoints let clients replay retained personal readings after an upgrade without resending team usage. No database migration is required.
+
 ## Protocol 13 Grok credits
 
 Update both `app.py` and `db.py` and restart the server. The existing table stores Grok weekly usage as `weekly` and credits with an unknown period as `credits`. Older servers with Grok support still receive monthly usage. After the upgrade, the next successful desktop sync uploads retained samples for the two new windows.

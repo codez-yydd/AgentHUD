@@ -98,6 +98,12 @@ export const credentials = {
   // ===== 额度窗口标题（QuotaEntryCard 按 window.key 映射；Rust 各 provider
   //      模块下发的 title 为硬编码中文，英文界面经此翻译，未收录的 key 回落
   //      Rust title）。zh 取各 provider 当前中文标题的最通用口径 =====
+  "credentials.tokenPlan.monthly": "订阅月额度",
+  "credentials.tokenPlan.weekly": "7 天额度",
+  "credentials.tokenPlan.team": "团队积分池",
+  "credentials.mimo.walletUnavailable": "余额暂不可用，显示本次套餐用量。",
+  "credentials.mimo.usageUnavailable": "套餐用量暂不可用，显示当前余额。",
+  "credentials.mimo.expiredPlan": "套餐已到期，显示当前余额。",
   "credentials.windowTitle.hour5": "5 小时",
   "credentials.windowTitle.weekly": "本周",
   "credentials.windowTitle.monthly": "本月",
@@ -229,11 +235,11 @@ export const credentials = {
   "credentials.guide.longcat":
     "登录 longcat.chat → 打开 platform/usage 用量页 → F12 Network 面板复制任意请求的 Cookie 请求头（或整段 Copy as cURL）→ 粘贴保存，将自动展示 Token 配额与加油包剩余。",
   "credentials.guide.mimo":
-    "两种方式任选：① Token Plan 专用 API Key——在小米 MiMo 开放平台的 Token Plan 控制台获取 tp- 开头的 Key，凭证类型选「API Key」，区域与控制台展示的接口站点一致（中国大陆 / 新加坡），将自动展示当前积分用量与重置时间，无需浏览器；② Cookie——登录小米 MiMo 开放平台（platform.xiaomimimo.com）→ F12 Network 面板复制任意请求的 Cookie 请求头（或整段 Copy as cURL，需含 api-platform_serviceToken 与 userId 两项）→ 粘贴保存，将自动展示账户余额与当前积分用量。",
+    "两种方式任选：① Token Plan 专用 API Key——在小米 MiMo 开放平台的 Token Plan 控制台获取 tp- 开头的 Key，凭证类型选「API Key」，区域与控制台展示的接口站点一致（中国大陆 / 新加坡），将自动展示当前积分用量与重置时间，无需浏览器；② Cookie——登录小米 MiMo 开放平台（platform.xiaomimimo.com）→ F12 Network 面板复制任意请求的 Cookie 请求头（或整段 Copy as cURL，需含 api-platform_serviceToken 与 userId 两项）→ 粘贴保存，账户余额和套餐用量分别显示。",
   "credentials.guide.alibaba":
     "在阿里云百炼控制台的「API-KEY 管理」页（中国站 bailian.console.aliyun.com / 国际站 modelstudio.console.alibabacloud.com，区域需与所添凭证一致）创建 DashScope API Key 并订阅 Coding Plan（通义灵码）后粘贴保存，将自动展示 5 小时/本周/本月用量。",
   "credentials.guide.alibabatoken":
-    "登录阿里云百炼控制台订阅页（中国站 bailian.console.aliyun.com / 国际站 modelstudio.console.alibabacloud.com，区域需与所添凭证一致）→ F12 Network 面板筛选 tokenplan 请求 → 复制该请求的 Cookie 请求头（或整段 Copy as cURL）→ 粘贴保存，将自动展示 Team 积分池或 Personal/Solo 的 5 小时/7 天滚动用量（Personal/Solo 需 quota 主机 bailian-cs.console.aliyun.com / bailian-singapore-cs.alibabacloud.com 域下请求的 Cookie）。",
+    "登录阿里云百炼控制台订阅页（中国站 bailian.console.aliyun.com / 国际站 modelstudio.console.alibabacloud.com，区域需与所添凭证一致）→ F12 Network 面板筛选 tokenplan 请求 → 复制该请求的 Cookie 请求头（或整段 Copy as cURL）→ 粘贴保存，展示团队积分池或个人版实际返回的 5 小时、7 天和订阅月额度（Personal/Solo 需 quota 主机 bailian-cs.console.aliyun.com / bailian-singapore-cs.alibabacloud.com 域下请求的 Cookie）。",
   "credentials.guide.stepfun":
     "登录阶跃星辰开放平台（platform.stepfun.com）→ F12 Network 面板找任意 Dashboard 请求 → 复制 Cookie 里 Oasis-Token 的值粘贴保存，将自动展示 5 小时/本周用量或订阅/充值积分余量。",
   "credentials.guide.doubao":
