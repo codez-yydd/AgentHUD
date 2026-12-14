@@ -30,6 +30,7 @@ import {
   getCodexQuotaAnalysis,
   getProviderQuotaHistory,
   getQuotaHistory,
+  hasDshPlatformGrant,
   hasProviderCredentials,
   listAccounts,
 } from "../../api";
@@ -43,6 +44,7 @@ import {
   sourceLabelOf,
   type CockpitSeries,
   type QuotaCockpitSource,
+  validDeepSeekPlatformBalance,
 } from "./model";
 
 /** 历史取数窗口：与对比页 COMPARE_HISTORY_DAYS 一致（快照保留期即 90 天） */
@@ -59,6 +61,11 @@ export function providerRefreshFailed(
   if (!entries.length) return expected;
   return entries.some(entry => {
     if (entry.status !== "ok") return expected || entry.status !== "pending";
+    // DeepSeek's platform balance is the only reading; a percentage window or
+    // a blank/non-finite balance cannot confirm a fresh result.
+    if (source === "deepseek") {
+      return validDeepSeekPlatformBalance(entry.balance) == null;
+    }
     if (!expected || Number.isFinite(entry.balance?.amount)) return false;
     // Fuel is supplemental. It cannot confirm that the main quota was refreshed.
     return !entry.windows.some(({
@@ -81,8 +88,22 @@ export async function providerRefreshTargets(
   scope: QuotaScope,
   history: ReadonlySet<QuotaCockpitSource>,
   probe: (source: QuotaCockpitSource) => Promise<boolean> = hasProviderCredentials,
+  probeDshPlatformGrant: () => Promise<boolean> = hasDshPlatformGrant,
 ) {
-  const checks = await Promise.allSettled(scope.providers.map(source => probe(source)));
+  const checks = await Promise.allSettled(scope.providers.map(async source => {
+    if (source !== "deepseek") return probe(source);
+    const [key, grant] = await Promise.allSettled([
+      Promise.resolve().then(() => probe(source)),
+      Promise.resolve().then(() => probeDshPlatformGrant()),
+    ]);
+    const hasKey = key.status === "fulfilled" && key.value;
+    const hasGrant = grant.status === "fulfilled" && grant.value;
+    if (hasKey || hasGrant) return true;
+    if (key.status === "rejected" || grant.status === "rejected") {
+      throw new Error("DeepSeek presence probe failed");
+    }
+    return false;
+  }));
   const failed: QuotaCockpitSource[] = [];
   const targets = scope.providers.flatMap((source, index) => {
     const result = checks[index];

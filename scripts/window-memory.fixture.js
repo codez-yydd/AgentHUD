@@ -34,6 +34,13 @@ let grokQuotaCalls = 0;
 let grokPresenceCalls = 0;
 let grokPresent = false;
 let failGrokQuota = false;
+let deepseekQuotaEntries = [];
+let deepseekQuotaCalls = 0;
+let deepseekPresent = false;
+let deepseekGrant = false;
+let failDeepseekKeyProbe = false;
+let failDeepseekGrantProbe = false;
+let failDeepseekQuota = false;
 const copilotPlanByPeriod = { first: "enterprise", other: "proPlus", new: "max" };
 const openedUrls = [];
 let delayCopilotRead = false;
@@ -115,6 +122,14 @@ mockIPC(async (cmd, args) => {
     grokPresenceCalls++;
     return grokPresent;
   }
+  if (cmd === "has_provider_credentials" && args.provider === "deepseek") {
+    if (failDeepseekKeyProbe) throw Error("private DeepSeek API key probe failure");
+    return deepseekPresent;
+  }
+  if (cmd === "has_dsh_platform_grant") {
+    if (failDeepseekGrantProbe) throw Error("private DSH grant probe failure");
+    return deepseekGrant;
+  }
   if (cmd === "start_kimi_device_auth") {
     const sessionId = String(++loginStarts);
     if (sessionId === "1") await pause(500);
@@ -157,6 +172,11 @@ mockIPC(async (cmd, args) => {
     grokQuotaCalls++;
     if (failGrokQuota) throw Error("Grok quota unavailable");
     return grokQuotaEntries;
+  }
+  if (cmd === "get_provider_quota" && args.provider === "deepseek") {
+    deepseekQuotaCalls++;
+    if (failDeepseekQuota) throw Error("private DeepSeek quota failure");
+    return deepseekQuotaEntries;
   }
   if (cmd === "refresh_cli_quota") {
     cliQueries.push(args.source);
@@ -1394,6 +1414,279 @@ async function checkDashboardGrokDiscovery(shell) {
   }
 }
 
+async function checkDashboardDeepSeekBalance(shell) {
+  const {
+    loadAgentVisibility, saveAgentVisibility, AGENT_VISIBILITY_EVENT,
+  } = await import("../src/agentVisibility");
+  const originalVisibility = loadAgentVisibility();
+  const originalHistory = providerHistory;
+  const originalCursorPeriod = cursorPeriod;
+  const originalCursorHistoryMode = cursorHistoryMode;
+  const original = {
+    entries: deepseekQuotaEntries,
+    present: deepseekPresent,
+    grant: deepseekGrant,
+    failKey: failDeepseekKeyProbe,
+    failGrant: failDeepseekGrantProbe,
+    failQuota: failDeepseekQuota,
+  };
+  const now = Date.now();
+  const zh = document.documentElement.lang.toLowerCase().startsWith("zh");
+  const copy = {
+    platform: zh ? "平台余额" : "Platform balance",
+    refreshFailed: zh
+      ? "有额度未能更新，请稍后点击「刷新」重试。"
+      : "did not update. Choose Refresh to try again later.",
+    grokFootnote: zh
+      ? "Grok 未提供月额度上限，仅显示本月已用金额。"
+      : "This Grok bill has no monthly limit listed, so only spending is shown.",
+    grokAmount: zh ? "本月已用 $3.25" : "Used this month $3.25",
+  };
+  const deepseekRow = (login_period, label, amount, currency, extras = {}) => ({
+    source: "deepseek", ts: now - 20, login_period, plan_type: null, label,
+    plan_name: null, message: null, windows: [],
+    balance: amount == null ? null : { amount, currency },
+    ...extras,
+  });
+  const grokAmountRow = (login_period, label, used, resetsAt) => ({
+    source: "grok", ts: now - 20, login_period, plan_type: null, label,
+    plan_name: null, balance: null, message: "本次未取得额度百分比", windows: [],
+    grok_monthly: { used_usd: used, reset_at: resetsAt },
+  });
+  const liveDeepseek = (credentialId, label, amount, currency, extras = {}) => ({
+    credentialId, label, status: "ok", updatedAt: Date.now(), windows: [],
+    ...(amount == null ? {} : { balance: { amount, currency } }),
+    ...extras,
+  });
+  const setVisible = async sources => {
+    const enabled = new Set(sources);
+    saveAgentVisibility(Object.fromEntries(
+      Object.keys(loadAgentVisibility()).map(id => [id, enabled.has(id)])
+    ));
+    window.dispatchEvent(new Event(AGENT_VISIBILITY_EVENT));
+    await pause(150);
+  };
+  const cardFor = label => [...shell.querySelectorAll(".db-qc-instrument")].find(
+    node => node.querySelector(".db-qc-instrument__title")?.textContent === label
+  );
+
+  try {
+    deepseekQuotaEntries = [];
+    deepseekPresent = false;
+    deepseekGrant = false;
+    failDeepseekKeyProbe = false;
+    failDeepseekGrantProbe = false;
+    failDeepseekQuota = false;
+    providerHistory = [deepseekRow("ds-local", "DSH 登录", 13.75, "CNY")];
+
+    const hiddenCalls = deepseekQuotaCalls;
+    await setVisible(["deepseek"]);
+    await pause(250);
+    assert(!cardFor("DeepSeek·DSH 登录") && deepseekQuotaCalls === hiddenCalls,
+      "Old DeepSeek switch showed a balance or queried without DSH");
+
+    const switchCalls = deepseekQuotaCalls;
+    await setVisible(["dsh"]);
+    await pause(200);
+    const reopenCalls = deepseekQuotaCalls;
+    await emit("zbar://dashboard-navigate", "overview");
+    await pause(300);
+    await emit("zbar://dashboard-navigate", "quota");
+    await pause(350);
+    const localCard = cardFor("DeepSeek·DSH 登录");
+    const localMeta = localCard?.querySelector(".db-qc-instrument__meta");
+    assert(deepseekQuotaCalls === switchCalls &&
+      deepseekQuotaCalls === reopenCalls &&
+      localCard &&
+      localCard.textContent.includes(copy.platform) &&
+      localCard.textContent.includes("13.75 CNY") &&
+      localCard.querySelector(".db-qc-platform-balance") &&
+      localCard.querySelector(".db-qc-instrument__title")?.textContent === "DeepSeek·DSH 登录" &&
+      localMeta?.getAttribute("title") &&
+      (zh ? /更新/.test(localMeta?.textContent ?? "") : /Updated/.test(localMeta?.textContent ?? "")) &&
+      !localCard.querySelector(".db-qc-gauge, .db-qc-risk, .db-qc-instrument__foot, .db-empty") &&
+      !shell.querySelector(".db-qc-console") &&
+      !shell.querySelector(".db-qc-trend") &&
+      !shell.querySelector(".db-qc-rail") &&
+      !shell.querySelector(".db-page__footnote") &&
+      !(shell.querySelector(".db-qc-empty-sources")?.textContent ?? "").includes("DeepSeek"),
+      "DSH visibility did not show the DeepSeek balance card without an automatic query");
+
+    const historyCalls = deepseekQuotaCalls;
+    providerHistory = [deepseekRow("ds-local", "DSH 登录", 14.25, "CNY", { ts: now - 10 })];
+    await emit("zbar://provider-history-updated", { provider: "deepseek" });
+    await pause(180);
+    assert(deepseekQuotaCalls === historyCalls &&
+      cardFor("DeepSeek·DSH 登录")?.textContent.includes("14.25 CNY"),
+      "Provider history update queried DeepSeek or failed to refresh its balance");
+
+    deepseekGrant = true;
+    deepseekQuotaEntries = [liveDeepseek("local", "DSH 登录", 13.75, "CNY")];
+    providerHistory = [deepseekRow("ds-local", "DSH 登录", 13.75, "CNY")];
+    const localRefreshCalls = deepseekQuotaCalls;
+    shell.querySelector(".db-qc-header .db-btn")?.click();
+    await pause(450);
+    assert(deepseekQuotaCalls === localRefreshCalls + 1 &&
+      cardFor("DeepSeek·DSH 登录")?.textContent.includes("13.75 CNY") &&
+      !(shell.textContent ?? "").includes(copy.refreshFailed),
+      "DSH grant did not authorize exactly one DeepSeek refresh");
+
+    failDeepseekQuota = true;
+    const rawFailureCalls = deepseekQuotaCalls;
+    shell.querySelector(".db-qc-header .db-btn")?.click();
+    await pause(450);
+    const rawFailureText = shell.textContent ?? "";
+    assert(deepseekQuotaCalls === rawFailureCalls + 1 &&
+      rawFailureText.includes(copy.refreshFailed) &&
+      rawFailureText.includes("DeepSeek") &&
+      !rawFailureText.includes("private DeepSeek quota failure") &&
+      cardFor("DeepSeek·DSH 登录")?.textContent.includes("13.75 CNY"),
+      "DeepSeek query failure leaked the raw error or dropped the local balance");
+    failDeepseekQuota = false;
+
+    failDeepseekKeyProbe = true;
+    const probeFailureCalls = deepseekQuotaCalls;
+    shell.querySelector(".db-qc-header .db-btn")?.click();
+    await pause(450);
+    assert(deepseekQuotaCalls === probeFailureCalls + 1 &&
+      cardFor("DeepSeek·DSH 登录") &&
+      !(shell.textContent ?? "").includes(copy.refreshFailed) &&
+      !(shell.textContent ?? "").includes("private DeepSeek API key probe failure"),
+      "A failed API key probe blocked the working DSH grant");
+    failDeepseekKeyProbe = false;
+
+    failDeepseekGrantProbe = true;
+    deepseekPresent = true;
+    deepseekGrant = false;
+    providerHistory = [
+      deepseekRow("ds-key-a", "Key A", 0, "USD", {
+        ts: now - 30,
+        balance: {
+          amount: 0, currency: "USD", granted: 99, toppedUp: 88, totalCost: 77,
+        },
+      }),
+      deepseekRow("ds-key-b", "Key B", -2.5, "CNY", { ts: now - 10 }),
+    ];
+    deepseekQuotaEntries = [
+      liveDeepseek("key-a", "Key A", 0, "USD", {
+        balance: {
+          amount: 0, currency: "USD", granted: 99, toppedUp: 88, totalCost: 77,
+        },
+      }),
+      liveDeepseek("key-b", "Key B", -2.5, "CNY"),
+    ];
+    const manualCalls = deepseekQuotaCalls;
+    shell.querySelector(".db-qc-header .db-btn")?.click();
+    await pause(450);
+    const keyACard = cardFor("DeepSeek·Key A");
+    const keyBCard = cardFor("DeepSeek·Key B");
+    assert(deepseekQuotaCalls === manualCalls + 1 &&
+      keyACard?.textContent.includes("0 USD") &&
+      keyBCard?.textContent.includes("-2.5 CNY") &&
+      !keyACard?.textContent.includes("99") &&
+      !keyACard?.textContent.includes("88") &&
+      !keyACard?.textContent.includes("77") &&
+      !cardFor("DeepSeek·DSH 登录") &&
+      !(shell.textContent ?? "").includes(copy.refreshFailed) &&
+      !(shell.textContent ?? "").includes("private DSH grant probe failure"),
+      "DeepSeek keys did not render zero/negative balances or accept the failed grant probe");
+    failDeepseekGrantProbe = false;
+
+    deepseekQuotaEntries = [
+      liveDeepseek("key-a", "Key A", 0, "USD"),
+      liveDeepseek("key-b", "Key B", -2.5, "CNY"),
+    ];
+    deepseekPresent = false;
+    deepseekGrant = false;
+    const noAuthCalls = deepseekQuotaCalls;
+    shell.querySelector(".db-qc-header .db-btn")?.click();
+    await pause(450);
+    assert(deepseekQuotaCalls === noAuthCalls &&
+      cardFor("DeepSeek·Key A") &&
+      cardFor("DeepSeek·Key B") &&
+      !(shell.textContent ?? "").includes(copy.refreshFailed),
+      "Old DeepSeek history authorized a query without a key or DSH grant");
+
+    deepseekGrant = true;
+    providerHistory = [
+      deepseekRow("ds-local", "DSH 登录", 13.75, "CNY", { ts: now - 1000 }),
+      deepseekRow("ds-local", "DSH 登录", null, "CNY", {
+        ts: now - 10, message: "DSH 登录已过期",
+      }),
+    ];
+    deepseekQuotaEntries = [
+      liveDeepseek("local", "DSH 登录", null, "CNY", {
+        status: "expired", message: "DSH 登录已过期",
+      }),
+    ];
+    const expiredCalls = deepseekQuotaCalls;
+    shell.querySelector(".db-qc-header .db-btn")?.click();
+    await pause(450);
+    const expiredText = shell.textContent ?? "";
+    assert(deepseekQuotaCalls === expiredCalls + 1 &&
+      !cardFor("DeepSeek·DSH 登录") &&
+      !expiredText.includes("13.75") &&
+      !expiredText.includes("CNY") &&
+      expiredText.includes(copy.refreshFailed) &&
+      expiredText.includes("DeepSeek") &&
+      !expiredText.includes("DSH 登录已过期"),
+      "Expired DeepSeek reading fell back to the old balance or leaked its message");
+
+    providerHistory = [deepseekRow("ds-local", "DSH 登录", 13.75, "CNY")];
+    deepseekQuotaEntries = [liveDeepseek("local", "DSH 登录", 13.75, "CNY")];
+    const retryCalls = deepseekQuotaCalls;
+    shell.querySelector(".db-qc-header .db-btn")?.click();
+    await pause(450);
+    assert(deepseekQuotaCalls === retryCalls + 1 &&
+      cardFor("DeepSeek·DSH 登录")?.textContent.includes("13.75 CNY") &&
+      !(shell.textContent ?? "").includes(copy.refreshFailed),
+      "DeepSeek retry did not recover the balance or clear the failure banner");
+
+    providerHistory = [
+      deepseekRow("ds-local", "DSH 登录", 13.75, "CNY"),
+      grokAmountRow("grok-ds", "Grok amount", 3.25, now + 86400000),
+    ];
+    cursorPeriod = "cursor-deepseek";
+    cursorHistoryMode = "weekly";
+    await setVisible(["dsh", "cursor", "grok"]);
+    await pause(300);
+    const mixedText = shell.textContent ?? "";
+    assert(cardFor("DeepSeek·DSH 登录")?.textContent.includes("13.75 CNY") &&
+      cardFor("Grok·Grok amount")?.textContent.includes(copy.grokAmount) &&
+      cardFor("Cursor")?.textContent.includes("70%") &&
+      shell.querySelector(".db-qc-trend") &&
+      shell.querySelector(".db-qc-console") &&
+      shell.querySelector(".db-qc-rail") &&
+      shell.querySelector(".db-page__footnote") &&
+      !mixedText.includes(copy.grokFootnote) &&
+      !(shell.querySelector(".db-qc-empty-sources")?.textContent ?? "").includes("DeepSeek"),
+      "DeepSeek balance broke mixed Grok/Cursor cards or showed the Grok-only footnote");
+
+    await setVisible(["dsh", "grok"]);
+    await pause(250);
+    const amountOnlyText = shell.textContent ?? "";
+    assert(cardFor("DeepSeek·DSH 登录")?.textContent.includes("13.75 CNY") &&
+      cardFor("Grok·Grok amount")?.textContent.includes(copy.grokAmount) &&
+      !shell.querySelector(".db-qc-trend") &&
+      !shell.querySelector(".db-qc-console") &&
+      !shell.querySelector(".db-page__footnote") &&
+      !amountOnlyText.includes(copy.grokFootnote),
+      "DeepSeek plus Grok amount-only showed the Grok-specific footnote");
+  } finally {
+    deepseekQuotaEntries = original.entries;
+    deepseekPresent = original.present;
+    deepseekGrant = original.grant;
+    failDeepseekKeyProbe = original.failKey;
+    failDeepseekGrantProbe = original.failGrant;
+    failDeepseekQuota = original.failQuota;
+    cursorPeriod = originalCursorPeriod;
+    cursorHistoryMode = originalCursorHistoryMode;
+    providerHistory = originalHistory;
+    saveAgentVisibility(originalVisibility);
+    window.dispatchEvent(new Event(AGENT_VISIBILITY_EVENT));
+  }
+}
+
 async function checkCursorRefresh(shell) {
   cursorQueries.length = 0;
   await emit("zbar://dashboard-navigate", "quota");
@@ -2307,6 +2600,7 @@ async function run() {
     await checkCursorWeeklyDashboard(shell);
     await checkDeviceLogin(shell);
     await checkDashboardGrokDiscovery(shell);
+    await checkDashboardDeepSeekBalance(shell);
   } else {
     assert(shell.querySelector(".p-tabs") && ranges.length === 1, "Unexpected first request count");
     show(false);

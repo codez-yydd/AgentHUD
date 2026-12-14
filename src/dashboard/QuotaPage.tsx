@@ -176,6 +176,8 @@ export function QuotaPage({ onOpenTask, agentVisibility }: {
     : startOfTrendWindow(nowMs);
 
   const hasAnyData = series.length > 0;
+  const hasGrokMonthly = series.some((s) => s.grokMonthly != null);
+  const hasPlatformBalance = series.some((s) => s.platformBalance != null);
   const onlyGrok =
     scope.sources.length === 1 && scope.sources[0] === "grok";
 
@@ -528,13 +530,13 @@ export function QuotaPage({ onOpenTask, agentVisibility }: {
             )}
           </div>
 
-          <p className="db-page__footnote">
-            {t(
-              trendSeries.length > 0
-                ? "dashboard.quota.footnote"
-                : "dashboard.quota.grokMonthlyFootnote"
-            )}
-          </p>
+          {trendSeries.length > 0 ? (
+            <p className="db-page__footnote">{t("dashboard.quota.footnote")}</p>
+          ) : hasGrokMonthly && !hasPlatformBalance ? (
+            <p className="db-page__footnote">
+              {t("dashboard.quota.grokMonthlyFootnote")}
+            </p>
+          ) : null}
         </>
       )}
     </div>

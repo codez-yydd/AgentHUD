@@ -8,7 +8,7 @@
  *   源级粒度（每源一个系列，窗口键 hour5 / weekly / cursor_auto / cursor_api）；
  * - 其余凭证型 provider：provider_quota_history，**本机凭证周期维度**
  *   （每凭证一个系列，窗口键为各 provider 归一后的稳定键：hour5 / weekly /
- *   monthly / credits 等）。
+ *   monthly / credits 等；DeepSeek 平台余额按 dsh 展示开关控制）。
  *
  * 口径纪律（重要）：三张表的百分比字段（weekly_pct / hour5_pct / mcp_pct /
  * used_pct）全部是**已用**口径；本页对外统一暴露**剩余**（= 100 − 已用），
@@ -18,6 +18,7 @@
 import type {
   AccountMeta,
   AgentQuotaSnapshot,
+  ProviderQuotaBalance,
   ProviderQuotaHistorySnapshot,
   QuotaHistoryWindow,
   QuotaSnapshot,
@@ -28,13 +29,18 @@ import {
   isValidCursorWeek,
   usesLoginPeriod,
 } from "../../agentQuota";
-import { AGENT_COLOR, type AgentId, type AgentVisibility } from "../../agentVisibility";
+import {
+  AGENT_COLOR,
+  CREDENTIAL_AGENT_ALIAS,
+  type AgentId,
+  type AgentVisibility,
+} from "../../agentVisibility";
 import type { BrandIconName } from "../../BrandIcon";
 
 /** 本页参与的来源（顺序即区块① 的分组展示顺序）。全部是 AgentId 域的
  *  合法值（BrandIcon 品牌名同字面、AGENT_COLOR 有对应色）。
- *  纯余额来源（DeepSeek、Moonshot）和没有额度历史的来源不列，它们不会出现在
- *  「暂无历史数据」名单里（本页只谈有额度采样通道的源）。 */
+ *  Moonshot 和无额度历史的来源不列；DeepSeek 平台余额随 dsh 开关进入本页，
+ *  但不出现在设置 tab / 凭证入口里。 */
 export type QuotaCockpitSource =
   | "zai"
   | "codex"
@@ -52,7 +58,8 @@ export type QuotaCockpitSource =
   | "mimo"
   | "stepfun"
   | "grok"
-  | "alibabatoken";
+  | "alibabatoken"
+  | "deepseek";
 
 export const QUOTA_COCKPIT_SOURCES: readonly QuotaCockpitSource[] = [
   "zai",
@@ -72,6 +79,7 @@ export const QUOTA_COCKPIT_SOURCES: readonly QuotaCockpitSource[] = [
   "stepfun",
   "grok",
   "alibabatoken",
+  "deepseek",
 ];
 
 /** CLI 通道来源（agent_quota_history 按来源记录；provider 通道刻意不含） */
@@ -83,9 +91,16 @@ const CLI_SOURCES: readonly QuotaCockpitSource[] = [
   "gemini",
 ];
 
+const QUOTA_SOURCE_ALIASES = new Map(
+  CREDENTIAL_AGENT_ALIAS.map(({ provider, agent }) => [provider, agent])
+);
+
 /** The same selection gates history, empty hints, probes and live refreshes. */
 export function quotaScope(visibility: AgentVisibility) {
-  const sources = QUOTA_COCKPIT_SOURCES.filter(source => visibility[source]);
+  const sources = QUOTA_COCKPIT_SOURCES.filter(source => {
+    const alias = QUOTA_SOURCE_ALIASES.get(source);
+    return alias ? visibility[alias] : visibility[source];
+  });
   const cli = sources.filter(source => CLI_SOURCES.includes(source));
   const providers = sources.filter(source => source !== "zai" && !CLI_SOURCES.includes(source));
   return { sources, cli, providers, zai: sources.includes("zai") };
@@ -116,6 +131,7 @@ const SOURCE_META: Record<
   stepfun: { label: "StepFun", brand: "stepfun" },
   grok: { label: "Grok", brand: "grok" },
   alibabatoken: { label: "百炼Token包", brand: "alibabatoken" },
+  deepseek: { label: "DeepSeek", brand: "deepseek" },
 };
 
 export function sourceLabelOf(source: QuotaCockpitSource): string {
@@ -196,6 +212,13 @@ export interface CockpitGrokMonthly {
   sampledAt: number;
 }
 
+/** DeepSeek 平台余额读数。余额独立于百分比窗口，保留原币种与数值精度。 */
+export interface CockpitPlatformBalance {
+  amount: number;
+  currency: string;
+  sampledAt: number;
+}
+
 /** 一个额度数据系列：zai 每账号一个、CLI 每源一个、provider 每凭证一个 */
 export interface CockpitSeries {
   /** 稳定 id：zai:<指纹> | <cli 源名> | <provider 源名>:<本机周期> */
@@ -210,6 +233,8 @@ export interface CockpitSeries {
   windows: CockpitWindowTimeline[];
   /** Grok 本月已用金额（独立于比例窗口；无则 null） */
   grokMonthly: CockpitGrokMonthly | null;
+  /** DeepSeek 平台余额（独立于比例窗口；无则 null） */
+  platformBalance: CockpitPlatformBalance | null;
 }
 
 /** 快照百分比统一按 0-100 收敛；非法值视为无效采样（与对比页同款） */
@@ -239,6 +264,29 @@ function validGrokMonthlyOf(
     return null;
   }
   return { usedUsd: monthly.used_usd, resetAt: monthly.reset_at ?? null };
+}
+
+/** DeepSeek live/history 共用：有限金额 + 非空币种，币种去除首尾空白。 */
+export function validDeepSeekPlatformBalance(
+  balance: ProviderQuotaBalance | null | undefined
+): { amount: number; currency: string } | null {
+  if (
+    !balance ||
+    !Number.isFinite(balance.amount) ||
+    typeof balance.currency !== "string" ||
+    balance.currency.trim().length === 0
+  ) {
+    return null;
+  }
+  return { amount: balance.amount, currency: balance.currency.trim() };
+}
+
+/** 只接受 DeepSeek 的有限平台余额；不拿累计消费或赠送/充值分项兜底。 */
+function validPlatformBalanceOf(
+  snapshot: ProviderQuotaHistorySnapshot
+): { amount: number; currency: string } | null {
+  if (snapshot.source !== "deepseek") return null;
+  return validDeepSeekPlatformBalance(snapshot.balance);
 }
 
 /** 构建系列输入（useQuotaData 三路本地历史 + 账号列表组装后传入） */
@@ -323,6 +371,7 @@ export function buildCockpitSeries(input: CockpitBuildInput): CockpitSeries[] {
         plan: latest ? latest.level || null : null,
         windows: sortWindows(windows),
         grokMonthly: null,
+        platformBalance: null,
       });
     }
   }
@@ -359,6 +408,7 @@ export function buildCockpitSeries(input: CockpitBuildInput): CockpitSeries[] {
       plan: latestPlanOf(snaps),
       windows: seriesWindows,
       grokMonthly: null,
+      platformBalance: null,
     });
   }
 
@@ -378,20 +428,27 @@ export function buildCockpitSeries(input: CockpitBuildInput): CockpitSeries[] {
     for (const [id, snaps] of groups) {
       // Only the latest reading can establish which windows still apply to this account.
       const latest = snaps.reduce((a, b) => (a.ts > b.ts ? a : b));
-      const monthly = validGrokMonthlyOf(latest);
-      if (
-        latest.message &&
-        (latest.message !== NO_PERCENTAGE_MARKER || !monthly)
-      ) {
-        continue;
-      }
-      if (!monthly && !latest.windows.length) continue;
-      const active = new Set(latest.windows
-        .filter(w => Number.isFinite(w.used_pct) && w.used_pct >= 0 && w.used_pct <= 100)
-        .map(w => w.key));
-      const seriesWindows = windowsFromAgentSnaps(snaps).filter(w => active.has(w.key));
-      if (seriesWindows.length === 0 && !monthly) continue;
       const source = latest.source as QuotaCockpitSource;
+      const monthly = validGrokMonthlyOf(latest);
+      const platformBalance = validPlatformBalanceOf(latest);
+      let seriesWindows: CockpitWindowTimeline[] = [];
+      if (source === "deepseek") {
+        if (latest.message) continue;
+        if (!platformBalance) continue;
+      } else {
+        if (
+          latest.message &&
+          (latest.message !== NO_PERCENTAGE_MARKER || !monthly)
+        ) {
+          continue;
+        }
+        if (!monthly && !latest.windows.length) continue;
+        const active = new Set(latest.windows
+          .filter(w => Number.isFinite(w.used_pct) && w.used_pct >= 0 && w.used_pct <= 100)
+          .map(w => w.key));
+        seriesWindows = windowsFromAgentSnaps(snaps).filter(w => active.has(w.key));
+        if (seriesWindows.length === 0 && !monthly) continue;
+      }
       const name = latest.label?.trim() || null;
       const label = name ? `${SOURCE_META[source].label}·${name}` : SOURCE_META[source].label;
       const item = {
@@ -402,6 +459,9 @@ export function buildCockpitSeries(input: CockpitBuildInput): CockpitSeries[] {
         plan: latestPlanOf(snaps),
         windows: seriesWindows,
         grokMonthly: monthly ? { ...monthly, sampledAt: latest.ts } : null,
+        platformBalance: platformBalance
+          ? { ...platformBalance, sampledAt: latest.ts }
+          : null,
       };
       series.push(item);
       const matches = byLabel.get(label) ?? [];
@@ -573,7 +633,7 @@ export function worstRemainingOf(
   return worst;
 }
 
-/** 系列的最新采样时刻（跨窗口取最大）；无窗口为 null */
+/** 系列的最新采样时刻（跨窗口及金额/余额读数取最大）；无任何读数时为 null */
 export function latestSampleAtOf(series: CockpitSeries): number | null {
   let latest: number | null = null;
   for (const win of series.windows) {
@@ -583,6 +643,10 @@ export function latestSampleAtOf(series: CockpitSeries): number | null {
   const monthly = series.grokMonthly;
   if (monthly && (latest == null || monthly.sampledAt > latest)) {
     latest = monthly.sampledAt;
+  }
+  const balance = series.platformBalance;
+  if (balance && (latest == null || balance.sampledAt > latest)) {
+    latest = balance.sampledAt;
   }
   return latest;
 }
@@ -766,15 +830,18 @@ export function summarizeCockpit(
       latestSampleAt = row.sampledAt;
     }
   }
-  // 金额没有百分比，不进入 rows / 均值 / 风险；只把它作为页面最新采样时间。
+  // 金额/余额没有百分比，不进入 rows / 均值 / 风险；只作为页面最新采样时间。
   for (const item of series) {
     const monthly = currentGrokMonthlyOf(item, nowMs);
-    if (!monthly) continue;
-    if (earliestSampleAt == null || monthly.sampledAt < earliestSampleAt) {
-      earliestSampleAt = monthly.sampledAt;
-    }
-    if (latestSampleAt == null || monthly.sampledAt > latestSampleAt) {
-      latestSampleAt = monthly.sampledAt;
+    const balance = item.platformBalance;
+    for (const sampledAt of [monthly?.sampledAt, balance?.sampledAt]) {
+      if (sampledAt == null) continue;
+      if (earliestSampleAt == null || sampledAt < earliestSampleAt) {
+        earliestSampleAt = sampledAt;
+      }
+      if (latestSampleAt == null || sampledAt > latestSampleAt) {
+        latestSampleAt = sampledAt;
+      }
     }
   }
   for (const row of averageRows) sum += row.remainingPct;

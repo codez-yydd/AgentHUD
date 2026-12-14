@@ -342,6 +342,39 @@ try {
   assert(providerRefreshFailed([official, plan("b", { credits: undefined })], true));
   assert(!providerRefreshFailed([plan("a", { credits: 0 })], true));
   assert(!providerRefreshFailed([{ ...plan("a", {}), balance: { amount: 0 } }], true));
+  assert(!providerRefreshFailed([
+    { ...plan("a", {}), balance: { amount: -2.5, currency: "CNY" } },
+  ], true));
+  const deepseekLive = (balance, windows = []) => ({
+    ...plan("local", {}), windows, balance,
+  });
+  assert(!providerRefreshFailed(
+    [deepseekLive({ amount: 0, currency: " CNY " })], true, "deepseek"
+  ));
+  assert(!providerRefreshFailed(
+    [deepseekLive({ amount: -13.75, currency: "USD" })], true, "deepseek"
+  ));
+  for (const invalid of [
+    deepseekLive({ amount: 13.75, currency: " " }),
+    deepseekLive({ amount: 13.75, currency: "" }),
+    deepseekLive({ amount: 13.75 }),
+    deepseekLive({ amount: Number.NaN, currency: "CNY" }),
+    deepseekLive({ amount: Number.POSITIVE_INFINITY, currency: "CNY" }),
+  ]) {
+    assert(providerRefreshFailed([invalid], true, "deepseek"),
+      "Invalid DeepSeek live balance confirmed a refresh");
+  }
+  assert(providerRefreshFailed(
+    [deepseekLive({ amount: 13.75, currency: " " })], false, "deepseek"
+  ));
+  assert(providerRefreshFailed(
+    [deepseekLive(undefined, [{ key: "weekly", usedPercent: 20 }])],
+    true, "deepseek"
+  ));
+  // Other providers keep the existing finite-balance shortcut.
+  assert(!providerRefreshFailed(
+    [deepseekLive({ amount: 13.75 })], true, "minimax"
+  ));
   const grokNow = 10_000;
   const grokRefreshEntry = (windows, extras = {}) => ({
     credentialId: "grok", label: "Grok", status: "ok", updatedAt: 1, windows, ...extras,
@@ -1376,11 +1409,16 @@ try {
   const visible = (...ids) => model.quotaScope({
     ...hidden, ...Object.fromEntries(ids.map(id => [id, true])),
   });
-  assert.deepEqual(visible("copilot", "dsh", "moonshot", "deepseek").sources, []);
+  assert.deepEqual(visible("copilot", "moonshot", "deepseek").sources, []);
+  assert.deepEqual(visible("dsh"), {
+    sources: ["deepseek"], cli: [], providers: ["deepseek"], zai: false,
+  });
+  assert.deepEqual(visible("dsh", "deepseek", "moonshot"), visible("dsh"));
+  assert.equal(model.sourceLabelOf("deepseek"), "DeepSeek");
   assert.deepEqual(visible("zai", "gemini", "longcat"), {
     sources: ["zai", "gemini", "longcat"], cli: ["gemini"], providers: ["longcat"], zai: true,
   });
-  for (const id of model.QUOTA_COCKPIT_SOURCES) {
+  for (const id of model.QUOTA_COCKPIT_SOURCES.filter(id => id !== "deepseek")) {
     const only = visible(id);
     assert.deepEqual(only.sources, [id]);
     assert.equal(Number(only.zai) + only.cli.length + only.providers.length, 1);
@@ -1405,6 +1443,57 @@ try {
     ],
     failed: ["mimo"],
   });
+  const deepseekScope = visible("dsh");
+  const deepseekRefresh = (keyProbe, grantProbe) => providerRefreshTargets(
+    deepseekScope, new Set(["deepseek"]), keyProbe, grantProbe
+  );
+  assert.deepEqual(await deepseekRefresh(async () => false, async () => true), {
+    targets: [{ source: "deepseek", expected: true }], failed: [],
+  });
+  assert.deepEqual(await deepseekRefresh(async () => true, async () => false), {
+    targets: [{ source: "deepseek", expected: true }], failed: [],
+  });
+  assert.deepEqual(await deepseekRefresh(async () => true, async () => true), {
+    targets: [{ source: "deepseek", expected: true }], failed: [],
+  });
+  let deepseekKeyProbes = 0;
+  let deepseekGrantProbes = 0;
+  assert.deepEqual(await deepseekRefresh(
+    async () => { deepseekKeyProbes++; throw new Error("private-deepseek-key"); },
+    async () => { deepseekGrantProbes++; return true; }
+  ), {
+    targets: [{ source: "deepseek", expected: true }], failed: [],
+  });
+  assert.equal(deepseekKeyProbes, 1);
+  assert.equal(deepseekGrantProbes, 1);
+  assert.deepEqual(await deepseekRefresh(
+    async () => true,
+    async () => { throw new Error("private-deepseek-grant"); }
+  ), {
+    targets: [{ source: "deepseek", expected: true }], failed: [],
+  });
+  assert.deepEqual(await deepseekRefresh(async () => false, async () => false), {
+    targets: [], failed: [],
+  });
+  assert.deepEqual(await deepseekRefresh(
+    async () => { throw new Error("private-deepseek-key"); },
+    async () => false
+  ), {
+    targets: [], failed: ["deepseek"],
+  });
+  assert.deepEqual(await deepseekRefresh(
+    async () => { throw new Error("private-deepseek-key"); },
+    async () => { throw new Error("private-deepseek-grant"); }
+  ), {
+    targets: [], failed: ["deepseek"],
+  });
+  let oldDeepseekProbes = 0;
+  assert.deepEqual(await providerRefreshTargets(
+    visible("deepseek"), new Set(["deepseek"]),
+    async () => { oldDeepseekProbes++; return true; },
+    async () => { oldDeepseekProbes++; return true; }
+  ), { targets: [], failed: [] });
+  assert.equal(oldDeepseekProbes, 0);
   assert(!providerRefreshFailed([plan("local", {}, "pending")], false));
   assert(providerRefreshFailed([plan("local", {}, "pending")], true));
   const oldAccount = {
@@ -1557,6 +1646,165 @@ try {
     "Expired Grok monthly amount stayed visible");
   assert.ok(expiredAmountCard.includes(zh["dashboard.quota.noCurrentQuota"]),
     "Expired amount-only card lost its current-quota state");
+
+  const deepseekRow = (login_period, label, amount, currency, extras = {}) => ({
+    source: "deepseek", ts: 1000, login_period, plan_type: null, label,
+    plan_name: null, message: null, windows: [],
+    balance: amount == null ? null : { amount, currency },
+    ...extras,
+  });
+  const deepseekLocal = providerSeries([
+    deepseekRow("ds-local", "DSH 登录", 13.75, "CNY"),
+  ]);
+  assert.equal(deepseekLocal.length, 1);
+  assert.equal(deepseekLocal[0].source, "deepseek");
+  assert.equal(deepseekLocal[0].accountName, "DSH 登录");
+  assert.deepEqual(deepseekLocal[0].windows, []);
+  assert.equal(deepseekLocal[0].grokMonthly, null);
+  assert.deepEqual(deepseekLocal[0].platformBalance, {
+    amount: 13.75, currency: "CNY", sampledAt: 1000,
+  });
+  assert.deepEqual(model.validDeepSeekPlatformBalance({
+    amount: 0, currency: " CNY ",
+  }), { amount: 0, currency: "CNY" });
+  const deepseekTrimmed = providerSeries([
+    deepseekRow("ds-trimmed", "Trimmed", 0, " CNY "),
+  ]);
+  assert.equal(deepseekTrimmed[0].platformBalance?.currency, "CNY");
+  assert.equal(model.latestSampleAtOf(deepseekLocal[0]), 1000);
+  const deepseekSummary = model.summarizeCockpit(deepseekLocal, 1000);
+  assert.equal(deepseekSummary.seriesCount, 1);
+  assert.equal(deepseekSummary.windowCount, 0);
+  assert.equal(deepseekSummary.averageRemaining, null);
+  assert.equal(deepseekSummary.latestSampleAt, 1000);
+  assert.equal(
+    deepseekSummary.riskCounts.healthy + deepseekSummary.riskCounts.warning +
+      deepseekSummary.riskCounts.critical,
+    0
+  );
+
+  const deepseekAccounts = providerSeries([
+    deepseekRow("ds-zero", "Key zero", 0, "USD", {
+      ts: 2000,
+      balance: {
+        amount: 0, currency: "USD", granted: 99, toppedUp: 88, totalCost: 77,
+      },
+    }),
+    deepseekRow("ds-neg", "Key negative", -2.5, "CNY", { ts: 3000 }),
+  ]);
+  assert.equal(deepseekAccounts.length, 2);
+  const deepseekZero = deepseekAccounts.find(s => s.id === "deepseek:ds-zero");
+  const deepseekNegative = deepseekAccounts.find(s => s.id === "deepseek:ds-neg");
+  assert.deepEqual(deepseekZero?.platformBalance, {
+    amount: 0, currency: "USD", sampledAt: 2000,
+  });
+  assert.deepEqual(deepseekNegative?.platformBalance, {
+    amount: -2.5, currency: "CNY", sampledAt: 3000,
+  });
+
+  for (const invalid of [
+    deepseekRow("ds-invalid", "Bad", Number.NaN, "CNY"),
+    deepseekRow("ds-invalid", "Bad", Number.POSITIVE_INFINITY, "USD"),
+    deepseekRow("ds-invalid", "Bad", 13.75, ""),
+    deepseekRow("ds-invalid", "Bad", 13.75, " "),
+    deepseekRow("ds-invalid", "Bad", null, "CNY"),
+    deepseekRow("ds-invalid", "Bad", 13.75, "CNY", {
+      balance: { amount: 13.75 },
+    }),
+    deepseekRow("ds-invalid", "Bad", 13.75, "CNY", {
+      balance: {
+        amount: Number.NaN, currency: "CNY", granted: 50, toppedUp: 40,
+      },
+    }),
+  ]) {
+    assert.equal(providerSeries([invalid]).length, 0,
+      "Invalid DeepSeek platform balance produced a series");
+  }
+  assert.equal(providerSeries([
+    deepseekRow("ds-stale", "DSH 登录", 9.99, "CNY", { ts: 1000 }),
+    deepseekRow("ds-stale", "DSH 登录", null, "CNY", {
+      ts: 2000, message: "API Key 无效或已过期",
+    }),
+  ]).length, 0);
+  assert.equal(providerSeries([
+    deepseekRow("ds-stale", "DSH 登录", 9.99, "CNY", { ts: 1000 }),
+    deepseekRow("ds-stale", "DSH 登录", Number.NaN, "CNY", { ts: 2000 }),
+  ]).length, 0);
+  assert.equal(providerSeries([
+    deepseekRow("ds-marker", "Marker", 13.75, "CNY", {
+      message: "本次未取得额度百分比",
+    }),
+  ]).length, 0);
+  assert.equal(providerSeries([{
+    ...deepseekRow("ds-pct", "Percent only", null, "CNY"),
+    windows: [{ key: "weekly", used_pct: 20, reset_at: null }],
+  }]).length, 0);
+  const deepseekLatest = providerSeries([
+    deepseekRow("ds-latest", "DSH 登录", 13.75, "CNY", { ts: 1000 }),
+    deepseekRow("ds-latest", "DSH 登录", 5.5, "CNY", { ts: 2000 }),
+  ]);
+  assert.equal(deepseekLatest.length, 1);
+  assert.equal(deepseekLatest[0].platformBalance?.amount, 5.5);
+  assert.equal(providerSeries([
+    { ...deepseekRow(undefined, "No owner", 13.75, "CNY") },
+  ]).length, 0);
+  assert.equal(providerSeries([
+    { ...deepseekRow("ds-remote", "Remote", 13.75, "CNY"), device_id: "device" },
+  ]).length, 0);
+
+  const deepseekMixed = model.buildCockpitSeries({
+    zai: [],
+    agent: [{
+      source: "cursor", ts: 700, login_period: "cursor-ds", plan_type: "pro",
+      windows: [{ key: "weekly", used_pct: 30, reset_at: 9000 }],
+    }],
+    provider: [
+      deepseekRow("ds-local", "DSH 登录", 13.75, "CNY", { ts: 1000 }),
+      grokMonthlyRow("grok-ds", 1000, 3.25, 5000),
+    ],
+    accounts: null,
+  });
+  assert.equal(deepseekMixed.length, 3);
+  assert(deepseekMixed.some(
+    s => s.source === "deepseek" && s.platformBalance?.amount === 13.75
+  ));
+  assert(deepseekMixed.some(
+    s => s.source === "grok" && s.grokMonthly?.usedUsd === 3.25
+  ));
+  assert(deepseekMixed.some(
+    s => s.source === "cursor" && s.windows.length === 1
+  ));
+  const deepseekMixedSummary = model.summarizeCockpit(deepseekMixed, 1000);
+  assert.equal(deepseekMixedSummary.seriesCount, 3);
+  assert.equal(deepseekMixedSummary.windowCount, 1);
+  assert.equal(deepseekMixedSummary.averageRemaining, 70);
+  assert.equal(deepseekMixedSummary.riskCounts.healthy, 1);
+
+  const deepseekCardSeries = deepseekLocal[0];
+  for (const [locale, lang, expected] of [
+    ["zh", zh, "平台余额 13.75 CNY"],
+    ["en", en, "Platform balance 13.75 CNY"],
+  ]) {
+    const html = renderWithLocale(InstrumentCard, {
+      series: deepseekCardSeries, nowMs: 1000, t: translateLang(lang),
+    }, locale);
+    assert.ok(html.includes(expected),
+      `Missing ${locale} DeepSeek platform balance label or currency`);
+    assert.ok(!html.includes(lang["dashboard.quota.noCurrentQuota"]),
+      `${locale} DeepSeek balance card rendered the empty gauge`);
+    assert.ok(!html.includes("db-qc-instrument__foot") &&
+      !html.includes("db-qc-gauge") && !html.includes("db-qc-risk"),
+      `${locale} DeepSeek balance card invented percentage chrome`);
+  }
+  const deepseekZeroCard = renderWithLocale(InstrumentCard, {
+    series: deepseekZero, nowMs: 3000, t: translateLang(zh),
+  });
+  assert.ok(deepseekZeroCard.includes("平台余额 0 USD"));
+  const deepseekNegativeCard = renderWithLocale(InstrumentCard, {
+    series: deepseekNegative, nowMs: 3000, t: translateLang(zh),
+  });
+  assert.ok(deepseekNegativeCard.includes("平台余额 -2.5 CNY"));
+
   for (const lang of [zh, en]) {
     assert.equal(windowLabel(k => lang[k], "qoder_org"), lang["credentials.windowTitle.qoder_org"]);
   }

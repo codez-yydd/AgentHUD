@@ -6330,7 +6330,7 @@ html.dark .db-shell-lights--blur .db-shell-light {
   white-space: nowrap;
 }
 
-/* Grok 旧月账单：只有已用金额，没有百分比仪表，单独成块展示。 */
+/* 无比例金额读数（Grok 已用金额 / DeepSeek 平台余额）：单独成块展示。 */
 .db-qc-grok-monthly {
   display: flex;
   flex: 1;
@@ -6344,6 +6344,23 @@ html.dark .db-shell-lights--blur .db-shell-light {
   font-weight: 600;
   color: var(--db-text);
   white-space: nowrap;
+}
+
+.db-qc-platform-balance {
+  min-width: 0;
+  padding-inline: 2px;
+}
+
+.db-qc-platform-balance .db-qc-grok-monthly__used {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.35;
+  text-align: center;
+  text-wrap: balance;
 }
 
 /* 只有 1 个窗口（Kimi / 部分 provider）：表盘左、标签右，横排占满卡片 */

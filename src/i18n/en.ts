@@ -1822,6 +1822,7 @@ export const en: typeof zh = {
     "dashboard.quota.deckStatusCriticalCountOne": "1 window critical",
     "dashboard.quota.noCurrentQuota": "No current quota. Refresh to check again.",
     "dashboard.quota.grokMonthlyUsed": "Used this month {amount}",
+    "dashboard.quota.platformBalance": "Platform balance {amount}",
     "dashboard.quota.riskHealthy": "OK",
     "dashboard.quota.riskWarning": "Low",
     "dashboard.quota.riskCritical": "Critical",

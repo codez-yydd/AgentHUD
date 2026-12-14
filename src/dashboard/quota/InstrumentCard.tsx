@@ -23,6 +23,7 @@ import { QuotaDial } from "./QuotaDial";
 import {
   countdownCore,
   formatDateTime,
+  platformBalanceText,
   riskLabel,
   timeAgo,
   windowLabel,
@@ -106,6 +107,7 @@ export function InstrumentCard({
 }) {
   const rows = currentRowsInOrderOf(series, nowMs);
   const monthly = currentGrokMonthlyOf(series, nowMs);
+  const balance = series.platformBalance;
   const worst = worstRemainingOf(series, nowMs);
   const risk = worst == null ? null : riskOf(worst);
   const primaryKey = primaryWindowOf(series);
@@ -173,6 +175,15 @@ export function InstrumentCard({
           </span>
         </div>
       )}
+      {balance && (
+        <div className="db-qc-grok-monthly db-qc-platform-balance">
+          <span className="db-qc-grok-monthly__used num">
+            {t("dashboard.quota.platformBalance", {
+              amount: platformBalanceText(balance.amount, balance.currency),
+            })}
+          </span>
+        </div>
+      )}
 
       {rows.length > 0 ? (
         <div
@@ -222,7 +233,7 @@ export function InstrumentCard({
             );
           })}
         </div>
-      ) : !monthly ? (
+      ) : !monthly && !balance ? (
         <div className="db-empty">{t("dashboard.quota.noCurrentQuota")}</div>
       ) : null}
 

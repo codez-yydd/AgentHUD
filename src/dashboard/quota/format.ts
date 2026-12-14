@@ -95,6 +95,11 @@ export function formatDateTime(ms: number): string {
   )}:${p(d.getMinutes())}`;
 }
 
+/** 平台余额金额：保留原币种与数值精度，不做美元默认或汇率换算。 */
+export function platformBalanceText(amount: number, currency: string): string {
+  return `${amount} ${currency}`;
+}
+
 /** 距重置还有多久（"3h 05m 后"；复用 formatCountdownCore 的核心 + 词条后缀） */
 export function resetCountdownText(
   t: TFn,

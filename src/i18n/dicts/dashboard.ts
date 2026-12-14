@@ -387,6 +387,7 @@ export const dashboard = {
   "dashboard.quota.deckStatusCriticalCountOne": "{count} 个窗口告急",
   "dashboard.quota.noCurrentQuota": "暂无当前额度，刷新后查看",
   "dashboard.quota.grokMonthlyUsed": "本月已用 {amount}",
+  "dashboard.quota.platformBalance": "平台余额 {amount}",
   "dashboard.quota.riskHealthy": "正常",
   "dashboard.quota.riskWarning": "偏低",
   "dashboard.quota.riskCritical": "告急",
