@@ -5,14 +5,10 @@
 //! legacy monthly plan untouched.
 
 use serde::Serialize;
-use std::io::Read;
-use std::time::Duration;
 
 const WEEK_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const CLOCK_TOLERANCE_MS: i64 = 60 * 60 * 1000;
 const MAX_RESET_AHEAD_MS: i64 = WEEK_MS + CLOCK_TOLERANCE_MS;
-const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const ENDPOINT_PATH: &str = "/api/dashboard/get-sand-usage-status";
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -58,32 +54,16 @@ pub(super) fn parse_status(body: &[u8], now_ms: i64) -> Option<WeeklyQuota> {
     weekly.is_active(now_ms).then_some(weekly)
 }
 
-fn read_bounded(reader: impl Read) -> Option<Vec<u8>> {
-    let mut body = Vec::new();
-    reader
-        .take(MAX_RESPONSE_BYTES + 1)
-        .read_to_end(&mut body)
-        .ok()?;
-    (body.len() as u64 <= MAX_RESPONSE_BYTES).then_some(body)
-}
-
 fn request_body(cookie: &str) -> Option<Vec<u8>> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout(REQUEST_TIMEOUT)
-        .redirects(0)
-        .build();
-    let response = agent
-        .post(&format!("{}{}", super::CURSOR_BASE, ENDPOINT_PATH))
-        .set("Cookie", cookie)
-        .set("Origin", super::CURSOR_BASE)
-        .set("Accept", "application/json")
-        .set("Content-Type", "application/json")
-        .send_string("{}")
-        .ok()?;
-    if !(200..300).contains(&response.status()) {
-        return None;
-    }
-    read_bounded(response.into_reader())
+    super::supplement_body(|agent| {
+        agent
+            .post(&format!("{}{}", super::CURSOR_BASE, ENDPOINT_PATH))
+            .set("Cookie", cookie)
+            .set("Origin", super::CURSOR_BASE)
+            .set("Accept", "application/json")
+            .set("Content-Type", "application/json")
+            .send_string("{}")
+    })
 }
 
 fn fetch_with(
@@ -92,7 +72,7 @@ fn fetch_with(
     now_ms: impl FnOnce() -> i64,
 ) -> Option<WeeklyQuota> {
     let body = request(cookie)?;
-    if body.len() as u64 > MAX_RESPONSE_BYTES {
+    if body.len() as u64 > super::MAX_SUPPLEMENT_BODY_BYTES {
         return None;
     }
     parse_status(&body, now_ms())
@@ -109,7 +89,6 @@ mod tests {
     use super::*;
     use serde_json::{json, Value};
     use std::cell::RefCell;
-    use std::io;
 
     const NOW_MS: i64 = 1_767_225_600_000;
 
@@ -256,17 +235,4 @@ mod tests {
         assert_eq!(timed_out, None);
     }
 
-    #[test]
-    fn bounded_reader_rejects_oversized_and_timed_out_bodies() {
-        assert_eq!(read_bounded(&b"ok"[..]), Some(b"ok".to_vec()));
-        assert_eq!(read_bounded(io::repeat(b' ')), None);
-
-        struct TimedOut;
-        impl Read for TimedOut {
-            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
-                Err(io::Error::new(io::ErrorKind::TimedOut, "timeout"))
-            }
-        }
-        assert_eq!(read_bounded(TimedOut), None);
-    }
 }

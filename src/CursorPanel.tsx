@@ -117,38 +117,91 @@ function cursorBudgetRows(
 }
 
 /** 按量余额行（cursor.on_demand）：有上限画条 + 剩余百分比，金额写法保持
- *  「已用 / 上限」（条下灰字）；只有已用金额时无百分比，行内只显示金额。 */
+ *  「已用 / 上限」（条下灰字）；零上限或只有已用金额时不画百分比。 */
 function onDemandRow(
   onDemand: CursorSnapshot["on_demand"],
   currency: Currency,
   fxRate: number,
   t: TFn
 ): QuotaCardRow | null {
-  if (!onDemand || onDemand.enabled === false) return null;
+  if (!onDemand) return null;
+  const monthly = onDemand.period_start != null && onDemand.resets_at != null;
+  // A verified monthly reading still records consumption that happened before
+  // spending was disabled, while legacy disabled readings stay hidden.
+  if (onDemand.enabled === false && !monthly) return null;
   const odUsedUsd = centsToUsd(onDemand.used_cents ?? null);
   const odLimitUsd = centsToUsd(onDemand.limit_cents ?? null);
   const fmt = (usd: number) =>
     formatCost(currency === "cny" ? usd * fxRate : usd, currency);
-  if (odLimitUsd != null && odLimitUsd > 0 && odUsedUsd != null) {
+  const resetAt = onDemand.resets_at ?? undefined;
+  if (odUsedUsd == null) return null;
+  const usedOf =
+    odLimitUsd != null && odLimitUsd >= 0
+      ? t("quota.extraUsedOf", {
+          used: fmt(odUsedUsd),
+          limit: fmt(odLimitUsd),
+        })
+      : null;
+  const spent = usedOf ?? t("quota.extraUsedOnly", { used: fmt(odUsedUsd) });
+
+  if (monthly && (onDemand.enabled === false || odLimitUsd == null || odLimitUsd <= 0)) {
+    return {
+      key: "ondemand",
+      label: `${t("cursor.onDemand")} · ${spent}`,
+      remaining: null,
+      resetAt,
+    };
+  }
+  if (monthly && odLimitUsd != null && odLimitUsd > 0) {
     return {
       key: "ondemand",
       label: t("cursor.onDemand"),
       remaining: Math.max(0, ((odLimitUsd - odUsedUsd) / odLimitUsd) * 100),
-      below: t("quota.extraUsedOf", {
-        used: fmt(odUsedUsd),
-        limit: fmt(odLimitUsd),
-      }),
+      resetAt,
+      headLabel: `${t("quota.windowRemaining", {
+        name: t("cursor.onDemand"),
+      })} · ${spent}`,
+      below: spent,
     };
   }
-  if (odUsedUsd != null) {
+  // Preserve legacy label and zero-cap behavior when no monthly supplement exists.
+  if (odLimitUsd != null && odLimitUsd > 0) {
     return {
       key: "ondemand",
       label: t("cursor.onDemand"),
-      remaining: null,
-      resetText: t("quota.extraUsedOnly", { used: fmt(odUsedUsd) }),
+      remaining: Math.max(0, ((odLimitUsd - odUsedUsd) / odLimitUsd) * 100),
+      below: spent,
     };
   }
-  return null;
+  return {
+    key: "ondemand",
+    label: t("cursor.onDemand"),
+    remaining: null,
+    resetText: t("quota.extraUsedOnly", { used: fmt(odUsedUsd) }),
+  };
+}
+
+/** Monthly supplements carry their own period. Hide an expired cached reading
+ *  until the next summary refresh, while legacy summary values have no bounds. */
+function activeCursorOnDemand(
+  onDemand: CursorSnapshot["on_demand"],
+  nowMs: number
+): CursorSnapshot["on_demand"] {
+  if (!onDemand) return null;
+  if (onDemand.period_start == null && onDemand.resets_at == null) return onDemand;
+  const start = onDemand.period_start;
+  const end = onDemand.resets_at;
+  if (
+    typeof start !== "number" ||
+    !Number.isSafeInteger(start) ||
+    typeof end !== "number" ||
+    !Number.isSafeInteger(end) ||
+    start > nowMs ||
+    nowMs >= end
+  ) {
+    return null;
+  }
+  return onDemand;
 }
 
 /** 按模型排行数据 → 模型行（花费 / Token / 请求三种排序，口径照旧） */
@@ -256,7 +309,7 @@ export function CursorPanelContent({
     snapshot.events_error ?? (error && snapshot.logged_in ? error : null);
 
   const plan = snapshot.plan;
-  const onDemand = snapshot.on_demand;
+  const onDemand = activeCursorOnDemand(snapshot.on_demand, now);
   const events = snapshot.events;
 
   // events 花费（转当前货币）

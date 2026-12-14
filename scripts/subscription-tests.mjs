@@ -932,6 +932,112 @@ try {
   assert.match(legacyAutoApi, /2025-02-01/);
   assert.doesNotMatch(legacyAutoApi, /Plan total|Shared weekly/);
 
+  const monthlyResetAt = Date.now() + 12 * dayMs + 5 * 3_600_000 + 15 * 60_000;
+  const monthlyResetStamp = formatResetStamp(monthlyResetAt);
+  const monthlyOnDemand = (overrides = {}) => ({
+    enabled: true, used_cents: 93, limit_cents: 1000, remaining_cents: 907,
+    period_start: Date.now() - dayMs, resets_at: monthlyResetAt, ...overrides,
+  });
+  assert.notEqual(monthlyResetStamp, weeklyResetStamp);
+
+  // Validated monthly on-demand data replaces stale summary values, converts
+  // currency, and keeps its reset separate from the shared weekly reset.
+  for (const [locale, currency, expected] of [
+    ["en", "usd", /\$0\.93 of \$10\.00 used/],
+    ["zh", "usd", /已用 \$0\.93 \/ \$10\.00/],
+    ["zh", "cny", /已用 ¥6\.51 \/ ¥70\.00/],
+  ]) {
+    const html = renderCursor({
+      billing_cycle_start: "2025-01-01",
+      billing_cycle_end: "2025-02-01",
+      plan: cursorPlan({ weekly: { used_pct: 25, reset_at: weeklyResetAt } }),
+      on_demand: monthlyOnDemand(),
+    }, { locale, currency, resetDisplay: { countdown: false, datetime: true } });
+    assert.match(html, expected);
+    assert.ok(html.includes(weeklyResetStamp));
+    assert.ok(html.includes(monthlyResetStamp));
+    assert.doesNotMatch(html, /2025-01-01|2025-02-01/);
+    if (currency === "cny") assert.doesNotMatch(html, /\$/);
+  }
+
+  const monthlyAndBilling = renderCursor({
+    billing_cycle_start: "2025-01-01",
+    billing_cycle_end: "2025-02-01",
+    plan: cursorPlan({ auto_pct: 20 }),
+    on_demand: monthlyOnDemand(),
+  }, { locale: "en", resetDisplay: { countdown: false, datetime: true } });
+  assert.ok(monthlyAndBilling.includes(monthlyResetStamp));
+  assert.match(monthlyAndBilling, /2025-01-01/);
+  assert.match(monthlyAndBilling, /2025-02-01/);
+  assert.match(monthlyAndBilling, /\$0\.93 of \$10\.00 used/);
+
+  const monthlyPrimary = renderCursor({
+    plan: cursorPlan({ weekly: { used_pct: 5, reset_at: weeklyResetAt } }),
+    on_demand: monthlyOnDemand(),
+  }, { locale: "en", resetDisplay: { countdown: false, datetime: true } });
+  assert.match(monthlyPrimary, /On-demand left · \$0\.93 of \$10\.00 used/);
+  assert.ok(monthlyPrimary.includes(monthlyResetStamp));
+  const legacyPrimary = renderCursor({
+    plan: cursorPlan({ weekly: { used_pct: 5, reset_at: weeklyResetAt } }),
+    on_demand: { enabled: true, used_cents: 93, limit_cents: 1000, remaining_cents: 907 },
+  }, { locale: "en" });
+  assert.match(legacyPrimary, /On-demand left/);
+  assert.doesNotMatch(legacyPrimary, /On-demand left ·|\$0\.93/);
+
+  const disabledMonthly = renderCursor({
+    on_demand: monthlyOnDemand({ enabled: false }),
+  }, { locale: "en", resetDisplay: { countdown: false, datetime: true } });
+  assert.match(disabledMonthly, /\$0\.93 of \$10\.00 used/);
+  assert.ok(disabledMonthly.includes(monthlyResetStamp));
+  assertMoneyOnly(disabledMonthly);
+  assert.doesNotMatch(disabledMonthly, /\$9\.07|enabled/i);
+  const disabledLegacy = renderCursor({
+    on_demand: { enabled: false, used_cents: 93, limit_cents: 1000, remaining_cents: 907 },
+  }, { locale: "en" });
+  assert.doesNotMatch(disabledLegacy, /On-demand|\$0\.93/);
+
+  // Cached monthly values disappear once their own period ends or before it
+  // starts, while legacy readings without bounds still render.
+  const expiredMonthly = renderCursor({
+    plan: cursorPlan({ weekly: { used_pct: 25, reset_at: weeklyResetAt } }),
+    on_demand: monthlyOnDemand({ resets_at: Date.now() - 60_000 }),
+  }, { locale: "en" });
+  assert.ok(expiredMonthly.includes(sharedWeeklyCopy.en.label));
+  assert.doesNotMatch(expiredMonthly, /On-demand|\$0\.93/);
+  const futureMonthly = renderCursor({
+    on_demand: monthlyOnDemand({ period_start: Date.now() + dayMs }),
+  }, { locale: "en" });
+  assert.doesNotMatch(futureMonthly, /On-demand|\$0\.93/);
+
+  // A zero cap never becomes a percentage and overage stays visible without
+  // a negative remaining amount. A true zero spend remains a valid reading.
+  const zeroCap = renderCursor({
+    on_demand: monthlyOnDemand({ used_cents: 500, limit_cents: 0, remaining_cents: 0 }),
+  }, { locale: "en", resetDisplay: { countdown: false, datetime: true } });
+  assert.match(zeroCap, /On-demand · \$5\.00 of \$0\.00 used/);
+  assert.ok(zeroCap.includes(monthlyResetStamp));
+  assertMoneyOnly(zeroCap);
+  const legacyZeroCap = renderCursor({
+    on_demand: { enabled: true, used_cents: 500, limit_cents: 0, remaining_cents: 0 },
+  }, { locale: "en" });
+  assert.match(legacyZeroCap, /\$5\.00 used/);
+  assert.doesNotMatch(legacyZeroCap, /\$0\.00|%/);
+  const zeroUsed = renderCursor({
+    plan: cursorPlan({ weekly: { used_pct: 25, reset_at: weeklyResetAt } }),
+    on_demand: monthlyOnDemand({ used_cents: 0, limit_cents: 1000, remaining_cents: 1000 }),
+  }, { locale: "en", resetDisplay: { countdown: false, datetime: true } });
+  assert.match(zeroUsed, />100%</);
+  assert.match(zeroUsed, /\$0\.00 of \$10\.00 used/);
+  assert.ok(zeroUsed.includes(monthlyResetStamp));
+  const overage = renderCursor({
+    plan: cursorPlan({ weekly: { used_pct: 25, reset_at: weeklyResetAt } }),
+    on_demand: monthlyOnDemand({ used_cents: 1200, limit_cents: 1000, remaining_cents: 0 }),
+  }, { locale: "en", resetDisplay: { countdown: false, datetime: true } });
+  assert.match(overage, />0%</);
+  assert.match(overage, /\$12\.00 of \$10\.00 used/);
+  assert.ok(overage.includes(monthlyResetStamp));
+  assert.doesNotMatch(overage, /-20%/);
+
   // Summary projection follows the same single-mode rule and weekly delta.
   const summaryNow = 1_000_000_000;
   const summaryResetAt = summaryNow + 3 * dayMs;

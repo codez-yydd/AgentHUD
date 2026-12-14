@@ -593,6 +593,10 @@ export interface CursorOnDemandInfo {
   used_cents: number | null;
   limit_cents: number | null;
   remaining_cents: number | null;
+  /** Validated monthly on-demand period bounds (ms); absent for legacy values. */
+  period_start?: number | null;
+  /** Monthly on-demand reset time (ms), separate from weekly and billing resets. */
+  resets_at?: number | null;
 }
 
 /** Cursor 独立预算金额（美分；缺失/null 表示未知） */

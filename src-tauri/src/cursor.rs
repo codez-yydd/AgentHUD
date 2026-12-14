@@ -11,8 +11,10 @@
 
 mod events;
 mod login;
+mod monthly;
 mod weekly;
 use events::{fetch_events_cached, EventBatch};
+use monthly::MonthlyQuota;
 pub(crate) use login::{current_period, usage_period};
 pub use weekly::WeeklyQuota;
 
@@ -20,6 +22,7 @@ use base64::Engine;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -32,6 +35,8 @@ use crate::provider_quota::{ProviderQuotaBalance, ProviderQuotaEntry, ProviderQu
 const CURSOR_BASE: &str = "https://cursor.com";
 /// Cursor 应用的 state.vscdb 相对于 config_dir 的路径（跨平台通用）
 const CURSOR_DB_REL: &str = "Cursor/User/globalStorage/state.vscdb";
+const SUPPLEMENT_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_SUPPLEMENT_BODY_BYTES: u64 = 64 * 1024;
 
 // ============================================================
 // 配置
@@ -346,6 +351,8 @@ struct UsageSummary {
     billing_cycle_end: Option<String>,
     #[serde(default)]
     membership_type: Option<String>,
+    #[serde(default, deserialize_with = "opt_string")]
+    limit_type: Option<String>,
     #[serde(default)]
     individual_usage: Option<IndividualUsage>,
     #[serde(default)]
@@ -354,6 +361,10 @@ struct UsageSummary {
     // succeeds. Never accepted from the usage-summary JSON itself.
     #[serde(skip)]
     weekly: Option<WeeklyQuota>,
+    // Fetched separately only for unified personal memberships and validated
+    // before caching. Never accepted from the usage-summary JSON itself.
+    #[serde(skip)]
+    monthly: Option<MonthlyQuota>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -643,12 +654,14 @@ fn http_agent() -> ureq::Agent {
         .build()
 }
 
-/// GET /api/usage-summary, optionally supplemented with the unified weekly pool.
+/// GET /api/usage-summary, optionally supplemented with unified weekly and
+/// unified personal monthly status.
 fn fetch_usage_summary(cookie: &str) -> Result<UsageSummary, String> {
-    with_optional_weekly(
+    with_optional_supplements(
         cookie,
         fetch_usage_summary_only(cookie),
         weekly::fetch,
+        monthly::fetch,
     )
 }
 
@@ -665,14 +678,44 @@ fn fetch_usage_summary_only(cookie: &str) -> Result<UsageSummary, String> {
         .map_err(|e| format!("解析 usage-summary 响应失败: {e}"))
 }
 
-fn with_optional_weekly<E>(
+fn with_optional_supplements<E>(
     cookie: &str,
     summary: Result<UsageSummary, E>,
     fetch_weekly: impl FnOnce(&str) -> Option<WeeklyQuota>,
+    fetch_monthly: impl FnOnce(&str) -> Option<MonthlyQuota>,
 ) -> Result<UsageSummary, E> {
     let mut summary = summary?;
     summary.weekly = fetch_weekly(cookie);
+    if monthly::eligible(
+        summary.membership_type.as_deref(),
+        summary.limit_type.as_deref(),
+    ) {
+        summary.monthly = fetch_monthly(cookie);
+    }
     Ok(summary)
+}
+
+fn read_bounded(reader: impl Read) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
+    reader
+        .take(MAX_SUPPLEMENT_BODY_BYTES + 1)
+        .read_to_end(&mut body)
+        .ok()?;
+    (body.len() as u64 <= MAX_SUPPLEMENT_BODY_BYTES).then_some(body)
+}
+
+fn supplement_body(
+    request: impl FnOnce(ureq::Agent) -> Result<ureq::Response, ureq::Error>,
+) -> Option<Vec<u8>> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(SUPPLEMENT_TIMEOUT)
+        .redirects(0)
+        .build();
+    let response = request(agent).ok()?;
+    if !(200..300).contains(&response.status()) {
+        return None;
+    }
+    read_bounded(response.into_reader())
 }
 
 /// GET /api/auth/me
@@ -1053,12 +1096,52 @@ pub struct CursorTodayQuota {
     pub api_pct: Option<f64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CursorOnDemandInfo {
     pub enabled: Option<bool>,
     pub used_cents: Option<i64>,
     pub limit_cents: Option<i64>,
     pub remaining_cents: Option<i64>,
+    /// Validated monthly supplement bounds (ms), absent for legacy summary values.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub period_start: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<i64>,
+}
+
+fn projected_on_demand_at(summary: &UsageSummary, now_ms: i64) -> Option<CursorOnDemandInfo> {
+    let original = summary
+        .individual_usage
+        .as_ref()
+        .and_then(|usage| usage.on_demand.as_ref());
+    if let Some(monthly) = summary
+        .monthly
+        .as_ref()
+        .filter(|monthly| monthly.is_active(now_ms))
+    {
+        let enabled = original.and_then(|usage| usage.enabled);
+        return Some(CursorOnDemandInfo {
+            enabled,
+            used_cents: Some(monthly.used_cents),
+            limit_cents: Some(monthly.limit_cents),
+            remaining_cents: (enabled != Some(false) && monthly.limit_cents > 0)
+                .then(|| monthly.remaining_cents()),
+            period_start: Some(monthly.period_start),
+            resets_at: Some(monthly.resets_at),
+        });
+    }
+    original.map(|usage| CursorOnDemandInfo {
+        enabled: usage.enabled,
+        used_cents: usage.used,
+        limit_cents: usage.limit,
+        remaining_cents: usage.remaining,
+        period_start: None,
+        resets_at: None,
+    })
+}
+
+fn projected_on_demand(summary: &UsageSummary) -> Option<CursorOnDemandInfo> {
+    projected_on_demand_at(summary, Local::now().timestamp_millis())
 }
 
 /// Cursor 团队/企业成员的个人消费限额或团队共享额度（美分）。
@@ -1461,14 +1544,7 @@ pub fn fetch_cursor_snapshot(from_ms: i64, to_ms: i64) -> Result<CursorSnapshot,
         }
     };
 
-    let on_demand = summary.individual_usage.as_ref().and_then(|iu| iu.on_demand.as_ref()).map(|od| {
-        CursorOnDemandInfo {
-            enabled: od.enabled,
-            used_cents: od.used,
-            limit_cents: od.limit,
-            remaining_cents: od.remaining,
-        }
-    });
+    let on_demand = projected_on_demand(summary);
     let personal_budget = summary
         .individual_usage
         .as_ref()
@@ -1603,10 +1679,11 @@ impl ManualQuotaFailure {
 /// 错误分类不同（401/403 → expired + 引导更新 Cookie；不动既有函数，保证
 /// 主链路错误文案零回归）。
 fn fetch_usage_summary_manual(cookie: &str) -> Result<UsageSummary, ManualQuotaFailure> {
-    with_optional_weekly(
+    with_optional_supplements(
         cookie,
         fetch_usage_summary_manual_only(cookie),
         weekly::fetch,
+        monthly::fetch,
     )
 }
 
@@ -1696,12 +1773,9 @@ fn quota_parts_from_summary_at(
         }
     }
     let plan_name = summary.membership_type.clone();
-    let balance = summary
-        .individual_usage
-        .as_ref()
-        .and_then(|iu| iu.on_demand.as_ref())
+    let balance = projected_on_demand_at(summary, now_ms)
         .filter(|od| od.enabled != Some(false))
-        .and_then(|od| od.remaining)
+        .and_then(|od| od.remaining_cents)
         .map(|remaining_cents| ProviderQuotaBalance {
             amount: remaining_cents as f64 / 100.0,
             currency: "$".into(),
@@ -2051,6 +2125,27 @@ mod tests {
         }
     }
 
+    fn unified_summary() -> UsageSummary {
+        let mut summary = legacy_summary(true);
+        summary.membership_type = Some("unified_ultra".into());
+        summary.limit_type = Some("user".into());
+        summary
+    }
+
+    fn monthly_status(
+        used_cents: i64,
+        limit_cents: i64,
+        period_start: i64,
+        resets_at: i64,
+    ) -> MonthlyQuota {
+        MonthlyQuota {
+            used_cents,
+            limit_cents,
+            period_start,
+            resets_at,
+        }
+    }
+
     #[test]
     fn weekly_pool_overrides_stale_monthly_plan_and_keeps_on_demand() {
         let mut summary = legacy_summary(true);
@@ -2187,31 +2282,86 @@ mod tests {
     }
 
     #[test]
-    fn weekly_fetch_is_optional_and_uses_the_summary_cookie() {
-        let seen = std::cell::Cell::new(None);
-        let weekly = weekly_status(WEEK_NOW_MS + DAY_MS);
-        let summary = with_optional_weekly(
+    fn bounded_reader_rejects_oversized_and_timed_out_bodies() {
+        assert_eq!(read_bounded(&b"ok"[..]), Some(b"ok".to_vec()));
+        assert_eq!(read_bounded(std::io::repeat(b' ')), None);
+
+        struct TimedOut;
+        impl std::io::Read for TimedOut {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "timeout",
+                ))
+            }
+        }
+        assert_eq!(read_bounded(TimedOut), None);
+    }
+
+    #[test]
+    fn optional_supplements_share_cookie_gate_and_legacy_fallback() {
+        let weekly = weekly_status(WEEK_NOW_MS + 3 * DAY_MS);
+        let monthly = monthly_status(
+            93,
+            1000,
+            WEEK_NOW_MS - DAY_MS,
+            WEEK_NOW_MS + 20 * DAY_MS,
+        );
+        let weekly_cookie = std::cell::Cell::new(None);
+        let monthly_cookie = std::cell::Cell::new(None);
+        let summary = with_optional_supplements(
             "WorkosCursorSessionToken=account",
-            Ok::<_, String>(legacy_summary(true)),
+            Ok::<_, String>(unified_summary()),
             |cookie| {
-                seen.set(Some(cookie.to_string()));
+                weekly_cookie.set(Some(cookie.to_string()));
                 Some(weekly.clone())
+            },
+            |cookie| {
+                monthly_cookie.set(Some(cookie.to_string()));
+                Some(monthly.clone())
             },
         )
         .unwrap();
         assert_eq!(
-            seen.take().as_deref(),
+            weekly_cookie.take().as_deref(),
+            Some("WorkosCursorSessionToken=account")
+        );
+        assert_eq!(
+            monthly_cookie.take().as_deref(),
             Some("WorkosCursorSessionToken=account")
         );
         assert_eq!(summary.weekly, Some(weekly));
+        assert_eq!(summary.monthly, Some(monthly));
 
-        let timed_out = with_optional_weekly(
+        let mut failed_summary = unified_summary();
+        failed_summary
+            .individual_usage
+            .as_mut()
+            .unwrap()
+            .on_demand
+            .as_mut()
+            .unwrap()
+            .enabled = Some(false);
+        let timed_out = with_optional_supplements(
             "cookie",
-            Ok::<_, String>(legacy_summary(true)),
+            Ok::<_, String>(failed_summary),
+            |_| None,
             |_| None,
         )
         .unwrap();
         assert_eq!(timed_out.weekly, None);
+        assert_eq!(timed_out.monthly, None);
+        assert_eq!(
+            projected_on_demand_at(&timed_out, WEEK_NOW_MS),
+            Some(CursorOnDemandInfo {
+                enabled: Some(false),
+                used_cents: Some(100),
+                limit_cents: Some(5000),
+                remaining_cents: Some(4567),
+                period_start: None,
+                resets_at: None,
+            })
+        );
         assert_eq!(
             plan_from_summary_at(&timed_out, WEEK_NOW_MS)
                 .unwrap()
@@ -2219,12 +2369,227 @@ mod tests {
             Some(5.0)
         );
 
-        let failed = with_optional_weekly(
+        // Weekly presence must never unlock the monthly personal endpoint.
+        let legacy = with_optional_supplements(
+            "cookie",
+            Ok::<_, String>(legacy_summary(true)),
+            |_| Some(weekly_status(WEEK_NOW_MS + DAY_MS)),
+            |_| panic!("legacy membership must not request monthly status"),
+        )
+        .unwrap();
+        assert!(legacy.weekly.is_some());
+        assert_eq!(legacy.monthly, None);
+
+        let failed = with_optional_supplements(
             "cookie",
             Err::<UsageSummary, _>("summary failed".to_string()),
             |_| panic!("weekly request must not run after failed summary"),
+            |_| panic!("monthly request must not run after failed summary"),
         );
         assert_eq!(failed.err().as_deref(), Some("summary failed"));
+    }
+
+    #[test]
+    fn malformed_limit_type_does_not_break_summary_or_raw_supplement_cache() {
+        for malformed in [
+            serde_json::json!("team"),
+            serde_json::json!("workspace"),
+            serde_json::json!(7),
+            serde_json::json!({"role": "user"}),
+            serde_json::json!(["user"]),
+            serde_json::json!(true),
+        ] {
+            let summary: UsageSummary = serde_json::from_value(serde_json::json!({
+                "membershipType": "unified_ultra",
+                "limitType": malformed,
+                "billingCycleEnd": "2026-02-01T00:00:00Z",
+                "individualUsage": {
+                    "plan": { "enabled": true, "autoPercentUsed": 5.0 },
+                    "onDemand": { "enabled": false, "used": 0, "limit": 100, "remaining": 100 },
+                    "overall": { "used": 100, "limit": 1000, "remaining": 900 }
+                },
+                "teamUsage": { "pooled": { "remaining": 900 } },
+                // Raw supplement shapes are ignored by serde(skip).
+                "weekly": { "used_pct": 50, "reset_at": 1 },
+                "monthly": {
+                    "used_cents": 93, "limit_cents": 1000,
+                    "period_start": 0, "resets_at": 2
+                }
+            }))
+            .unwrap();
+            assert!(summary.limit_type.as_deref() != Some("user"));
+            assert!(summary.weekly.is_none());
+            assert!(summary.monthly.is_none());
+            let projected = projected_on_demand_at(&summary, WEEK_NOW_MS).unwrap();
+            assert_eq!(projected.enabled, Some(false));
+            assert_eq!(projected.used_cents, Some(0));
+            assert_eq!(
+                plan_from_summary_at(&summary, WEEK_NOW_MS)
+                    .unwrap()
+                    .auto_pct,
+                Some(5.0)
+            );
+            assert!(summary
+                .individual_usage
+                .as_ref()
+                .unwrap()
+                .overall
+                .is_some());
+            assert!(summary.team_usage.as_ref().unwrap().pooled.is_some());
+        }
+    }
+
+    #[test]
+    fn monthly_projection_rechecks_period_and_keeps_other_quotas_independent() {
+        let mut summary = unified_summary();
+        let start = WEEK_NOW_MS - DAY_MS;
+        let reset = WEEK_NOW_MS + 10 * DAY_MS;
+        summary.monthly = Some(monthly_status(93, 1000, start, reset));
+        let before = plan_from_summary_at(&summary, WEEK_NOW_MS).unwrap();
+
+        assert_eq!(
+            projected_on_demand_at(&summary, start),
+            Some(CursorOnDemandInfo {
+                enabled: Some(true),
+                used_cents: Some(93),
+                limit_cents: Some(1000),
+                remaining_cents: Some(907),
+                period_start: Some(start),
+                resets_at: Some(reset),
+            })
+        );
+        assert_eq!(
+            projected_on_demand_at(&summary, reset),
+            Some(CursorOnDemandInfo {
+                enabled: Some(true),
+                used_cents: Some(100),
+                limit_cents: Some(5000),
+                remaining_cents: Some(4567),
+                period_start: None,
+                resets_at: None,
+            })
+        );
+        assert_eq!(
+            projected_on_demand_at(&summary, start - 1).unwrap().used_cents,
+            Some(100)
+        );
+
+        let after = plan_from_summary_at(&summary, WEEK_NOW_MS).unwrap();
+        assert_eq!(
+            (
+                after.enabled,
+                after.used_cents,
+                after.limit_cents,
+                after.remaining_cents,
+                after.auto_pct,
+                after.api_pct,
+                after.total_pct,
+            ),
+            (
+                before.enabled,
+                before.used_cents,
+                before.limit_cents,
+                before.remaining_cents,
+                before.auto_pct,
+                before.api_pct,
+                before.total_pct,
+            )
+        );
+        assert_eq!(
+            summary.billing_cycle_start.as_deref(),
+            Some("2026-01-01T00:00:00Z")
+        );
+        assert_eq!(
+            summary.billing_cycle_end.as_deref(),
+            Some("2026-02-01T00:00:00Z")
+        );
+    }
+
+    #[test]
+    fn active_monthly_spend_survives_stale_disabled_flag_but_falls_back() {
+        let mut summary = unified_summary();
+        let start = WEEK_NOW_MS - DAY_MS;
+        let reset = WEEK_NOW_MS + DAY_MS;
+        summary
+            .individual_usage
+            .as_mut()
+            .unwrap()
+            .on_demand
+            .as_mut()
+            .unwrap()
+            .enabled = Some(false);
+        summary.monthly = Some(monthly_status(93, 1000, start, reset));
+
+        let active = projected_on_demand_at(&summary, WEEK_NOW_MS).unwrap();
+        assert_eq!(active.enabled, Some(false));
+        assert_eq!(active.used_cents, Some(93));
+        assert_eq!(active.limit_cents, Some(1000));
+        assert_eq!(active.remaining_cents, None);
+        assert_eq!(active.resets_at, Some(reset));
+        // The manual balance path remains conservative when the summary
+        // explicitly disables on-demand spending.
+        let (_, _, balance) = quota_parts_from_summary_at(&summary, WEEK_NOW_MS);
+        assert!(balance.is_none());
+
+        let expired = projected_on_demand_at(&summary, reset).unwrap();
+        assert_eq!(expired.enabled, Some(false));
+        assert_eq!(expired.used_cents, Some(100));
+        assert_eq!(expired.remaining_cents, Some(4567));
+        assert_eq!(expired.period_start, None);
+        assert_eq!(expired.resets_at, None);
+    }
+
+    #[test]
+    fn monthly_keeps_zero_caps_and_overage_without_negative_remaining() {
+        for (used, limit, remaining, manual_balance) in [
+            (0, 0, None, None),
+            (0, 1000, Some(1000), Some(10.0)),
+            (1250, 1000, Some(0), Some(0.0)),
+        ] {
+            let mut summary = unified_summary();
+            summary.monthly = Some(monthly_status(
+                used,
+                limit,
+                WEEK_NOW_MS - DAY_MS,
+                WEEK_NOW_MS + DAY_MS,
+            ));
+            let projected = projected_on_demand_at(&summary, WEEK_NOW_MS).unwrap();
+            assert_eq!(projected.used_cents, Some(used));
+            assert_eq!(projected.limit_cents, Some(limit));
+            assert_eq!(projected.remaining_cents, remaining);
+
+            let (_, _, balance) = quota_parts_from_summary_at(&summary, WEEK_NOW_MS);
+            let amount = balance.map(|balance| balance.amount);
+            match manual_balance {
+                Some(expected) => assert!((amount.unwrap() - expected).abs() < 1e-9),
+                None => assert_eq!(amount, None),
+            }
+        }
+    }
+
+    #[test]
+    fn manual_projection_matches_snapshot_without_monthly_quota_windows() {
+        let mut summary = unified_summary();
+        summary.monthly = Some(monthly_status(
+            93,
+            1000,
+            WEEK_NOW_MS - DAY_MS,
+            WEEK_NOW_MS + 20 * DAY_MS,
+        ));
+        let projected = projected_on_demand_at(&summary, WEEK_NOW_MS).unwrap();
+        let (windows, plan_name, balance) =
+            quota_parts_from_summary_at(&summary, WEEK_NOW_MS);
+        assert_eq!(projected.used_cents, Some(93));
+        assert_eq!(projected.limit_cents, Some(1000));
+        assert_eq!(projected.remaining_cents, Some(907));
+        assert_eq!(
+            windows.iter().map(|window| window.key.as_str()).collect::<Vec<_>>(),
+            ["auto", "api"]
+        );
+        assert_eq!(plan_name.as_deref(), Some("unified_ultra"));
+        let balance = balance.expect("positive cap should yield a manual balance");
+        assert!((balance.amount - 9.07).abs() < 1e-9);
+        assert_eq!(balance.currency, "$");
     }
 
     #[test]
