@@ -211,7 +211,7 @@ public final class RefreshService: ObservableObject {
             serverURL: server, deviceToken: token,
             fromMs: fromMs, toMs: nowMs) {
             groups = AgentQuotaSync.buildGroups(
-                from: AgentQuotaSync.mergeSnapshots(snaps))
+                from: AgentQuotaSync.mergeSnapshots(snaps), devices: devices)
         }
 
         // 2) GLM 多账号快照（/snapshots 通道，桌面端 account 维度已上传；
@@ -385,16 +385,16 @@ public final class RefreshService: ObservableObject {
         var entry: QuotaEntry?
         var accountId = "primary"
         if let sel = selectedId {
-            if sel.hasPrefix("sync:"), let agent = AgentKind(rawValue: String(sel.dropFirst(5))),
-               let matched = syncedQuotaGroups.first(where: { $0.agent == agent }) {
+            if sel.hasPrefix("sync:"),
+               let matched = SyncedAgentQuotaGroup.selected(sel, in: syncedQuotaGroups), !matched.isError {
                 group = matched
                 accountId = sel
-            } else if let matched = quotaEntries.first(where: { $0.accountId == sel }) {
+            } else if let matched = quotaEntries.first(where: { $0.accountId == sel && $0.status == "ok" }) {
                 entry = matched
                 accountId = sel
             }
         }
-        if group == nil && entry == nil,
+        if selectedId == nil && group == nil && entry == nil,
            let primaryId = store.primaryAccount()?.id.uuidString,
            let matched = quotaEntries.first(where: { $0.accountId == primaryId }) {
             entry = matched
@@ -402,9 +402,9 @@ public final class RefreshService: ObservableObject {
         }
         // 没有直连主账号（新版 iOS 已不提供手动添加）时，自动回退到第一个
         // 桌面同步分组，避免小组件右侧额度区整块空白。
-        if group == nil && entry == nil, let firstSync = syncedQuotaGroups.first {
+        if selectedId == nil && group == nil && entry == nil, let firstSync = syncedQuotaGroups.first(where: { !$0.isError }) {
             group = firstSync
-            accountId = AccountStore.syncOptionId(firstSync.agent)
+            accountId = firstSync.widgetID
         }
 
         // —— 全部账号/服务商的额度（主屏小组件展示全部）——
@@ -432,7 +432,7 @@ public final class RefreshService: ObservableObject {
         var itemIds = Set<String>()
         for g in syncedQuotaGroups {
             guard !g.windows.isEmpty || g.balance != nil || g.message != nil else { continue }
-            let id = "sync:\(g.agent.rawValue)|\(g.label)"
+            let id = g.widgetID
             guard itemIds.insert(id).inserted else { continue }
             quotaItems.append(WidgetQuotaItem(
                 id: id,
@@ -508,14 +508,14 @@ public final class RefreshService: ObservableObject {
             windows.first { $0.key == key }?.usedPercent.map { Int($0.rounded()) }
         }
 
-        if let group {
+        if let group, !group.isError {
             // 同步型：窗口映射 hour5/weekly/mcp；cursor 的 auto 窗并入 weekly 槽。
             // 余额型同步分组（deepseek 等）透传 balance，Widget 走余额卡渲染。
             let windows = group.windows
-            hour5Pct = pct(windows, "hour5")
+            hour5Pct = pct(windows, "hour5") ?? pct(windows, "interval")
             weeklyPct = pct(windows, "weekly") ?? pct(windows, "cursor_auto")
             mcpPct = pct(windows, "mcp")
-            hour5ResetMs = windows.first { $0.key == "hour5" }?.resetsAt
+            hour5ResetMs = windows.first { $0.key == "hour5" || $0.key == "interval" }?.resetsAt
             weeklyResetMs = windows.first {
                 $0.key == "weekly" || $0.key == "cursor_auto"
             }?.resetsAt
@@ -525,14 +525,14 @@ public final class RefreshService: ObservableObject {
             isSynced = true
             balance = group.balance
             updatedAt = TimeInterval(group.updatedAtMs) / 1000
-        } else if let q = entry {
+        } else if let q = entry, q.status == "ok" {
             let windows = q.windows
-            hour5Pct = pct(windows, "hour5")
+            hour5Pct = pct(windows, "hour5") ?? pct(windows, "interval")
             weeklyPct = pct(windows, "weekly")
             mcpPct = pct(windows, "mcp")
             mcpUsed = windows.first { $0.key == "mcp" }?.used.map { Int($0.rounded()) }
             mcpTotal = windows.first { $0.key == "mcp" }?.total.map { Int($0.rounded()) }
-            hour5ResetMs = windows.first { $0.key == "hour5" }?.resetsAt
+            hour5ResetMs = windows.first { $0.key == "hour5" || $0.key == "interval" }?.resetsAt
             weeklyResetMs = windows.first { $0.key == "weekly" }?.resetsAt
             planName = q.planName
             accountLabel = q.label.isEmpty ? q.agent.displayName : q.label

@@ -189,12 +189,12 @@ public final class AccountStore: ObservableObject {
     /// 把账号清单摘要写入 App Group（Widget Intent 的动态选项数据源）：
     /// 全部直连账号 + 只读同步分组。「跟随主账号」由 Intent 端固定构造。
     /// syncAgents 为同步分组清单：默认列 CLI 同步型（codex/claude/cursor/kimi，
-    /// server 长期支持）；查询后会以「实际有同步数据的 agent」重写（双形态
-    /// provider 无同步数据时不占选项位）。选中 id 为 "sync:<agent>"，多账号
-    /// 分组时 Widget 取该 agent 的第一个分组。
+    /// server 长期支持），查询后再追加实际有数据的服务。
+    /// 凭证型服务另按设备和备注列出具体账号，保留旧版按服务选择的选项。
     public func writeWidgetAccountOptions(planNames: [String: String] = [:],
                                           syncAgents: [AgentKind] =
-                                            [.codex, .claude, .cursor, .kimi]) {
+                                            [.codex, .claude, .cursor, .kimi],
+                                          syncedGroups: [SyncedAgentQuotaGroup] = []) {
         guard let sd = sharedDefaults else { return }
         var options: [WidgetAccountOption] = accounts.map { account in
             WidgetAccountOption(id: account.id.uuidString,
@@ -210,6 +210,11 @@ public final class AccountStore: ObservableObject {
                 label: agent.displayName,
                 kind: "sync",
                 planName: planNames[Self.syncOptionId(agent)]))
+        }
+        for group in syncedGroups where group.isProvider {
+            options.append(WidgetAccountOption(id: group.widgetID, agent: group.agent.rawValue,
+                                               label: group.displayTitle, kind: "sync",
+                                               planName: group.planBadge))
         }
         if let data = try? JSONEncoder().encode(options) {
             sd.set(data, forKey: WidgetCacheKey.accountOptions)
@@ -239,7 +244,7 @@ public final class AccountStore: ObservableObject {
                 syncedAgents.append(group.agent)
             }
         }
-        writeWidgetAccountOptions(planNames: planNames, syncAgents: syncedAgents)
+        writeWidgetAccountOptions(planNames: planNames, syncAgents: syncedAgents, syncedGroups: syncedGroups)
     }
 
     // MARK: - 旧版单 GLM 账号迁移

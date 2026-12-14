@@ -4,19 +4,9 @@
 //
 //  只读同步型额度（Codex / Claude / Cursor / Kimi + 全部 provider）：
 //  从自托管 server 拉桌面端已上传的额度快照（GET /agent-quota-snapshots），
-//  合并多设备采样后按 (source, label) 分组供额度页展示。合并语义翻译自
-//  桌面 src/agentQuota.ts:46-85：
-//   - 同秒去重（各设备同一轮采样时间相差几毫秒）；
-//   - 同 key 百分比取较高值不相加（额度百分比不相加，取高避免低估）；
-//   - plan_type / plan_name 空则补，ts 取较小值。
-//  方案 B（proto 7）扩展：
-//   - label 维度：同一 provider 多凭证按账号拆分条目（label 空 fallback 到
-//     agent 显示名，与桌面端「凭证备注名」语义一致）；
-//   - 余额型：windows 为空但有 balance 的快照产出余额卡片数据；
-//   - 错误态：message 有值的快照标记错误，额度页显示失败原因。
-//  iOS 没有本机实时锚点，不做桌面 filterInflatedRemoteCursorSnapshots 的
-//  Cursor 失真过滤（桌面在锚点缺失时也是原样返回，宁缺毋滥）。
-//  服务端不支持该接口（404/空）时调用方降级为隐藏该分组，不报错。
+//  CLI 采样沿用同秒取高。凭证型额度按设备和备注分开，整条使用最近读数，
+//  避免把其他设备的错误、余额或上一轮的窗口拼进当前账号。
+//  服务端缺少 device_id 的旧记录仍按服务和备注展示。
 //
 
 import Foundation
@@ -24,7 +14,7 @@ import Foundation
 /// 合并后的单条采样（已按展示形状归一）。
 public struct AgentQuotaSample: Hashable {
     public var source: String
-    /// 账号维度键（凭证备注名；空串 = 无账号维度的 CLI 通道）
+    public var deviceID: String? = nil
     public var label: String
     public var ts: Int
     public var planType: String?
@@ -35,7 +25,7 @@ public struct AgentQuotaSample: Hashable {
     public var message: String?
 }
 
-/// 只读同步型的一个展示分组（一个 (source, label) 一组，取最新一条采样）。
+/// 只读同步型的一个展示分组。
 public struct SyncedAgentQuotaGroup: Identifiable {
     public var agent: AgentKind
     /// 展示名：多凭证拆分条目的账号名（空 → agent 显示名）
@@ -51,7 +41,19 @@ public struct SyncedAgentQuotaGroup: Identifiable {
     /// 查询失败原因（错误态）
     public var message: String?
 
-    public var id: String { "\(agent.rawValue)|\(label)" }
+    /// Stable even when another device joins or a device is renamed.
+    var syncID: String? = nil
+    public var id: String { syncID ?? "\(agent.rawValue)|\(label)" }
+    public var widgetID: String { "sync:" + id }
+
+    /// CLI and GLM retain their existing selection rules.
+    public var isProvider: Bool { AgentQuotaSync.isProvider(agent.rawValue) }
+
+    public static func selected(_ id: String, in groups: [Self]) -> Self? {
+        if let exact = groups.first(where: { $0.widgetID == id }) { return exact }
+        // Old widgets pinned a service rather than an individual account.
+        return groups.first { "sync:" + $0.agent.rawValue == id }
+    }
 
     /// 错误态：快照带失败原因（进度条/余额都不展示，卡片显示原因）
     public var isError: Bool { message != nil }
@@ -115,10 +117,25 @@ public enum AgentQuotaSync {
         "qoder", "longcat", "mimo", "stepfun", "grok", "alibabatoken",
     ]
 
-    /// 合并多设备快照：同 (source, label) 同秒去重、同 key 百分比取高不相加；
-    /// 输出按 ts 升序。
+    private static let cliSources: Set<String> = ["codex", "claude", "cursor", "kimi"]
+
+    static func isProvider(_ source: String) -> Bool {
+        syncAgents[source] != nil && !cliSources.contains(source)
+    }
+
+    private struct Account: Hashable {
+        let source: String
+        let device: String?
+        let label: String
+
+        var id: String {
+            guard let device else { return "\(source)|\(label)" }
+            return "\(source)#\(device.utf8.count):\(device)|\(label)"
+        }
+    }
+
     public static func mergeSnapshots(_ input: [RemoteAgentQuotaSnapshotDTO]) -> [AgentQuotaSample] {
-        struct Key: Hashable { let source: String; let label: String; let second: Int }
+        struct Key: Hashable { let account: Account; let second: Int }
 
         var byKey: [Key: AgentQuotaSample] = [:]
         for snap in input {
@@ -127,7 +144,7 @@ public enum AgentQuotaSync {
             // 的语义——空串同样视为"无值"，让补值逻辑生效）
             let planType = normalized(snap.plan_type)
             let planName = normalized(snap.plan_name)
-            let label = snap.label?.trimmingCharacters(in: .whitespaces) ?? ""
+            let label = normalized(snap.label) ?? ""
             let balance = snap.balance?.toLocal()
             let message = normalized(snap.message)
             let windows = snap.windows
@@ -149,16 +166,20 @@ public enum AgentQuotaSync {
             guard !windows.isEmpty || balance != nil || planName != nil || message != nil else {
                 continue
             }
-            let key = Key(source: snap.source, label: label, second: snap.ts / 1000)
+            let cli = !isProvider(snap.source)
+            let device = cli ? nil : normalized(snap.device_id)
+            let account = Account(source: snap.source, device: device, label: label)
+            let key = Key(account: account, second: snap.ts / 1000)
+            let sample = AgentQuotaSample(source: snap.source, deviceID: device,
+                                          label: label, ts: snap.ts, planType: planType,
+                                          planName: planName, windows: windows,
+                                          balance: balance, message: message)
             guard var previous = byKey[key] else {
-                byKey[key] = AgentQuotaSample(source: snap.source,
-                                              label: label,
-                                              ts: snap.ts,
-                                              planType: planType,
-                                              planName: planName,
-                                              windows: windows,
-                                              balance: balance,
-                                              message: message)
+                byKey[key] = sample
+                continue
+            }
+            if !cli {
+                if sample.ts >= previous.ts { byKey[key] = sample }
                 continue
             }
             // 同一轮多设备采样：百分比取高，plan 空则补，ts 取小，
@@ -188,38 +209,45 @@ public enum AgentQuotaSync {
         return byKey.values.sorted { $0.ts < $1.ts }
     }
 
-    /// 由合并序列构造展示分组：每个 (source, label) 取最新一条（桌面同步的
-    /// 当前状态）。输出按固定 source 顺序、同 source 内按 label 字典序。
-    public static func buildGroups(from merged: [AgentQuotaSample]) -> [SyncedAgentQuotaGroup] {
-        var latest: [String: AgentQuotaSample] = [:]
+    /// Same-name accounts on different devices get readable device names.
+    /// Never use a raw device ID as a display fallback.
+    public static func buildGroups(from merged: [AgentQuotaSample],
+                                   devices: [DeviceInfo] = []) -> [SyncedAgentQuotaGroup] {
+        var latest: [Account: AgentQuotaSample] = [:]
         for sample in merged {
-            let key = "\(sample.source)|\(sample.label)"
-            if let old = latest[key] {
-                if sample.ts >= old.ts { latest[key] = sample }
-            } else {
-                latest[key] = sample
-            }
+            let account = Account(source: sample.source, device: sample.deviceID, label: sample.label)
+            if let old = latest[account], old.ts > sample.ts { continue }
+            latest[account] = sample
         }
+        var names: [String: String] = [:]
+        for device in devices { names[device.device_id] = normalized(device.device_name) }
         var out: [SyncedAgentQuotaGroup] = []
         for source in sourceOrder {
-            let samples = merged
-                .filter { $0.source == source }
-                .compactMap { sample -> (String, AgentQuotaSample)? in
-                    guard latest["\(sample.source)|\(sample.label)"]?.ts == sample.ts else {
-                        return nil
+            guard let agent = syncAgents[source] else { continue }
+            let accounts = latest.keys.filter { $0.source == source }.sorted {
+                if $0.label != $1.label { return $0.label < $1.label }
+                return ($0.device ?? "") < ($1.device ?? "")
+            }
+            let groups = Dictionary(grouping: accounts, by: { $0.label })
+            var reserved = Set(groups.keys)
+            for account in accounts {
+                guard let sample = latest[account] else { continue }
+                var label = account.label
+                if (groups[label]?.count ?? 0) > 1 {
+                    let device = account.device.flatMap { names[$0] } ?? "设备"
+                    let base = label.isEmpty ? device : "\(label) · \(device)"
+                    label = base
+                    var number = 1
+                    while !reserved.insert(label).inserted {
+                        number += 1
+                        label = "\(base) (\(number))"
                     }
-                    return (sample.label, sample)
                 }
-            for (label, sample) in samples.sorted(by: { $0.0 < $1.0 }) {
-                guard let agent = syncAgents[source] else { continue }
-                out.append(SyncedAgentQuotaGroup(agent: agent,
-                                                 label: label,
-                                                 planType: sample.planType,
-                                                 planName: sample.planName,
-                                                 updatedAtMs: sample.ts,
-                                                 windows: sample.windows,
-                                                 balance: sample.balance,
-                                                 message: sample.message))
+                out.append(SyncedAgentQuotaGroup(agent: agent, label: label,
+                                                 planType: sample.planType, planName: sample.planName,
+                                                 updatedAtMs: sample.ts, windows: sample.windows,
+                                                 balance: sample.balance, message: sample.message,
+                                                 syncID: account.id))
             }
         }
         return out

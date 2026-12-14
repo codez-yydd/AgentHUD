@@ -132,7 +132,7 @@ PORT=8080 python3 app.py
 | `POST /pricing` | Device Token | 桌面端发布价格变更（按模型增量合并，带 revision） |
 | `GET /pricing` | Device Token | 桌面端/手机端读取全局价格表（含 revision） |
 | `GET /snapshots` | Device Token | Z.ai 额度快照查询 |
-| `GET /agent-quota-snapshots` | Device Token | Codex / Claude / Cursor 额度快照查询 |
+| `GET /agent-quota-snapshots` | Device Token | CLI 和凭证型服务的额度快照查询，按设备、服务、时间和显示备注区分账号读数 |
 | `POST /period_detail` | Device Token | 按周期返回逐条用量明细 |
 | `GET /devices` | Device Token | 设备列表 |
 | `POST /device/revoke` | Master Token | 撤销设备 |

@@ -82,7 +82,7 @@ struct QuotaView: View {
                                         VStack(spacing: 0) {
                                             ForEach(Array(section.groups.enumerated()), id: \.element.id) { idx, group in
                                                 QuotaCompactRow(
-                                                    title: QuotaView.displayTitle(label: group.label, agent: group.agent),
+                                                    title: group.isProvider ? group.displayTitle : QuotaView.displayTitle(label: group.label, agent: group.agent),
                                                     plan: group.planBadge,
                                                     windows: group.windows,
                                                     balance: group.balance,
@@ -301,7 +301,7 @@ private struct SyncedQuotaCard: View {
             VStack(alignment: .leading, spacing: 12) {
                 QuotaAccountHeader(
                     visual: AgentVisual.forAgent(group.agent),
-                    title: QuotaView.displayTitle(label: group.label, agent: group.agent),
+                    title: group.isProvider ? group.displayTitle : QuotaView.displayTitle(label: group.label, agent: group.agent),
                     subtitle: "桌面同步 · 更新于 " + Self.timeText(group.updatedAtMs),
                     subtitleIcon: "icloud.and.arrow.down",
                     status: group.isError ? "error" : nil,

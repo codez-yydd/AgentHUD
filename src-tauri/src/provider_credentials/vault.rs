@@ -279,6 +279,37 @@ mod tests {
     ]}"#;
 
     #[test]
+    fn duplicate_labels_survive_encrypted_reload_deletion_and_literal_suffixes() {
+        use super::super::{prepare_quota_labels, CredentialMeta};
+        let f = Fixture::new();
+        let store = Fake::default();
+        let mut file: ProviderFile = serde_json::from_str(LEGACY).unwrap();
+        file.entries[0].label = "工作".into();
+        file.entries[1].label = "工作".into();
+        let mut literal = file.entries[0].clone();
+        literal.id = "third".into();
+        literal.label = "工作 (2)".into();
+        file.entries.push(literal);
+        assert!(prepare_quota_labels(&mut file));
+        assert_eq!(file.entries[0].quota_label(), "工作");
+        assert_eq!(file.entries[1].quota_label(), "工作 (3)");
+        assert_eq!(file.entries[2].quota_label(), "工作 (2)");
+        assert_eq!(CredentialMeta::from(&file.entries[1]).label, "工作");
+        write(&f.0, "test", &file, &store).unwrap();
+        let mut file = open(&f.0, "test", &store).unwrap();
+        file.entries.remove(0);
+        assert!(!prepare_quota_labels(&mut file));
+        assert_eq!(file.entries[0].quota_label(), "工作 (3)");
+        let mut added = file.entries[0].clone();
+        added.quota_label_number = None;
+        added.id = "next".into();
+        file.entries.push(added);
+        assert!(prepare_quota_labels(&mut file));
+        assert_eq!(file.entries[2].quota_label(), "工作");
+        assert_eq!(file.entries[0].quota_label(), "工作 (3)");
+    }
+
+    #[test]
     fn quota_periods_survive_encrypted_reload_and_rename_but_not_auth_changes() {
         use super::super::{prepare_periods, update_auth, CredentialMeta, QueryPeriods};
         let f = Fixture::new();

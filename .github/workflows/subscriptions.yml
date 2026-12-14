@@ -23,6 +23,14 @@ jobs:
       - run: npm run test:subscriptions
       - run: npm run test:tasks
       - run: npm run build
+      - name: Check iOS quota grouping and account selection
+        run: |
+          swiftc ios/agenthud/agenthud/Models/Types.swift ios/agenthud/agenthud/Core/AgentQuotaSync.swift \
+            scripts/verify-quota-sync.swift -o "$RUNNER_TEMP/verify-quota-sync"
+          "$RUNNER_TEMP/verify-quota-sync"
+          swiftc ios/agenthudWidget/WidgetShared.swift scripts/verify-lock-quota.swift \
+            -o "$RUNNER_TEMP/verify-lock-quota"
+          "$RUNNER_TEMP/verify-lock-quota"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:

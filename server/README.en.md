@@ -145,6 +145,7 @@ PORT=8080 python3 app.py
 | `POST /pricing` | Device Token | Desktop publishes per-model price changes (merged by revision) |
 | `GET /pricing` | Device Token | Desktops/mobile read the global price table (with revision) |
 | `GET /devices` | Device Token | Device list |
+| `GET /agent-quota-snapshots` | Device Token | CLI and provider quota snapshots grouped by device, source, timestamp and display label |
 | `POST /device/revoke` | Master Token | Revoke a device |
 | `POST /cleanup` | Master Token | Data cleanup (by device / by time / all / unattributed snapshots / reset) |
 | `GET /cleanup/status` | Device Token | Data volume + auto-cleanup config |

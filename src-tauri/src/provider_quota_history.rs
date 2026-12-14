@@ -62,9 +62,13 @@ const SYNC_SOURCES: [&str; 11] = [
     "alibabatoken",
 ];
 
+pub(crate) fn is_sync_source(provider: &str) -> bool {
+    SYNC_SOURCES.contains(&provider)
+}
+
 /// provider 是否纳入快照采集。
 pub fn is_provider_snapshot_source(provider: &str) -> bool {
-    SYNC_SOURCES.contains(&provider) || matches!(provider, "kilo" | "synthetic")
+    is_sync_source(provider) || matches!(provider, "kilo" | "synthetic")
 }
 
 pub fn history_path() -> Result<PathBuf, String> {
@@ -86,6 +90,7 @@ pub(crate) fn record_entries(
     provider: &str,
     entries: &[ProviderQuotaEntry],
     periods: &crate::provider_credentials::QueryPeriods,
+    labels: &HashMap<String, String>,
 ) {
     if !is_provider_snapshot_source(provider) {
         return;
@@ -106,16 +111,43 @@ pub(crate) fn record_entries(
         }
     };
     for entry in entries {
-        let mut snapshot = entry_to_snapshot(provider, entry);
-        snapshot.login_period = if entry.credential_id == "local" {
-            local_period.clone()
-        } else {
-            periods.get(&entry.credential_id).cloned()
-        };
-        if snapshot.login_period.is_some() {
+        if let Some(snapshot) = scoped_snapshot(provider, entry, periods, labels, local_period.as_ref()) {
             append_snapshot(&snapshot);
         }
     }
+}
+
+fn scoped_snapshot(
+    provider: &str,
+    entry: &ProviderQuotaEntry,
+    periods: &crate::provider_credentials::QueryPeriods,
+    labels: &HashMap<String, String>,
+    local_period: Option<&String>,
+) -> Option<AgentQuotaSnapshot> {
+    let mut snapshot = entry_to_snapshot(provider, entry);
+    let (period, label) = if entry.credential_id == "local" {
+        (local_period?, local_sync_label(&entry.label, labels))
+    } else {
+        let id = &entry.credential_id;
+        (periods.get(id)?, labels.get(id)?.clone())
+    };
+    snapshot.label = Some(truncate_non_empty(&label, NAME_LIMIT)?);
+    snapshot.login_period = Some(period.clone());
+    Some(snapshot)
+}
+
+// A manual label may be identical to an automatically generated local one.
+fn local_sync_label(label: &str, saved: &HashMap<String, String>) -> String {
+    let base = truncate_non_empty(label, NAME_LIMIT).unwrap_or_else(|| "本机".into());
+    let mut candidate = base.clone();
+    let mut number = 2;
+    while saved.values().any(|name| *name == candidate) {
+        let suffix = format!(" ({number})");
+        let prefix: String = base.chars().take(NAME_LIMIT - suffix.len()).collect();
+        candidate = prefix + &suffix;
+        number += 1;
+    }
+    candidate
 }
 
 /// 单条 entry → 快照（纯函数，供单测覆盖映射规则）。
@@ -367,7 +399,7 @@ pub fn load_range(from_ms: i64, to_ms: i64) -> Result<Vec<AgentQuotaSnapshot>, S
     for (source, (label, period)) in local.iter() {
         let labels = active.entry(source.clone()).or_default();
         if labels.is_empty() || !matches!(source.as_str(), "minimax" | "deepseek") {
-            labels.insert(period.clone(), label.clone());
+            labels.insert(period.clone(), local_sync_label(label, labels));
         }
     }
     drop(local);
@@ -394,7 +426,7 @@ pub fn load_after(cursor: i64) -> Result<Vec<AgentQuotaSnapshot>, String> {
 fn load_for_sync(path: &std::path::Path, cursor: i64) -> Result<Vec<AgentQuotaSnapshot>, String> {
     // 旧服务端不接受未知 source，不能让单个新来源阻塞整批上传。
     let mut rows = crate::agent_quota_history::collect_history(path, |s| {
-        s.ts > cursor && SYNC_SOURCES.contains(&s.source.as_str())
+        s.ts > cursor && is_sync_source(&s.source)
     })?;
     for row in &mut rows {
         row.login_period = None;
@@ -566,6 +598,48 @@ mod tests {
         assert_eq!(rows[0].label.as_deref(), Some("renamed"));
         retain_active(&mut rows, &HashMap::new());
         assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn sync_uses_numbered_remarks_without_periods_or_remote_usernames() {
+        let periods = HashMap::from([
+            ("cred-1".into(), "private-a".into()),
+            ("cred-2".into(), "private-b".into()),
+        ]);
+        let labels = HashMap::from([
+            ("cred-1".into(), "工作".into()),
+            ("cred-2".into(), "工作 (2)".into()),
+        ]);
+        let mut result = entry("ok");
+        result.label = "工作 · remote-name".into();
+        let mut lines = Vec::new();
+        for id in ["cred-1", "cred-2"] {
+            result.credential_id = id.into();
+            let row = scoped_snapshot("minimax", &result, &periods, &labels, None).unwrap();
+            lines.push(serde_json::to_string(&row).unwrap());
+        }
+        result.credential_id = "removed".into();
+        assert!(scoped_snapshot("minimax", &result, &periods, &labels, None).is_none());
+        let path = std::env::temp_dir().join(format!("quota-{}.jsonl", uuid::Uuid::new_v4()));
+        fs::write(&path, lines.join("\n")).unwrap();
+        let upload = load_for_sync(&path, 0).unwrap();
+        fs::remove_file(path).unwrap();
+        let names: Vec<_> = upload.iter().filter_map(|s| s.label.as_deref()).collect();
+        assert_eq!(names, ["工作", "工作 (2)"]);
+        let wire = serde_json::to_string(&upload).unwrap();
+        for private in ["login_period", "private-", "cred-", "remote-name", "quota_label_number"] {
+            assert!(!wire.contains(private));
+        }
+    }
+
+    #[test]
+    fn local_and_manual_subscription_names_cannot_collide() {
+        let labels = HashMap::from([
+            ("first".into(), "本地估算".into()),
+            ("second".into(), "本地估算 (2)".into()),
+        ]);
+        assert_eq!(local_sync_label("本地估算", &labels), "本地估算 (3)");
+        assert_eq!(local_sync_label("其他", &labels), "其他");
     }
 
     #[test]

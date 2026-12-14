@@ -287,8 +287,9 @@ pub(crate) fn query_provider_quota(
         "zai" => crate::zai::fetch_quota_entries(&snapshots),
         _ => return Ok(vec![]),
     };
-    provider_credentials::finish_quota_query(provider, &snapshots, &periods, &mut entries)?;
-    crate::provider_quota_history::record_entries(provider, &entries, &periods);
+    let labels =
+        provider_credentials::finish_quota_query(provider, &snapshots, &periods, &mut entries)?;
+    crate::provider_quota_history::record_entries(provider, &entries, &periods, &labels);
     Ok(entries)
 }
 

@@ -63,3 +63,34 @@ class QuotaWindows(unittest.TestCase):
             {("codex", "hour5"): (15, None), ("codex", "codex_30d"): (0, 1893456000000),
              ("cursor", "cursor_total"): (100, None)},
         )
+
+    def test_same_second_provider_aliases_survive_retries_and_device_filters(self):
+        def quota(label, percent):
+            return {"source": "minimax", "ts": 1234, "label": label,
+                    "windows": [{"key": "interval", "used_pct": percent}]}
+
+        rows = [quota("工作", 15), quota("工作 (2)", 79),
+                {"source": "minimax", "ts": 1234, "label": "工作 (3)",
+                 "windows": [], "message": "expired"}]
+        self.assertEqual(self.send(*rows)["accepted_agent_quota_snapshots"], 3)
+        self.assertEqual(self.send(*reversed(rows))["accepted_agent_quota_snapshots"], 0)
+        other = self.client.post("/register", json={
+            "master_token": "fixture", "device_name": "second"
+        }).json
+        res = self.client.post("/sync", headers={
+            "Authorization": "Bearer " + other["device_token"]
+        }, json={"records": [], "agent_quota_snapshots": [quota("工作", 0)]})
+        self.assertEqual(res.json["accepted_agent_quota_snapshots"], 1)
+        endpoint = "/agent-quota-snapshots?source=minimax"
+        snapshots = self.client.get(endpoint, headers=self.headers).json["snapshots"]
+        self.assertEqual(len(snapshots), 4)
+        self.assertEqual(len({r["device_id"] for r in snapshots}), 2)
+        self.assertEqual(sorted((r["label"], w["used_pct"]) for r in snapshots
+                                for w in r["windows"]),
+                         [("工作", 0), ("工作", 15), ("工作 (2)", 79)])
+        self.assertEqual([(r["label"], r["message"]) for r in snapshots if r["message"]],
+                         [("工作 (3)", "expired")])
+        filtered = self.client.get(endpoint + "&devices=" + other["device_id"],
+                                   headers=self.headers).json["snapshots"]
+        self.assertEqual([row["label"] for row in filtered], ["工作"])
+        self.assertEqual(filtered[0]["windows"][0]["used_pct"], 0)

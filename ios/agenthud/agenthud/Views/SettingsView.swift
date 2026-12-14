@@ -398,6 +398,16 @@ private struct WidgetDisplayPickerRow: View {
                 Text("\(agent.displayName)（桌面同步）")
                     .tag(AccountStore.syncOptionId(agent))
             }
+            ForEach(refresh.syncedQuotaGroups.filter(\.isProvider)) { group in
+                Text(group.displayTitle).tag(group.widgetID)
+            }
+            if let selected = store.selectedWidgetAccountId,
+               selected.hasPrefix("sync:"),
+               !AgentKind.allCases.contains(where: { $0.isSyncOnly && AccountStore.syncOptionId($0) == selected }),
+               !refresh.syncedQuotaGroups.contains(where: { $0.widgetID == selected }) {
+                Text(SyncedAgentQuotaGroup.selected(selected, in: refresh.syncedQuotaGroups)?.displayTitle
+                     ?? "所选账号暂无同步数据").tag(selected)
+            }
         }
         HStack(spacing: 6) {
             Image(systemName: "info.circle")

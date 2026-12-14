@@ -63,6 +63,9 @@ struct CredentialEntry {
     /// Random, encrypted with the credential. Never derived from an API key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     quota_period: Option<String>,
+    /// Presentation only. Retain the suffix when a sibling credential disappears.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quota_label_number: Option<u32>,
     label: String,
     /// "apiKey" | "cookie" | "token"
     kind: String,
@@ -75,6 +78,44 @@ struct CredentialEntry {
     updated_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_check: Option<CredentialCheck>,
+}
+
+impl CredentialEntry {
+    fn quota_label(&self) -> String {
+        match self.quota_label_number {
+            Some(n) if n > 1 => format!("{} ({n})", self.label),
+            _ => self.label.clone(),
+        }
+    }
+}
+
+/// Proto 7 stores a display label, not a credential identifier. Allocate names
+/// across the whole file, including credentials skipped by the current query.
+/// Reserve existing assignments and literal names like "Work (2)" first.
+fn prepare_quota_labels(file: &mut ProviderFile) -> bool {
+    let mut taken = std::collections::HashSet::new();
+    let mut pending = Vec::new();
+    for entry in &mut file.entries {
+        if entry.quota_label_number.is_none() || !taken.insert(entry.quota_label()) {
+            pending.push(entry);
+        }
+    }
+    let changed = !pending.is_empty();
+    pending.retain_mut(|entry| {
+        if taken.insert(entry.label.clone()) {
+            entry.quota_label_number = Some(1);
+            return false;
+        }
+        true
+    });
+    for entry in pending {
+        let mut n = 2;
+        while !taken.insert(format!("{} ({n})", entry.label)) {
+            n += 1;
+        }
+        entry.quota_label_number = Some(n);
+    }
+    changed
 }
 
 /// 返回前端的凭证元数据（不含 secret，只有掩码）。
@@ -258,7 +299,10 @@ fn save_provider(provider: &str, file: &ProviderFile) -> Result<(), String> {
 }
 
 /// Only user edits invalidate the HUD. Recording a check must not trigger another query.
-fn save_credential_change(provider: &str, file: &ProviderFile) -> Result<(), String> {
+fn save_credential_change(provider: &str, file: &mut ProviderFile) -> Result<(), String> {
+    if crate::provider_quota_history::is_sync_source(provider) {
+        prepare_quota_labels(file);
+    }
     save_provider(provider, file)?;
     crate::hud_bar::credentials_changed(provider);
     Ok(())
@@ -412,6 +456,7 @@ pub(crate) fn add_entry(
     let entry = CredentialEntry {
         id: new_entry_id(),
         quota_period: None,
+        quota_label_number: None,
         label: normalize_label(label, file.entries.len() + 1),
         kind: kind.to_string(),
         secret,
@@ -422,7 +467,7 @@ pub(crate) fn add_entry(
     };
     let meta = CredentialMeta::from(&entry);
     file.entries.push(entry);
-    save_credential_change(provider, &file)?;
+    save_credential_change(provider, &mut file)?;
     Ok(meta)
 }
 
@@ -449,6 +494,7 @@ pub(crate) fn add_entry_if_empty(
     let entry = CredentialEntry {
         id: new_entry_id(),
         quota_period: None,
+        quota_label_number: None,
         label: normalize_label(label, 1),
         kind: kind.to_string(),
         secret,
@@ -458,7 +504,7 @@ pub(crate) fn add_entry_if_empty(
         last_check: None,
     };
     file.entries.push(entry);
-    save_credential_change(provider, &file)?;
+    save_credential_change(provider, &mut file)?;
     Ok(true)
 }
 
@@ -472,7 +518,7 @@ fn reset_provider(provider: &str) -> Result<(), String> {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     // 只有无法解析的旧文件能重置。锁定、缺少密钥或未知版本时保留原文件。
     match load_provider(provider) {
-        Err(e) if e.starts_with("凭证文件解析失败") => save_credential_change(provider, &ProviderFile::empty()),
+        Err(e) if e.starts_with("凭证文件解析失败") => save_credential_change(provider, &mut ProviderFile::empty()),
         Ok(file) if file.entries.is_empty() => Ok(()),
         Err(e) => Err(e),
         Ok(_) => Err("凭证文件可正常读取，请逐条删除凭证".into()),
@@ -517,13 +563,14 @@ fn update_entry(
     let mut file = load_provider(provider)?;
     let idx = find_entry(&file, id).ok_or_else(|| "未找到该凭证".to_string())?;
     let entry = &mut file.entries[idx];
-    if let Some(name) = new_label {
+    if let Some(name) = new_label.filter(|name| *name != entry.label) {
+        entry.quota_label_number = None;
         entry.label = name;
     }
     update_auth(entry, new_secret, region);
     entry.updated_at = now_ms();
     let meta = CredentialMeta::from(&*entry);
-    save_credential_change(provider, &file)?;
+    save_credential_change(provider, &mut file)?;
     Ok(meta)
 }
 
@@ -554,7 +601,7 @@ fn remove_entry(provider: &str, id: &str) -> Result<(), String> {
         return Err("未找到该凭证".to_string());
     }
     // 删空仍保存空文件（version 骨架保留，has_credentials 按 entries 判断）
-    save_credential_change(provider, &file)
+    save_credential_change(provider, &mut file)
 }
 
 /// 额度查询用的凭证快照（含明文 secret：仅供 Rust 内部各 provider 额度查询
@@ -602,7 +649,7 @@ fn remember_periods(provider: &str, file: Option<&ProviderFile>) {
         return;
     }
     let labels = file.into_iter().flat_map(|f| &f.entries)
-        .filter_map(|e| Some((e.quota_period.clone()?, e.label.clone())))
+        .filter_map(|e| Some((e.quota_period.clone()?, e.quota_label())))
         .collect();
     ACTIVE_PERIODS.get_or_init(Default::default).lock()
         .unwrap_or_else(|e| e.into_inner()).insert(provider.to_string(), labels);
@@ -621,8 +668,10 @@ pub(crate) fn begin_quota_query(provider: &str) -> Result<(Vec<CredentialQuerySn
     let mut file = load_provider(provider)?;
     let mut periods = QueryPeriods::new();
     if crate::provider_quota_history::is_provider_snapshot_source(provider) {
-        let changed = prepare_periods(&mut file, &mut periods);
-        if changed {
+        let periods_changed = prepare_periods(&mut file, &mut periods);
+        let labels_changed = crate::provider_quota_history::is_sync_source(provider)
+            && prepare_quota_labels(&mut file);
+        if periods_changed || labels_changed {
             save_provider(provider, &file)?;
         }
     }
@@ -669,8 +718,9 @@ fn apply_quota_checks(
         {
             return false;
         }
-        if current.label != before.label {
-            result.label = current.label.clone();
+        if current.label != before.label || current.quota_label_number.is_some_and(|n| n > 1) {
+            let detail = result.label.strip_prefix(&before.label).unwrap_or_default();
+            result.label = format!("{}{detail}", current.quota_label());
         }
         let ok = result.status == "ok";
         current.last_check = Some(CredentialCheck {
@@ -691,7 +741,7 @@ pub(crate) fn finish_quota_query(
     snapshots: &[CredentialQuerySnapshot],
     periods: &QueryPeriods,
     entries: &mut Vec<crate::provider_quota::ProviderQuotaEntry>,
-) -> Result<(), String> {
+) -> Result<HashMap<String, String>, String> {
     let _guard = provider_lock().lock().unwrap_or_else(|e| e.into_inner());
     let mut file = load_provider(provider)?;
     if matches!(provider, "minimax" | "deepseek") && !file.entries.is_empty() {
@@ -702,7 +752,9 @@ pub(crate) fn finish_quota_query(
             eprintln!("[agenthud-quota] 回写 {provider} 校验状态失败: {e}");
         }
     }
-    Ok(())
+    // Save only the chosen remarks, without remote usernames added for display.
+    Ok(file.entries.iter().filter(|e| periods.contains_key(&e.id))
+        .map(|entry| (entry.id.clone(), entry.quota_label())).collect())
 }
 
 /// 手动回写校验状态。批量查询走 finish_quota_query。

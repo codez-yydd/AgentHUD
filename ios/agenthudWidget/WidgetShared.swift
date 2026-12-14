@@ -118,6 +118,27 @@ public struct WidgetSnapshot: Codable, Hashable {
     /// 全部账号/服务商的额度（新版主 App 写入；旧快照为 nil，Widget 回退单账号）
     public var quotaItems: [WidgetQuotaItem]? = nil
 
+    /// Use the pinned account's actual window when there is no weekly reading.
+    /// Legacy snapshots carry only weeklyPct and hour5Pct.
+    var lockReading: (title: String, pct: Int)? {
+        if let accountId, let item = quotaItems?.first(where: { $0.id == accountId }) {
+            guard item.message == nil, item.status == nil || item.status == "ok" else { return nil }
+            let valid = item.windows.filter { $0.pct != nil && $0.key != "mcp" }
+            let preferred = valid.first { $0.key == "weekly" }
+                ?? valid.first { $0.key == "hour5" || $0.key == "interval" }
+                ?? valid.first
+            guard let window = preferred, let pct = window.pct else { return nil }
+            switch window.key {
+            case "weekly": return ("周", pct)
+            case "interval", "hour5": return ("5h", pct)
+            case "monthly": return ("月", pct)
+            default: return (window.title, pct)
+            }
+        }
+        if let weeklyPct { return (agentKind == "cursor" ? "Auto" : "周", weeklyPct) }
+        return hour5Pct.map { ("5h", $0) }
+    }
+
     public static let placeholder = WidgetSnapshot(
         todayCostCny: 12.34, todayCostUsd: 1.73,
         todayTokens: 370000, todayRequests: 42,

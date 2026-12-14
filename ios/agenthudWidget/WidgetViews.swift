@@ -925,7 +925,7 @@ struct MediumHomeView: View {
     private func ordinal(for item: WidgetQuotaItem) -> Int? {
         let key = Self.identityKey(item)
         guard duplicateKeys.contains(key) else { return nil }
-        let same = ordered.filter { Self.identityKey($0) == key }
+        let same = items.filter { Self.identityKey($0) == key }.sorted { $0.id < $1.id }
         guard let index = same.firstIndex(where: { $0.id == item.id }) else { return nil }
         return index + 1
     }
@@ -1233,15 +1233,18 @@ struct AgentHUDLockScreenView: View {
     @Environment(\.widgetFamily) var family
 
     var body: some View {
-        switch family {
-        case .accessoryRectangular:
-            RectangularView(snap: entry.snapshot, currency: entry.currency, stale: entry.stale)
-        case .accessoryCircular:
-            CircularView(snap: entry.snapshot)
-        case .accessoryInline:
-            InlineView(snap: entry.snapshot, currency: entry.currency)
-        default:
-            RectangularView(snap: entry.snapshot, currency: entry.currency, stale: entry.stale)
+        if entry.stale {
+            Text(family == .accessoryCircular ? "待刷新" : "所选账号暂无数据 · 打开 App 刷新")
+                .font(.caption2)
+        } else {
+            switch family {
+            case .accessoryCircular:
+                CircularView(snap: entry.snapshot)
+            case .accessoryInline:
+                InlineView(snap: entry.snapshot, currency: entry.currency)
+            default:
+                RectangularView(snap: entry.snapshot, currency: entry.currency)
+            }
         }
     }
 }
@@ -1250,15 +1253,9 @@ struct AgentHUDLockScreenView: View {
 private struct RectangularView: View {
     let snap: WidgetSnapshot
     let currency: Currency
-    let stale: Bool
-
     var body: some View {
         VStack(alignment: .leading, spacing: 1) {
-            if stale {
-                Text("已切换账号 · 打开 App 刷新")
-                    .font(.caption2)
-                    .foregroundColor(.orange)
-            } else if snap.updatedAt <= 0 {
+            if snap.updatedAt <= 0 {
                 Text("AgentHUD · 待同步")
                     .font(.caption2.weight(.semibold))
                     .foregroundColor(.orange)
@@ -1272,11 +1269,11 @@ private struct RectangularView: View {
                 Text(snap.balanceText + balanceSuffix)
                     .font(.caption2.monospacedDigit())
             } else {
-                if let w = snap.weeklyPct {
-                    Text((snap.agentKind == "cursor" ? "Auto " : "周 ") + "\(w)%\(syncSuffix)")
+                if let reading = snap.lockReading {
+                    Text("\(reading.title) \(reading.pct)%\(syncSuffix)")
                         .font(.caption2.monospacedDigit())
                 }
-                if let h = snap.hour5Pct {
+                if let h = snap.hour5Pct, snap.lockReading?.title != "5h" {
                     Text("5h \(h)%")
                         .font(.caption2.monospacedDigit())
                 }
@@ -1316,17 +1313,17 @@ private struct CircularView: View {
                     Text(balanceNumber)
                         .font(.system(size: 13, weight: .bold, design: .rounded).monospacedDigit())
                 }
-            } else if let w = snap.weeklyPct {
+            } else if let reading = snap.lockReading {
                 AccessoryWidgetBackground()
-                ProgressView(value: Double(w), total: 100) {
-                    Text(snap.agentKind == "cursor" ? "Auto" : "周")
+                ProgressView(value: Double(reading.pct), total: 100) {
+                    Text(reading.title)
                         .font(.system(size: 9))
                 } currentValueLabel: {
-                    Text("\(w)")
+                    Text("\(reading.pct)")
                         .font(.system(size: 14, weight: .bold, design: .rounded).monospacedDigit())
                 }
                 .progressViewStyle(.circular)
-                .tint(widgetQuotaColor(w))
+                .tint(widgetQuotaColor(reading.pct))
             } else {
                 AccessoryWidgetBackground()
                 Text("—")
@@ -1364,8 +1361,8 @@ private struct InlineView: View {
         let quota: String
         if snap.isBalanceStyle {
             quota = snap.balanceText
-        } else if let w = snap.weeklyPct {
-            quota = "\(snap.agentKind == "cursor" ? "Auto" : "周")\(w)%"
+        } else if let reading = snap.lockReading {
+            quota = "\(reading.title)\(reading.pct)%"
         } else {
             quota = ""
         }
