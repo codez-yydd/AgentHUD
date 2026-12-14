@@ -952,6 +952,7 @@ export function StatsPanel({
           trendBucket={trendBucket}
           pricing={pricing}
           agentQuotaDelta={agentQuotaDeltas.kimi?.weekly}
+          monthlyDelta={agentQuotaDeltas.kimi?.monthly}
         />
       ) : tab === "copilot" ? (
         <AgentUsagePanel

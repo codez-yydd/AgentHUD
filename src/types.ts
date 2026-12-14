@@ -396,7 +396,8 @@ export type AgentQuotaWindowKey =
   | "codex_30d"
   | "opus_weekly"
   | "sonnet_weekly"
-  | "claude_budget";
+  | "claude_budget"
+  | "monthly";
 
 export interface AgentQuotaWindow {
   key: AgentQuotaWindowKey;
@@ -407,7 +408,7 @@ export interface AgentQuotaWindow {
 /** Agent 实时额度采样（本地 JSONL 与同步协议共用）。 */
 export interface AgentQuotaSnapshot {
   /** Local login period, independent of the account and credential. */
-  claude_period?: string;
+  login_period?: string;
   source: AgentQuotaSource;
   ts: number;
   plan_type: string | null;
@@ -453,7 +454,7 @@ export interface ProviderQuotaHistorySnapshot {
 /** 某个来源/窗口的今日增量。 */
 export interface AgentQuotaDelta {
   /** Local login period, independent of the account and credential. */
-  claude_period?: string;
+  login_period?: string;
   pct: number;
   samples: number;
 }
@@ -966,7 +967,7 @@ export interface CodexSnapshot {
 /** Claude（Anthropic Claude Code）订阅额度（OAuth 实时接口获取） */
 export interface ClaudeRateLimits {
   /** Local login period, independent of the account and credential. */
-  claude_period?: string;
+  login_period?: string;
   /** 订阅类型："pro" / "max" / "Max 5x" 等（第三方中转模式为 null） */
   plan_type: string | null;
   /** 5 小时会话窗口已用百分比（0-100） */
@@ -1051,6 +1052,7 @@ export interface MinimaxcodeSnapshot {
 
 /** Kimi（Kimi Code CLI）订阅额度（api.kimi.com 实时接口获取） */
 export interface KimiRateLimits {
+  login_period?: string;
   /** 会员档位（usage.name） */
   plan_type: string | null;
   /** 5 小时窗口已用百分比（0-100） */
@@ -1065,9 +1067,9 @@ export interface KimiRateLimits {
   booster_balance: number | null;
   /** 加油包本月已用（boosterWallet.monthlyUsed） */
   booster_monthly_used: number | null;
-  /** 月总额度已用百分比（totalQuota；服务端当前普遍返回空对象，预埋，有值才显示） */
+  /** 月总额度已用百分比（limit_month_total 或 totalQuota） */
   monthly_pct: number | null;
-  /** 月总额度重置时间（毫秒时间戳；同样来自 totalQuota，预埋） */
+  /** 月总额度重置时间（毫秒时间戳） */
   monthly_reset_at: number | null;
 }
 
@@ -1075,6 +1077,7 @@ export interface KimiRateLimits {
  *  stats / trend 与 z.ai 同构；rate_limits 仅 OAuth 凭据可用且接口成功时有值，
  *  额度获取失败不阻断统计（rate_limits_error 携带中文原因）。 */
 export interface KimiSnapshot {
+  no_local_logs?: boolean;
   stats: Stats;
   trend: TrendPoint[];
   /** 订阅额度（无凭据 / 接口失败为 null，原因见 rate_limits_error） */

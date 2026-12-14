@@ -55,7 +55,7 @@ Leave out raw responses, transcripts, login files, databases, headers, cookies, 
 
 ### Add an offline case
 
-Append a hand-written object to one of the six [sample arrays](src-tauri/fixtures/quota/). Start from an existing synthetic example. Avoid editing down real responses. The Synthetic example above converts 0.5% remaining to 99.5% used.
+Append a hand-written object to one of the [sample arrays](src-tauri/fixtures/quota/). Start from an existing synthetic example. Avoid editing down real responses. The Synthetic example above converts 0.5% remaining to 99.5% used.
 
 - `input` contains the original field names with fictional values. Codex uses session `rate_limits`. The Kilo test separates the balance and subscription into two responses.
 - `usedPercent` lists every expected window with its used percentage from 0 to 100. Use `{}` for no windows and 0 for measured zero.

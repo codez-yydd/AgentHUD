@@ -102,6 +102,7 @@ interface Props {
   planLabel?: string | null;
   /** 周额度今日增量；仅周窗口显示。 */
   agentQuotaDelta?: AgentQuotaDelta;
+  monthlyDelta?: AgentQuotaDelta;
   thirtyDayDelta?: AgentQuotaDelta;
   /** 渲染在额度卡之前的内容（页顶额度块、加油包余额等） */
   before?: ReactNode;
@@ -127,6 +128,7 @@ export function AgentUsagePanel({
   cacheRateMode,
   planLabel,
   agentQuotaDelta,
+  monthlyDelta,
   thirtyDayDelta,
   before,
   after,
@@ -249,13 +251,14 @@ export function AgentUsagePanel({
         resetText: spending.text,
       });
     }
-    // 月总额度（仅 Kimi 的 totalQuota 有值时出现，无今日增量口径）
+    // Kimi's shared monthly allowance is independent of the weekly quota.
     if (rate.monthly_pct != null) {
       quotaRows.push({
         key: "monthly",
         label: t("stats.kimiMonthlyQuota"),
         remaining: Math.max(0, 100 - rate.monthly_pct),
         resetAt: rate.monthly_reset_at ?? null,
+        delta: monthlyDelta,
       });
     }
   }
@@ -415,7 +418,7 @@ export function AgentUsagePanel({
       {/* 总花费卡：大数字 + 「时间范围 · 总 Token」+ 指标条（请求 / 缓存率 /
           输出 / 平均速度 / 最快请求 / 首字） */}
       {snapshot.no_local_logs ? (
-        <EmptyState title={t("stats.claudeNoLogs")} hint={t("stats.claudeNoLogsHint")} />
+        <EmptyState title={t("stats.subscriptionNoLogs", { name: empty.name })} hint={t("stats.subscriptionNoLogsHint", { name: empty.name })} />
       ) : <SpendCard
         value={formatCost(totalCost, currency)}
         sub={

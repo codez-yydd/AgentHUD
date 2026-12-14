@@ -1,3 +1,4 @@
+import { usesLoginPeriod } from "../agentQuota";
 /**
  * 额度驾驶舱页（主窗口第五页）：额度专页——当前额度全景 + 90 天历史趋势 +
  * 重置窗口时间线。与总览页的区别：总览 Agent 表只有「当前时点」一列且是
@@ -129,12 +130,12 @@ export function QuotaPage({ onOpenTask }: { onOpenTask: (target: TaskReminder) =
     [selected, effWindowKey]
   );
   const stats = useMemo(() => trendStatsOf(points), [points]);
-  const claudePeriod = selected?.source === "claude";
-  const trendRange = t(claudePeriod ? "dashboard.quota.loginRange" : "dashboard.overview.range.90d");
+  const loginPeriod = usesLoginPeriod(selected?.source);
+  const trendRange = t(loginPeriod ? "dashboard.quota.loginRange" : "dashboard.overview.range.90d");
   // A new login can have just one measurement. Keep the point at the
   // right edge and give the time labels at least a minute of separation.
   const trendEnd = Math.max(nowMs, points[points.length - 1]?.ts ?? 0);
-  const trendStart = claudePeriod && points.length
+  const trendStart = loginPeriod && points.length
     ? Math.min(points[0].ts, trendEnd - 5 * 60_000)
     : startOfTrendWindow(nowMs);
 
@@ -406,7 +407,7 @@ export function QuotaPage({ onOpenTask }: { onOpenTask: (target: TaskReminder) =
                       points={points}
                       fromMs={trendStart}
                       toMs={trendEnd}
-                      footnote={claudePeriod ? t("dashboard.quota.claudePeriodHint") : undefined}
+                      footnote={loginPeriod ? t("dashboard.quota.loginPeriodHint") : undefined}
                       color={quotaTone(stats?.current ?? 100)}
                     />
                   </>

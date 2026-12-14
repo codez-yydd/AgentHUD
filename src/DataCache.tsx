@@ -76,6 +76,7 @@ import { resolveRange } from "./RangePicker";
 import { dateStr } from "./format";
 import {
   computeRemoteCost,
+  hasRemoteUsage,
   mergeCost,
   mergeStats,
   mergeTrend,
@@ -308,6 +309,29 @@ function buildCursorQuotaAnchors(
   };
 }
 
+// Live limits are login-specific, while stats and trends are date-specific.
+// Publish only the newest local request and never persist its subscription.
+function useLoginUsage<T extends ClaudeSnapshot | KimiSnapshot>(
+  fetchUsage: (from: number, to: number, bucket: TrendBucket) => Promise<T>
+) {
+  const [live, setLive] = useState<Pick<T, "rate_limits" | "rate_limits_error"> | null>(null);
+  const request = useRef(0);
+  const fetchLocal = useCallback(async (from: number, to: number, bucket: TrendBucket): Promise<T> => {
+    const id = ++request.current;
+    try {
+      const snapshot = await fetchUsage(from, to, bucket);
+      if (id === request.current) {
+        setLive({ rate_limits: snapshot.rate_limits, rate_limits_error: snapshot.rate_limits_error ?? null });
+      }
+      return { ...snapshot, rate_limits: null, rate_limits_error: null };
+    } catch (error) {
+      if (id === request.current) setLive(null);
+      throw error;
+    }
+  }, [fetchUsage]);
+  return [live, fetchLocal] as const;
+}
+
 /** Codex / Claude 快照的公共形状（两者结构完全一致，TS 结构化类型互通，
  *  各自的名义类型可直接赋给本接口）。 */
 interface AgentSnapshot {
@@ -489,6 +513,7 @@ async function refreshLocalCollectRangeImpl<T extends LocalCollectSnapshot>(
     } else if (local && remote) {
       snapshot = {
         ...local,
+        ...(agent.source === "kimi" && hasRemoteUsage(remote) ? { no_local_logs: false } : {}),
         stats: mergeStats(local.stats, remote),
         trend: mergeTrend(
           local.trend,
@@ -1072,6 +1097,12 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
         migrateSplitCacheKey<KimiEntry>("zbar-kimi-cache") ??
           loadCacheByPrefix<KimiEntry>("zbar-kimi-cache|")
       );
+      for (const entry of Object.values(raw)) {
+        if (!entry.snapshot) continue;
+        const { stats, trend } = entry.snapshot;
+        entry.snapshot = entry.snapshot.no_local_logs ? null : { stats, trend, rate_limits: null, rate_limits_error: null };
+        entry.ts = 0;
+      }
       return LEGACY_SPEED_CACHE ? migrateSpeedEntries(raw) : raw;
     }
   );
@@ -1685,6 +1716,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
           };
         } else if (local && remote) {
           snapshot = {
+            no_local_logs: local.no_local_logs && !hasRemoteUsage(remote),
             stats: mergeStats(local.stats, remote),
             trend: mergeTrend(local.trend, remote, pricing, fxRate, bucket),
             rate_limits: local.rate_limits,
@@ -1758,21 +1790,8 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     [refreshAgentRange]
   );
 
-  // Quota follows the current local login across all time ranges. Do not
-  // let a slower, earlier range fetch restore the previous login's limits.
-  const [claudeLive, setClaudeLive] = useState<Pick<ClaudeSnapshot, "rate_limits" | "rate_limits_error"> | null>(null);
-  const claudeLiveRequest = useRef(0);
-  const fetchLocalClaude = useCallback(async (from: number, to: number, bucket: TrendBucket) => {
-    const id = ++claudeLiveRequest.current;
-    try {
-      const { stats, trend, rate_limits, rate_limits_error, no_local_logs } = await fetchClaudeUsage(from, to, bucket);
-      if (id === claudeLiveRequest.current) setClaudeLive({ rate_limits, rate_limits_error });
-      return { stats, trend, no_local_logs, rate_limits: null };
-    } catch (error) {
-      if (id === claudeLiveRequest.current) setClaudeLive(null);
-      throw error;
-    }
-  }, []);
+  const [claudeLive, fetchLocalClaude] = useLoginUsage(fetchClaudeUsage);
+  const [kimiLive, fetchLocalKimi] = useLoginUsage(fetchKimiUsage);
 
   const refreshClaudeRange = useCallback(
     (
@@ -1853,7 +1872,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
         {
           source: "kimi",
           label: "Kimi Code",
-          fetchLocal: fetchKimiUsage,
+          fetchLocal: fetchLocalKimi,
           inflight: kimiInflight.current,
           setCache: setKimiCache,
           // 订阅额度来自本机 OAuth 查询（远端只有明细）→ 仅远端时置空
@@ -1871,7 +1890,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
         to,
         bucket
       ),
-    [refreshLocalCollectRange]
+    [refreshLocalCollectRange, fetchLocalKimi]
   );
 
   /**
@@ -2883,6 +2902,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
       kimi: curKimi.snapshot
         ? {
             ...curKimi.snapshot,
+            ...(deviceFilter === "all" || deviceFilter === "local" ? kimiLive : null),
             stats: foldByModelStats(curKimi.snapshot.stats),
           }
         : curKimi.snapshot,
@@ -2926,7 +2946,10 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
       fxRate,
       quota,
       todayDelta: todayDeltaMerged,
-      agentQuotaDeltas: currentLoginDeltas(agentQuotaDeltas, claudeLive?.rate_limits?.claude_period),
+      agentQuotaDeltas: currentLoginDeltas(agentQuotaDeltas, {
+        claude: claudeLive?.rate_limits?.login_period,
+        kimi: kimiLive?.rate_limits?.login_period,
+      }),
       quotaError,
       accountQuotas: accountQuotasMerged,
       refreshAccountQuotas,
@@ -2952,6 +2975,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
       curCodex,
       curClaude,
       claudeLive,
+      kimiLive,
       curCursor,
       curKimi,
       curDsh,

@@ -21,6 +21,10 @@ try {
       server.ssrLoadModule(`/src/dashboard/${page}/model.ts`)
     )
   );
+  const { hasRemoteUsage } = await server.ssrLoadModule("/src/merge.ts");
+  assert.equal(hasRemoteUsage({ overall: { requests: 0, total_tokens: 0 } }), false);
+  assert.equal(hasRemoteUsage({ overall: { requests: 1, total_tokens: 0 } }), true);
+  assert.equal(hasRemoteUsage({ overall: { requests: 0, total_tokens: 100 } }), true);
   const { cursorTotalOnly, claudeModelWindows, claudeSpending } = await server.ssrLoadModule("/src/agentQuota.ts");
   const { mergeAgentQuotaSnapshots, calculateAgentQuotaDeltas, currentLoginDeltas } = await server.ssrLoadModule("/src/agentQuota.ts");
   const { agentQuotasFrom } = await server.ssrLoadModule("/src/dashboard/overview/useOverviewData.ts");
@@ -68,8 +72,8 @@ try {
   assert.equal(cursorTotalOnly({ api_pct: 10, total_pct: 80 }), null);
   assert.equal(cursorTotalOnly({ enabled: false, total_pct: 100 }), null);
   assert.equal(cursorTotalOnly({ total_pct: NaN }), null);
-  const claudeReading = (claude_period, ts, pct, key = "weekly") => ({
-    ...snapshot("claude", ts, key, pct), claude_period, plan_type: "pro",
+  const claudeReading = (login_period, ts, pct, key = "weekly") => ({
+    ...snapshot("claude", ts, key, pct), login_period, plan_type: "pro",
   });
   // Same plan, reset and second. An earlier login and a remote device
   // claiming the local period must not raise the baseline.
@@ -83,13 +87,13 @@ try {
   assert.deepEqual(mergeAgentQuotaSnapshots([snapshot("claude", 100, "weekly", 55)], []), []);
   const yesterday = claudeReading("one", 900, 2);
   const measured = calculateAgentQuotaDeltas([yesterday, first, second], 1000, 4000);
-  assert.deepEqual(measured.claude.weekly, { pct: 4, samples: 2, claude_period: "two" });
-  assert.deepEqual(currentLoginDeltas(measured, "one"), {});
-  assert.deepEqual(currentLoginDeltas(measured, undefined), {});
-  assert.equal(currentLoginDeltas(measured, "two"), measured);
+  assert.deepEqual(measured.claude.weekly, { pct: 4, samples: 2, login_period: "two" });
+  assert.deepEqual(currentLoginDeltas(measured, { claude: "one" }), {});
+  assert.deepEqual(currentLoginDeltas(measured, {}), {});
+  assert.deepEqual(currentLoginDeltas(measured, { claude: "two" }), measured);
   assert.deepEqual(calculateAgentQuotaDeltas([yesterday, first], 1000, 4000), {});
   assert.equal(calculateAgentQuotaDeltas([
-    { ...yesterday, claude_period: "two" }, first, claudeReading("future", 5000, 90),
+    { ...yesterday, login_period: "two" }, first, claudeReading("future", 5000, 90),
   ], 1000, 4000).claude.weekly.pct, 8);
   assert.deepEqual(calculateAgentQuotaDeltas([
     first, { ...second, plan_type: "max" },
@@ -104,6 +108,31 @@ try {
   assert.deepEqual(claudeSeries([previous, first, modelOnly])[0].windows.map(w => w.key), ["opus_weekly"]);
   assert.deepEqual(claudeSeries([previous, ...budgetHistory])[0].windows.map(w => w.key), ["claude_budget"]);
   assert.equal(claudeSeries([previous, first, second])[0].windows[0].samples.length, 2);
+  const kimiMonth = (ts, pct, login_period = "kimi-a") => ({
+    ...snapshot("kimi", ts, "monthly", pct), login_period,
+  });
+  const kimiRows = [kimiMonth(2100, 93, "kimi-old"), kimiMonth(2200, 0), kimiMonth(3400, 25)];
+  const combined = mergeAgentQuotaSnapshots([...kimiRows, first, second], [
+    { ...kimiMonth(3499, 100), device_id: "remote" },
+  ]);
+  assert.equal(combined.length, 4);
+  const byLogin = calculateAgentQuotaDeltas(combined, 1000, 4000);
+  assert.equal(byLogin.kimi.monthly.pct, 25);
+  assert.equal(byLogin.claude.weekly.pct, 4);
+  assert.deepEqual(currentLoginDeltas(byLogin, { claude: "two", kimi: "kimi-b" }), measured);
+  const monthOnly = agentQuotasFrom(combined).get("kimi");
+  assert.equal(monthOnly.window, "monthly");
+  assert.equal(monthOnly.remainingPct, 75);
+  assert.equal(monthOnly.monthly, null);
+  const withWeek = kimiMonth(4500, 80);
+  withWeek.windows.push({ key: "weekly", used_pct: 40, reset_at: 120000 });
+  const monthAndWeek = agentQuotasFrom([...combined, withWeek]).get("kimi");
+  assert.equal(monthAndWeek.window, "weekly");
+  assert.equal(monthAndWeek.monthly.remainingPct, 20);
+  const monthlyTimeline = compare.buildQuotaTimelines([], combined, ["kimi"], null);
+  assert.equal(compare.buildQuotaMatrix(monthlyTimeline)[0].cells[0].windowKind, "monthly");
+  assert.deepEqual(monthlyTimeline[0].samples.map(row => row.usedPct), [0, 25]);
+  assert.equal(model.buildCockpitSeries({ agent: kimiRows, zai: [], provider: [], accounts: null })[0].windows[0].samples.length, 2);
   for (const lang of [zh, en]) {
     for (const key of ["opus_weekly", "sonnet_weekly", "claude_budget"]) {
       assert.notEqual(windowLabel(k => lang[k], key), key);

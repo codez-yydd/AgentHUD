@@ -947,6 +947,7 @@ export function SummaryTab({
                   label: t("stats.kimiMonthlyQuota"),
                   usedPct: kimiRate.monthly_pct,
                   resetAt: kimiRate.monthly_reset_at,
+                  delta: agentQuotaDeltas.kimi?.monthly,
                 },
               ]
             : []),

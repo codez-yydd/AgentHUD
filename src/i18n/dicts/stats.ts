@@ -58,8 +58,8 @@ export const stats = {
   "quota.extraUsedOf": "已用 {used} / {limit}",
   "quota.extraLimitOnly": "上限 {limit}",
   "stats.claudeMonthlySpend": "月度预算",
-  "stats.claudeNoLogs": "本机还没有 Claude Code 会话日志",
-  "stats.claudeNoLogsHint": "订阅额度可以单独查看。首次使用 Claude Code 后刷新，即可查看本机用量。",
+  "stats.subscriptionNoLogs": "本机还没有 {name} 会话日志",
+  "stats.subscriptionNoLogsHint": "订阅额度可以单独查看。首次使用 {name} 后刷新，即可查看本机用量。",
   "quota.extraUsedOnly": "已用 {used}",
   "quota.expand": "展开",
   "quota.collapse": "收起",
@@ -117,6 +117,7 @@ export const stats = {
   "stats.boosterMonthlyUsed": "本月已用 ¥{amount}",
   "stats.codex30d": "30 天",
   "stats.kimiMonthlyQuota": "月总额度",
+  "stats.kimiMonthlyExhausted": "月总额度已用完。即使短周期仍有余量，当前套餐也可能暂时无法使用。",
 
   // ===== Cursor 面板 =====
   "cursor.notLoggedIn": "未检测到 Cursor 登录",

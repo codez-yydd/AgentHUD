@@ -446,7 +446,7 @@ export interface MatrixCell {
   /** 5 小时窗口剩余 %（无该窗口为 null） */
   hour5RemainingPct: number | null;
   /** 窗口语义：weekly = 周额度；billing = 账单周期（Cursor） */
-  windowKind: "weekly" | "billing" | "codex_30d";
+  windowKind: "weekly" | "billing" | "codex_30d" | "monthly";
   /** 最近一次采样时刻（毫秒） */
   sampledAt: number;
 }
@@ -486,7 +486,8 @@ export function buildQuotaMatrix(
         hour5RemainingPct:
           latest.hour5UsedPct == null ? null : 100 - latest.hour5UsedPct,
         // 与总览页额度列同口径：Cursor 的 cursor_auto 是账单周期，其余为周窗口
-        windowKind: agent === "cursor" ? "billing" : timeline.windowKey === "codex_30d" ? "codex_30d" : "weekly",
+        windowKind: agent === "cursor" ? "billing"
+          : timeline.windowKey === "codex_30d" || timeline.windowKey === "monthly" ? timeline.windowKey : "weekly",
         sampledAt: latest.ts,
       });
     }

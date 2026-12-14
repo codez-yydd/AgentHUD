@@ -270,6 +270,7 @@ function QuotaCell({ row }: { row: AgentRow }) {
         <span className="db-quota__label">
           {window === "billing"
             ? t("dashboard.overview.billingCycle")
+            : window === "monthly" ? t("dashboard.overview.monthlyShort")
             : window === "codex_30d" ? t("stats.codex30d") : t("dashboard.overview.weekShort")}
         </span>
         {showReset && resetAt != null && (

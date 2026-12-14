@@ -57,19 +57,11 @@ use crate::pricing::config_dir;
 // ===== 路径定位 =====
 
 /// Kimi sessions 目录路径（不做存在性检查，供诊断展示）。
-/// 环境变量 ZBAR_KIMI_HOME（指向 .kimi-code 根目录）优先，否则 ~/.kimi-code/sessions。
-fn sessions_dir_path() -> PathBuf {
-    if let Ok(home) = std::env::var("ZBAR_KIMI_HOME") {
-        let home = home.trim();
-        if !home.is_empty() {
-            return PathBuf::from(home).join("sessions");
-        }
-    }
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    home.join(".kimi-code").join("sessions")
+/// Session import and login resolution must use the same profile.
+pub(crate) fn sessions_dir_path() -> PathBuf {
+    kimi_code_root().join("sessions")
 }
 
-/// 定位 Kimi 会话目录。目录不存在返回友好中文错误（调用方按需容错降级）。
 pub fn sessions_dir() -> Result<PathBuf, String> {
     let p = sessions_dir_path();
     if p.is_dir() {
@@ -1778,6 +1770,8 @@ pub fn query_project_sessions(
 /// 额外多出加油包余额两个字段）。
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct KimiRateLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_period: Option<String>,
     /// 会员档位名。优先取 GET {api_base}/me 的 user_level_name（官方会员档位
     /// 名，如 Moderato/Adagio/Allegro，面向用户展示）；该接口不可用时回退
     /// usages 响应的 user.membership.level（内部枚举值如 "LEVEL_BASIC"，仅作兜底）
@@ -1794,10 +1788,9 @@ pub struct KimiRateLimits {
     pub booster_balance: Option<f64>,
     /// 加油包本月已用（boosterWallet.monthlyUsed）
     pub booster_monthly_used: Option<f64>,
-    /// 会员月总额度已用百分比（totalQuota；服务端当前普遍返回空对象 {}，
-    /// 字段预埋，等填充后自动展示）
+    /// 会员月总额度已用百分比（limit_month_total 或 totalQuota）
     pub monthly_pct: Option<f64>,
-    /// 会员月总额度重置时间（毫秒时间戳；同样来自 totalQuota，预埋）
+    /// 会员月总额度重置时间（毫秒时间戳）
     pub monthly_reset_at: Option<i64>,
 }
 
@@ -1947,7 +1940,7 @@ fn scan_cli_credentials() -> Result<KimiCredential, String> {
                 .collect()
         })
         .unwrap_or_default();
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     for (_, path) in files {
         let Ok(data) = std::fs::read_to_string(&path) else {
             continue;
@@ -1976,33 +1969,22 @@ struct OAuthTokenCache {
     expires_at_ms: i64,
 }
 
-static OAUTH_TOKEN_CACHE: OnceLock<Mutex<Option<OAuthTokenCache>>> = OnceLock::new();
+mod login;
+use login::Scoped;
+use crate::login_cache::Key as LoginKey;
 
-fn oauth_token_cache() -> &'static Mutex<Option<OAuthTokenCache>> {
-    OAUTH_TOKEN_CACHE.get_or_init(|| Mutex::new(None))
+fn oauth_token_cache() -> &'static Mutex<Option<Scoped<OAuthTokenCache>>> {
+    static CACHE: OnceLock<Mutex<Option<Scoped<OAuthTokenCache>>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
 }
 
-/// 更新内存缓存（短暂持锁，不与任何网络请求重叠）。
-fn store_oauth_cache(access_token: String, expires_at_ms: i64) {
-    *oauth_token_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(OAuthTokenCache {
-        access_token,
-        expires_at_ms,
-    });
+fn clear_oauth_cache(key: LoginKey) {
+    let mut cache = oauth_token_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if cache.as_ref().is_some_and(|c| c.0 == key) {
+        *cache = None;
+    }
 }
 
-/// 清空内存缓存（usages 接口对 OAuth token 返回 401/403 时调用）：内存
-/// token 可能已失效（如 region 切换后旧域名签发），置 None 使下次取 token
-/// 走"重读凭据文件/刷新"路径，避免按过期时间判断仍可用而持续 401。
-fn clear_oauth_cache() {
-    *oauth_token_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-}
-
-/// token 是否可用：距过期留 60 秒提前量（access_token 有效期仅 15 分钟，
-/// 防止请求发出途中刚好过期）。
 fn token_usable(expires_at_ms: i64, now_ms: i64) -> bool {
     now_ms + 60_000 < expires_at_ms
 }
@@ -2204,8 +2186,7 @@ fn oauth_error_detail(body: &str) -> Option<String> {
 
 /// 用 refresh_token 换新 access_token（ureq 自带 form 编码，代理复用额度
 /// 请求同一套）。返回的缓存条目由调用方决定只进内存，本函数不碰任何文件。
-fn refresh_oauth_token(refresh_token: &str) -> Result<OAuthTokenCache, String> {
-    let endpoints = kimi_endpoints();
+fn refresh_oauth_token(refresh_token: &str, endpoints: KimiEndpoints) -> Result<OAuthTokenCache, String> {
     // 错误分支需要读响应体才能给出可执行原因，故先取出 owned 的 Result 再分类
     //（ureq 的 Error::Status 里带着 Response，map_err 拿到的只是引用，读不了体）。
     let resp = match build_kimi_agent()
@@ -2272,8 +2253,7 @@ fn cli_circuit_after_refresh(credential_hash: u64, outcome: RefreshOutcome) -> b
 
 /// 解析额度请求的 Bearer token（含 OAuth 内存续期）。优先级：
 /// a. 内存缓存的新 access_token（未过期）；
-/// b. 凭据文件的 access_token（未过期 → 直接用并同步内存缓存；CLI 运行
-///    期间会自己刷新文件里的 token）；
+/// b. 直接使用当前凭据文件中未过期的 access_token；
 /// c. 文件 token 过期但有 refresh_token → POST 刷新端点换新（仅进内存
 ///    缓存，不写文件）；连续「需重登」类失败达 MAX_REFRESH_FAILURES 次后
 ///    熔断（CLI_REFRESH_CIRCUIT），之后跳过刷新直接走 d，直至凭据变化；
@@ -2281,7 +2261,8 @@ fn cli_circuit_after_refresh(credential_hash: u64, outcome: RefreshOutcome) -> b
 ///    由 /usages 的 401 分支给出最终指引。
 /// 并发：锁只保护缓存读写，刷新 HTTP 在锁外执行，偶发重复刷新无害
 /// （refresh_token 可复用）。
-fn resolve_request_token() -> Result<String, String> {
+fn resolve_request_token(credential: &KimiCredential, endpoints: KimiEndpoints) -> Result<String, String> {
+    let key = login::cli_key(credential, endpoints);
     let now_ms = chrono::Utc::now().timestamp_millis();
 
     // a. 内存缓存（上次刷新得到的新 token；锁内只做读取判断）
@@ -2289,33 +2270,32 @@ fn resolve_request_token() -> Result<String, String> {
         let cache = oauth_token_cache()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(cached) = cache.as_ref() {
+        if let Some(cached) = cache.as_ref().and_then(|c| c.for_key(key)) {
             if token_usable(cached.expires_at_ms, now_ms) {
                 return Ok(cached.access_token.clone());
             }
         }
     }
 
-    match scan_cli_credentials()? {
-        KimiCredential::Plain(token) => Ok(token),
+    match credential {
+        KimiCredential::Plain(token) => Ok(token.clone()),
         KimiCredential::OAuth(oauth) => {
             // b. 文件 token 未过期 → 直接用并同步内存缓存
             if token_usable(oauth.expires_at_ms, now_ms) {
-                store_oauth_cache(oauth.access_token.clone(), oauth.expires_at_ms);
-                return Ok(oauth.access_token);
+                return Ok(oauth.access_token.clone());
             }
             // c. 过期但有 refresh_token → 换新（只进内存，不写文件）
-            let credential_hash = credential_fingerprint(&oauth.refresh_token);
+            let credential_hash = u64::from_le_bytes(key[..8].try_into().unwrap());
             if cli_circuit_before_refresh(credential_hash) {
                 // 熔断中：该 refresh_token 已连续被服务端判失效（只有重新登录
                 // 能救活），不再打刷新 HTTP、不再打逐轮日志；直接回退旧文件
                 // token，由 /usages 的 401 分支给出最终指引
-                return Ok(oauth.access_token);
+                return Ok(oauth.access_token.clone());
             }
-            match refresh_oauth_token(&oauth.refresh_token) {
+            match refresh_oauth_token(&oauth.refresh_token, endpoints) {
                 Ok(fresh) => {
                     let token = fresh.access_token.clone();
-                    store_oauth_cache(token.clone(), fresh.expires_at_ms);
+                    *oauth_token_cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(Scoped(key, fresh));
                     cli_circuit_after_refresh(credential_hash, RefreshOutcome::Success);
                     Ok(token)
                 }
@@ -2335,7 +2315,7 @@ fn resolve_request_token() -> Result<String, String> {
                             "[agenthud-kimi] OAuth token 自动续期失败（回退凭据文件 token 重试）: {e}"
                         );
                     }
-                    Ok(oauth.access_token)
+                    Ok(oauth.access_token.clone())
                 }
             }
         }
@@ -2351,15 +2331,17 @@ fn resolve_request_token() -> Result<String, String> {
 /// 报错字符串，不 panic）。
 #[derive(Debug, Deserialize)]
 struct KimiUsagesResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "usage::optional")]
     user: Option<KimiUser>,
     #[serde(default)]
+    usages: serde_json::Value,
+    #[serde(default, deserialize_with = "usage::optional")]
     usage: Option<KimiUsageBlock>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "usage::read_limits")]
     limits: Vec<KimiLimitEntry>,
-    #[serde(rename = "boosterWallet", default)]
+    #[serde(rename = "boosterWallet", default, deserialize_with = "usage::optional")]
     booster_wallet: Option<KimiBoosterWallet>,
-    #[serde(rename = "totalQuota", default)]
+    #[serde(rename = "totalQuota", default, deserialize_with = "usage::optional")]
     total_quota: Option<KimiUsageBlock>,
 }
 
@@ -2377,7 +2359,7 @@ struct KimiMembership {
 }
 
 /// usage / limits[].detail 共用的用量块：{limit, remaining, resetTime}。
-/// 无 used 字段——已用 = limit - remaining；limit/remaining 实际为字符串
+/// 优先按 limit - remaining 计算，缺 remaining 时可读取 used。支持字符串
 /// 数值（"100"，服务端 proto 风格 int64→string），双兼容数字。
 #[derive(Debug, Deserialize)]
 struct KimiUsageBlock {
@@ -2385,7 +2367,9 @@ struct KimiUsageBlock {
     limit: Option<f64>,
     #[serde(default, deserialize_with = "deserialize_flexible_f64")]
     remaining: Option<f64>,
-    #[serde(rename = "resetTime", default)]
+    #[serde(default, deserialize_with = "deserialize_flexible_f64")]
+    used: Option<f64>,
+    #[serde(rename = "resetTime", default, deserialize_with = "usage::optional")]
     reset_time: Option<String>,
 }
 
@@ -2441,7 +2425,7 @@ where
         serde_json::Value::Number(n) => n.as_f64(),
         serde_json::Value::String(s) => s.trim().parse::<f64>().ok(),
         _ => None,
-    })
+    }.filter(|v| v.is_finite() && *v >= 0.))
 }
 
 /// 窗口时长折算为秒（timeUnit 兼容服务端枚举值 TIME_UNIT_MINUTE 与简写
@@ -2473,183 +2457,41 @@ fn parse_reset_time_ms(s: &str) -> Option<i64> {
 fn pct_from_limit_remaining(limit: Option<f64>, remaining: Option<f64>) -> Option<f64> {
     let limit = limit?;
     let remaining = remaining?;
-    if limit <= 0.0 {
+    if !limit.is_finite() || limit <= 0.0 || !(0.0..=limit).contains(&remaining) {
         return None;
     }
     Some((limit - remaining) / limit * 100.0)
 }
 
-/// 响应 → 前端展示结构（纯函数，便于单测）：
-/// - limits[] 按 window 折算秒数归类，≥2 天 → 周窗口槽，其余 → 5 小时窗口槽
-///   （同槽后出现的覆盖先出现的，参照 codex.rs 的 classify 思路）；
-/// - 顶层 usage 为周额度（权威口径），存在时覆盖 weekly 槽；
-/// - totalQuota（会员月总额度）→ monthly 槽，空对象自然解析为全 None；
-/// - 任一窗口或加油包字段有值才返回 Some，否则 None（额度块不展示）。
+mod usage;
+
 fn rate_limits_from_response(resp: &KimiUsagesResponse) -> Option<KimiRateLimits> {
-    let mut hour5: Option<(Option<f64>, Option<i64>)> = None;
-    let mut weekly: Option<(Option<f64>, Option<i64>)> = None;
-    for entry in &resp.limits {
-        let (Some(window), Some(detail)) = (entry.window.as_ref(), entry.detail.as_ref()) else {
-            continue;
-        };
-        let slot = (
-            pct_from_limit_remaining(detail.limit, detail.remaining),
-            detail.reset_time.as_deref().and_then(parse_reset_time_ms),
-        );
-        if window_seconds(window).unwrap_or(0) >= 2 * 86_400 {
-            weekly = Some(slot);
-        } else {
-            hour5 = Some(slot);
-        }
-    }
-    if let Some(usage) = resp.usage.as_ref() {
-        let slot = (
-            pct_from_limit_remaining(usage.limit, usage.remaining),
-            usage.reset_time.as_deref().and_then(parse_reset_time_ms),
-        );
-        if slot.0.is_some() || slot.1.is_some() {
-            weekly = Some(slot);
-        }
-    }
-
-    let plan_type = resp
-        .user
-        .as_ref()
-        .and_then(|u| u.membership.as_ref())
-        .and_then(|m| m.level.clone());
-    let primary_pct = hour5.as_ref().and_then(|s| s.0);
-    let primary_reset_at = hour5.as_ref().and_then(|s| s.1);
-    let secondary_pct = weekly.as_ref().and_then(|s| s.0);
-    let secondary_reset_at = weekly.as_ref().and_then(|s| s.1);
-    let booster_balance = resp
-        .booster_wallet
-        .as_ref()
-        .and_then(|w| w.balance.as_ref())
-        .and_then(|b| b.amount_left);
-    let booster_monthly_used = resp.booster_wallet.as_ref().and_then(|w| w.monthly_used);
-    let monthly_pct = resp
-        .total_quota
-        .as_ref()
-        .and_then(|q| pct_from_limit_remaining(q.limit, q.remaining));
-    let monthly_reset_at = resp
-        .total_quota
-        .as_ref()
-        .and_then(|q| q.reset_time.as_deref())
-        .and_then(parse_reset_time_ms);
-
-    if primary_pct.is_some()
-        || secondary_pct.is_some()
-        || booster_balance.is_some()
-        || monthly_pct.is_some()
-    {
+    let entry = quota_entry_from_response("", "", resp);
+    let mut limits = limits_from_quota_entry(&entry).or_else(|| {
         Some(KimiRateLimits {
-            plan_type,
-            primary_pct,
-            primary_reset_at,
-            secondary_pct,
-            secondary_reset_at,
-            booster_balance,
-            booster_monthly_used,
-            monthly_pct,
-            monthly_reset_at,
+            plan_type: entry.plan_name.clone(),
+            booster_balance: Some(entry.balance.as_ref()?.amount),
+            ..Default::default()
         })
-    } else {
-        None
-    }
+    })?;
+    limits.booster_monthly_used = resp.booster_wallet.as_ref().and_then(|w| w.monthly_used);
+    Some(limits)
 }
 
-/// 实时额度结果缓存（成功 60s / 失败 15s 双 TTL，照 claude.rs 模式）。
-/// 成功缓存：前端多命令高频触发，防止打爆端点。失败负缓存：无凭据/网络
-/// 不通时同样会被高频触发，短暂缓存失败结果避免重试风暴。
-static LIVE_LIMITS_CACHE: OnceLock<
-    Mutex<Option<(std::time::Instant, Result<Option<KimiRateLimits>, String>)>>,
-> = OnceLock::new();
+pub(crate) fn current_period() -> Option<String> {
+    login::period()
+}
 
-/// single-flight 在途标记：True = 有线程正在发真实 HTTP（照 codex.rs 模式）。
-/// 同一轮多个命令并发同时 cache miss 时，只有首个线程发请求，其余在
-/// Condvar 上等待共享同一份结果；kimi 的未缓存路径含「CLI 失败后逐凭证
-/// 回退」的真实 HTTP（fallback_limits_from_credentials），并发重复执行
-/// 既浪费也可能触发服务端限流。等待有上限（大于 HTTP 总超时），leader
-/// 意外挂死时等待者超时后退回各自请求，不会永久阻塞。
-static LIVE_LIMITS_INFLIGHT: OnceLock<(Mutex<bool>, std::sync::Condvar)> = OnceLock::new();
-
-/// single-flight 等待上限：略大于 HTTP 总超时 10s，leader 正常必然先完成。
-const LIVE_LIMITS_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
-
-/// 拉取 Kimi 订阅额度（带缓存版，供诊断/测试用）。
-#[allow(dead_code)]
 pub fn fetch_live_rate_limits() -> Result<Option<KimiRateLimits>, String> {
     fetch_live_rate_limits_with_freshness().map(|(limits, _)| limits)
 }
 
-/// 拉取实时额度并标记本次结果是否来自新的 HTTP 请求。
-/// 缓存命中仍可用于当前进度展示，但不应作为新的历史采样。
-/// single-flight 的等待者拿到的是 leader 新请求的结果，但标记为 false：
-/// 同一轮的采样由 leader 完成一次即可，避免并发命令各自重复写入历史。
-pub fn fetch_live_rate_limits_with_freshness(
-) -> Result<(Option<KimiRateLimits>, bool), String> {
-    loop {
-        // 1) 缓存命中（双 TTL）：Ok 60s / Err 15s（负缓存防重试风暴）
-        let cache = LIVE_LIMITS_CACHE.get_or_init(|| Mutex::new(None));
-        {
-            let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some((at, val)) = guard.as_ref() {
-                let ttl = if val.is_ok() { 60 } else { 15 };
-                if at.elapsed() < std::time::Duration::from_secs(ttl) {
-                    return val.clone().map(|limits| (limits, false));
-                }
-            }
-        }
-
-        // 2) single-flight：有在途请求则等待（leader 完成后先写缓存再清标记，
-        //    醒来回到循环头必然命中缓存）；等待超时视为 leader 挂死，退回直接请求
-        let (lock, cond) = LIVE_LIMITS_INFLIGHT
-            .get_or_init(|| (Mutex::new(false), std::sync::Condvar::new()));
-        {
-            let mut inflight = lock.lock().unwrap_or_else(|p| p.into_inner());
-            if *inflight {
-                let deadline = std::time::Instant::now() + LIVE_LIMITS_MAX_WAIT;
-                while *inflight {
-                    let remain = deadline.saturating_duration_since(std::time::Instant::now());
-                    if remain.is_zero() {
-                        break;
-                    }
-                    let (guard, _) = cond
-                        .wait_timeout(inflight, remain)
-                        .unwrap_or_else(|p| p.into_inner());
-                    inflight = guard;
-                }
-                if !*inflight {
-                    continue; // leader 已完成并写入缓存，回循环头取结果
-                }
-                // 超时（leader 意外挂死）：放弃等待，本线程直接请求
-                //（退化为无 single-flight 的旧行为，多发一次无害）
-                eprintln!("[agenthud-kimi] 实时额度在途请求等待超时，本线程改为直接请求");
-            }
-            *inflight = true;
-        }
-
-        // 3) leader：执行真实 HTTP（含逐凭证回退），写缓存后广播唤醒所有等待者
-        // CLI 链路失败（无 CLI 登录态/网络不通）时回退凭证体系：~/.agenthud/credentials/
-        // kimi.json 里的应用内网页登录凭证。回退本身是逐凭证的真实 HTTP 查询，
-        // 与 CLI 直连同样按 Ok 缓存 60s TTL（防止与凭证体系前端 120s 轮询叠加成
-        // 高频请求），freshness 由返回值标记为 true（可进历史采样）；回退失败
-        // 维持原 CLI 错误（文案已含 CLI 与网页登录双路径引导），负缓存 15s 不变。
-        let result = match fetch_live_rate_limits_uncached() {
-            Ok(limits) => Ok(limits),
-            Err(cli_err) => fallback_limits_from_credentials()
-                .map(Some)
-                .ok_or(cli_err),
-        };
-        *cache.lock().unwrap_or_else(|p| p.into_inner()) =
-            Some((std::time::Instant::now(), result.clone()));
-        {
-            let mut inflight = lock.lock().unwrap_or_else(|p| p.into_inner());
-            *inflight = false;
-            cond.notify_all();
-        }
-        return result.map(|limits| (limits, true));
+pub fn fetch_live_rate_limits_with_freshness() -> Result<(Option<KimiRateLimits>, bool), String> {
+    let result = login::get()?;
+    if let (Some(limits), true) = &result {
+        crate::agent_quota_history::append_snapshot(&limits.history_snapshot(chrono::Utc::now().timestamp_millis()));
     }
+    Ok(result)
 }
 
 // ===== 官方会员档位名（GET {api_base}/me，档位展示优化）=====
@@ -2682,25 +2524,19 @@ fn parse_user_level_name(body: &str) -> Option<String> {
 /// 后最迟 10 分钟自动恢复显示官方名，期间回退 membership.level，不值得频繁重试。
 const USER_LEVEL_NAME_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 
-static USER_LEVEL_NAME_CACHE: OnceLock<Mutex<Option<(std::time::Instant, Option<String>)>>> =
-    OnceLock::new();
+type PlanName = Scoped<(std::time::Instant, Option<String>)>;
 
-fn user_level_name_cache()
--> &'static Mutex<Option<(std::time::Instant, Option<String>)>> {
-    USER_LEVEL_NAME_CACHE.get_or_init(|| Mutex::new(None))
+fn user_level_name_cache() -> &'static Mutex<Option<PlanName>> {
+    static CACHE: OnceLock<Mutex<Option<PlanName>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
 }
 
-/// 获取官方会员档位名（GET {api_base}/me 的 user_level_name，带 10 分钟缓存）。
-/// 任何失败（无凭据 / 401/403 / 网络错误 / 解析失败 / 字段为空）一律返回 None，
-/// 由调用方回退 user.membership.level——本接口只为档位展示可读性服务，绝不做
-/// 阻断性诊断依据；401 时也不清 OAuth 缓存（usages 请求会自行处理凭据失效）。
-fn fetch_user_level_name() -> Option<String> {
-    // 缓存命中：成功与失败同按 10 分钟 TTL 复用（锁内只做读取判断）
+fn fetch_user_level_name(token: &str, endpoints: KimiEndpoints, key: LoginKey) -> Option<String> {
     {
         let guard = user_level_name_cache()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if let Some((at, val)) = guard.as_ref() {
+        if let Some((at, val)) = guard.as_ref().and_then(|row| row.for_key(key)) {
             if at.elapsed() < USER_LEVEL_NAME_CACHE_TTL {
                 return val.clone();
             }
@@ -2708,8 +2544,6 @@ fn fetch_user_level_name() -> Option<String> {
     }
 
     let fetched: Option<String> = (|| {
-        let token = resolve_request_token().ok()?;
-        let endpoints = kimi_endpoints();
         match build_kimi_agent()
             .get(&format!("{}/me", endpoints.api_base))
             .set("Authorization", &format!("Bearer {token}"))
@@ -2732,13 +2566,14 @@ fn fetch_user_level_name() -> Option<String> {
 
     *user_level_name_cache()
         .lock()
-        .unwrap_or_else(|p| p.into_inner()) = Some((std::time::Instant::now(), fetched.clone()));
+        .unwrap_or_else(|p| p.into_inner()) = Some(Scoped(key, (std::time::Instant::now(), fetched.clone())));
     fetched
 }
 
-fn fetch_live_rate_limits_uncached() -> Result<Option<KimiRateLimits>, String> {
-    let token = resolve_request_token()?;
-    let endpoints = kimi_endpoints();
+fn fetch_live_rate_limits_uncached(
+    credential: &KimiCredential, endpoints: KimiEndpoints,
+) -> Result<Option<KimiRateLimits>, login::Failure> {
+    let token = resolve_request_token(credential, endpoints)?;
     let agent = build_kimi_agent();
 
     let resp_result = agent
@@ -2750,11 +2585,10 @@ fn fetch_live_rate_limits_uncached() -> Result<Option<KimiRateLimits>, String> {
         // OAuth token 被服务端拒绝：清空内存缓存，下次取 token 改走
         // 重读凭据文件/刷新路径，避免无效 token 在缓存 TTL 内反复 401
         ureq::Error::Status(401, _) | ureq::Error::Status(403, _) => {
-            clear_oauth_cache();
-            "Kimi 额度接口鉴权失败（OAuth 凭据已过期且自动续期失败）：请运行一次 kimi 命令刷新登录"
-                .to_string()
+            clear_oauth_cache(login::cli_key(credential, endpoints));
+            login::Failure::Rejected("Kimi 授权失效，请重新登录 Kimi Code CLI 或检查 API Key".to_string())
         }
-        _ => format!("Kimi 实时额度请求失败（网络错误或服务不可用）: {e}"),
+        _ => login::Failure::Other(format!("Kimi 实时额度请求失败（网络错误或服务不可用）: {e}")),
     })?;
     let usages: KimiUsagesResponse = resp
         .into_json()
@@ -2764,26 +2598,10 @@ fn fetch_live_rate_limits_uncached() -> Result<Option<KimiRateLimits>, String> {
     // user.membership.level。rate_limits_from_response 保持纯函数不动（单测
     // 直接断言其原始输出），合并只发生在真实调用侧。
     if let Some(entry) = limits.as_mut() {
-        entry.plan_type = fetch_user_level_name().or(entry.plan_type.take());
+        let name_key = login::digest(&[endpoints.api_base, &token, entry.plan_type.as_deref().unwrap_or_default()]);
+        entry.plan_type = fetch_user_level_name(&token, endpoints, name_key).or(entry.plan_type.take());
     }
     Ok(limits)
-}
-
-/// CLI 链路失败时的凭证体系回退：读 ~/.agenthud/credentials/kimi.json 全部凭证
-/// （应用内网页登录保存的 refresh_token / 手动 API Key），复用凭证链路逐条
-/// 查询，取第一条查询成功（status=ok）且带窗口数据的条目映射为
-/// KimiRateLimits。无凭证 / 读取失败 / 全部凭证查询失败返回 None，调用方
-/// 维持原 CLI 错误。每次回退都是真实 HTTP 查询（逐凭证串行），频率由
-/// LIVE_LIMITS_CACHE 的成功 60s TTL 兜住，不会与前端凭证轮询叠加成高频请求。
-fn fallback_limits_from_credentials() -> Option<KimiRateLimits> {
-    let snapshots = crate::provider_credentials::load_query_snapshots("kimi").ok()?;
-    if snapshots.is_empty() {
-        return None;
-    }
-    let entry = fetch_quota_entries(&snapshots)
-        .into_iter()
-        .find(|e| e.status == "ok" && !e.windows.is_empty())?;
-    limits_from_quota_entry(&entry)
 }
 
 /// ProviderQuotaEntry → KimiRateLimits 纯映射（单测覆盖）：窗口按 key 归位
@@ -2844,24 +2662,23 @@ fn limits_from_quota_entry(
 /// 的 secret 是长效 refresh_token，access_token 短效（15 分钟），仅在缓存
 /// 缺失/过期时换新。并发口径与 CLI 链路 OAUTH_TOKEN_CACHE 一致——锁只保护
 /// 哈希表读写，换新 HTTP 在锁外执行，偶发重复换新无害（refresh_token 可复用）。
-static CREDENTIAL_TOKEN_CACHE: OnceLock<Mutex<HashMap<String, OAuthTokenCache>>> =
+static CREDENTIAL_TOKEN_CACHE: OnceLock<Mutex<HashMap<String, Scoped<OAuthTokenCache>>>> =
     OnceLock::new();
 
-fn credential_token_cache() -> &'static Mutex<HashMap<String, OAuthTokenCache>> {
+fn credential_token_cache() -> &'static Mutex<HashMap<String, Scoped<OAuthTokenCache>>> {
     CREDENTIAL_TOKEN_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// 清空某条凭证的缓存（usages 对换新后的 access_token 仍返回 401/403 时
 /// 调用：token 可能已被服务端吊销，置空使下次查询重新走换新路径，避免
 /// 无效 token 在缓存有效期内反复 401）。
-fn clear_credential_token_cache(credential_id: &str) {
-    credential_token_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(credential_id);
+fn clear_credential_token_cache(credential_id: &str, key: LoginKey) {
+    let mut cache = credential_token_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if cache.get(credential_id).is_some_and(|entry| entry.0 == key) {
+        cache.remove(credential_id);
+    }
 }
 
-/// 凭证链路 refresh_token 换新失败分类。
 #[derive(Debug)]
 enum CredentialTokenFailure {
     /// refresh_token 被服务端拒绝（401/403）→ 条目按 expired 处理，引导重新登录
@@ -2973,18 +2790,19 @@ fn resolve_credential_token(
         return Ok(secret.to_string());
     }
     // token 型：secret 视为 refresh_token，先查缓存（60 秒过期提前量同 CLI 链路）
+    let key = login::digest(&[credential_id, kind, oauth_host, secret]);
     let now_ms = chrono::Utc::now().timestamp_millis();
     {
         let cache = credential_token_cache()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(cached) = cache.get(credential_id) {
+        if let Some(cached) = cache.get(credential_id).and_then(|row| row.for_key(key)) {
             if token_usable(cached.expires_at_ms, now_ms) {
                 return Ok(cached.access_token.clone());
             }
         }
     }
-    let credential_hash = credential_fingerprint(secret);
+    let credential_hash = u64::from_le_bytes(key[..8].try_into().unwrap());
     if credential_circuit_before_refresh(credential_id, credential_hash) {
         // 熔断中：secret 已连续被服务端拒绝（需重登），不再白打换新 HTTP；
         // 直接按「登录已失效」返回，条目继续显示既有引导文案
@@ -2996,7 +2814,7 @@ fn resolve_credential_token(
             credential_token_cache()
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(credential_id.to_string(), fresh);
+                .insert(credential_id.to_string(), Scoped(key, fresh));
             credential_circuit_after_refresh(
                 credential_id,
                 credential_hash,
@@ -3037,39 +2855,7 @@ fn fetch_credential_usages_raw(
     crate::provider_quota::flatten_response(result)
 }
 
-/// usages 响应 → 单个展示窗口（KimiUsageBlock → ProviderQuotaWindow 的
-/// 公共部分；key/title 由调用方按窗口槽补齐）。
-fn credential_window_from_block(
-    block: &KimiUsageBlock,
-) -> crate::provider_quota::ProviderQuotaWindow {
-    crate::provider_quota::ProviderQuotaWindow {
-        key: String::new(),
-        title: String::new(),
-        used_percent: pct_from_limit_remaining(block.limit, block.remaining),
-        // 已用 = limit - remaining（remaining 超出 limit 时按 0 兜底）
-        used: match (block.limit, block.remaining) {
-            (Some(limit), Some(remaining)) => Some((limit - remaining).max(0.0)),
-            _ => None,
-        },
-        total: block.limit,
-        // 服务端未提供明确的数量单位口径，不标注（前端只展示数值与百分比）
-        unit: None,
-        resets_at: block
-            .reset_time
-            .as_deref()
-            .and_then(parse_reset_time_ms),
-    }
-}
-
-/// usages 响应 → 展示条目（纯函数，单测覆盖）：
-/// - limits[] 按 window 折算秒数归类：≥2 天 → 周窗，其余 → 5 小时窗
-///   （同槽后出现的覆盖先出现的，与 rate_limits_from_response 同口径）；
-/// - 顶层 usage 为周额度权威口径，有值（pct/reset 任一非 None）时覆盖周窗；
-/// - totalQuota（会员月总额度）→ 月窗（空对象 {} 自然全 None，不产出窗口）；
-/// - boosterWallet.balance.amountLeft → balance（币种 ¥；口径与主面板
-///   KimiRateLimits.booster_balance 一致，不做单位换算）；
-/// - plan_name 取 user.membership.level（内部枚举值；凭证链路不为档位名
-///   额外调 /me，主面板已展示官方名）。
+/// The CLI and saved credentials share the same window mapping.
 fn quota_entry_from_response(
     credential_id: &str,
     label: &str,
@@ -3077,49 +2863,7 @@ fn quota_entry_from_response(
 ) -> crate::provider_quota::ProviderQuotaEntry {
     use crate::provider_quota::{now_ms, ProviderQuotaBalance, ProviderQuotaEntry};
 
-    let mut hour5: Option<crate::provider_quota::ProviderQuotaWindow> = None;
-    let mut weekly: Option<crate::provider_quota::ProviderQuotaWindow> = None;
-    for entry in &resp.limits {
-        let (Some(window), Some(detail)) = (entry.window.as_ref(), entry.detail.as_ref()) else {
-            continue;
-        };
-        let win = credential_window_from_block(detail);
-        if window_seconds(window).unwrap_or(0) >= 2 * 86_400 {
-            weekly = Some(win);
-        } else {
-            hour5 = Some(win);
-        }
-    }
-    // 顶层 usage 优先（权威周口径）
-    if let Some(usage) = resp.usage.as_ref() {
-        let win = credential_window_from_block(usage);
-        if win.used_percent.is_some() || win.resets_at.is_some() {
-            weekly = Some(win);
-        }
-    }
-
-    let mut windows = Vec::new();
-    if let Some(mut win) = hour5 {
-        win.key = "hour5".to_string();
-        win.title = "5h".to_string();
-        windows.push(win);
-    }
-    if let Some(mut win) = weekly {
-        win.key = "weekly".to_string();
-        win.title = "本周".to_string();
-        windows.push(win);
-    }
-    if let Some(quota) = resp.total_quota.as_ref() {
-        let win = credential_window_from_block(quota);
-        // 空对象（服务端当前普遍形态）全 None：不产出空窗口
-        if win.used_percent.is_some() || win.total.is_some() || win.resets_at.is_some() {
-            windows.push(crate::provider_quota::ProviderQuotaWindow {
-                key: "monthly".to_string(),
-                title: "本月".to_string(),
-                ..win
-            });
-        }
-    }
+    let windows = usage::windows(resp);
 
     let balance = resp
         .booster_wallet
@@ -3217,7 +2961,7 @@ pub(crate) fn fetch_quota_entries(
                 // 换新后的 access_token 仍被服务端拒绝：清该凭证缓存，下一轮
                 // 查询重新换新（token 可能已被吊销，避免缓存有效期内反复 401）
                 if entry.status == "expired" {
-                    clear_credential_token_cache(&cred.id);
+                    clear_credential_token_cache(&cred.id, login::digest(&[&cred.id, &cred.kind, endpoints.oauth_host, cred.secret.trim()]));
                 }
                 entry
             }
@@ -3259,8 +3003,9 @@ pub(crate) fn has_local_translation_login() -> bool {
 /// 复用 resolve_request_token 的既有内存缓存/换新/熔断逻辑；错误为中文且不含
 /// secret。刷新失败时沿既有口径回退文件旧 token，由实际翻译请求的 401 兜底。
 pub(crate) fn local_translation_bearer() -> Result<(String, Option<String>), String> {
-    let token = resolve_request_token()?;
-    let region = (kimi_endpoints().api_base == "https://api.kimi.ai/coding/v1")
+    let endpoints = kimi_endpoints();
+    let token = resolve_request_token(&scan_cli_credentials()?, endpoints)?;
+    let region = (endpoints.api_base == "https://api.kimi.ai/coding/v1")
         .then(|| "global".to_string());
     Ok((token, region))
 }

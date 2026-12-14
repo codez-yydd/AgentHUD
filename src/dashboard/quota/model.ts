@@ -22,7 +22,7 @@ import type {
   QuotaHistoryWindow,
   QuotaSnapshot,
 } from "../../types";
-import { currentClaudeHistory } from "../../agentQuota";
+import { currentLoginHistory, usesLoginPeriod } from "../../agentQuota";
 import { AGENT_COLOR, type AgentId } from "../../agentVisibility";
 import type { BrandIconName } from "../../BrandIcon";
 
@@ -279,12 +279,12 @@ export function buildCockpitSeries(input: CockpitBuildInput): CockpitSeries[] {
   }
 
   // ---- CLI 通道：源级粒度（每源一个系列）----
-  const local = currentClaudeHistory(input.agent);
+  const local = currentLoginHistory(input.agent);
   for (const source of CLI_SOURCES) {
     const snaps = local.filter((s) => s.source === source);
     if (snaps.length === 0) continue;
     let seriesWindows = windowsFromAgentSnaps(snaps);
-    if (source === "cursor" || source === "codex" || source === "claude") {
+    if (source === "cursor" || source === "codex" || usesLoginPeriod(source)) {
       // A previous plan's counters must not determine today's remaining quota.
       const latest = snaps.reduce((a, b) => a.ts > b.ts ? a : b);
       const active = new Set<string>(latest.windows.map((w) => w.key));

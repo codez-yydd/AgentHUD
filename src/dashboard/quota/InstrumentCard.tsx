@@ -1,3 +1,4 @@
+import { usesLoginPeriod } from "../../agentQuota";
 /**
  * 仪表阵列中的单张系列卡（一个账号 / 凭证）：品牌徽标 + 套餐 + 各额度窗口
  * 的圆形仪表 + 重置倒计时 + 主窗口 90 天迷你曲线。
@@ -208,7 +209,7 @@ export function InstrumentCard({
       <footer className="db-qc-instrument__foot">
         <div className="db-qc-instrument__spark-head">
           <span className="db-qc-instrument__spark-label">
-            {t(series.source === "claude" ? "dashboard.quota.claudePeriod" : "dashboard.quota.sparkLabel", {
+            {t(usesLoginPeriod(series.source) ? "dashboard.quota.loginPeriod" : "dashboard.quota.sparkLabel", {
               window: windowLabel(t, primaryKey),
             })}
           </span>
@@ -217,7 +218,7 @@ export function InstrumentCard({
           </span>
         </div>
         {/* 折线的悬停说明包一层普通 div（svg 自身 aria-hidden 无语义） */}
-        <div title={t(series.source === "claude" ? "dashboard.quota.claudePeriodHint" : "dashboard.quota.sparkHint")}>
+        <div title={t(usesLoginPeriod(series.source) ? "dashboard.quota.loginPeriodHint" : "dashboard.quota.sparkHint")}>
           <Sparkline
             points={sparkPoints}
             tone={quotaTone(primaryLatest ?? 100)}

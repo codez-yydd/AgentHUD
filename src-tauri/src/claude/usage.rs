@@ -144,7 +144,7 @@ impl ClaudeRateLimits {
         AgentQuotaSnapshot {
             source: "claude".into(),
             ts,
-            claude_period: self.claude_period.clone(),
+            login_period: self.login_period.clone(),
             plan_type: self.plan_type.clone(),
             windows: self.windows(),
             label: None,

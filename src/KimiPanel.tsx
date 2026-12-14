@@ -21,10 +21,11 @@ interface Props {
   /** 按模型折算花费用（与 Z.ai 页同款前端自算） */
   pricing: PricingConfig;
   agentQuotaDelta?: AgentQuotaDelta;
+  monthlyDelta?: AgentQuotaDelta;
 }
 
 /**
- * Kimi 用量面板：通用 AgentUsagePanel 的详情页，加油包余额 / 额度失败提示
+ * Kimi 用量面板：通用 AgentUsagePanel 的详情页，加油包余额 / 月总额度耗尽提示
  * 经 before、「其他账号」区（ProviderAccountsSection，凭证体系
  * ~/.agenthud/credentials/kimi.json：OAuth 网页登录保存的 refresh_token /
  * 手动粘贴的 API Key，每条按其 region 调对应域名组的 usages 端点展示订阅
@@ -69,16 +70,10 @@ export function KimiPanel(props: Props) {
               )}
             </div>
           )}
-          {/* 额度获取失败：统计仍正常展示，仅透出失败原因（与 booster 块同位
-              互斥）；琥珀色文字卡（⚠ 额度查询失败：原因，改版任务 6） */}
-          {snapshot && !snapshot.rate_limits && snapshot.rate_limits_error && (
-            <p
-              className="p-pageerror"
-              title={snapshot.rate_limits_error}
-            >
-              ⚠ {t("quota.quotaFail")}：{snapshot.rate_limits_error}
-            </p>
-          )}
+          {booster?.monthly_pct != null && booster.monthly_pct >= 100 &&
+            [booster.primary_pct, booster.secondary_pct].some(pct => pct != null && pct < 100) && (
+              <p className="p-pageerror">{t("stats.kimiMonthlyExhausted")}</p>
+            )}
         </>
       }
       after={

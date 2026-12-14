@@ -169,6 +169,7 @@ function QuotaCellView({
         <span className="db-qcell__value">
           <span className="db-qcell__kind">
             {cell.windowKind === "codex_30d" ? t("stats.codex30d")
+              : cell.windowKind === "monthly" ? t("stats.kimiMonthlyQuota")
               : cell.windowKind === "billing" ? t("dashboard.overview.billingCycle")
               : t("dashboard.overview.weekShort")}
           </span>

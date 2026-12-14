@@ -1450,7 +1450,7 @@ pub fn backfill_today_rate_limit_history() -> Result<usize, String> {
                 continue;
             }
             snapshots.push(agent_quota_history::AgentQuotaSnapshot {
-                claude_period: None,
+                login_period: None,
                 source: "codex".to_string(),
                 ts,
                 plan_type: limits.plan_type.clone(),

@@ -45,9 +45,9 @@ pub struct AgentQuotaWindow {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AgentQuotaSnapshot {
     /// Random local login period. Never a token, account identifier or fingerprint.
-    /// Removed at the sync boundary. Missing on old and non-Claude snapshots.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub claude_period: Option<String>,
+    /// Removed at the sync boundary. Older Claude rows stored it under claude_period.
+    #[serde(default, alias = "claude_period", skip_serializing_if = "Option::is_none")]
+    pub login_period: Option<String>,
     /// 数据来源：codex / claude / cursor / kimi / 各 provider 名。
     pub source: String,
     /// 采样时间（毫秒）。
@@ -117,10 +117,10 @@ fn try_append(snapshot: &AgentQuotaSnapshot) -> Result<(), String> {
                 .entry(old.source)
                 .and_modify(|stamp| {
                     if old.ts >= stamp.0 {
-                        *stamp = (old.ts, old.claude_period.clone());
+                        *stamp = (old.ts, old.login_period.clone());
                     }
                 })
-                .or_insert((old.ts, old.claude_period));
+                .or_insert((old.ts, old.login_period));
         });
         Mutex::new(values)
     });
@@ -140,13 +140,13 @@ fn try_append(snapshot: &AgentQuotaSnapshot) -> Result<(), String> {
         .map_err(|e| format!("打开 Agent 额度快照文件失败: {e}"))?;
     writeln!(file, "{line}").map_err(|e| format!("写入 Agent 额度快照失败: {e}"))?;
     if seen.get(&snapshot.source).is_none_or(|stamp| snapshot.ts >= stamp.0) {
-        seen.insert(snapshot.source.clone(), (snapshot.ts, snapshot.claude_period.clone()));
+        seen.insert(snapshot.source.clone(), (snapshot.ts, snapshot.login_period.clone()));
     }
     Ok(())
 }
 
 fn duplicate(last: &SampleStamp, snapshot: &AgentQuotaSnapshot) -> bool {
-    last.1 == snapshot.claude_period && same_second(last.0, snapshot.ts)
+    last.1 == snapshot.login_period && same_second(last.0, snapshot.ts)
 }
 
 fn same_second(left_ms: i64, right_ms: i64) -> bool {
@@ -387,21 +387,36 @@ pub(crate) fn collect_history(
     Ok(out)
 }
 
-pub fn load_range(from_ms: i64, to_ms: i64) -> Result<Vec<AgentQuotaSnapshot>, String> {
-    let period = crate::claude::current_period();
-    let mut rows = collect_history(&history_path()?, |s| {
-        (from_ms..to_ms).contains(&s.ts) && visible(s, period.as_deref())
-    })?;
-    if period != crate::claude::current_period() {
-        rows.retain(|s| s.source != "claude");
-    }
-    Ok(rows)
+// Read both periods without touching credentials or making a live request.
+// Recheck after scanning so a switch cannot publish the old account.
+struct Periods {
+    claude: Option<String>,
+    kimi: Option<String>,
 }
 
-// Apply before selecting a latest reading. An old login must not fill in
-// missing windows, even if the requested range ends before the new login.
-fn visible(s: &AgentQuotaSnapshot, period: Option<&str>) -> bool {
-    s.source != "claude" || (period.is_some() && s.claude_period.as_deref() == period)
+impl Periods {
+    fn current() -> Self {
+        Self { claude: crate::claude::current_period(), kimi: crate::kimi::current_period() }
+    }
+
+    fn visible(&self, s: &AgentQuotaSnapshot) -> bool {
+        let period = match s.source.as_str() {
+            "claude" => &self.claude,
+            "kimi" => &self.kimi,
+            _ => return true,
+        };
+        period.is_some() && s.login_period == *period
+    }
+}
+
+pub fn load_range(from_ms: i64, to_ms: i64) -> Result<Vec<AgentQuotaSnapshot>, String> {
+    let periods = Periods::current();
+    let mut rows = collect_history(&history_path()?, |s| {
+        (from_ms..to_ms).contains(&s.ts) && periods.visible(s)
+    })?;
+    let current = Periods::current();
+    rows.retain(|s| current.visible(s));
+    Ok(rows)
 }
 
 /// 总览只显示各来源最新快照。乱序补录不能覆盖较新的采样，同毫秒沿用文件首条。
@@ -410,20 +425,18 @@ pub(crate) fn latest_by_source(
     from_ms: i64,
     to_ms: i64,
 ) -> Result<Vec<AgentQuotaSnapshot>, String> {
-    let period = crate::claude::current_period();
+    let periods = Periods::current();
     let mut latest = HashMap::<String, AgentQuotaSnapshot>::new();
     visit_history(path, |s| {
         if (from_ms..to_ms).contains(&s.ts)
-            && visible(&s, period.as_deref())
+            && periods.visible(&s)
             && latest.get(&s.source).is_none_or(|previous| s.ts > previous.ts)
         {
             latest.insert(s.source.clone(), s);
         }
     })?;
-    if period != crate::claude::current_period() {
-        latest.remove("claude");
-    }
-    let mut rows: Vec<_> = latest.into_values().collect();
+    let current = Periods::current();
+    let mut rows: Vec<_> = latest.into_values().filter(|s| current.visible(s)).collect();
     rows.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.source.cmp(&b.source)));
     Ok(rows)
 }
@@ -464,7 +477,7 @@ mod tests {
 
     fn sample(ts: i64, pct: f64, reset_at: Option<i64>) -> AgentQuotaSnapshot {
         AgentQuotaSnapshot {
-            claude_period: None,
+            login_period: None,
             source: "codex".into(),
             ts,
             plan_type: Some("pro".into()),
@@ -500,15 +513,34 @@ mod tests {
     }
 
     #[test]
+    fn providers_have_independent_periods_and_old_claude_records_still_decode() {
+        let periods = Periods { claude: Some("a".into()), kimi: Some("b".into()) };
+        let mut row = sample(1200, 40., None);
+        row.source = "kimi".into();
+        assert!(!periods.visible(&row));
+        row.login_period = Some("a".into());
+        assert!(!periods.visible(&row));
+        row.login_period = Some("b".into());
+        assert!(periods.visible(&row));
+        row.source = "claude".into();
+        assert!(!periods.visible(&row));
+        let old = serde_json::to_string(&row).unwrap().replace("login_period", "claude_period");
+        assert_eq!(serde_json::from_str::<AgentQuotaSnapshot>(&old).unwrap(), row);
+    }
+
+    #[test]
     fn claude_history_requires_a_known_period_and_deduplicates_within_it() {
+        let visible = |row: &AgentQuotaSnapshot, period: Option<&str>| {
+            Periods { claude: period.map(str::to_owned), kimi: None }.visible(row)
+        };
         let mut row = sample(1234, 60., Some(9000));
         assert!(visible(&row, None));
         row.source = "claude".into();
         let legacy = serde_json::to_string(&row).unwrap();
-        assert!(!legacy.contains("claude_period"));
+        assert!(!legacy.contains("login_period"));
         assert!(!visible(&row, None));
         assert!(!visible(&row, Some("new")));
-        row.claude_period = Some("new".into());
+        row.login_period = Some("new".into());
         assert!(!visible(&row, None));
         assert!(!visible(&row, Some("old")));
         assert!(visible(&row, Some("new")));
@@ -598,7 +630,7 @@ mod tests {
 
     fn cursor_sample(ts: i64, key: &str, pct: f64, reset_at: Option<i64>) -> AgentQuotaSnapshot {
         AgentQuotaSnapshot {
-            claude_period: None,
+            login_period: None,
             source: "cursor".into(),
             ts,
             plan_type: Some("pro".into()),

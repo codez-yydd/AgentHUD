@@ -27,6 +27,7 @@ mod island;
 // 与 main_window 同源（懒创建、关闭=隐藏），见模块 doc
 mod island_settings_window;
 mod kimi;
+mod login_cache;
 mod kimi_oauth;
 mod local_agents;
 mod longcat;
@@ -1426,7 +1427,7 @@ async fn get_claude_usage(req: ClaudeUsageRequest) -> Result<ClaudeSnapshot, Str
             });
             // The HUD can detect a new login while this command imports logs.
             if let Ok((Some(limits), _)) = &result {
-                if limits.claude_period != claude::current_period() {
+                if limits.login_period != claude::current_period() {
                     return Err(claude::ClaudeUsageFailure::Other("Claude 登录已变更".into()));
                 }
             }
@@ -1503,11 +1504,39 @@ struct KimiUsageRequest {
 /// 额度失败（未配置凭据/网络不通）不阻断 stats/trend，中文原因单独返回。
 #[derive(Debug, Serialize)]
 struct KimiSnapshot {
+    no_local_logs: bool,
     stats: db::Stats,
     trend: Vec<TrendBucket>,
     rate_limits: Option<kimi::KimiRateLimits>,
     /// 额度获取失败的中文原因（额度块不展示，用量统计不受影响）
     rate_limits_error: Option<String>,
+}
+
+fn kimi_snapshot(
+    stats: db::Stats,
+    trend: Vec<TrendBucket>,
+    missing_dir: bool,
+    live: Result<(Option<kimi::KimiRateLimits>, bool), String>,
+    current_period: Option<String>,
+) -> Result<KimiSnapshot, String> {
+    let (rate_limits, rate_limits_error) = match live {
+        Ok((Some(limits), _)) if current_period.is_some() && limits.login_period == current_period => {
+            (Some(limits), None)
+        }
+        Ok((Some(_), _)) => (None, Some("Kimi 登录已变更，请刷新额度".into())),
+        Ok((None, _)) => (None, None),
+        Err(e) => (None, Some(e)),
+    };
+    if missing_dir && rate_limits.is_none() {
+        return Err(rate_limits_error.unwrap_or_else(|| "未找到 Kimi 会话目录或可用的订阅额度".into()));
+    }
+    Ok(KimiSnapshot {
+        no_local_logs: stats.earliest_ms.is_none() && rate_limits.is_some(),
+        stats,
+        trend,
+        rate_limits,
+        rate_limits_error,
+    })
 }
 
 /// 拉取 Kimi 用量快照（本地 wire.jsonl 增量导入 + 聚合查询）。
@@ -1520,38 +1549,20 @@ async fn get_kimi_usage(req: KimiUsageRequest) -> Result<KimiSnapshot, String> {
         // 额度拉取与 stats/trend/花费折算无数据依赖：先起线程发 HTTP，
         // 本线程继续本地查询，最后 join 取结果（同 get_codex_usage 模式）。
         let live_handle = std::thread::spawn(kimi::fetch_live_rate_limits_with_freshness);
-        let stats = kimi::query_stats(req.from_ms, req.to_ms)?;
-        let buckets = kimi::query_trend(req.from_ms, req.to_ms, &req.bucket)?;
-        let pricing = load_pricing().unwrap_or_default();
-
-        let live_rate_limits = live_handle
-            .join()
-            .unwrap_or_else(|_| Err("实时额度线程异常退出".to_string()));
-        let (rate_limits, rate_limits_error) = match &live_rate_limits {
-            Ok((live, _)) => (live.clone(), None),
-            Err(e) => (None, Some(e.clone())),
+        let missing_dir = matches!(kimi::sessions_dir_path().try_exists(), Ok(false));
+        let stats = if missing_dir {
+            db::Stats { from_ms: req.from_ms, to_ms: req.to_ms, ..Default::default() }
+        } else {
+            kimi::query_stats(req.from_ms, req.to_ms)?
         };
-        // 只有实时接口成功返回的新鲜值才写入历史（缓存命中不重复采样）；
-        // booster 余额是充值余量而非周期额度，不进历史采样
-        if let Ok((Some(live), true)) = live_rate_limits {
-            let mut windows = Vec::new();
-            if let Some(used_pct) = live.primary_pct {
-                windows.push(agent_quota_history::AgentQuotaWindow {
-                    key: "hour5".into(),
-                    used_pct,
-                    reset_at: live.primary_reset_at,
-                });
-            }
-            if let Some(used_pct) = live.secondary_pct {
-                windows.push(agent_quota_history::AgentQuotaWindow {
-                    key: "weekly".into(),
-                    used_pct,
-                    reset_at: live.secondary_reset_at,
-                });
-            }
-            append_agent_quota_snapshot("kimi", live.plan_type.clone(), windows);
-        }
-
+        let buckets = if stats.earliest_ms.is_none() {
+            Vec::new()
+        } else {
+            kimi::query_trend(req.from_ms, req.to_ms, &req.bucket)?
+        };
+        let pricing = load_pricing().unwrap_or_default();
+        let live_rate_limits = live_handle.join()
+            .unwrap_or_else(|_| Err("实时额度线程异常退出".to_string()));
         // 花费计算与 get_trend 完全同款：桶内按模型聚合后用 cost_for 求和。
         // 只存美元价：人民币花费 = 美元花费 × 当前汇率（实时折算）
         let fx = load_fx_rate();
@@ -1574,12 +1585,7 @@ async fn get_kimi_usage(req: KimiUsageRequest) -> Result<KimiSnapshot, String> {
             })
             .collect();
 
-        Ok(KimiSnapshot {
-            stats,
-            trend,
-            rate_limits,
-            rate_limits_error,
-        })
+        kimi_snapshot(stats, trend, missing_dir, live_rate_limits, kimi::current_period())
     })
     .await
     .map_err(|e| format!("Kimi 查询任务失败: {e}"))?
@@ -1839,7 +1845,7 @@ fn append_agent_quota_snapshot_at(
     windows: Vec<agent_quota_history::AgentQuotaWindow>,
 ) {
     agent_quota_history::append_snapshot(&agent_quota_history::AgentQuotaSnapshot {
-        claude_period: None,
+        login_period: None,
         source: source.to_string(),
         ts,
         plan_type,
@@ -4380,6 +4386,31 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kimi_quota_without_logs_requires_a_confirmed_current_login() {
+        let snapshot = |missing_dir, login: Option<&str>, current: Option<&str>| {
+            let limits = kimi::KimiRateLimits {
+                login_period: login.map(str::to_owned),
+                monthly_pct: Some(0.0),
+                ..Default::default()
+            };
+            kimi_snapshot(
+                db::Stats::default(), vec![], missing_dir,
+                Ok((Some(limits), false)), current.map(str::to_owned),
+            )
+        };
+        for missing in [true, false] {
+            let live = snapshot(missing, Some("a"), Some("a")).unwrap();
+            assert!(live.no_local_logs && live.trend.is_empty());
+            assert_eq!(live.rate_limits.unwrap().monthly_pct, Some(0.0));
+        }
+        assert!(snapshot(true, None, None).is_err());
+        assert!(snapshot(true, Some("a"), Some("b")).is_err());
+        let stale = snapshot(false, Some("a"), Some("b")).unwrap();
+        assert!(stale.rate_limits.is_none() && stale.rate_limits_error.is_some());
+        assert!(kimi_snapshot(db::Stats::default(), vec![], true, Err("offline".into()), None).is_err());
+    }
 
     #[test]
     fn claude_quota_without_logs_keeps_only_confirmed_live_readings() {

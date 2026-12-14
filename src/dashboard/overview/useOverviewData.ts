@@ -214,7 +214,7 @@ export interface QuotaInfo {
   /** 下次重置时间（毫秒，可能为 null） */
   resetAt: number | null;
   /** 窗口语义：weekly = 周额度；billing = 账单周期（Cursor） */
-  window: "weekly" | "billing" | "codex_30d";
+  window: "weekly" | "billing" | "codex_30d" | "monthly";
   /** 5 小时窗口剩余（快照 / provider quota 有该窗口时给出，否则 null） */
   hour5?: Hour5Info | null;
   /** Additional allowance shown beneath the primary quota. */
@@ -531,14 +531,17 @@ export function agentQuotasFrom(
     const extra = source === "codex" && windowKey === "weekly"
       ? snapshot.windows.find((w) => w.key === "codex_30d")
       : undefined;
+    const month = source === "kimi" && windowKey === "weekly"
+      ? snapshot.windows.find((w) => w.key === "monthly" && Number.isFinite(w.used_pct))
+      : undefined;
     out.set(source, {
       remainingPct: clampPct(100 - window.used_pct),
       resetAt: window.reset_at ?? null,
-      window: source === "cursor" ? "billing" : windowKey === "codex_30d" ? "codex_30d" : "weekly",
+      window: source === "cursor" ? "billing"
+        : windowKey === "codex_30d" || windowKey === "monthly" ? windowKey : "weekly",
       fixed30: extra ? { remainingPct: clampPct(100 - extra.used_pct), resetAt: extra.reset_at } : null,
       hour5: hour5From(snapshot),
-      // 快照体系没有月窗口
-      monthly: null,
+      monthly: month ? { remainingPct: clampPct(100 - month.used_pct), resetAt: month.reset_at } : null,
     });
   }
   return out;

@@ -16,6 +16,11 @@ import type {
 } from "./types";
 import { lookupPrice } from "./modelName";
 
+/** 空的同步结果不应让仅有订阅额度的面板显示零花费。 */
+export function hasRemoteUsage({ overall }: RemoteUsage): boolean {
+  return overall.requests > 0 || overall.total_tokens > 0;
+}
+
 /** 单个模型的花费（按 input/output/cache_read 三段计价，价格表只存美元价）。
  * 人民币花费 = 美元花费 × fxRate（汇率每日自动更新，实时折算）。
  * 价格表无该模型 → 返回 0。input 已减去 cache_read 部分（避免重复计费）。

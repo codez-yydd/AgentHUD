@@ -58,7 +58,7 @@ const AGENT_QUOTA_WINDOWS: Record<AgentQuotaSource, ReadonlySet<AgentQuotaWindow
   codex: new Set(["hour5", "weekly", "codex_30d"]),
   claude: new Set(["hour5", "weekly", "opus_weekly", "sonnet_weekly", "claude_budget"]),
   cursor: new Set(["cursor_auto", "cursor_api", "cursor_total"]),
-  kimi: new Set(["hour5", "weekly"]),
+  kimi: new Set(["hour5", "weekly", "monthly"]),
 };
 
 /** Pick one series for the selected period. Never splice a previous
@@ -69,6 +69,7 @@ export function currentQuotaKey(snapshots: AgentQuotaSnapshot[], fallback: Agent
   const has = (key: AgentQuotaWindowKey) => latest.windows.some((w) => w.key === key);
   if (latest.source === "cursor" && has("cursor_total") && !has("cursor_auto") && !has("cursor_api")) return "cursor_total";
   if (latest.source === "codex" && has("codex_30d") && !has("weekly")) return "codex_30d";
+  if (latest.source === "kimi" && has("monthly") && !has("weekly")) return "monthly";
   return fallback;
 }
 
@@ -93,24 +94,37 @@ function isValidWindow(
   );
 }
 
-// Claude snapshots from older clients or sync lack proof of a continuous
-// local login. Never combine them with local data, even in the same second.
-export function currentClaudeHistory(rows: AgentQuotaSnapshot[]): AgentQuotaSnapshot[] {
-  let latest: AgentQuotaSnapshot | undefined;
+type ScopedSource = "claude" | "kimi";
+export function usesLoginPeriod(source?: string): source is ScopedSource {
+  return source === "claude" || source === "kimi";
+}
+
+// Legacy or remote snapshots cannot establish a continuous local login.
+export function currentLoginHistory(rows: AgentQuotaSnapshot[]): AgentQuotaSnapshot[] {
+  const latest: Partial<Record<ScopedSource, AgentQuotaSnapshot>> = {};
   for (const row of rows) {
-    if (row.source === "claude" && row.claude_period && Number.isFinite(row.ts)
-        && (!latest || row.ts >= latest.ts)) latest = row;
+    if (!usesLoginPeriod(row.source) || !row.login_period || !Number.isFinite(row.ts)) continue;
+    const prior = latest[row.source];
+    if (!prior || row.ts >= prior.ts) latest[row.source] = row;
   }
-  return rows.filter(row => row.source !== "claude" ||
-    (latest && row.claude_period === latest.claude_period && row.plan_type === latest.plan_type));
+  return rows.filter(row => {
+    if (!usesLoginPeriod(row.source)) return true;
+    const current = latest[row.source];
+    return current && row.login_period === current.login_period && row.plan_type === current.plan_type;
+  });
 }
 
 /** Also guard the render between a live refresh and the next history reload. */
-export function currentLoginDeltas(deltas: AgentQuotaDeltaMap, period?: string): AgentQuotaDeltaMap {
-  if (!deltas.claude) return deltas;
-  if (period && Object.values(deltas.claude).every(d => d.claude_period === period)) return deltas;
+export function currentLoginDeltas(
+  deltas: AgentQuotaDeltaMap, periods: Partial<Record<ScopedSource, string | undefined>>
+): AgentQuotaDeltaMap {
   const copy = { ...deltas };
-  delete copy.claude;
+  for (const source of ["claude", "kimi"] as const) {
+    const rows = deltas[source];
+    if (rows && (!periods[source] || Object.values(rows).some(d => d.login_period !== periods[source]))) {
+      delete copy[source];
+    }
+  }
   return copy;
 }
 
@@ -120,7 +134,7 @@ export function mergeAgentQuotaSnapshots(
   remote: RemoteAgentQuotaSnapshot[]
 ): AgentQuotaSnapshot[] {
   const byKey = new Map<string, AgentQuotaSnapshot>();
-  for (const snapshot of [...currentClaudeHistory(local), ...remote.filter(s => s.source !== "claude")]) {
+  for (const snapshot of [...currentLoginHistory(local), ...remote.filter(s => !usesLoginPeriod(s.source))]) {
     if (!Number.isFinite(snapshot.ts) || !isAgentQuotaSource(snapshot.source)) continue;
     const validWindows = snapshot.windows.filter((window) =>
       isValidWindow(snapshot.source, window)
@@ -134,7 +148,7 @@ export function mergeAgentQuotaSnapshots(
         source: snapshot.source,
         ts: snapshot.ts,
         plan_type: snapshot.plan_type,
-        ...(snapshot.source === "claude" ? { claude_period: snapshot.claude_period } : {}),
+        ...(usesLoginPeriod(snapshot.source) ? { login_period: snapshot.login_period } : {}),
         windows: validWindows.map((window) => ({ ...window })),
       });
       continue;
@@ -248,11 +262,12 @@ export function calculateAgentQuotaDeltas(
   const grouped = new Map<string, { ts: number; window: AgentQuotaWindow }[]>();
   // Cached pre-midnight anchors may belong to a previous login. Restrict
   // them together with today's readings before picking a per-window baseline.
-  const eligible = currentClaudeHistory(snapshots.filter(s => s.ts <= nowMs));
+  const eligible = currentLoginHistory(snapshots.filter(s => s.ts <= nowMs));
   const anchors = latestQuotaAnchors(eligible, dayStartMs);
-  const claudePeriod = eligible.find(s => s.source === "claude")?.claude_period;
+  const periods: Partial<Record<ScopedSource, string>> = {};
   for (const snapshot of eligible) {
     if (snapshot.ts < dayStartMs || !isAgentQuotaSource(snapshot.source)) continue;
+    if (usesLoginPeriod(snapshot.source)) periods[snapshot.source] = snapshot.login_period;
     for (const window of snapshot.windows) {
       if (!isValidWindow(snapshot.source, window)) continue;
       // A spending ratio has neither a reliable reset nor a fixed denominator.
@@ -303,7 +318,7 @@ export function calculateAgentQuotaDeltas(
     sourceResult[windowKey] = {
       pct: Math.round(deltaPct * 100) / 100,
       samples: items.length,
-      ...(source === "claude" ? { claude_period: claudePeriod } : {}),
+      ...(usesLoginPeriod(source) ? { login_period: periods[source] } : {}),
     } satisfies AgentQuotaDelta;
     result[source] = sourceResult;
   }

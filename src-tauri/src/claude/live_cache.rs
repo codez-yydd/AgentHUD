@@ -1,156 +1,43 @@
-//! A credential fingerprint is only a short-lived cache key. Never persist it
-//! or use it to assign local transcripts to an account.
 use super::{ClaudeAuth, ClaudeRateLimits, ClaudeUsageFailure};
+use crate::login_cache::{Key, Login};
 use sha2::{Digest, Sha256};
-use std::sync::{Condvar, Mutex};
-use std::time::{Duration, Instant};
 
-type ResultSet = Result<Option<ClaudeRateLimits>, ClaudeUsageFailure>;
-type Key = [u8; 32];
+pub(super) type LiveCache = crate::login_cache::LiveCache<ClaudeAuth>;
 
-fn key(auth: &ClaudeAuth) -> Key {
-    let mut hash = Sha256::new();
-    hash.update(auth.access_token.as_bytes());
-    hash.update([0]);
-    hash.update(auth.plan_label.as_deref().unwrap_or_default().as_bytes());
-    hash.finalize().into()
-}
+impl Login for ClaudeAuth {
+    type Limits = ClaudeRateLimits;
+    type Error = ClaudeUsageFailure;
 
-struct Entry {
-    key: Key,
-    at: Instant,
-    value: ResultSet,
-}
-
-#[derive(Default)]
-struct State {
-    // The UUID is independent of the credential, and intentionally does
-    // not survive a restart, a plan change or an intervening logout.
-    period: Option<(Key, String)>,
-    cached: Option<Entry>,
-    in_flight: Option<(Key, u64)>,
-    next: u64,
-}
-
-#[derive(Default)]
-pub(super) struct LiveCache {
-    state: Mutex<State>,
-    wake: Condvar,
-}
-
-impl LiveCache {
-    pub(super) fn period(&self) -> Option<String> {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.period.as_ref().map(|(_, id)| id.clone())
+    fn key(&self) -> Key {
+        let mut hash = Sha256::new();
+        hash.update(self.access_token.as_bytes());
+        hash.update([0]);
+        hash.update(self.plan_label.as_deref().unwrap_or_default().as_bytes());
+        hash.finalize().into()
     }
-
-    pub(super) fn get(
-        &self,
-        load: impl Fn() -> Result<ClaudeAuth, ClaudeUsageFailure>,
-        fetch: impl Fn(&ClaudeAuth) -> ResultSet,
-    ) -> Result<(Option<ClaudeRateLimits>, bool), ClaudeUsageFailure> {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            let login = load();
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let auth = login.map_err(|error| {
-                state.period = None;
-                state.cached = None;
-                state.in_flight = None;
-                self.wake.notify_all();
-                error
-            })?;
-            let id = key(&auth);
-            if state
-                .period
-                .as_ref()
-                .is_some_and(|(active, _)| *active != id)
-            {
-                state.period = None;
-            }
-            if let Some(entry) = &state.cached {
-                let ttl = if entry.value.is_ok() { 60 } else { 15 };
-                if entry.key == id && entry.at.elapsed() < Duration::from_secs(ttl) {
-                    return with_plan(entry.value.clone(), auth, false);
-                }
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            // After a timeout the replacement gets a new ticket. A hung
-            // caller cannot leave this login permanently blocked.
-            if !remaining.is_zero() && state.in_flight.is_some_and(|(active, _)| active == id) {
-                let waited = self
-                    .wake
-                    .wait_timeout(state, remaining)
-                    .unwrap_or_else(|e| e.into_inner());
-                drop(waited);
-                // The active login may have changed while this caller waited.
-                continue;
-            }
-            state.cached = None;
-            state.next = state.next.wrapping_add(1);
-            let ticket = (id, state.next);
-            state.in_flight = Some(ticket);
-            drop(state);
-
-            let mut value = fetch(&auth);
-            // Check again even for a rejected token. A late response cannot
-            // replace the new login's cached success or its in-flight request.
-            let current = load();
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let owns_request = state.in_flight == Some(ticket);
-            if owns_request {
-                state.in_flight = None;
-            }
-            self.wake.notify_all();
-            if owns_request && current.as_ref().map(key).ok() != Some(id) {
-                state.period = None;
-            }
-            let current = current?;
-            if !owns_request || key(&current) != id {
-                return Err(ClaudeUsageFailure::Other(
-                    "Claude 登录已变更，请刷新额度".into(),
-                ));
-            }
-            match &mut value {
-                Ok(Some(limits)) => {
-                    let (_, period) = state
-                        .period
-                        .get_or_insert_with(|| (id, uuid::Uuid::new_v4().to_string()));
-                    limits.claude_period = Some(period.clone());
-                }
-                Ok(None)
-                | Err(ClaudeUsageFailure::TokenRejected | ClaudeUsageFailure::MissingOAuth(_)) => {
-                    state.period = None;
-                }
-                Err(ClaudeUsageFailure::Other(_)) => {}
-            }
-            state.cached = Some(Entry {
-                key: id,
-                at: Instant::now(),
-                value: value.clone(),
-            });
-            return with_plan(value, current, true);
-        }
+    fn changed() -> Self::Error {
+        ClaudeUsageFailure::Other("Claude 登录已变更，请刷新额度".into())
     }
-}
-
-fn with_plan(
-    value: ResultSet,
-    auth: ClaudeAuth,
-    fresh: bool,
-) -> Result<(Option<ClaudeRateLimits>, bool), ClaudeUsageFailure> {
-    value.map(|mut limits| {
-        if let Some(row) = &mut limits {
-            row.plan_type = auth.plan_label;
-        }
-        (limits, fresh)
-    })
+    fn rejected(error: &Self::Error) -> bool {
+        matches!(
+            error,
+            ClaudeUsageFailure::TokenRejected | ClaudeUsageFailure::MissingOAuth(_)
+        )
+    }
+    fn plan(&self, _: &Self::Limits) -> Option<String> {
+        self.plan_label.clone()
+    }
+    fn bind(&self, row: &mut Self::Limits, period: String) {
+        row.login_period = Some(period);
+        row.plan_type = self.plan_label.clone();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::Cell;
+    type ResultSet = Result<Option<ClaudeRateLimits>, ClaudeUsageFailure>;
 
     fn auth(id: &str) -> Result<ClaudeAuth, ClaudeUsageFailure> {
         Ok(ClaudeAuth {
@@ -172,7 +59,7 @@ mod tests {
         let query = |login| {
             let (result, fresh) = cache.get(|| auth(login), |_| reading(10.)).unwrap();
             let limits = result.unwrap();
-            let id = limits.claude_period.unwrap();
+            let id = limits.login_period.unwrap();
             assert_eq!(cache.period().as_deref(), Some(id.as_str()));
             assert!(uuid::Uuid::parse_str(&id).is_ok());
             (id, fresh)
@@ -180,7 +67,7 @@ mod tests {
         let first = query("a");
         assert!(first.1);
         assert_eq!(query("a"), (first.0.clone(), false));
-        cache.state.lock().unwrap().cached = None;
+        cache.expire();
         assert_eq!(query("a"), first);
         let other = query("b");
         let returned = query("a");
@@ -200,7 +87,7 @@ mod tests {
                 .unwrap()
                 .0
                 .unwrap()
-                .claude_period,
+                .login_period,
             cache.period()
         );
     }
@@ -210,7 +97,7 @@ mod tests {
         let cache = LiveCache::default();
         cache.get(|| auth("a"), |_| reading(10.)).unwrap();
         let period = cache.period();
-        cache.state.lock().unwrap().cached = None;
+        cache.expire();
         assert!(cache
             .get(
                 || auth("a"),
@@ -218,7 +105,7 @@ mod tests {
             )
             .is_err());
         assert_eq!(cache.period(), period);
-        cache.state.lock().unwrap().cached = None;
+        cache.expire();
         assert!(cache
             .get(|| auth("a"), |_| Err(ClaudeUsageFailure::TokenRejected))
             .is_err());

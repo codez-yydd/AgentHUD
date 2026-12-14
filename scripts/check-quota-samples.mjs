@@ -22,11 +22,29 @@ const codex = optional(fields({
   resets_at: optional(oneOf(1893456000)),
 }));
 const demand = fields({ enabled: oneOf(true, false), remaining: amount });
+const kimiCount = optional(fields({ limit: amount, remaining: amount, used: amount, resetTime: timestamp }));
+const kimiRatio = optional(fields({
+  used_ratio: (n) => typeof n === "number" && n >= 0 && n <= 1,
+  reset_time: timestamp,
+}));
 const counter = fields({
   requests: amount, used: amount, limit: amount, remaining: amount,
   percentRemaining: pct, percentUsed: pct, nextRegenAt: timestamp, renewsAt: timestamp,
 });
 const providers = {
+  kimi: {
+    windows: ["hour5", "weekly", "monthly"],
+    input: fields({
+      usage: kimiCount, totalQuota: kimiCount,
+      limits: optional(list(fields({
+        window: fields({ duration: oneOf(300, 5, 7, 1), timeUnit: oneOf("TIME_UNIT_MINUTE", "HOUR", "DAY", "WEEK") }),
+        detail: kimiCount,
+      }))),
+      usages: fields({
+        limit_5h: kimiRatio, limit_7d: kimiRatio, limit_month_total: kimiRatio, limit_month_code: kimiRatio,
+      }),
+    }),
+  },
   claude: {
     windows: ["hour5", "weekly", "opus_weekly", "sonnet_weekly", "extra_usage"],
     input: fields({
@@ -126,6 +144,14 @@ for (const [name, provider] of Object.entries(providers)) {
 }
 
 // Test the guard independently of the checked-in examples.
+for (const input of [
+  { usages: { limit_week: { used_ratio: 0.5 } } },
+  { usages: { limit_5h: { used_ratio: 25 } } },
+  { usages: { limit_7d: { used_ratio: "example" } } },
+  { totalQuota: { remaining: -2 } },
+  { usage: { access_token: 0 } },
+  { limits: [{ window: { duration: 0, timeUnit: "example" } }] },
+]) assert(!accepts(providers.kimi, JSON.stringify([{ input, usedPercent: {} }])));
 for (const input of [
   { seven_day_oauth_apps: { utilization: 101 } },
   { extra_usage: { currency: "example" } },

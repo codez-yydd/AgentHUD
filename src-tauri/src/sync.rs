@@ -589,13 +589,13 @@ struct QuotaBatch {
 
 impl QuotaBatch {
     fn include(&mut self, mut snapshot: AgentQuotaSnapshot, cfg: &SyncConfig, proto: u32) {
-        // Local login periods and model-specific Claude windows are not
+        // Local login periods, scoped windows and monthly budgets are not
         // part of the server protocol. Never advance a cursor for them.
-        snapshot.claude_period = None;
+        snapshot.login_period = None;
         let ts = snapshot.ts;
-        let claude = snapshot.source == "claude";
+        let scoped = matches!(snapshot.source.as_str(), "claude" | "kimi");
         snapshot.windows.retain(|w| {
-            if claude && !matches!(w.key.as_str(), "hour5" | "weekly") {
+            if scoped && !matches!(w.key.as_str(), "hour5" | "weekly") {
                 return false;
             }
             let max = if matches!(w.key.as_str(), "codex_30d" | "cursor_total") {
@@ -3122,6 +3122,30 @@ mod tests {
     }
 
     #[test]
+    fn kimi_upload_never_includes_local_monthly_limits_or_login_markers() {
+        let mut batch = QuotaBatch::default();
+        let cfg = SyncConfig::default();
+        let mut limits = crate::kimi::KimiRateLimits {
+            login_period: Some("local-only".into()),
+            monthly_pct: Some(26.),
+            booster_balance: Some(99.),
+            ..Default::default()
+        };
+        batch.include(limits.history_snapshot(10), &cfg, 12);
+        assert!(batch.pending.is_empty());
+        assert!(batch.legacy_max.is_none() && batch.extended_max.is_none());
+        limits.primary_pct = Some(20.);
+        limits.secondary_pct = Some(0.);
+        batch.include(limits.history_snapshot(20), &cfg, 12);
+        assert_eq!(batch.legacy_max, Some(20));
+        assert_eq!(batch.pending[0].windows.len(), 2);
+        let wire = serde_json::to_string(&batch.pending).unwrap();
+        for private in ["login_period", "local-only", "monthly", "booster"] {
+            assert!(!wire.contains(private));
+        }
+    }
+
+    #[test]
     fn claude_upload_never_contains_login_period_model_windows_or_budget() {
         let cfg = SyncConfig::default();
         let mut batch = QuotaBatch::default();
@@ -3129,7 +3153,7 @@ mod tests {
             r#"{"seven_day":{"utilization":25},"seven_day_opus":{"utilization":5},
                 "seven_day_sonnet":{"utilization":0}}"#,
         ).unwrap();
-        limits.claude_period = Some("local-only".into());
+        limits.login_period = Some("local-only".into());
         let row = limits.history_snapshot(10);
         assert_eq!(row.windows.len(), 3);
         batch.include(row, &cfg, 12);
@@ -3145,13 +3169,13 @@ mod tests {
         assert_eq!(batch.pending[0].windows.len(), 1);
         assert_eq!(batch.pending[0].windows[0].key, "weekly");
         let wire = serde_json::to_string(&batch.pending).unwrap();
-        assert!(!wire.contains("claude_period") && !wire.contains("local-only"));
+        assert!(!wire.contains("login_period") && !wire.contains("local-only"));
     }
 
     #[test]
     fn extended_quota_replays_only_unconfirmed_windows() {
         let sample = |source: &str, keys: &[&str], ts: i64| AgentQuotaSnapshot {
-            claude_period: None,
+            login_period: None,
             source: source.into(),
             ts,
             plan_type: None,

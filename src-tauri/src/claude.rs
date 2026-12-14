@@ -2734,7 +2734,7 @@ pub fn query_project_sessions(
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClaudeRateLimits {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub claude_period: Option<String>,
+    pub login_period: Option<String>,
     pub plan_type: Option<String>,
     pub primary_pct: Option<f64>,
     /// 5 小时会话窗口重置时间（毫秒时间戳）
