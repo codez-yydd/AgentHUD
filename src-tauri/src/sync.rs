@@ -620,13 +620,18 @@ struct QuotaBatch {
 
 impl QuotaBatch {
     fn include(&mut self, mut snapshot: AgentQuotaSnapshot, cfg: &SyncConfig, proto: u32) {
-        // Local login periods, scoped windows and monthly budgets are not
-        // part of the server protocol. Never advance a cursor for them.
+        // Local login periods, scoped windows, monthly budgets and Cursor's
+        // shared weekly pool are not part of the server protocol. Never
+        // advance a cursor for them.
         if snapshot.source == "gemini" { return; }
         snapshot.login_period = None;
         let ts = snapshot.ts;
         let scoped = matches!(snapshot.source.as_str(), "claude" | "kimi");
+        let cursor = snapshot.source == "cursor";
         snapshot.windows.retain(|w| {
+            if cursor && w.key == "weekly" {
+                return false;
+            }
             if scoped && !matches!(w.key.as_str(), "hour5" | "weekly") {
                 return false;
             }
@@ -3282,6 +3287,70 @@ mod tests {
         assert!(next.pending.is_empty());
         next.include(sample("claude", &["weekly"], 15), &cfg, 12);
         assert_eq!(next.legacy_max, Some(15));
+    }
+
+    #[test]
+    fn extended_quota_keeps_local_cursor_weekly_out_of_sync() {
+        let sample = |source: &str, keys: &[&str], ts: i64| AgentQuotaSnapshot {
+            login_period: None,
+            source: source.into(),
+            ts,
+            plan_type: None,
+            label: None,
+            plan_name: None,
+            balance: None,
+            message: None,
+            windows: keys
+                .iter()
+                .map(|key| agent_quota_history::AgentQuotaWindow {
+                    key: key.to_string(),
+                    used_pct: 0.0,
+                    reset_at: None,
+                })
+                .collect(),
+        };
+        let cfg = SyncConfig::default();
+        for proto in [11, 12] {
+            let mut weekly_only = QuotaBatch::default();
+            weekly_only.include(sample("cursor", &["weekly"], 100), &cfg, proto);
+            assert!(weekly_only.pending.is_empty());
+            assert!(weekly_only.legacy_max.is_none());
+            assert!(weekly_only.extended_max.is_none());
+
+            let mut monthly_cursor = QuotaBatch::default();
+            monthly_cursor.include(
+                sample("cursor", &["cursor_auto", "weekly"], 110),
+                &cfg,
+                proto,
+            );
+            assert_eq!(monthly_cursor.pending.len(), 1);
+            assert_eq!(
+                monthly_cursor.pending[0]
+                    .windows
+                    .iter()
+                    .map(|w| w.key.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["cursor_auto"]
+            );
+            assert_eq!(monthly_cursor.legacy_max, Some(110));
+            assert_eq!(monthly_cursor.extended_max, None);
+
+            let mut other_weeks = QuotaBatch::default();
+            other_weeks.include(
+                sample("claude", &["weekly", "monthly"], 120),
+                &cfg,
+                proto,
+            );
+            other_weeks.include(sample("codex", &["weekly"], 130), &cfg, proto);
+            other_weeks.include(sample("kimi", &["weekly"], 140), &cfg, proto);
+            assert_eq!(other_weeks.pending.len(), 3);
+            assert!(other_weeks
+                .pending
+                .iter()
+                .all(|row| row.windows.len() == 1 && row.windows[0].key == "weekly"));
+            assert_eq!(other_weeks.legacy_max, Some(140));
+            assert_eq!(other_weeks.extended_max, None);
+        }
     }
 
     // The protocol can change between the capability probe and the upload.

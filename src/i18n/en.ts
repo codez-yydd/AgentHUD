@@ -287,6 +287,12 @@ export const en: typeof zh = {
     "cursor.unknown": "Unknown",
     "cursor.planTotal": "Plan total",
     "cursor.planQuota": "Plan quotas",
+    "cursor.sharedWeekly": "Shared weekly",
+    "cursor.sharedWeeklyWithGrok": "with Grok",
+    "cursor.sharedWeeklyRemaining": "Shared weekly left",
+    "cursor.sharedWeeklyNote": "This weekly allowance is shared with Grok.",
+    "cursor.sharedWeeklyUnavailable":
+      "The weekly quota shared with Grok has expired or is unavailable. Refresh to check again.",
     // Primary-row labels in the plan quota card head (spacing between the
     // English window name and the remaining marker)
     "cursor.autoRemaining": "Auto left",

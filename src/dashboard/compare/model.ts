@@ -1,4 +1,9 @@
-import { currentQuotaKey, dashboardQuotaKind, type DashboardQuotaKind } from "../../agentQuota";
+import {
+  currentQuotaKey,
+  dashboardQuotaKind,
+  isValidCursorWeek,
+  type DashboardQuotaKind,
+} from "../../agentQuota";
 /**
  * 周额度对比页（主窗口大窗版）的纯数据模型与聚合工具：无 React、无 IPC。
  *
@@ -379,18 +384,27 @@ export function buildQuotaTimelines(
     const windowKey = currentQuotaKey(snapshots, fallback);
     if (!snapshots.length) continue;
     const latest = snapshots.reduce((a, b) => a.ts > b.ts ? a : b);
-    if (!latest.windows.some(w => w.key === windowKey && clampUsedPct(w.used_pct) != null)) continue;
+    const cursorWeekly = agent === "cursor" && windowKey === "weekly";
+    const validSample = (snapshot: AgentQuotaSnapshot, window: { used_pct: number; reset_at: number | null }) =>
+      cursorWeekly
+        ? isValidCursorWeek(window.used_pct, window.reset_at, snapshot.ts)
+        : clampUsedPct(window.used_pct) != null;
+    if (!latest.windows.some(w => w.key === windowKey && validSample(latest, w))) continue;
     const timeline: QuotaTimeline = {
       windowKey,
       series: { id: agent, agent, account: null, label: AGENT_META[agent].label },
       samples: [],
     };
     for (const snapshot of snapshots) {
-      const window = snapshot.windows.find((item) => item.key === windowKey);
+      const window = snapshot.windows.find(
+        (item) => item.key === windowKey && validSample(snapshot, item)
+      );
       if (!window) continue;
-      const usedPct = clampUsedPct(window.used_pct);
+      const usedPct = cursorWeekly ? window.used_pct : clampUsedPct(window.used_pct);
       if (usedPct == null) continue;
-      const hour5 = windowKey === "hour5" ? null : snapshot.windows.find((item) => item.key === "hour5");
+      const hour5 = windowKey === "hour5" || (agent === "cursor" && windowKey === "weekly")
+        ? null
+        : snapshot.windows.find((item) => item.key === "hour5");
       timeline.samples.push({
         ts: snapshot.ts,
         usedPct,
@@ -443,7 +457,8 @@ export interface MatrixRow {
  */
 export function buildQuotaMatrix(
   timelines: QuotaTimeline[],
-  dark = false
+  dark = false,
+  nowMs = Date.now()
 ): MatrixRow[] {
   const seriesList = timelines.map((item) => item.series);
   const rows: MatrixRow[] = [];
@@ -453,6 +468,13 @@ export function buildQuotaMatrix(
       if (timeline.series.agent !== agent) continue;
       const latest = timeline.samples[timeline.samples.length - 1];
       if (!latest) continue;
+      if (
+        agent === "cursor" &&
+        timeline.windowKey === "weekly" &&
+        !isValidCursorWeek(latest.usedPct, latest.resetAt, nowMs)
+      ) {
+        continue;
+      }
       cells.push({
         id: timeline.series.id,
         label: timeline.series.label,

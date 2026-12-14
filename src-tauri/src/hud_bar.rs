@@ -1070,10 +1070,10 @@ fn build_usage(
     agents
 }
 
-/// Cursor 订阅额度（Auto / API 两窗口）：额度线程与 HUD 数据线程共用。
-/// Cursor 没有 5h/周窗口，只有套餐 Auto/API 百分比；billing_cycle_end 是
-/// RFC3339 字符串，这里转成毫秒时间戳供注入条/HUD 倒计时。未登录/无套餐
-/// 返回 None（该 Agent 本轮不出现）。
+/// Cursor 订阅额度（有效统一周窗口，或旧版 Auto/API/总额度）：额度线程与
+/// HUD 数据线程共用。统一周额度与 Grok 共用并优先于旧版月账期窗口；
+/// billing_cycle_end 是 RFC3339 字符串，这里转成毫秒时间戳供注入条/HUD
+/// 倒计时。未登录/无套餐返回 None（该 Agent 本轮不出现）。
 fn cursor_agent(summary: crate::cursor::PlanReading) -> Option<(HudBarAgent, String)> {
     let crate::cursor::PlanReading { plan, membership, cycle_end, period, .. } = summary;
     // 免费账号（membership = free / hobby）在 usage-summary 里同样返回 plan，

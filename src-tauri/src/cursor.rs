@@ -11,8 +11,10 @@
 
 mod events;
 mod login;
+mod weekly;
 use events::{fetch_events_cached, EventBatch};
 pub(crate) use login::{current_period, usage_period};
+pub use weekly::WeeklyQuota;
 
 use base64::Engine;
 use rusqlite::{Connection, OpenFlags};
@@ -348,6 +350,10 @@ struct UsageSummary {
     individual_usage: Option<IndividualUsage>,
     #[serde(default)]
     team_usage: Option<TeamUsage>,
+    // Supplemented by the separate weekly status endpoint after this response
+    // succeeds. Never accepted from the usage-summary JSON itself.
+    #[serde(skip)]
+    weekly: Option<WeeklyQuota>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -637,8 +643,16 @@ fn http_agent() -> ureq::Agent {
         .build()
 }
 
-/// GET /api/usage-summary
+/// GET /api/usage-summary, optionally supplemented with the unified weekly pool.
 fn fetch_usage_summary(cookie: &str) -> Result<UsageSummary, String> {
+    with_optional_weekly(
+        cookie,
+        fetch_usage_summary_only(cookie),
+        weekly::fetch,
+    )
+}
+
+fn fetch_usage_summary_only(cookie: &str) -> Result<UsageSummary, String> {
     let url = format!("{CURSOR_BASE}/api/usage-summary");
     let resp = http_agent()
         .get(&url)
@@ -649,6 +663,16 @@ fn fetch_usage_summary(cookie: &str) -> Result<UsageSummary, String> {
     let resp = map_http_error(resp, "usage-summary")?;
     resp.into_json::<UsageSummary>()
         .map_err(|e| format!("解析 usage-summary 响应失败: {e}"))
+}
+
+fn with_optional_weekly<E>(
+    cookie: &str,
+    summary: Result<UsageSummary, E>,
+    fetch_weekly: impl FnOnce(&str) -> Option<WeeklyQuota>,
+) -> Result<UsageSummary, E> {
+    let mut summary = summary?;
+    summary.weekly = fetch_weekly(cookie);
+    Ok(summary)
 }
 
 /// GET /api/auth/me
@@ -928,6 +952,7 @@ pub struct CursorPlanInfo {
     pub total_pct: Option<f64>,
     pub auto_pct: Option<f64>,
     pub api_pct: Option<f64>,
+    pub weekly: Option<WeeklyQuota>,
 }
 
 /// 免费档的 membership 标识（Cursor 早期叫 Hobby，现在叫 free；大小写与
@@ -996,15 +1021,26 @@ fn has_positive_plan_evidence(plan: &CursorPlanInfo) -> bool {
 /// `autoPercentUsed` / `apiPercentUsed` / `totalPercentUsed` 都是 0、
 /// `used` / `limit` / `remaining` 也是 0——"plan 存在且有百分比"区分不了
 /// 「没订阅」和「有订阅但本周期还没用量」。
-pub fn plan_is_paid(membership: Option<&str>, plan: &CursorPlanInfo) -> bool {
+fn plan_is_paid_at(membership: Option<&str>, plan: &CursorPlanInfo, now_ms: i64) -> bool {
     if plan.enabled == Some(false) {
         return false;
+    }
+    if plan
+        .weekly
+        .as_ref()
+        .is_some_and(|weekly| weekly.is_active(now_ms))
+    {
+        return true;
     }
     match membership_tier(membership) {
         MembershipTier::Free => false,
         MembershipTier::Paid => true,
         MembershipTier::Unknown => has_positive_plan_evidence(plan),
     }
+}
+
+pub fn plan_is_paid(membership: Option<&str>, plan: &CursorPlanInfo) -> bool {
+    plan_is_paid_at(membership, plan, Local::now().timestamp_millis())
 }
 
 /// Cursor 今天事件用量换算出的额度增量（百分比）。
@@ -1234,6 +1270,23 @@ fn calculate_today_quota(events: &[UsageEvent], plan: &CursorPlanInfo) -> Cursor
 /// Both login paths use the personal plan. Pooled team credit has a
 /// different owner. Never infer an Auto or API percentage from the total.
 fn plan_from_summary(summary: &UsageSummary) -> Option<CursorPlanInfo> {
+    plan_from_summary_at(summary, Local::now().timestamp_millis())
+}
+
+fn plan_from_summary_at(summary: &UsageSummary, now_ms: i64) -> Option<CursorPlanInfo> {
+    if let Some(weekly) = &summary.weekly {
+        return weekly.is_active(now_ms).then(|| CursorPlanInfo {
+            enabled: Some(true),
+            used_cents: None,
+            limit_cents: None,
+            remaining_cents: None,
+            total_pct: None,
+            auto_pct: None,
+            api_pct: None,
+            weekly: Some(weekly.clone()),
+        });
+    }
+
     let p = summary.individual_usage.as_ref()?.plan.as_ref()?;
     let percent = |value: Option<f64>| value.filter(|v| v.is_finite() && *v >= 0.0).map(|v| v.min(100.0));
     let mut plan = CursorPlanInfo {
@@ -1244,6 +1297,7 @@ fn plan_from_summary(summary: &UsageSummary) -> Option<CursorPlanInfo> {
         total_pct: percent(p.total_percent_used),
         auto_pct: percent(p.auto_percent_used),
         api_pct: percent(p.api_percent_used),
+        weekly: None,
     };
     if p.enabled == Some(false) {
         plan.total_pct = None;
@@ -1253,7 +1307,7 @@ fn plan_from_summary(summary: &UsageSummary) -> Option<CursorPlanInfo> {
     }
 
     let has_positive_reading = has_positive_plan_evidence(&plan);
-    if !plan_is_paid(summary.membership_type.as_deref(), &plan) {
+    if !plan_is_paid_at(summary.membership_type.as_deref(), &plan, now_ms) {
         plan.total_pct = None;
     }
     match membership_tier(summary.membership_type.as_deref()) {
@@ -1278,6 +1332,9 @@ fn plan_from_summary(summary: &UsageSummary) -> Option<CursorPlanInfo> {
 
 impl CursorPlanInfo {
     pub(crate) fn total_only_pct(&self) -> Option<f64> {
+        if self.weekly.is_some() {
+            return None;
+        }
         self.total_pct.filter(|_| self.auto_pct.is_none() && self.api_pct.is_none())
     }
 
@@ -1285,6 +1342,26 @@ impl CursorPlanInfo {
         &self,
         cycle_end: Option<&str>,
     ) -> Vec<crate::agent_quota_history::AgentQuotaWindow> {
+        self.quota_windows_at(cycle_end, Local::now().timestamp_millis())
+    }
+
+    fn quota_windows_at(
+        &self,
+        cycle_end: Option<&str>,
+        now_ms: i64,
+    ) -> Vec<crate::agent_quota_history::AgentQuotaWindow> {
+        if let Some(weekly) = &self.weekly {
+            return weekly
+                .is_active(now_ms)
+                .then(|| crate::agent_quota_history::AgentQuotaWindow {
+                    key: "weekly".into(),
+                    used_pct: weekly.used_pct,
+                    reset_at: Some(weekly.reset_at),
+                })
+                .into_iter()
+                .collect();
+        }
+
         let reset_at = cycle_end.and_then(crate::parse_iso_ts_ms);
         [
             ("cursor_total", self.total_only_pct()),
@@ -1336,17 +1413,22 @@ pub fn fetch_cursor_snapshot(from_ms: i64, to_ms: i64) -> Result<CursorSnapshot,
     let events_incomplete = range_events.as_ref().is_ok_and(|batch| batch.incomplete);
     // Historical windows and partial pages cannot establish a baseline for today.
     let day_start = local_day_start_ms();
-    let today_events = if to_ms <= day_start || plan.is_none() {
+    let uses_weekly = plan.as_ref().is_some_and(|plan| plan.weekly.is_some());
+    let today_events = if to_ms <= day_start || plan.is_none() || uses_weekly {
         None
     } else if from_ms <= day_start {
         range_events.as_ref().ok().cloned()
     } else {
         fetch_events_cached(&cookie, day_start, to_ms).ok()
     };
-    let today_quota = today_events
-        .as_ref()
-        .and_then(EventBatch::complete_rows)
-        .and_then(|events| plan.as_ref().map(|quota| calculate_today_quota(events, quota)));
+    let today_quota = if uses_weekly {
+        None
+    } else {
+        today_events
+            .as_ref()
+            .and_then(EventBatch::complete_rows)
+            .and_then(|events| plan.as_ref().map(|quota| calculate_today_quota(events, quota)))
+    };
     // 最近使用模型：范围内最新一条带模型名的有效事件（须在 match 移动 range_events 前计算）
     let current_model = range_events.as_ref().ok().and_then(|batch| {
         batch.rows
@@ -1521,6 +1603,14 @@ impl ManualQuotaFailure {
 /// 错误分类不同（401/403 → expired + 引导更新 Cookie；不动既有函数，保证
 /// 主链路错误文案零回归）。
 fn fetch_usage_summary_manual(cookie: &str) -> Result<UsageSummary, ManualQuotaFailure> {
+    with_optional_weekly(
+        cookie,
+        fetch_usage_summary_manual_only(cookie),
+        weekly::fetch,
+    )
+}
+
+fn fetch_usage_summary_manual_only(cookie: &str) -> Result<UsageSummary, ManualQuotaFailure> {
     let url = format!("{CURSOR_BASE}/api/usage-summary");
     let resp = http_agent()
         .get(&url)
@@ -1559,23 +1649,49 @@ fn quota_parts_from_summary(
     Option<String>,
     Option<ProviderQuotaBalance>,
 ) {
+    quota_parts_from_summary_at(summary, Local::now().timestamp_millis())
+}
+
+fn quota_parts_from_summary_at(
+    summary: &UsageSummary,
+    now_ms: i64,
+) -> (
+    Vec<ProviderQuotaWindow>,
+    Option<String>,
+    Option<ProviderQuotaBalance>,
+) {
     let mut windows = Vec::new();
-    if let Some(plan) = plan_from_summary(summary) {
-        for (key, title, pct) in [
-            ("auto", "Auto", plan.auto_pct),
-            ("api", "API", plan.api_pct),
-            ("cursor_total", "套餐总额度", plan.total_only_pct()),
-        ] {
-            if let Some(pct) = pct {
-                windows.push(ProviderQuotaWindow {
-                    key: key.into(),
-                    title: title.into(),
-                    used_percent: Some(pct),
-                    used: None,
-                    total: None,
-                    unit: None,
-                    resets_at: summary.billing_cycle_end.as_deref().and_then(crate::parse_iso_ts_ms),
-                });
+    if let Some(plan) = plan_from_summary_at(summary, now_ms) {
+        if let Some(weekly) = &plan.weekly {
+            windows.push(ProviderQuotaWindow {
+                key: "weekly".into(),
+                title: "Weekly".into(),
+                used_percent: Some(weekly.used_pct),
+                used: None,
+                total: None,
+                unit: None,
+                resets_at: Some(weekly.reset_at),
+            });
+        } else {
+            for (key, title, pct) in [
+                ("auto", "Auto", plan.auto_pct),
+                ("api", "API", plan.api_pct),
+                ("cursor_total", "套餐总额度", plan.total_only_pct()),
+            ] {
+                if let Some(pct) = pct {
+                    windows.push(ProviderQuotaWindow {
+                        key: key.into(),
+                        title: title.into(),
+                        used_percent: Some(pct),
+                        used: None,
+                        total: None,
+                        unit: None,
+                        resets_at: summary
+                            .billing_cycle_end
+                            .as_deref()
+                            .and_then(crate::parse_iso_ts_ms),
+                    });
+                }
             }
         }
     }
@@ -1767,6 +1883,7 @@ mod tests {
             total_pct: Some(0.0),
             auto_pct: Some(0.0),
             api_pct: Some(0.0),
+            weekly: None,
         };
         // 1) 免费档：plan 存在、百分比齐全也不算订阅
         assert!(!plan_is_paid(Some("free"), &zero_plan));
@@ -1798,6 +1915,7 @@ mod tests {
         let zero = CursorPlanInfo {
             enabled: Some(true), used_cents: Some(0), limit_cents: Some(0),
             remaining_cents: Some(0), total_pct: Some(0.0), auto_pct: Some(0.0), api_pct: Some(0.0),
+            weekly: None,
         };
         let disabled = CursorPlanInfo {
             enabled: Some(false), used_cents: Some(120), limit_cents: Some(30000),
@@ -1902,6 +2020,213 @@ mod tests {
         }
     }
 
+    const WEEK_NOW_MS: i64 = 1_767_225_600_000;
+    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+    fn legacy_summary(enabled: bool) -> UsageSummary {
+        serde_json::from_value(serde_json::json!({
+            "membershipType": "pro",
+            "billingCycleStart": "2026-01-01T00:00:00Z",
+            "billingCycleEnd": "2026-02-01T00:00:00Z",
+            "individualUsage": {
+                "plan": {
+                    "enabled": enabled,
+                    "used": 1200,
+                    "limit": 30000,
+                    "remaining": 28800,
+                    "totalPercentUsed": 4.0,
+                    "autoPercentUsed": 5.0,
+                    "apiPercentUsed": 1.0
+                },
+                "onDemand": { "enabled": true, "used": 100, "limit": 5000, "remaining": 4567 }
+            }
+        }))
+        .unwrap()
+    }
+
+    fn weekly_status(reset_at: i64) -> WeeklyQuota {
+        WeeklyQuota {
+            used_pct: 73.5,
+            reset_at,
+        }
+    }
+
+    #[test]
+    fn weekly_pool_overrides_stale_monthly_plan_and_keeps_on_demand() {
+        let mut summary = legacy_summary(true);
+        let weekly = weekly_status(WEEK_NOW_MS + 3 * DAY_MS);
+        summary.weekly = Some(weekly.clone());
+
+        let plan = plan_from_summary_at(&summary, WEEK_NOW_MS).unwrap();
+        assert_eq!(plan.enabled, Some(true));
+        assert_eq!(plan.used_cents, None);
+        assert_eq!(plan.limit_cents, None);
+        assert_eq!(plan.remaining_cents, None);
+        assert_eq!(plan.total_pct, None);
+        assert_eq!(plan.auto_pct, None);
+        assert_eq!(plan.api_pct, None);
+        assert_eq!(plan.weekly, Some(weekly.clone()));
+        assert!(plan_is_paid_at(Some("free"), &plan, WEEK_NOW_MS));
+        assert!(plan_is_paid_at(None, &plan, WEEK_NOW_MS));
+
+        let windows = plan.quota_windows_at(summary.billing_cycle_end.as_deref(), WEEK_NOW_MS);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].key, "weekly");
+        assert_eq!(windows[0].used_pct, 73.5);
+        assert_eq!(windows[0].reset_at, Some(weekly.reset_at));
+
+        let (parts, plan_name, balance) = quota_parts_from_summary_at(&summary, WEEK_NOW_MS);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].key, "weekly");
+        assert_eq!(parts[0].title, "Weekly");
+        assert_eq!(parts[0].used_percent, Some(73.5));
+        assert_eq!(parts[0].resets_at, Some(weekly.reset_at));
+        assert_eq!(plan_name.as_deref(), Some("pro"));
+        assert!((balance.unwrap().amount - 45.67).abs() < 1e-9);
+
+        let value = serde_json::to_value(&plan).unwrap();
+        assert_eq!(
+            value["weekly"],
+            serde_json::json!({
+                "used_pct": 73.5,
+                "reset_at": weekly.reset_at,
+            })
+        );
+        assert_eq!(value["auto_pct"], serde_json::Value::Null);
+        assert_eq!(value["total_pct"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn weekly_pool_works_with_disabled_or_missing_monthly_plan() {
+        for mut summary in [legacy_summary(false), UsageSummary::default()] {
+            summary.weekly = Some(weekly_status(WEEK_NOW_MS + DAY_MS));
+            let plan = plan_from_summary_at(&summary, WEEK_NOW_MS).unwrap();
+            assert_eq!(plan.enabled, Some(true));
+            assert_eq!(plan.weekly.as_ref().unwrap().used_pct, 73.5);
+            assert!(plan_is_paid_at(None, &plan, WEEK_NOW_MS));
+        }
+    }
+
+    #[test]
+    fn expired_weekly_pool_handles_in_flight_and_raw_expiry_differently() {
+        let mut summary = legacy_summary(true);
+        summary.weekly = Some(weekly_status(WEEK_NOW_MS));
+
+        assert!(plan_from_summary_at(&summary, WEEK_NOW_MS).is_none());
+        let (parts, _, _) = quota_parts_from_summary_at(&summary, WEEK_NOW_MS);
+        assert!(parts.is_empty());
+
+        // A raw expired or invalid response is not stored in the summary, so
+        // the untouched legacy monthly plan remains available.
+        for raw in [
+            serde_json::json!({
+                "isUnified": true,
+                "includedLimitZero": false,
+                "usagePercent": 42.5,
+                "nextResetTimestampUtc": "2026-01-01T00:00:00Z",
+            }),
+            serde_json::json!({
+                "isUnified": true,
+                "includedLimitZero": true,
+                "usagePercent": 42.5,
+                "nextResetTimestampUtc": "2026-01-02T00:00:00Z",
+            }),
+        ] {
+            summary.weekly =
+                weekly::parse_status(&serde_json::to_vec(&raw).unwrap(), WEEK_NOW_MS);
+            assert_eq!(summary.weekly, None);
+        }
+
+        let plan = plan_from_summary_at(&summary, WEEK_NOW_MS).unwrap();
+        assert_eq!(plan.weekly, None);
+        assert_eq!(plan.enabled, Some(true));
+        assert_eq!(plan.auto_pct, Some(5.0));
+        assert_eq!(plan.api_pct, Some(1.0));
+
+        let windows = plan.quota_windows_at(summary.billing_cycle_end.as_deref(), WEEK_NOW_MS);
+        let keys: Vec<_> = windows.iter().map(|window| window.key.as_str()).collect();
+        assert_eq!(keys, ["cursor_auto", "cursor_api"]);
+        assert_eq!(
+            windows[0].reset_at,
+            crate::parse_iso_ts_ms("2026-02-01T00:00:00Z")
+        );
+
+        let (parts, _, _) = quota_parts_from_summary_at(&summary, WEEK_NOW_MS);
+        let keys: Vec<_> = parts.iter().map(|part| part.key.as_str()).collect();
+        assert_eq!(keys, ["auto", "api"]);
+    }
+
+    #[test]
+    fn weekly_paid_status_admits_active_pool_for_free_or_missing_membership() {
+        let now = Local::now().timestamp_millis();
+        let active = CursorPlanInfo {
+            enabled: Some(true),
+            used_cents: None,
+            limit_cents: None,
+            remaining_cents: None,
+            total_pct: None,
+            auto_pct: None,
+            api_pct: None,
+            weekly: Some(WeeklyQuota {
+                used_pct: 100.0,
+                reset_at: now + DAY_MS,
+            }),
+        };
+        assert!(plan_is_paid(Some("free"), &active));
+        assert!(plan_is_paid(None, &active));
+
+        let expired = CursorPlanInfo {
+            weekly: Some(WeeklyQuota {
+                used_pct: 0.0,
+                reset_at: now,
+            }),
+            ..active.clone()
+        };
+        assert!(!plan_is_paid(Some("free"), &expired));
+        assert!(!plan_is_paid(None, &expired));
+    }
+
+    #[test]
+    fn weekly_fetch_is_optional_and_uses_the_summary_cookie() {
+        let seen = std::cell::Cell::new(None);
+        let weekly = weekly_status(WEEK_NOW_MS + DAY_MS);
+        let summary = with_optional_weekly(
+            "WorkosCursorSessionToken=account",
+            Ok::<_, String>(legacy_summary(true)),
+            |cookie| {
+                seen.set(Some(cookie.to_string()));
+                Some(weekly.clone())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            seen.take().as_deref(),
+            Some("WorkosCursorSessionToken=account")
+        );
+        assert_eq!(summary.weekly, Some(weekly));
+
+        let timed_out = with_optional_weekly(
+            "cookie",
+            Ok::<_, String>(legacy_summary(true)),
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(timed_out.weekly, None);
+        assert_eq!(
+            plan_from_summary_at(&timed_out, WEEK_NOW_MS)
+                .unwrap()
+                .auto_pct,
+            Some(5.0)
+        );
+
+        let failed = with_optional_weekly(
+            "cookie",
+            Err::<UsageSummary, _>("summary failed".to_string()),
+            |_| panic!("weekly request must not run after failed summary"),
+        );
+        assert_eq!(failed.err().as_deref(), Some("summary failed"));
+    }
+
     #[test]
     fn snapshot_serializes_independent_budgets_without_extra_keys() {
         let snapshot = CursorSnapshot {
@@ -1976,6 +2301,7 @@ mod tests {
             // 守卫要求美元口径与百分比口径同源：2.0 会反推出 59600（偏差 98.7%）被拒绝，
             // 这里取与 used/limit 同源的 4.0（反推 29800，偏差 0.67%）
             api_pct: Some(4.0),
+            weekly: None,
         };
 
         let quota = calculate_today_quota(&events, &plan);

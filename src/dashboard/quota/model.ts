@@ -22,7 +22,11 @@ import type {
   QuotaHistoryWindow,
   QuotaSnapshot,
 } from "../../types";
-import { currentLoginHistory, usesLoginPeriod } from "../../agentQuota";
+import {
+  currentLoginHistory,
+  isValidCursorWeek,
+  usesLoginPeriod,
+} from "../../agentQuota";
 import { AGENT_COLOR, type AgentId, type AgentVisibility } from "../../agentVisibility";
 import type { BrandIconName } from "../../BrandIcon";
 
@@ -302,8 +306,18 @@ export function buildCockpitSeries(input: CockpitBuildInput): CockpitSeries[] {
     if (source === "cursor" || source === "codex" || usesLoginPeriod(source)) {
       // A previous plan's counters must not determine today's remaining quota.
       const latest = snaps.reduce((a, b) => a.ts > b.ts ? a : b);
-      const active = new Set<string>(latest.windows.map((w) => w.key));
-      if (active.has("cursor_auto") || active.has("cursor_api")) active.delete("cursor_total");
+      const active = new Set<string>(
+        latest.windows
+          .filter((w) => !(source === "cursor" && w.key === "weekly") ||
+            isValidCursorWeek(w.used_pct, w.reset_at, latest.ts))
+          .map((w) => w.key)
+      );
+      if (source === "cursor" && active.has("weekly")) {
+        active.clear();
+        active.add("weekly");
+      } else if (active.has("cursor_auto") || active.has("cursor_api")) {
+        active.delete("cursor_total");
+      }
       seriesWindows = seriesWindows.filter((w) => active.has(w.key));
     }
     if (seriesWindows.length === 0) continue;
@@ -392,6 +406,13 @@ function windowsFromAgentSnaps(
   const byKey = new Map<string, CockpitSample[]>();
   for (const snap of snaps) {
     for (const win of snap.windows as QuotaHistoryWindow[]) {
+      if (
+        snap.source === "cursor" &&
+        win.key === "weekly" &&
+        !isValidCursorWeek(win.used_pct, win.reset_at, snap.ts)
+      ) {
+        continue;
+      }
       const usedPct = clampUsedPct(win.used_pct);
       if (usedPct == null) continue;
       const list = byKey.get(win.key) ?? [];
@@ -444,28 +465,50 @@ export interface CockpitCurrentRow {
   sampledAt: number;
 }
 
+function currentRowOf(
+  series: CockpitSeries,
+  win: CockpitWindowTimeline,
+  nowMs: number
+): CockpitCurrentRow | null {
+  const latest = win.samples[win.samples.length - 1];
+  if (!latest) return null;
+  if (
+    series.source === "cursor" &&
+    win.key === "weekly" &&
+    !isValidCursorWeek(latest.usedPct, latest.resetAt, nowMs)
+  ) {
+    return null;
+  }
+  return {
+    series,
+    windowKey: win.key,
+    remainingPct: 100 - latest.usedPct,
+    resetAt: latest.resetAt,
+    sampledAt: latest.ts,
+  };
+}
+
 /** 系列的全部当前行；按剩余升序（最紧的在前，页面分组内的行排序口径） */
-export function currentRowsOf(series: CockpitSeries): CockpitCurrentRow[] {
+export function currentRowsOf(
+  series: CockpitSeries,
+  nowMs = Date.now()
+): CockpitCurrentRow[] {
   const rows: CockpitCurrentRow[] = [];
   for (const win of series.windows) {
-    const latest = win.samples[win.samples.length - 1];
-    if (!latest) continue;
-    rows.push({
-      series,
-      windowKey: win.key,
-      remainingPct: 100 - latest.usedPct,
-      resetAt: latest.resetAt,
-      sampledAt: latest.ts,
-    });
+    const row = currentRowOf(series, win, nowMs);
+    if (row) rows.push(row);
   }
   rows.sort((a, b) => a.remainingPct - b.remainingPct);
   return rows;
 }
 
 /** 系列的最紧剩余（组内系列排序用）：各窗口最新剩余的最小值；无窗口为 null */
-export function worstRemainingOf(series: CockpitSeries): number | null {
+export function worstRemainingOf(
+  series: CockpitSeries,
+  nowMs = Date.now()
+): number | null {
   let worst: number | null = null;
-  for (const row of currentRowsOf(series)) {
+  for (const row of currentRowsOf(series, nowMs)) {
     if (worst == null || row.remainingPct < worst) worst = row.remainingPct;
   }
   return worst;
@@ -484,18 +527,14 @@ export function latestSampleAtOf(series: CockpitSeries): number | null {
 /** 当前系列按窗口展示序（weekly → hour5 → ...）的最新行，供仪表卡渲染。
  *  与 currentRowsOf 的「剩余升序」不同：卡片内仪表按固定窗口顺序排列，
  *  用户在不同账号之间扫视时列位稳定。 */
-export function currentRowsInOrderOf(series: CockpitSeries): CockpitCurrentRow[] {
+export function currentRowsInOrderOf(
+  series: CockpitSeries,
+  nowMs = Date.now()
+): CockpitCurrentRow[] {
   const rows: CockpitCurrentRow[] = [];
   for (const win of series.windows) {
-    const latest = win.samples[win.samples.length - 1];
-    if (!latest) continue;
-    rows.push({
-      series,
-      windowKey: win.key,
-      remainingPct: 100 - latest.usedPct,
-      resetAt: latest.resetAt,
-      sampledAt: latest.ts,
-    });
+    const row = currentRowOf(series, win, nowMs);
+    if (row) rows.push(row);
   }
   return rows;
 }
@@ -516,7 +555,9 @@ export function riskOf(remainingPct: number): QuotaRisk {
 }
 
 /** 驾驶舱控制台的汇总口径：全部当前窗口（系列 × 窗口）。
- *  平均剩余 = 全部窗口剩余百分比的算术平均（不是按 token 加权）。 */
+ *  平均剩余 = 窗口剩余百分比的算术平均（不是按 token 加权）。
+ *  Cursor 的统一周额度与 Grok 共用同一池时，仅从均值中去掉 Cursor 这一份，
+ *  仍保留各自的仪表、风险计数与重置提醒。 */
 export interface CockpitSummary {
   /** 全部当前行（剩余升序，最紧的在前） */
   rows: CockpitCurrentRow[];
@@ -537,8 +578,24 @@ export function summarizeCockpit(
   nowMs: number
 ): CockpitSummary {
   const rows = series
-    .flatMap(currentRowsOf)
+    .flatMap((item) => currentRowsOf(item, nowMs))
     .sort((a, b) => a.remainingPct - b.remainingPct);
+  const grokWeekActive = series.some(
+    (item) =>
+      item.source === "grok" &&
+      currentRowsOf(item, nowMs).some(
+        (row) =>
+          row.windowKey === "weekly" &&
+          row.resetAt != null &&
+          row.resetAt > nowMs
+      )
+  );
+  const averageRows = grokWeekActive
+    ? rows.filter(
+        (row) =>
+          !(row.series.source === "cursor" && row.windowKey === "weekly")
+      )
+    : rows;
   const riskCounts: Record<QuotaRisk, number> = {
     critical: 0,
     warning: 0,
@@ -548,7 +605,6 @@ export function summarizeCockpit(
   let earliestSampleAt: number | null = null;
   let latestSampleAt: number | null = null;
   for (const row of rows) {
-    sum += row.remainingPct;
     riskCounts[riskOf(row.remainingPct)] += 1;
     if (earliestSampleAt == null || row.sampledAt < earliestSampleAt) {
       earliestSampleAt = row.sampledAt;
@@ -557,13 +613,14 @@ export function summarizeCockpit(
       latestSampleAt = row.sampledAt;
     }
   }
+  for (const row of averageRows) sum += row.remainingPct;
   const resets = resetTimeline(series, nowMs);
   return {
     rows,
     windowCount: rows.length,
     seriesCount: series.length,
     sourceCount: new Set(series.map((s) => s.source)).size,
-    averageRemaining: rows.length > 0 ? sum / rows.length : null,
+    averageRemaining: averageRows.length > 0 ? sum / averageRows.length : null,
     worstRow: rows[0] ?? null,
     earliestSampleAt,
     latestSampleAt,
@@ -575,10 +632,13 @@ export function summarizeCockpit(
 
 /** 仪表阵列排序：最紧的系列在前（同样紧时按来源展示序、再按展示名），
  *  让用户先看到需要处理的额度。 */
-export function sortSeriesByRisk(series: CockpitSeries[]): CockpitSeries[] {
+export function sortSeriesByRisk(
+  series: CockpitSeries[],
+  nowMs = Date.now()
+): CockpitSeries[] {
   return [...series].sort((a, b) => {
-    const worstA = worstRemainingOf(a) ?? 101;
-    const worstB = worstRemainingOf(b) ?? 101;
+    const worstA = worstRemainingOf(a, nowMs) ?? 101;
+    const worstB = worstRemainingOf(b, nowMs) ?? 101;
     if (worstA !== worstB) return worstA - worstB;
     const sourceOrder =
       QUOTA_COCKPIT_SOURCES.indexOf(a.source) -
@@ -606,7 +666,7 @@ export function resetTimeline(
 ): CockpitResetItem[] {
   const items: CockpitResetItem[] = [];
   for (const item of series) {
-    for (const row of currentRowsOf(item)) {
+    for (const row of currentRowsOf(item, nowMs)) {
       if (row.resetAt != null && row.resetAt > nowMs) {
         items.push({
           series: item,

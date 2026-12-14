@@ -580,6 +580,11 @@ export interface CursorPlanInfo {
   total_pct: number | null;
   auto_pct: number | null;
   api_pct: number | null;
+  /** Active unified weekly pool shared with Grok (local only). */
+  weekly?: {
+    used_pct: number;
+    reset_at: number;
+  } | null;
 }
 
 /** Cursor 按需用量（金额单位为美分） */

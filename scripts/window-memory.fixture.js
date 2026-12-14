@@ -16,6 +16,8 @@ const cliPeriods = {};
 let forecastReads = 0;
 let suspended = false;
 let cursorPeriod = null;
+let cursorHistoryMode = null;
+let providerHistory = [];
 let geminiRow = null;
 let kimiUsed = 42;
 let visible = false;
@@ -30,7 +32,7 @@ const copilotPlanByPeriod = { first: "enterprise", other: "proPlus", new: "max" 
 const openedUrls = [];
 let delayCopilotRead = false;
 let error;
-const cursorPanelSnapshot = {
+let cursorPanelSnapshot = {
   login_period: "cursor-panel-budget",
   logged_in: true,
   error: null,
@@ -169,11 +171,31 @@ mockIPC(async (cmd, args) => {
     delayNextHistory = 0;
     if (delay) await pause(delay);
     if (args.req.source) return cli.filter(row => row.source === args.req.source);
+    const now = Date.now();
+    const weeklyReset = now + 3 * 86400000;
+    const cursorWindows = cursorHistoryMode === "weekly"
+      ? [
+          { key: "weekly", used_pct: 30, reset_at: weeklyReset },
+          { key: "cursor_auto", used_pct: 10, reset_at: now + 86400000 },
+          { key: "cursor_total", used_pct: 5, reset_at: now + 86400000 },
+        ]
+      : cursorHistoryMode === "monthly"
+        ? [
+            { key: "cursor_auto", used_pct: 20, reset_at: now + 86400000 },
+            { key: "cursor_total", used_pct: 5, reset_at: now + 86400000 },
+          ]
+        : cursorHistoryMode === "weekly-malformed"
+          ? [
+              { key: "weekly", used_pct: 101, reset_at: weeklyReset },
+              { key: "cursor_auto", used_pct: 20, reset_at: now + 86400000 },
+            ]
+          : [{ key: "cursor_total", used_pct: 25, reset_at: now + 86400000 }];
     return cursorPeriod ? [{
-      source: "cursor", ts: Date.now() - 10, login_period: cursorPeriod, plan_type: "pro",
-      windows: [{ key: "cursor_total", used_pct: 25, reset_at: Date.now() + 86400000 }],
+      source: "cursor", ts: now - 10, login_period: cursorPeriod, plan_type: "pro",
+      windows: cursorWindows,
     }, ...cli] : cli;
   }
+  if (cmd === "get_provider_quota_history") return providerHistory;
   if (cmd === "get_agent_quota_periods") return { cursor: cursorPeriod, kimi: null, gemini: geminiRow?.login_period ?? null, ...cliPeriods, codex_forecast_suspended: suspended };
   if (["refresh_cursor_quota", "get_cursor_usage", "get_cursor_usage_events"].includes(cmd)) {
     cursorQueries.push(cmd);
@@ -214,6 +236,407 @@ async function checkQuotaAnchors() {
   const { codex } = calculateAgentQuotaDeltas([...anchors, previous, ...today], day, 10400);
   assert(codex.weekly.pct === 1 && codex.hour5.pct === 8 && codex.hour5.samples === 4,
     "Incorrect midnight or reset delta");
+}
+
+async function checkCursorWeeklyHelpers() {
+  const quota = await import("../src/agentQuota");
+  const cockpitModel = await import("../src/dashboard/quota/model");
+  const compareModel = await import("../src/dashboard/compare/model");
+  const overview = await import("../src/dashboard/overview/useOverviewData");
+  const day = 86_400_000;
+  const now = Date.now();
+  const reset = now + 3 * day;
+  const maxReset = now + 7 * day + 3_600_000;
+  const firstAt = now - 3 * day;
+  const secondAt = firstAt + 60_000;
+  const thirdAt = secondAt + 60_000;
+  const fourthAt = thirdAt + 60_000;
+  const fifthAt = fourthAt + 60_000;
+  const sixthAt = fifthAt + 60_000;
+  const weeklyPlan = (weekly, enabled = true) => ({
+    enabled, used_cents: null, limit_cents: null, remaining_cents: null,
+    total_pct: 55, auto_pct: 33, api_pct: 44, weekly,
+  });
+
+  assert(quota.activeCursorWeek(weeklyPlan({ used_pct: 0, reset_at: reset }), now)?.used_pct === 0,
+    "Zero-use Cursor week was rejected");
+  assert(quota.activeCursorWeek(weeklyPlan({ used_pct: 100, reset_at: reset }), now)?.used_pct === 100,
+    "Fully-used Cursor week was rejected");
+  assert(quota.activeCursorWeek(weeklyPlan({ used_pct: 25, reset_at: maxReset }), now)?.reset_at === maxReset,
+    "Allowed Cursor reset tolerance was rejected");
+  for (const invalid of [
+    weeklyPlan({ used_pct: 25, reset_at: now }),
+    weeklyPlan({ used_pct: 25, reset_at: now - 1 }),
+    weeklyPlan({ used_pct: 25, reset_at: maxReset + 1 }),
+    weeklyPlan({ used_pct: 25, reset_at: now + 100.5 }),
+    weeklyPlan({ used_pct: -0.1, reset_at: reset }),
+    weeklyPlan({ used_pct: 100.1, reset_at: reset }),
+    weeklyPlan({ used_pct: NaN, reset_at: reset }),
+    weeklyPlan({ used_pct: Infinity, reset_at: reset }),
+    weeklyPlan({ used_pct: 25, reset_at: reset }, false),
+  ]) assert(quota.activeCursorWeek(invalid, now) === null, "Invalid Cursor week was accepted");
+  assert(quota.activeCursorWeek(weeklyPlan({ used_pct: 25, reset_at: reset }), NaN) === null,
+    "Invalid clock accepted Cursor week");
+  assert(quota.activeCursorWeek(null, now) === null, "Missing plan accepted Cursor week");
+  assert(quota.cursorTotalOnly(weeklyPlan({ used_pct: 25, reset_at: reset })) === null,
+    "Legacy total leaked alongside Cursor week");
+  assert(quota.cursorTotalOnly({
+    enabled: true, used_cents: null, limit_cents: null, remaining_cents: null,
+    total_pct: 55, auto_pct: null, api_pct: null, weekly: null,
+  }) === 55, "Legacy total fallback was lost");
+
+  const row = (login_period, ts, windows) => ({
+    source: "cursor", ts, login_period, plan_type: "pro", windows,
+  });
+  const legacyRow = row("week-one", firstAt, [
+    { key: "cursor_auto", used_pct: 5, reset_at: reset },
+  ]);
+  const weeklyOne = row("week-one", secondAt, [
+    { key: "weekly", used_pct: 30, reset_at: reset },
+    { key: "cursor_auto", used_pct: 80, reset_at: reset },
+    { key: "cursor_total", used_pct: 90, reset_at: reset },
+  ]);
+  const weeklyTwo = row("week-one", thirdAt, [
+    { key: "weekly", used_pct: 40, reset_at: reset },
+  ]);
+  const weeklyHistory = quota.mergeAgentQuotaSnapshots([legacyRow, weeklyOne, weeklyTwo]);
+  assert(weeklyHistory.length === 3, "Cursor weekly history was rejected by the validator");
+  assert(quota.currentQuotaKey([weeklyOne], "cursor_auto", now) === "weekly",
+    "Latest Cursor weekly snapshot did not win");
+  assert(quota.calculateAgentQuotaDeltas(weeklyHistory, firstAt - 1000, now).cursor.weekly.pct === 10,
+    "Cursor weekly delta was not calculated");
+
+  const weeklyOverview = overview.agentQuotasFrom(weeklyHistory, now).get("cursor");
+  assert(weeklyOverview?.window === "weekly" && weeklyOverview?.remainingPct === 60 &&
+    weeklyOverview?.resetAt === reset && weeklyOverview?.monthly === null,
+  "Overview exposed Cursor weekly incorrectly");
+  const weeklyTimelines = compareModel.buildQuotaTimelines([], weeklyHistory, ["cursor"], null);
+  assert(weeklyTimelines.length === 1 && weeklyTimelines[0].windowKey === "weekly",
+    "Compare did not select Cursor weekly");
+  assert(weeklyTimelines[0].samples.map(sample => sample.usedPct).join() === "30,40",
+    "Compare mixed Cursor windows");
+  const weeklyMatrix = compareModel.buildQuotaMatrix(weeklyTimelines, false, now);
+  assert(weeklyMatrix[0].cells[0].windowKind === "weekly" &&
+    weeklyMatrix[0].cells[0].remainingPct === 60,
+  "Compare did not expose current Cursor weekly");
+  const weeklyCockpit = cockpitModel.buildCockpitSeries({
+    zai: [], provider: [], agent: weeklyHistory, accounts: null,
+  });
+  assert(weeklyCockpit.length === 1 &&
+    weeklyCockpit[0].windows.map(window => window.key).join() === "weekly" &&
+    cockpitModel.primaryWindowOf(weeklyCockpit[0]) === "weekly" &&
+    cockpitModel.remainingPointsOf(weeklyCockpit[0], "weekly").at(-1)?.remaining === 60 &&
+    cockpitModel.currentRowsOf(weeklyCockpit[0], now)[0]?.remainingPct === 60 &&
+    cockpitModel.currentRowsInOrderOf(weeklyCockpit[0], now)[0]?.remainingPct === 60,
+  "Cockpit did not select Cursor weekly");
+
+  const monthly = row("month-two", fourthAt, [
+    { key: "cursor_auto", used_pct: 20, reset_at: reset },
+    { key: "cursor_total", used_pct: 5, reset_at: reset },
+  ]);
+  const monthlyHistory = quota.mergeAgentQuotaSnapshots([...weeklyHistory, monthly]);
+  assert(monthlyHistory.length === 1 && monthlyHistory[0].login_period === "month-two",
+    "Mode switch mixed Cursor login periods");
+  assert(overview.agentQuotasFrom(monthlyHistory, now).get("cursor").window === "billing" &&
+    overview.agentQuotasFrom(monthlyHistory, now).get("cursor").remainingPct === 80,
+  "Overview did not switch Cursor back to monthly");
+  const monthlyTimelines = compareModel.buildQuotaTimelines([], monthlyHistory, ["cursor"], null);
+  assert(monthlyTimelines[0].windowKey === "cursor_auto" &&
+    monthlyTimelines[0].samples.map(sample => sample.usedPct).join() === "20",
+  "Compare did not switch Cursor back to monthly");
+  assert(cockpitModel.buildCockpitSeries({
+    zai: [], provider: [], agent: monthlyHistory, accounts: null,
+  })[0].windows.map(window => window.key).join() === "cursor_auto",
+  "Cockpit did not switch Cursor back to monthly");
+
+  const weeklyReturn = row("week-two", fifthAt, [
+    { key: "weekly", used_pct: 10, reset_at: reset + day },
+    { key: "cursor_auto", used_pct: 90, reset_at: reset },
+  ]);
+  const returnedHistory = quota.mergeAgentQuotaSnapshots([...weeklyHistory, monthly, weeklyReturn]);
+  assert(returnedHistory.length === 1 && returnedHistory[0].login_period === "week-two",
+    "Switching back to weekly mixed Cursor periods");
+  assert(overview.agentQuotasFrom(returnedHistory, now).get("cursor").remainingPct === 90,
+    "Overview did not restore Cursor weekly");
+  assert(compareModel.buildQuotaTimelines([], returnedHistory, ["cursor"], null)[0]
+    .samples.map(sample => sample.usedPct).join() === "10",
+  "Compare restored stale Cursor weekly history");
+  assert(cockpitModel.buildCockpitSeries({
+    zai: [], provider: [], agent: returnedHistory, accounts: null,
+  })[0].windows.map(window => window.key).join() === "weekly",
+  "Cockpit did not restore Cursor weekly");
+
+  const malformed = row("bad-week", sixthAt, [
+    { key: "weekly", used_pct: 101, reset_at: reset },
+    { key: "cursor_auto", used_pct: 25, reset_at: reset },
+  ]);
+  assert(quota.currentQuotaKey([malformed], "cursor_auto", now) === "cursor_auto",
+    "Malformed Cursor weekly overrode monthly fallback");
+  assert(overview.agentQuotasFrom([malformed], now).get("cursor").remainingPct === 75,
+    "Overview accepted malformed Cursor weekly");
+  const malformedTimelines = compareModel.buildQuotaTimelines([], [malformed], ["cursor"], null);
+  assert(malformedTimelines[0].windowKey === "cursor_auto" &&
+    compareModel.buildQuotaMatrix(malformedTimelines, false, now)[0].cells[0].remainingPct === 75,
+    "Compare accepted malformed Cursor weekly");
+  assert(cockpitModel.buildCockpitSeries({
+    zai: [], provider: [], agent: [malformed], accounts: null,
+  })[0].windows.map(window => window.key).join() === "cursor_auto",
+  "Cockpit accepted malformed Cursor weekly");
+  const malformedOnly = row("bad-week-only", sixthAt + 60_000, [
+    { key: "weekly", used_pct: NaN, reset_at: reset },
+  ]);
+  assert(!overview.agentQuotasFrom([malformedOnly], now).has("cursor"),
+    "Overview fabricated a quota from malformed weekly");
+  assert(compareModel.buildQuotaTimelines([], [malformedOnly], ["cursor"], null).length === 0,
+    "Compare fabricated a quota from malformed weekly");
+  assert(cockpitModel.buildCockpitSeries({
+    zai: [], provider: [], agent: [malformedOnly], accounts: null,
+  }).length === 0, "Cockpit fabricated a quota from malformed weekly");
+
+  const pastReset = now - 3_600_000;
+  const expiredFirstAt = now - 2 * day;
+  const expiredLatestAt = now - day;
+  const expiredHistory = quota.mergeAgentQuotaSnapshots([
+    row("expired-week", expiredFirstAt, [{ key: "weekly", used_pct: 10, reset_at: pastReset }]),
+    row("expired-week", expiredLatestAt, [{ key: "weekly", used_pct: 20, reset_at: pastReset }]),
+  ]);
+  assert(expiredHistory.length === 2, "Valid historical Cursor weekly sample was dropped");
+  assert(!overview.agentQuotasFrom(expiredHistory, now).has("cursor"),
+    "Overview showed an expired Cursor weekly reading");
+  const expiredTimelines = compareModel.buildQuotaTimelines([], expiredHistory, ["cursor"], null);
+  assert(expiredTimelines[0].samples.map(sample => sample.usedPct).join() === "10,20" &&
+    compareModel.buildQuotaMatrix(expiredTimelines, false, now).length === 0,
+  "Compare lost historical Cursor weekly or exposed its expired current value");
+  const expiredCockpit = cockpitModel.buildCockpitSeries({
+    zai: [], provider: [], agent: expiredHistory, accounts: null,
+  });
+  assert(cockpitModel.remainingPointsOf(expiredCockpit[0], "weekly")
+    .map(point => point.remaining).join() === "90,80" &&
+    cockpitModel.currentRowsOf(expiredCockpit[0], now).length === 0 &&
+    cockpitModel.currentRowsInOrderOf(expiredCockpit[0], now).length === 0,
+  "Cockpit lost historical Cursor weekly or exposed its expired current value");
+
+  const expiredChoice = row("expired-choice", expiredLatestAt, [
+    { key: "weekly", used_pct: 30, reset_at: pastReset },
+    { key: "cursor_auto", used_pct: 20, reset_at: reset },
+  ]);
+  assert(quota.currentQuotaKey([expiredChoice], "cursor_auto") === "weekly" &&
+    quota.currentQuotaKey([expiredChoice], "cursor_auto", now) === "cursor_auto",
+  "Current Cursor mode selection ignored weekly expiry");
+  assert(overview.agentQuotasFrom([expiredChoice], now).get("cursor").window === "billing",
+    "Overview did not select the current monthly fallback");
+  assert(compareModel.buildQuotaTimelines([], [expiredChoice], ["cursor"], null)[0]
+    .windowKey === "weekly", "Compare dropped historical Cursor weekly at sample time");
+
+  const overCodex = {
+    source: "codex", ts: now - 60_000, login_period: "codex-over", plan_type: "pro",
+    windows: [{ key: "weekly", used_pct: 120, reset_at: reset }],
+  };
+  const overZai = {
+    ts: now - 60_000, account: "zai-over", level: "max",
+    weekly_pct: 120, weekly_reset: reset, hour5_pct: -5, mcp_pct: 0,
+  };
+  assert(overview.agentQuotasFrom([overCodex], now).get("codex").remainingPct === 0,
+    "Overview stopped clamping finite overages on other providers");
+  const overTimelines = compareModel.buildQuotaTimelines([overZai], [overCodex], ["zai", "codex"], null);
+  assert(overTimelines.length === 2 &&
+    overTimelines.every(timeline => timeline.samples.at(-1)?.usedPct === 100) &&
+    compareModel.buildQuotaMatrix(overTimelines, false, now).every(
+      row => row.cells[0].remainingPct === 0
+    ),
+  "Compare stopped clamping finite overages on other providers");
+  const overCockpit = cockpitModel.buildCockpitSeries({
+    zai: [overZai], provider: [], agent: [overCodex], accounts: null,
+  });
+  assert(overCockpit.length === 2 &&
+    overCockpit.every(series =>
+      cockpitModel.remainingPointsOf(series, "weekly").at(-1)?.remaining === 0
+    ),
+  "Cockpit stopped clamping finite overages on other providers");
+
+  const grok = {
+    source: "grok", ts: thirdAt, login_period: "grok-week", plan_type: null,
+    label: "Grok test", plan_name: null, balance: null, message: null,
+    windows: [{ key: "weekly", used_pct: 55, reset_at: reset + day }],
+  };
+  const shared = cockpitModel.buildCockpitSeries({
+    zai: [], provider: [grok], agent: [weeklyTwo], accounts: null,
+  });
+  assert(shared.length === 2 &&
+    shared.every(series => series.windows.some(window => window.key === "weekly")),
+  "Shared Cursor weekly suppressed an individual series");
+  const sharedSummary = cockpitModel.summarizeCockpit(shared, now);
+  assert(sharedSummary.seriesCount === 2 && sharedSummary.sourceCount === 2 &&
+    sharedSummary.windowCount === 2 && sharedSummary.rows[0].series.source === "grok" &&
+    Math.round(sharedSummary.averageRemaining) === 45 &&
+    sharedSummary.riskCounts.healthy === 1 && sharedSummary.riskCounts.warning === 1 &&
+    sharedSummary.resets.map(item => item.series.source).sort().join() === "cursor,grok",
+  "Cockpit double-counted Cursor and Grok shared weekly");
+
+  const criticalCursor = row("critical-week", sixthAt, [
+    { key: "weekly", used_pct: 90, reset_at: reset },
+  ]);
+  const criticalSummary = cockpitModel.summarizeCockpit(
+    cockpitModel.buildCockpitSeries({
+      zai: [], provider: [grok], agent: [criticalCursor], accounts: null,
+    }),
+    now
+  );
+  assert(criticalSummary.riskCounts.critical === 1 &&
+    criticalSummary.worstRow?.series.source === "cursor" &&
+    criticalSummary.windowCount === 2 && criticalSummary.resets.length === 2 &&
+    Math.round(criticalSummary.averageRemaining) === 45,
+  "Shared Grok week suppressed a Cursor critical alert or reset reminder");
+
+  const inactiveGrok = {
+    ...grok, ts: expiredLatestAt, login_period: "grok-old",
+    windows: [{ key: "weekly", used_pct: 55, reset_at: pastReset }],
+  };
+  const inactiveSummary = cockpitModel.summarizeCockpit(
+    cockpitModel.buildCockpitSeries({
+      zai: [], provider: [inactiveGrok], agent: [weeklyTwo], accounts: null,
+    }),
+    now
+  );
+  assert(inactiveSummary.averageRemaining === 52.5,
+    "Inactive Grok weekly wrongly excluded Cursor from the average");
+
+  const creditsGrok = { ...grok, windows: [{ key: "credits", used_pct: 20, reset_at: reset }] };
+  const notShared = cockpitModel.buildCockpitSeries({
+    zai: [], provider: [creditsGrok], agent: [weeklyTwo], accounts: null,
+  });
+  assert(cockpitModel.summarizeCockpit(notShared, now).windowCount === 2,
+    "Unshared Grok quota hid Cursor weekly aggregate");
+}
+
+async function checkCursorWeeklyDashboard(shell) {
+  const { loadAgentVisibility, saveAgentVisibility, AGENT_VISIBILITY_EVENT } =
+    await import("../src/agentVisibility");
+  const setVisible = async (...ids) => {
+    saveAgentVisibility(Object.fromEntries(
+      Object.keys(loadAgentVisibility()).map(id => [id, ids.includes(id)])
+    ));
+    window.dispatchEvent(new Event(AGENT_VISIBILITY_EVENT));
+    await pause(250);
+  };
+  const now = Date.now();
+  providerHistory = [{
+    source: "grok",
+    login_period: "grok-week-dashboard",
+    ts: now - 20,
+    plan_type: null,
+    label: "Grok test",
+    plan_name: null,
+    balance: null,
+    message: null,
+    windows: [{ key: "weekly", used_pct: 55, reset_at: now + 2 * 86400000 }],
+  }];
+  cursorHistoryMode = "weekly";
+  cursorPeriod = "cursor-week-dashboard";
+  await setVisible("cursor", "grok");
+  await emit("zbar://dashboard-navigate", "quota");
+  await pause(600);
+
+  const cardFor = (label) => [...shell.querySelectorAll(".db-qc-instrument")].find(
+    card => card.querySelector(".db-qc-instrument__title")?.textContent === label
+  );
+  const cursorCard = cardFor("Cursor");
+  const grokCard = cardFor("Grok·Grok test");
+  assert(cursorCard && grokCard && shell.querySelectorAll(".db-qc-instrument").length === 2,
+    "Cockpit suppressed individual Cursor/Grok cards");
+  assert(cursorCard.textContent.includes("70%") &&
+    /周额度|Weekly quota/.test(cursorCard.textContent),
+  "Cockpit did not show Cursor weekly: " + cursorCard.textContent.slice(0, 220));
+  assert(!/\bAuto\b|\bAPI\b|Plan total|套餐总额度|账单周期/.test(cursorCard.textContent),
+    "Cockpit duplicated Cursor monthly pools in weekly mode");
+  assert(shell.querySelector(".db-qc-ring__value")?.textContent.trim() === "45%",
+    "Cockpit averaged the shared Cursor/Grok week twice");
+  const fleetMeta = shell.querySelector(".db-qc-fleet .db-qc-section-meta.num")?.textContent.trim() ?? "";
+  assert(/^2(?!\d)/.test(fleetMeta),
+    "Cockpit suppressed a separate Cursor/Grok current window: " + fleetMeta);
+  const riskCounts = [...shell.querySelectorAll(".db-qc-legend__item b.num")]
+    .map(node => node.textContent.trim()).join(",");
+  assert(riskCounts === "1,1,0",
+    "Cockpit suppressed Cursor/Grok risk counts: " + riskCounts);
+  const resetLabels = [...shell.querySelectorAll(".db-qc-timeline .db-qc-reset__label")]
+    .map(node => node.textContent.trim());
+  assert(resetLabels.length === 2 &&
+    resetLabels.some(label => label.includes("Grok")) &&
+    resetLabels.some(label => label.includes("Cursor")),
+  "Cockpit suppressed a separate shared weekly reset reminder: " + resetLabels.join(","));
+
+  let triggers = [...shell.querySelectorAll(".db-qc-trend-toolbar [aria-haspopup=listbox]")];
+  assert(triggers.length === 2, "Missing Cursor trend selectors");
+  triggers[0].click();
+  await pause(50);
+  const cursorOption = [...document.querySelectorAll('[role="option"]')]
+    .find(node => node.textContent.trim() === "Cursor");
+  assert(cursorOption, "Missing Cursor trend option");
+  cursorOption.click();
+  await pause(80);
+  triggers = [...shell.querySelectorAll(".db-qc-trend-toolbar [aria-haspopup=listbox]")];
+  assert(triggers[0].textContent.includes("Cursor") &&
+    /周额度|Weekly quota/.test(triggers[1].textContent),
+  "Selecting Cursor did not pick its weekly series");
+  assert(shell.querySelector(".db-qc-trend-stats")?.textContent.includes("70%"),
+    "Cursor weekly trend did not show remaining percentage");
+
+  await setVisible("cursor");
+  await emit("zbar://dashboard-navigate", "overview");
+  await pause(600);
+  const overviewRow = () => [...shell.querySelectorAll(".db-table tbody tr")].find(
+    row => row.querySelector(".db-agent__name")?.textContent === "Cursor"
+  );
+  let cursorRow = overviewRow();
+  assert(cursorRow?.querySelector(".db-quota__pct")?.textContent.trim() === "70%" &&
+    /^(周|Wk)$/.test(cursorRow.querySelector(".db-quota__label")?.textContent.trim() ?? ""),
+  "Overview did not show Cursor weekly remaining: " + cursorRow?.textContent);
+  assert(!cursorRow.querySelector(".db-quota__monthly") &&
+    !cursorRow.textContent.includes("80%") && !cursorRow.textContent.includes("95%"),
+  "Overview duplicated Cursor monthly pools");
+
+  cursorHistoryMode = "monthly";
+  cursorPeriod = "cursor-month-dashboard";
+  window.dispatchEvent(new Event("focus"));
+  await pause(550);
+  cursorRow = overviewRow();
+  assert(cursorRow?.querySelector(".db-quota__pct")?.textContent.trim() === "80%" &&
+    /账单周期|billing cycle/i.test(cursorRow.querySelector(".db-quota__label")?.textContent.trim() ?? ""),
+  "Overview did not switch Cursor back to monthly: " + cursorRow?.textContent);
+
+  await emit("zbar://dashboard-navigate", "compare");
+  await pause(650);
+  const compareCell = () => shell.querySelector(".db-qcell");
+  let cell = compareCell();
+  assert(cell?.querySelector(".db-qcell__label")?.textContent === "Cursor" &&
+    cell.querySelector(".db-qcell__pct")?.textContent.trim() === "80%" &&
+    /账单周期|billing cycle/i.test(cell.querySelector(".db-qcell__kind")?.textContent ?? ""),
+  "Compare did not show Cursor monthly after mode switch");
+
+  cursorHistoryMode = "weekly";
+  cursorPeriod = "cursor-week-dashboard-return";
+  window.dispatchEvent(new Event("focus"));
+  await pause(550);
+  cell = compareCell();
+  assert(cell?.querySelector(".db-qcell__pct")?.textContent.trim() === "70%" &&
+    /^(周|Wk)$/.test(cell.querySelector(".db-qcell__kind")?.textContent.trim() ?? ""),
+  "Compare did not restore Cursor weekly after switching back");
+
+  cursorHistoryMode = "weekly-malformed";
+  cursorPeriod = "cursor-malformed-dashboard";
+  window.dispatchEvent(new Event("focus"));
+  await pause(550);
+  cell = compareCell();
+  assert(cell?.querySelector(".db-qcell__pct")?.textContent.trim() === "80%" &&
+    /账单周期|billing cycle/i.test(cell.querySelector(".db-qcell__kind")?.textContent ?? "") &&
+    !cell.textContent.includes("101%"),
+  "Compare accepted malformed Cursor weekly instead of monthly fallback");
+
+  providerHistory = [];
+  cursorHistoryMode = null;
+  cursorPeriod = null;
+  window.dispatchEvent(new Event("focus"));
+  await pause(150);
 }
 
 async function checkCursorRefresh(shell) {
@@ -625,6 +1048,137 @@ async function checkCursorBudgets(shell) {
   "Cursor budgets fabricated a percentage");
 }
 
+async function checkCursorWeeklyPanel(shell) {
+  const original = cursorPanelSnapshot;
+  const zh = document.documentElement.lang.toLowerCase().startsWith("zh");
+  const copy = zh ? {
+    planTitle: "套餐额度",
+    budgetTitle: "消费预算与共享额度",
+    weekly: "共享周额度",
+    sharedWithGrok: "与 Grok 共用",
+    unavailable: /已过期或暂不可用/,
+    auto: "Auto",
+    api: "API",
+    total: "套餐总额度",
+  } : {
+    planTitle: "Plan quotas",
+    budgetTitle: "Spending budgets and shared pools",
+    weekly: "Shared weekly",
+    sharedWithGrok: "with Grok",
+    unavailable: /expired or is unavailable/i,
+    auto: "Auto",
+    api: "API",
+    total: "Plan total",
+  };
+  const refreshCursor = async (snapshot) => {
+    cursorPanelSnapshot = snapshot;
+    const refresh = shell.querySelector(".panel-foot__refresh");
+    assert(refresh && !refresh.disabled, "Panel refresh unavailable for Cursor weekly test");
+    refresh.click();
+    await pause(350);
+  };
+  const view = () => {
+    const content = shell.querySelector(".panel-body");
+    assert(content, "Missing Cursor panel content for weekly test");
+    const cards = [...content.querySelectorAll(".p-qcard")];
+    const card = (title) => cards.find(
+      node => node.querySelector(".p-qcard__titletext")?.textContent === title
+    );
+    return { plan: card(copy.planTitle), budget: card(copy.budgetTitle) };
+  };
+  const legacyStart = "2001-01-01";
+  const legacyEnd = "2001-02-01";
+  const weeklyAt = (login_period, weekly) => ({
+    ...original,
+    login_period,
+    billing_cycle_start: legacyStart,
+    billing_cycle_end: legacyEnd,
+    plan: {
+      enabled: true,
+      used_cents: 100,
+      limit_cents: 1000,
+      remaining_cents: 900,
+      total_pct: 55,
+      auto_pct: 33,
+      api_pct: 44,
+      weekly,
+    },
+  });
+  const hasLegacyPlan = (text) =>
+    text.includes(copy.auto) || text.includes(copy.api) || text.includes(copy.total);
+
+  await refreshCursor(weeklyAt(
+    "cursor-panel-weekly",
+    { used_pct: 25, reset_at: Date.now() + 3 * 86400000 }
+  ));
+  let { plan, budget } = view();
+  assert(plan, "Missing Cursor shared weekly plan card");
+  assert(plan.textContent.includes(copy.weekly) &&
+    plan.textContent.includes(copy.sharedWithGrok),
+  "Cursor panel omitted shared weekly explanation");
+  assert(plan.querySelector(".p-qcard__ringnum")?.textContent.trim() === "75%",
+    "Cursor panel used monthly percentage instead of weekly remaining");
+  assert(!hasLegacyPlan(plan.textContent), "Cursor panel kept monthly pools in weekly mode");
+  assert(!plan.textContent.includes(legacyStart) && !plan.textContent.includes(legacyEnd),
+    "Cursor panel kept billing-cycle dates in weekly mode");
+  assert(budget && budget.querySelectorAll(".p-qrow").length === 2,
+    "Cursor weekly mode removed independent budgets");
+
+  await refreshCursor({
+    ...weeklyAt("cursor-panel-monthly", null),
+    plan: {
+      enabled: true, used_cents: 100, limit_cents: 1000, remaining_cents: 900,
+      total_pct: 55, auto_pct: 20, api_pct: 40, weekly: null,
+    },
+  });
+  ({ plan, budget } = view());
+  assert(plan?.textContent.includes("80%") && plan?.textContent.includes("60%") &&
+    plan.textContent.includes(copy.auto) && plan.textContent.includes(copy.api),
+  "Cursor panel did not switch back to monthly pools");
+  assert(!plan.textContent.includes(copy.weekly), "Weekly copy survived monthly restore");
+  assert(plan.textContent.includes(legacyEnd), "Billing reset date missing in monthly mode");
+
+  await refreshCursor(weeklyAt(
+    "cursor-panel-weekly-return",
+    { used_pct: 40, reset_at: Date.now() + 4 * 86400000 }
+  ));
+  ({ plan } = view());
+  assert(plan?.querySelector(".p-qcard__ringnum")?.textContent.trim() === "60%" &&
+    plan.textContent.includes(copy.weekly) && !hasLegacyPlan(plan.textContent),
+  "Cursor panel did not restore weekly after switching back");
+
+  await refreshCursor(weeklyAt(
+    "cursor-panel-expired",
+    { used_pct: 0, reset_at: Date.now() - 60000 }
+  ));
+  ({ plan, budget } = view());
+  assert(plan && copy.unavailable.test(plan.textContent),
+    "Expired cached Cursor weekly was shown as fresh");
+  assert(!plan.textContent.includes("100%"),
+    "Expired cached Cursor weekly fabricated 100%");
+  assert(!hasLegacyPlan(plan.textContent) &&
+    !plan.textContent.includes(legacyStart) && !plan.textContent.includes(legacyEnd),
+  "Expired weekly leaked legacy monthly plan or cycle dates");
+  assert(!plan.querySelector(".p-qcard__ringnum, .p-qbar"),
+    "Expired cached Cursor weekly rendered a quota bar");
+  assert(budget && budget.querySelectorAll(".p-qrow").length === 2,
+    "Expired Cursor weekly removed independent budgets");
+
+  await refreshCursor(weeklyAt(
+    "cursor-panel-malformed",
+    { used_pct: 101, reset_at: Date.now() + 3 * 86400000 }
+  ));
+  ({ plan } = view());
+  assert(plan && copy.unavailable.test(plan.textContent) &&
+    !plan.textContent.includes("101%") && !hasLegacyPlan(plan.textContent),
+  "Malformed Cursor weekly was accepted or fell back to monthly");
+
+  cursorPanelSnapshot = original;
+  const refresh = shell.querySelector(".panel-foot__refresh");
+  if (refresh && !refresh.disabled) refresh.click();
+  await pause(150);
+}
+
 async function run() {
   if (dashboard) await import("../src/dashboard-main");
   else await import("../src/main");
@@ -643,6 +1197,8 @@ async function run() {
     await checkCliRefresh(shell);
     await checkGeminiReports(shell, "overview");
     await checkGeminiReports(shell, "compare");
+    await checkCursorWeeklyHelpers();
+    await checkCursorWeeklyDashboard(shell);
     await checkDeviceLogin(shell);
   } else {
     assert(shell.querySelector(".p-tabs") && ranges.length === 1, "Unexpected first request count");
@@ -655,6 +1211,7 @@ async function run() {
     assert(historyModes.length && historyModes.every(mode => !mode), "Panel requires complete samples");
     await checkQuotaAnchors();
     await checkCursorBudgets(shell);
+    await checkCursorWeeklyPanel(shell);
   }
   await checkCopilotLogin(shell);
 }

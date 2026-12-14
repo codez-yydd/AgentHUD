@@ -47,7 +47,12 @@ import type { AgentVisibility } from "../../agentVisibility";
 import { useAccountQuota } from "./useAccountQuota";
 import { hasIndependentHistory, useLocalQuotaHistory } from "../useLocalQuotaHistory";
 import { useLoginChange } from "../useLoginChange";
-import { currentQuotaKey, dashboardQuotaKind, type DashboardQuotaKind } from "../../agentQuota";
+import {
+  currentQuotaKey,
+  dashboardQuotaKind,
+  isValidCursorWeek,
+  type DashboardQuotaKind,
+} from "../../agentQuota";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import type {
@@ -517,7 +522,8 @@ function hour5From(snapshot: AgentQuotaSnapshot): Hour5Info | null {
 
 /** Codex / Claude / Cursor / Kimi 额度快照 → 各来源最新一条有效窗口 */
 export function agentQuotasFrom(
-  snapshots: AgentQuotaSnapshot[]
+  snapshots: AgentQuotaSnapshot[],
+  nowMs = Date.now()
 ): Map<UsageAgentId, QuotaInfo> {
   const latestBySource = new Map<AgentQuotaSource, AgentQuotaSnapshot>();
   for (const snapshot of snapshots) {
@@ -526,8 +532,13 @@ export function agentQuotasFrom(
   }
   const out = new Map<UsageAgentId, QuotaInfo>();
   for (const [source, snapshot] of latestBySource) {
-    const windowKey = currentQuotaKey([snapshot], AGENT_QUOTA_WINDOW[source]);
-    const window = snapshot.windows.find((w) => w.key === windowKey);
+    const windowKey = currentQuotaKey([snapshot], AGENT_QUOTA_WINDOW[source], nowMs);
+    const window = snapshot.windows.find((w) =>
+      w.key === windowKey &&
+      (source === "cursor" && windowKey === "weekly"
+        ? isValidCursorWeek(w.used_pct, w.reset_at, nowMs)
+        : true)
+    );
     if (!window || !Number.isFinite(window.used_pct)) continue;
     const extra = source === "codex" && windowKey === "weekly"
       ? snapshot.windows.find((w) => w.key === "codex_30d")
@@ -540,7 +551,7 @@ export function agentQuotasFrom(
       resetAt: window.reset_at ?? null,
       window: dashboardQuotaKind(windowKey),
       fixed30: extra ? { remainingPct: clampPct(100 - extra.used_pct), resetAt: extra.reset_at } : null,
-      hour5: hour5From(snapshot),
+      hour5: source === "cursor" && windowKey === "weekly" ? null : hour5From(snapshot),
       monthly: month ? { remainingPct: clampPct(100 - month.used_pct), resetAt: month.reset_at } : null,
     });
   }

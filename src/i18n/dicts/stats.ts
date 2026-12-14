@@ -176,6 +176,11 @@ export const stats = {
   "cursor.unknown": "未知",
   "cursor.planTotal": "套餐总额度",
   "cursor.planQuota": "套餐额度",
+  "cursor.sharedWeekly": "共享周额度",
+  "cursor.sharedWeeklyWithGrok": "与 Grok 共用",
+  "cursor.sharedWeeklyRemaining": "共享周额度剩余",
+  "cursor.sharedWeeklyNote": "此周额度与 Grok 共用。",
+  "cursor.sharedWeeklyUnavailable": "与 Grok 共用的周额度已过期或暂不可用，请刷新后重试。",
   // 额度卡卡头主行文案（QuotaCardRow.headLabel）：英文窗口名直接拼「剩余」
   // 会挤成「Auto剩余」，改带空格的专用文案（英文是「X left」语序）
   "cursor.autoRemaining": "Auto 剩余",

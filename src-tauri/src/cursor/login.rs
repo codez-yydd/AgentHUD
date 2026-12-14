@@ -28,14 +28,25 @@ pub(super) struct Subscription {
 }
 
 impl Subscription {
-    fn new(key: Key, summary: UsageSummary) -> Self {
+    fn new_at(key: Key, summary: UsageSummary, observed_at: i64) -> Self {
         Self {
             key,
             auth: Default::default(),
-            observed_at: Local::now().timestamp_millis(),
+            observed_at,
             summary,
             period: String::new(),
         }
+    }
+
+    fn weekly_active_at(&self, now_ms: i64) -> bool {
+        self.summary
+            .weekly
+            .as_ref()
+            .is_some_and(|weekly| weekly.is_active(now_ms))
+    }
+
+    fn weekly_mode_changed(&self, now_ms: i64) -> bool {
+        self.weekly_active_at(self.observed_at) != self.weekly_active_at(now_ms)
     }
 
     pub(super) fn profile(&self, fetch: impl FnOnce() -> Result<AuthMe, String>) -> AuthMe {
@@ -65,7 +76,8 @@ impl Login for Session {
                 info.summary
                     .individual_usage
                     .as_ref()
-                    .and_then(|u| u.plan.as_ref()?.enabled)
+                    .and_then(|u| u.plan.as_ref()?.enabled),
+                info.weekly_active_at(info.observed_at),
             )
         ))
     }
@@ -133,13 +145,31 @@ fn read_summary(
     read: impl Fn() -> Result<Session, String>,
     query: impl Fn(&str) -> Result<UsageSummary, String>,
 ) -> Result<Subscription, String> {
-    let (result, _) = cache.get(read, |session| {
-        Ok(Some(Subscription::new(
-            session.key,
-            query(&session.cookie)?,
-        )))
-    })?;
-    result.ok_or_else(Session::changed)
+    read_summary_with_clock(cache, read, query, || Local::now().timestamp_millis())
+}
+
+fn read_summary_with_clock(
+    cache: &LiveCache<Session>,
+    read: impl Fn() -> Result<Session, String>,
+    query: impl Fn(&str) -> Result<UsageSummary, String>,
+    now_ms: impl Fn() -> i64,
+) -> Result<Subscription, String> {
+    let mut retried = false;
+    loop {
+        let (result, _) = cache.get(&read, |session| {
+            Ok(Some(Subscription::new_at(
+                session.key,
+                query(&session.cookie)?,
+                now_ms(),
+            )))
+        })?;
+        let info = result.ok_or_else(Session::changed)?;
+        if retried || !info.weekly_mode_changed(now_ms()) {
+            return Ok(info);
+        }
+        cache.invalidate_period(&info.period);
+        retried = true;
+    }
 }
 
 pub(super) fn subscription() -> Result<(Subscription, String), String> {
@@ -297,12 +327,13 @@ mod tests {
                         })
                     },
                     |s| {
-                        Ok(Some(Subscription::new(
+                        Ok(Some(Subscription::new_at(
                             s.key,
                             UsageSummary {
                                 membership_type: Some(membership.into()),
                                 ..Default::default()
                             },
+                            Local::now().timestamp_millis(),
                         )))
                     },
                 )
@@ -323,5 +354,87 @@ mod tests {
         cache.invalidate_period(&other);
         assert!(cache.period().is_none());
         assert_ne!(other, read(2, "ultra"));
+    }
+
+    fn summary_with_weekly(weekly: Option<WeeklyQuota>) -> UsageSummary {
+        let mut summary: UsageSummary = serde_json::from_value(serde_json::json!({
+            "membershipType": "pro",
+            "individualUsage": {
+                "plan": { "enabled": true, "autoPercentUsed": 12.5 }
+            }
+        }))
+        .unwrap();
+        summary.weekly = weekly;
+        summary
+    }
+
+    #[test]
+    fn weekly_and_monthly_modes_segment_cached_login_period() {
+        let cache = LiveCache::<Session>::default();
+        let weekly = std::cell::Cell::new(true);
+        let reset_at = Local::now().timestamp_millis() + 3_600_000;
+        let read = || {
+            let summary = summary_with_weekly(weekly.get().then_some(WeeklyQuota {
+                used_pct: 30.0,
+                reset_at,
+            }));
+            read_summary(&cache, || session(1), |_| Ok(summary.clone())).unwrap()
+        };
+
+        let first = read();
+        assert_eq!(first.period, read().period);
+        weekly.set(false);
+        cache.expire();
+        let monthly = read();
+        assert_ne!(first.period, monthly.period);
+        weekly.set(true);
+        cache.expire();
+        let weekly_again = read();
+        assert_ne!(monthly.period, weekly_again.period);
+    }
+
+    #[test]
+    fn weekly_expiry_refreshes_cached_subscription_before_mixing_history() {
+        use std::cell::Cell;
+
+        let cache = LiveCache::<Session>::default();
+        let now = Cell::new(1_000i64);
+        let queries = Cell::new(0);
+        let read = || {
+            read_summary_with_clock(
+                &cache,
+                || session(1),
+                |_| {
+                    queries.set(queries.get() + 1);
+                    Ok(summary_with_weekly(
+                        (now.get() < 5_000).then_some(WeeklyQuota {
+                            used_pct: 40.0,
+                            reset_at: 5_000,
+                        }),
+                    ))
+                },
+                || now.get(),
+            )
+            .unwrap()
+        };
+
+        let first = read();
+        assert!(first.weekly_active_at(1_000));
+        assert_eq!(queries.get(), 1);
+
+        now.set(5_000);
+        let next = read();
+        assert_eq!(queries.get(), 2);
+        assert_ne!(first.period, next.period);
+        assert_eq!(next.summary.weekly, None);
+        assert_eq!(
+            next.summary
+                .individual_usage
+                .unwrap()
+                .plan
+                .unwrap()
+                .auto_percent_used,
+            Some(12.5)
+        );
     }
 }

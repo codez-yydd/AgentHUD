@@ -97,8 +97,8 @@ export function InstrumentCard({
   nowMs: number;
   t: TFn;
 }) {
-  const rows = currentRowsInOrderOf(series);
-  const worst = worstRemainingOf(series);
+  const rows = currentRowsInOrderOf(series, nowMs);
+  const worst = worstRemainingOf(series, nowMs);
   const risk = riskOf(worst ?? 100);
   const primaryKey = primaryWindowOf(series);
   /** 重置时间展示偏好（设置页「重置时间展示」）：与面板额度行同一套三态 */

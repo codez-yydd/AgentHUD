@@ -1,7 +1,15 @@
-import { claudeModelWindows, claudeSpending, codexSampleInfo, cursorTotalOnly, preferredPlanEntry } from "./agentQuota";
+import {
+  activeCursorWeek,
+  claudeModelWindows,
+  claudeSpending,
+  codexSampleInfo,
+  cursorTotalOnly,
+  preferredPlanEntry,
+} from "./agentQuota";
 import type {
   AccountQuotaEntry,
   AgentQuotaDelta,
+  AgentQuotaDeltaMap,
   ClaudeSnapshot,
   CodexSnapshot,
   CostResult,
@@ -34,7 +42,7 @@ import {
 } from "./widgets";
 import { useDataCache } from "./DataCache";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { useI18n } from "./i18n";
+import { useI18n, type TFn } from "./i18n";
 import { useNow } from "./nowClock";
 import { ModelUsageExportModal } from "./ModelUsageExport";
 import type { AgentId, AgentVisibility } from "./agentVisibility";
@@ -144,6 +152,8 @@ interface AgentSummary {
   cacheHitPct?: number | null;
   metrics: {
     label: string;
+    title?: string;
+    note?: string;
     usedPct: number;
     resetAt?: number | null;
     delta?: AgentQuotaDelta;
@@ -494,6 +504,77 @@ function cycleEndMs(iso: string | null | undefined): number | null {
   return Number.isFinite(t) ? t : null;
 }
 
+/** Cursor quota presentation for the summary card. Unified weekly readings
+ * replace the monthly Auto/API/total pool and use only their own reset time. */
+export function cursorSummaryQuota(
+  cursor: CursorSnapshot | null,
+  deltas: AgentQuotaDeltaMap,
+  t: TFn,
+  nowMs = Date.now()
+): Pick<AgentSummary, "metrics" | "cycleResetAt" | "cycleResetDate"> & {
+  empty: string | null;
+} {
+  const plan = cursor?.plan;
+  if (plan?.weekly != null) {
+    const weekly = activeCursorWeek(plan, nowMs);
+    return {
+      metrics: weekly
+        ? [
+            {
+              label: t("cursor.sharedWeekly"),
+              title: t("cursor.sharedWeeklyNote"),
+              note: t("cursor.sharedWeeklyWithGrok"),
+              usedPct: weekly.used_pct,
+              resetAt: weekly.reset_at,
+              delta: deltas.cursor?.weekly,
+            },
+          ]
+        : [],
+      empty: weekly ? null : t("cursor.sharedWeeklyUnavailable"),
+      cycleResetAt: null,
+      cycleResetDate: null,
+    };
+  }
+
+  const total = cursorTotalOnly(plan);
+  return {
+    metrics: [
+      ...(total != null
+        ? [
+            {
+              label: t("cursor.planTotal"),
+              usedPct: total,
+              delta: deltas.cursor?.cursor_total,
+            },
+          ]
+        : []),
+      ...(plan?.auto_pct != null
+        ? [
+            {
+              label: "Auto",
+              usedPct: plan.auto_pct,
+              delta: deltas.cursor?.cursor_auto,
+            },
+          ]
+        : []),
+      ...(plan?.api_pct != null
+        ? [
+            {
+              label: "API",
+              usedPct: plan.api_pct,
+              delta: deltas.cursor?.cursor_api,
+            },
+          ]
+        : []),
+    ],
+    empty: null,
+    cycleResetAt: cycleEndMs(cursor?.billing_cycle_end),
+    cycleResetDate: cursor?.billing_cycle_end
+      ? cursor.billing_cycle_end.slice(0, 10)
+      : null,
+  };
+}
+
 /** 账号分组的一个窗口行数据（QuotaLine 单行排法的输入） */
 interface AccountQuotaRow {
   key: string;
@@ -775,9 +856,8 @@ export function SummaryTab({
     currency === "cny" ? cursorCostRaw * fxRate : cursorCostRaw;
   const cursorTokens = cursorEvents?.total_tokens ?? 0;
 
-  // Cursor 套餐进度：与客户端一致，只展示 Auto / API。
-  // used_cents/limit_cents 是套餐标价口径，不能代表 Auto 额度。
-  const plan = cursor?.plan;
+  // Cursor 套餐进度：有效统一周额度优先，否则保留旧版 Auto / API / 总额度。
+  const cursorQuota = cursorSummaryQuota(cursor, agentQuotaDeltas, t, now);
 
   // 注意：匹配 Rust 后端返回的中文错误串固定前缀（quota.rs），仅做布尔分支，不能翻译。
   // Z.ai 页已手动填过 API Key（凭证列表已加载且有条目）时空态改用弱化文案——
@@ -819,18 +899,6 @@ export function SummaryTab({
             resetAt: mcp.nextResetTime,
           },
         ]
-      : []),
-  ];
-  const cursorTotal = cursorTotalOnly(plan);
-  const cursorMetrics = [
-    ...(cursorTotal != null
-      ? [{ label: t("cursor.planTotal"), usedPct: cursorTotal, delta: agentQuotaDeltas.cursor?.cursor_total }]
-      : []),
-    ...(plan?.auto_pct != null
-      ? [{ label: "Auto", usedPct: plan.auto_pct, delta: agentQuotaDeltas.cursor?.cursor_auto }]
-      : []),
-    ...(plan?.api_pct != null
-      ? [{ label: "API", usedPct: plan.api_pct, delta: agentQuotaDeltas.cursor?.cursor_api }]
       : []),
   ];
 
@@ -1123,12 +1191,12 @@ export function SummaryTab({
       loaded: cursor != null || cursorError != null,
       currentModel: cursor?.current_model ?? null,
       cacheHitPct: cursorCacheHitPct,
-      metrics: cursorMetrics,
-      empty: cursor?.logged_in ? t("summary.noQuotaData") : t("summary.notLoggedIn"),
-      cycleResetAt: cycleEndMs(cursor?.billing_cycle_end),
-      cycleResetDate: cursor?.billing_cycle_end
-        ? cursor.billing_cycle_end.slice(0, 10)
-        : null,
+      metrics: cursorQuota.metrics,
+      empty: cursor?.logged_in
+        ? (cursorQuota.empty ?? t("summary.noQuotaData"))
+        : t("summary.notLoggedIn"),
+      cycleResetAt: cursorQuota.cycleResetAt,
+      cycleResetDate: cursorQuota.cycleResetDate,
     },
     {
       id: "kimi",
@@ -1828,6 +1896,8 @@ export function SummaryTab({
                           <QuotaLine
                             key={m.label}
                             label={m.label}
+                            title={m.title}
+                            note={m.note}
                             remaining={100 - m.usedPct}
                             reset={buildReset(m.resetAt)}
                             delta={deltaTextOf(m.delta)}
@@ -1844,6 +1914,8 @@ export function SummaryTab({
                       <QuotaLine
                         key={m.label}
                         label={m.label}
+                        title={m.title}
+                        note={m.note}
                         remaining={100 - m.usedPct}
                         reset={buildReset(m.resetAt)}
                         delta={deltaTextOf(m.delta)}

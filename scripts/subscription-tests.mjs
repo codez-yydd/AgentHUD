@@ -516,11 +516,13 @@ try {
     assert.doesNotMatch(limit.text, /\$0\.00/);
     assert.equal(claudeSpending({}, translate), null);
   }
-  const [{ I18nProvider }, { QuotaEntryCard }, { CursorPanelContent }] = await Promise.all([
+  const [{ I18nProvider }, { QuotaEntryCard }, { CursorPanelContent }, { cursorSummaryQuota }] = await Promise.all([
     server.ssrLoadModule("/src/i18n/index.tsx"),
     server.ssrLoadModule("/src/QuotaEntryCard.tsx"),
     server.ssrLoadModule("/src/CursorPanel.tsx"),
+    server.ssrLoadModule("/src/SummaryTab.tsx"),
   ]);
+  const { formatResetStamp } = await server.ssrLoadModule("/src/format.ts");
   const [{ CopilotQuotaSection, CopilotQuotaReading }, { copilotErrorCode, copilotQuotaNote }, { CopilotQuotaCard, CopilotQuotaMeters }] = await Promise.all([
     server.ssrLoadModule("/src/CopilotQuotaSection.tsx"),
     server.ssrLoadModule("/src/copilotQuota.ts"),
@@ -558,8 +560,8 @@ try {
   assert.doesNotMatch(cpQuiet, /p-qbar|100%|stats\.copilotQuota/);
   // Only the Copilot button is live. It has no series in the historical dashboard.
   assert(!model.QUOTA_COCKPIT_SOURCES.includes("copilot"));
-  const renderWithLocale = (component, props, locale = "zh") => {
-    const storage = new Map([["zbar-locale", locale]]);
+  const renderWithLocale = (component, props, locale = "zh", extraStorage = {}) => {
+    const storage = new Map([["zbar-locale", locale], ...Object.entries(extraStorage)]);
     const previousStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
     Object.defineProperty(globalThis, "localStorage", {
       configurable: true,
@@ -690,14 +692,20 @@ try {
     enabled: true, used_cents: null, limit_cents: null, remaining_cents: null,
     total_pct: null, auto_pct: null, api_pct: null, ...overrides,
   });
-  const renderCursor = (overrides = {}, { locale = "zh", currency = "usd", fxRate = 7 } = {}) =>
+  const renderCursor = (
+    overrides = {},
+    { locale = "zh", currency = "usd", fxRate = 7, resetDisplay, ...props } = {}
+  ) =>
     renderWithLocale(CursorPanelContent, {
       snapshot: cursorSnapshot(overrides),
       loading: false,
       error: null,
       currency,
       fxRate,
-    }, locale);
+      ...props,
+    }, locale, resetDisplay
+      ? { "zbar-reset-display": JSON.stringify(resetDisplay) }
+      : {});
   const assertMoneyOnly = (html) => assert.doesNotMatch(html, /%|p-qbar|p-qcard__ring/);
 
   // Personal budget renders without a plan in both languages and CNY.
@@ -802,6 +810,192 @@ try {
   }, { locale: "en" });
   assert.match(enabledPlan, /75%/);
   assert.doesNotMatch(enabledPlan, /disabled/);
+
+  const dayMs = 86_400_000;
+  const weeklyResetAt = Date.now() + 3 * dayMs + 7 * 3_600_000 + 30 * 60_000;
+  const weeklyResetStamp = formatResetStamp(weeklyResetAt);
+  const sharedWeeklyCopy = {
+    zh: {
+      label: "共享周额度",
+      remaining: "共享周额度剩余",
+      withGrok: "与 Grok 共用",
+      note: "此周额度与 Grok 共用。",
+      delta: "↑今日 12%",
+      unavailable: "已过期或暂不可用",
+    },
+    en: {
+      label: "Shared weekly",
+      remaining: "Shared weekly left",
+      withGrok: "with Grok",
+      note: "This weekly allowance is shared with Grok.",
+      delta: "+12% today",
+      unavailable: "expired or is unavailable",
+    },
+  };
+  const translate = (lang) => (key, vars = {}) =>
+    lang[key].replace(/\{(\w+)\}/g, (_, name) => vars[name]);
+
+  for (const locale of ["zh", "en"]) {
+    const copy = sharedWeeklyCopy[locale];
+    for (const [usedPct, remainingPct] of [[0, 100], [100, 0]]) {
+      const html = renderCursor({
+        billing_cycle_start: "2025-01-01",
+        billing_cycle_end: "2025-02-01",
+        plan: cursorPlan({
+          used_cents: 100, limit_cents: 1000, remaining_cents: 900,
+          total_pct: 55, auto_pct: 33, api_pct: 44,
+          weekly: { used_pct: usedPct, reset_at: weeklyResetAt },
+        }),
+      }, {
+        locale,
+        resetDisplay: { countdown: false, datetime: true },
+        weeklyQuotaDelta: { pct: 12, samples: 2 },
+      });
+      assert.ok(html.includes(copy.label));
+      assert.ok(html.includes(copy.remaining));
+      assert.ok(html.includes(copy.note));
+      assert.ok(html.includes(copy.delta));
+      assert.ok(html.includes(`>${remainingPct}%<`));
+      assert.ok(html.includes(weeklyResetStamp));
+      assert.doesNotMatch(html, /2025-01-01|2025-02-01/);
+      assert.doesNotMatch(html, /67%|56%|45%/);
+      assert.doesNotMatch(html, /Auto 剩余|Auto left|API 剩余|API left|套餐总额度|Plan total/);
+    }
+  }
+
+  // A unified weekly reading replaces even a legacy total-only plan, while
+  // on-demand usage and independent budgets stay visible.
+  const weeklyWithBudgets = renderCursor({
+    billing_cycle_start: "2025-01-01",
+    billing_cycle_end: "2025-02-01",
+    plan: cursorPlan({
+      total_pct: 55, auto_pct: 33, api_pct: 44,
+      weekly: { used_pct: 25, reset_at: weeklyResetAt },
+    }),
+    on_demand: { enabled: true, used_cents: 500, limit_cents: 1000, remaining_cents: 500 },
+    personal_budget: { used_cents: 100, limit_cents: 1000, remaining_cents: 900 },
+    team_pool: { used_cents: 200, limit_cents: 2000, remaining_cents: 1800 },
+  }, { locale: "en", resetDisplay: { countdown: false, datetime: true } });
+  assert.ok(weeklyWithBudgets.includes(sharedWeeklyCopy.en.label));
+  assert.ok(weeklyWithBudgets.includes(sharedWeeklyCopy.en.withGrok));
+  assert.ok(weeklyWithBudgets.includes(weeklyResetStamp));
+  assert.ok(weeklyWithBudgets.includes(">75%<"));
+  assert.match(weeklyWithBudgets, /On-demand/);
+  assert.match(weeklyWithBudgets, /Personal spending cap/);
+  assert.match(weeklyWithBudgets, /Shared team pool/);
+  assert.doesNotMatch(weeklyWithBudgets, /67%|56%|45%|2025-02-01|Auto left|API left|Plan total/);
+
+  const weeklyWithTotal = renderCursor({
+    billing_cycle_end: "2025-02-01",
+    plan: cursorPlan({
+      total_pct: 55,
+      weekly: { used_pct: 25, reset_at: weeklyResetAt },
+    }),
+  }, { locale: "en" });
+  assert.ok(weeklyWithTotal.includes(">75%<"));
+  assert.doesNotMatch(weeklyWithTotal, /45%|Plan total|2025-02-01/);
+
+  // Expired cached weekly readings are unavailable, never converted to 100%.
+  // Legacy monthly values and cycle dates stay suppressed for that mode.
+  for (const locale of ["zh", "en"]) {
+    const copy = sharedWeeklyCopy[locale];
+    const expired = renderCursor({
+      billing_cycle_start: "2025-01-01",
+      billing_cycle_end: "2025-02-01",
+      plan: cursorPlan({
+        total_pct: 55, auto_pct: 33, api_pct: 44,
+        weekly: { used_pct: 0, reset_at: Date.now() - 60_000 },
+      }),
+      on_demand: { enabled: true, used_cents: 500, limit_cents: 1000, remaining_cents: 500 },
+      personal_budget: { used_cents: 100, limit_cents: 1000, remaining_cents: 900 },
+      team_pool: { used_cents: 200, limit_cents: 2000, remaining_cents: 1800 },
+    }, { locale });
+    assert.ok(expired.includes(copy.unavailable));
+    assert.ok(expired.includes("50%"));
+    assert.doesNotMatch(expired, />100%</);
+    assert.doesNotMatch(expired, /67%|56%|45%|2025-01-01|2025-02-01/);
+    assert.doesNotMatch(expired, /Auto 剩余|Auto left|API 剩余|API left|套餐总额度|Plan total/);
+    assert.match(expired, locale === "zh" ? /按需用量/ : /On-demand/);
+    assert.match(expired, locale === "zh" ? /个人消费限额/ : /Personal spending cap/);
+    assert.match(expired, locale === "zh" ? /团队共享额度/ : /Shared team pool/);
+  }
+
+  // Without a unified weekly field, legacy Auto/API readings and billing
+  // dates remain available.
+  const legacyAutoApi = renderCursor({
+    billing_cycle_start: "2025-01-01",
+    billing_cycle_end: "2025-02-01",
+    plan: cursorPlan({ auto_pct: 20, api_pct: 40, total_pct: 10 }),
+  }, { locale: "en" });
+  assert.match(legacyAutoApi, /API left/);
+  assert.ok(legacyAutoApi.includes(">Auto<"));
+  assert.match(legacyAutoApi, /2025-02-01/);
+  assert.doesNotMatch(legacyAutoApi, /Plan total|Shared weekly/);
+
+  // Summary projection follows the same single-mode rule and weekly delta.
+  const summaryNow = 1_000_000_000;
+  const summaryResetAt = summaryNow + 3 * dayMs;
+  for (const lang of [zh, en]) {
+    const summary = cursorSummaryQuota(
+      cursorSnapshot({
+        billing_cycle_start: "2025-01-01",
+        billing_cycle_end: "2025-02-01",
+        plan: cursorPlan({
+          total_pct: 55, auto_pct: 33, api_pct: 44,
+          weekly: { used_pct: 25, reset_at: summaryResetAt },
+        }),
+      }),
+      { cursor: {
+        weekly: { pct: 12, samples: 2 },
+        cursor_auto: { pct: 70, samples: 2 },
+        cursor_api: { pct: 80, samples: 2 },
+        cursor_total: { pct: 90, samples: 2 },
+      } },
+      translate(lang),
+      summaryNow,
+    );
+    assert.equal(summary.metrics.length, 1);
+    assert.equal(summary.metrics[0].label, lang["cursor.sharedWeekly"]);
+    assert.equal(summary.metrics[0].title, lang["cursor.sharedWeeklyNote"]);
+    assert.equal(summary.metrics[0].note, lang["cursor.sharedWeeklyWithGrok"]);
+    assert.equal(summary.metrics[0].usedPct, 25);
+    assert.equal(summary.metrics[0].resetAt, summaryResetAt);
+    assert.deepEqual(summary.metrics[0].delta, { pct: 12, samples: 2 });
+    assert.equal(summary.empty, null);
+    assert.equal(summary.cycleResetAt, null);
+    assert.equal(summary.cycleResetDate, null);
+  }
+  const expiredSummary = cursorSummaryQuota(
+    cursorSnapshot({
+      billing_cycle_end: "2025-02-01",
+      plan: cursorPlan({
+        auto_pct: 33,
+        weekly: { used_pct: 0, reset_at: summaryNow },
+      }),
+    }),
+    { cursor: { weekly: { pct: 12, samples: 2 } } },
+    translate(zh),
+    summaryNow,
+  );
+  assert.deepEqual(expiredSummary.metrics, []);
+  assert.equal(expiredSummary.empty, zh["cursor.sharedWeeklyUnavailable"]);
+  assert.equal(expiredSummary.cycleResetAt, null);
+  assert.equal(expiredSummary.cycleResetDate, null);
+
+  const legacySummary = cursorSummaryQuota(
+    cursorSnapshot({
+      billing_cycle_start: "2025-01-01",
+      billing_cycle_end: "2025-02-01",
+      plan: cursorPlan({ auto_pct: 20, api_pct: 30 }),
+    }),
+    { cursor: { cursor_auto: { pct: 10, samples: 2 } } },
+    translate(en),
+    summaryNow,
+  );
+  assert.deepEqual(legacySummary.metrics.map((m) => m.label), ["Auto", "API"]);
+  assert.equal(legacySummary.metrics[0].delta.pct, 10);
+  assert.equal(legacySummary.cycleResetDate, "2025-02-01");
+  assert.equal(legacySummary.cycleResetAt, Date.parse("2025-02-01"));
 
   const renderClaude = (used, total, other = []) => renderToStaticMarkup(
     createElement(I18nProvider, null, createElement(QuotaEntryCard, {

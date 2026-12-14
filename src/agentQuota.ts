@@ -14,6 +14,27 @@ import type {
   ProviderQuotaWindow,
 } from "./types";
 
+const CURSOR_WEEK_MAX_FUTURE_MS =
+  7 * 24 * 60 * 60 * 1000 + 60 * 60 * 1000;
+
+/** Cursor's unified weekly pool uses the same strict bounds for cached
+ *  projections and local history samples. */
+export function isValidCursorWeek(
+  usedPct: number | null | undefined,
+  resetAt: number | null | undefined,
+  atMs = Date.now()
+): boolean {
+  return (
+    Number.isFinite(atMs) &&
+    usedPct != null &&
+    isValidUsedPct(usedPct) &&
+    resetAt != null &&
+    Number.isSafeInteger(resetAt) &&
+    resetAt > atMs &&
+    resetAt <= atMs + CURSOR_WEEK_MAX_FUTURE_MS
+  );
+}
+
 /** Identical wire keys can refer to different credit pools and billing periods. */
 export function providerWindowLabel(t: TFn, source: string | undefined, key: string) {
   if (source === "stepfun" && key === "credits") return t("credentials.stepfun.combined");
@@ -59,9 +80,34 @@ export function preferredPlanEntry(provider: "opencodego" | "minimax", entries: 
   return local;
 }
 
+/** Return the verified unified weekly pool while it is still current. */
+export function activeCursorWeek(
+  plan?: CursorPlanInfo | null,
+  nowMs = Date.now()
+): NonNullable<CursorPlanInfo["weekly"]> | null {
+  const weekly = plan?.weekly;
+  if (
+    !plan ||
+    plan.enabled === false ||
+    !weekly ||
+    !isValidCursorWeek(weekly.used_pct, weekly.reset_at, nowMs)
+  ) {
+    return null;
+  }
+  return weekly;
+}
+
 /** Never combine a plan-wide reading with the Auto or API pool. */
 export function cursorTotalOnly(plan?: CursorPlanInfo | null): number | null {
-  if (!plan || plan.enabled === false || plan.auto_pct != null || plan.api_pct != null) return null;
+  if (
+    !plan ||
+    plan.enabled === false ||
+    plan.weekly != null ||
+    plan.auto_pct != null ||
+    plan.api_pct != null
+  ) {
+    return null;
+  }
   return plan.total_pct != null && isValidUsedPct(plan.total_pct) ? plan.total_pct : null;
 }
 
@@ -105,25 +151,35 @@ export const ANCHOR_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const AGENT_QUOTA_WINDOWS: Record<AgentQuotaSource, ReadonlySet<AgentQuotaWindowKey>> = {
   codex: new Set(["hour5", "weekly", "codex_30d"]),
   claude: new Set(["hour5", "weekly", "opus_weekly", "sonnet_weekly", "claude_budget"]),
-  cursor: new Set(["cursor_auto", "cursor_api", "cursor_total"]),
+  cursor: new Set(["weekly", "cursor_auto", "cursor_api", "cursor_total"]),
   kimi: new Set(["hour5", "weekly", "monthly"]),
   gemini: new Set(["pro", "flash", "flash_lite"]),
 };
 
 /** Pick one series for the selected period. Never splice a previous
- *  plan's Auto or weekly history onto a total or fixed 30-day series. */
-export function currentQuotaKey(snapshots: AgentQuotaSnapshot[], fallback: AgentQuotaWindowKey) {
+ *  plan's Auto or weekly history onto a total or fixed 30-day series.
+ *  Omit nowMs for historical selection at the latest sample's timestamp. */
+export function currentQuotaKey(
+  snapshots: AgentQuotaSnapshot[],
+  fallback: AgentQuotaWindowKey,
+  nowMs?: number
+) {
   if (snapshots.length === 0) return fallback;
   const latest = snapshots.reduce((a, b) => a.ts > b.ts ? a : b);
-  const has = (key: AgentQuotaWindowKey) => latest.windows.some((w) => w.key === key && isValidWindow(latest.source, w));
+  const atMs = nowMs ?? latest.ts;
+  const has = (key: AgentQuotaWindowKey) =>
+    latest.windows.some((w) => w.key === key && isValidWindow(latest.source, w, atMs));
   if (latest.source === "gemini") {
     const models = ["pro", "flash", "flash_lite"] as const;
     return models.find(key => latest.windows.some(w => w.key === key && w.used_pct === 100))
       ?? models.find(has) ?? fallback;
   }
-  if (latest.source === "cursor" && !has("cursor_auto")) {
-    if (has("cursor_api")) return "cursor_api";
-    if (has("cursor_total")) return "cursor_total";
+  if (latest.source === "cursor") {
+    if (has("weekly")) return "weekly";
+    if (!has("cursor_auto")) {
+      if (has("cursor_api")) return "cursor_api";
+      if (has("cursor_total")) return "cursor_total";
+    }
   }
   if (latest.source === "codex" && has("codex_30d") && !has("weekly")) return "codex_30d";
   if (latest.source === "kimi" && has("monthly") && !has("weekly")) return "monthly";
@@ -161,12 +217,15 @@ function isValidUsedPct(value: number): boolean {
 
 function isValidWindow(
   source: string,
-  window: AgentQuotaWindow
+  window: AgentQuotaWindow,
+  atMs: number
 ): window is AgentQuotaWindow {
   return (
     isAgentQuotaSource(source) &&
     AGENT_QUOTA_WINDOWS[source].has(window.key) &&
-    isValidUsedPct(window.used_pct)
+    (source === "cursor" && window.key === "weekly"
+      ? isValidCursorWeek(window.used_pct, window.reset_at, atMs)
+      : isValidUsedPct(window.used_pct))
   );
 }
 
@@ -212,7 +271,7 @@ export function mergeAgentQuotaSnapshots(local: AgentQuotaSnapshot[]): AgentQuot
   for (const snapshot of currentLoginHistory(local)) {
     if (!Number.isFinite(snapshot.ts) || !isAgentQuotaSource(snapshot.source)) continue;
     const validWindows = snapshot.windows.filter((window) =>
-      isValidWindow(snapshot.source, window)
+      isValidWindow(snapshot.source, window, snapshot.ts)
     );
     if (validWindows.length === 0) continue;
     // 同一轮采样时间可能相差几毫秒，按本地同秒去重口径合并。
@@ -255,7 +314,7 @@ export function latestQuotaAnchors(snapshots: AgentQuotaSnapshot[], dayStartMs: 
   for (const snapshot of snapshots) {
     if (snapshot.ts >= dayStartMs || !isAgentQuotaSource(snapshot.source)) continue;
     for (const window of snapshot.windows) {
-      if (!isValidWindow(snapshot.source, window)) continue;
+      if (!isValidWindow(snapshot.source, window, snapshot.ts)) continue;
       const key = `${snapshot.source}:${window.key}`;
       const previous = anchors.get(key);
       if (!previous || snapshot.ts > previous.ts) {
@@ -297,7 +356,7 @@ export function calculateAgentQuotaDeltas(
     if (snapshot.ts < dayStartMs || !isAgentQuotaSource(snapshot.source)) continue;
     if (usesLoginPeriod(snapshot.source)) periods[snapshot.source] = snapshot.login_period;
     for (const window of snapshot.windows) {
-      if (!isValidWindow(snapshot.source, window)) continue;
+      if (!isValidWindow(snapshot.source, window, snapshot.ts)) continue;
       // A spending ratio has neither a reliable reset nor a fixed denominator.
       if (window.key === "claude_budget") continue;
       const key = `${snapshot.source}:${window.key}`;

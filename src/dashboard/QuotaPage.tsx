@@ -119,7 +119,10 @@ export function QuotaPage({ onOpenTask, agentVisibility }: {
   const series = data?.series ?? [];
   const summary = summarizeCockpit(series, nowMs);
   // 仪表阵列与趋势下拉共用「最紧的在前」顺序：默认聚焦最需要处理的系列
-  const orderedSeries = useMemo(() => sortSeriesByRisk(series), [series]);
+  const orderedSeries = useMemo(
+    () => sortSeriesByRisk(series, nowMs),
+    [series, nowMs]
+  );
   const selected =
     orderedSeries.find((s) => s.id === seriesId) ?? orderedSeries[0] ?? null;
   const selectedWindows = selected?.windows ?? [];

@@ -1,4 +1,4 @@
-import { cursorTotalOnly } from "./agentQuota";
+import { activeCursorWeek, cursorTotalOnly } from "./agentQuota";
 import { useState } from "react";
 import type {
   AgentQuotaDelta,
@@ -12,6 +12,7 @@ import { formatCost, formatTokens, formatPct } from "./format";
 import { TrendChart } from "./widgets";
 import { EmptyState, LoadingState, SortToggle } from "./layout";
 import { useI18n, type TFn } from "./i18n";
+import { useNow } from "./nowClock";
 import { ProviderAccountsSection } from "./ProviderAccountsSection";
 import {
   CardHead,
@@ -36,6 +37,7 @@ interface Props {
   autoQuotaDelta?: AgentQuotaDelta;
   apiQuotaDelta?: AgentQuotaDelta;
   totalQuotaDelta?: AgentQuotaDelta;
+  weeklyQuotaDelta?: AgentQuotaDelta;
 }
 
 /** 美分 → 美元 */
@@ -187,7 +189,8 @@ function cursorModelRows(
  * 「其他账号」可折叠区（凭证体系 kind=cookie 多账号堆叠，照 ClaudePanel 模式）。
  * 无凭证时折叠区收起为单行入口，主链路展示与原先完全一致。
  * 改版后整页一个滚动流（.panel-body）：页内标题行 → 报错 → 当前模型 →
- * 套餐额度卡（Auto / API / 按量余额 + 计费周期）→ Token 花费卡 → 趋势 →
+ * 套餐额度卡（共享周额度，或旧版 Auto / API / 总额度；另含按量余额与
+ * 旧版计费周期）→ Token 花费卡 → 趋势 →
  * 模型排行 → 其他账号区。
  */
 export function CursorPanel(props: Props) {
@@ -219,8 +222,10 @@ export function CursorPanelContent({
   autoQuotaDelta,
   apiQuotaDelta,
   totalQuotaDelta,
+  weeklyQuotaDelta,
 }: Props) {
   const { t } = useI18n();
+  const now = useNow();
   const [trendMetric, setTrendMetric] = useState<"cost" | "token">("cost");
   const [sortBy, setSortBy] = useState<"cost" | "token" | "requests">("cost");
 
@@ -274,53 +279,76 @@ export function CursorPanelContent({
     cost_usd: d.cost_usd,
   }));
 
-  // 套餐额度行：Auto / API（剩余口径；与 Cursor 客户端一致，本计费周期，
-  // 不随时间范围变化）。今日增量挂在各自窗口上；周期重置日期只落在卡尾
-  // 计费周期行（快照里没有每个窗口自己的重置时刻，不造假精确时间）。
-  // Auto / API 两行传 headLabel：英文窗口名与「剩余」直接拼接会挤成
-  // 「Auto剩余」，改用带空格的专用文案（中文「Auto 剩余」/ 英文「Auto left」）
+  // 套餐额度行：有效的统一周额度优先，并完全替代旧版月账期 Auto / API /
+  // 总额度；没有统一周字段时保持原有旧版展示。使用周额度自己的 reset_at，
+  // 过期缓存由 activeCursorWeek 拒绝，当前面板不把它当作新鲜读数。
   const planRows: QuotaCardRow[] = [];
   const planEnabled = plan != null && plan.enabled !== false;
-  if (planEnabled && plan.auto_pct != null) {
-    planRows.push({
-      key: "auto",
-      label: "Auto",
-      headLabel: t("cursor.autoRemaining"),
-      remaining: Math.max(0, 100 - plan.auto_pct),
-      delta: autoQuotaDelta,
-    });
-  }
-  if (planEnabled && plan.api_pct != null) {
-    planRows.push({
-      key: "api",
-      label: "API",
-      headLabel: t("cursor.apiRemaining"),
-      remaining: Math.max(0, 100 - plan.api_pct),
-      delta: apiQuotaDelta,
-    });
-  }
-  const totalOnly = planEnabled ? cursorTotalOnly(plan) : null;
-  if (totalOnly != null) {
-    planRows.push({
-      key: "cursor_total",
-      label: t("cursor.planTotal"),
-      remaining: 100 - totalOnly,
-      delta: totalQuotaDelta,
-    });
+  const sharedWeeklyMode = plan?.weekly != null;
+  const sharedWeekly = sharedWeeklyMode ? activeCursorWeek(plan, now) : null;
+  if (planEnabled && sharedWeeklyMode) {
+    if (sharedWeekly) {
+      planRows.push({
+        key: "weekly",
+        label: t("cursor.sharedWeekly"),
+        title: t("cursor.sharedWeeklyNote"),
+        headLabel: t("cursor.sharedWeeklyRemaining"),
+        remaining: 100 - sharedWeekly.used_pct,
+        resetAt: sharedWeekly.reset_at,
+        delta: weeklyQuotaDelta,
+      });
+    }
+  } else if (planEnabled) {
+    if (plan.auto_pct != null) {
+      planRows.push({
+        key: "auto",
+        label: "Auto",
+        headLabel: t("cursor.autoRemaining"),
+        remaining: Math.max(0, 100 - plan.auto_pct),
+        delta: autoQuotaDelta,
+      });
+    }
+    if (plan.api_pct != null) {
+      planRows.push({
+        key: "api",
+        label: "API",
+        headLabel: t("cursor.apiRemaining"),
+        remaining: Math.max(0, 100 - plan.api_pct),
+        delta: apiQuotaDelta,
+      });
+    }
+    const totalOnly = cursorTotalOnly(plan);
+    if (totalOnly != null) {
+      planRows.push({
+        key: "cursor_total",
+        label: t("cursor.planTotal"),
+        remaining: 100 - totalOnly,
+        delta: totalQuotaDelta,
+      });
+    }
   }
   const odRow = onDemandRow(onDemand, currency, fxRate, t);
   if (odRow) planRows.push(odRow);
   const planNotice =
     plan?.enabled === false
       ? { tone: "neutral" as const, text: t("cursor.planDisabled") }
-      : plan != null && planRows.length === 0
-        ? { tone: "neutral" as const, text: t("cursor.noQuotaData") }
-        : undefined;
+      : planEnabled && sharedWeeklyMode
+        ? {
+            tone: "neutral" as const,
+            text: sharedWeekly
+              ? t("cursor.sharedWeeklyNote")
+              : t("cursor.sharedWeeklyUnavailable"),
+          }
+        : plan != null && planRows.length === 0
+          ? { tone: "neutral" as const, text: t("cursor.noQuotaData") }
+          : undefined;
   const budgetRows = cursorBudgetRows(snapshot, currency, fxRate, t);
 
-  // 计费周期（foot：两端对齐，放不下折行）
+  // 旧版月度计费周期（foot：两端对齐，放不下折行）。统一周模式使用
+  // weekly.reset_at，不混入旧月账期日期。
   const billingFoot =
-    snapshot.billing_cycle_start || snapshot.billing_cycle_end ? (
+    !sharedWeeklyMode &&
+    (snapshot.billing_cycle_start || snapshot.billing_cycle_end) ? (
       <div className="p-qcard__cycles">
         <span>
           {snapshot.billing_cycle_start
@@ -371,8 +399,8 @@ export function CursorPanelContent({
         />
       )}
 
-      {/* 套餐额度卡：Auto / API / 按量余额 + 计费周期（与 Cursor 客户端一致，
-          本计费周期，不随时间范围变化） */}
+      {/* 套餐额度卡：共享周额度（或旧版 Auto / API / 总额度）+ 按量余额；
+          旧版计费周期仅在非统一周模式下显示 */}
       {(plan != null || odRow != null) && (
         <QuotaCard
           title={t("cursor.planQuota")}

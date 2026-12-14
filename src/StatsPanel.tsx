@@ -925,6 +925,7 @@ export function StatsPanel({
           autoQuotaDelta={agentQuotaDeltas.cursor?.cursor_auto}
           apiQuotaDelta={agentQuotaDeltas.cursor?.cursor_api}
           totalQuotaDelta={agentQuotaDeltas.cursor?.cursor_total}
+          weeklyQuotaDelta={agentQuotaDeltas.cursor?.weekly}
         />
       ) : tab === "kimi" ? (
         <KimiPanel

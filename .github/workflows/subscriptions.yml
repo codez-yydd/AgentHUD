@@ -53,7 +53,7 @@ jobs:
             island::tests::notify_module_lists_are_normalized main_window::tests:: \
             request_logs::tests::pre_query_import request_logs::tests::only_registered_sync_sources \
             codex::login:: cli_usage_only cli_quota:: codex_quota_without_logs fixed_30d_live_and_scoped_cache \
-            hud_bar::tests::hud_first_frame sync::tests::extended_quota_replays_only_unconfirmed_windows \
+            hud_bar::tests::hud_first_frame sync::tests::extended_quota_ \
             sync::tests::personal_cursor_waits_for_an_acknowledgement_from_a_capable_server \
             provider_login::tests:: grok::tests:: deepseek::tests:: \
             community_quota_samples minimax::tests:: opencodego::tests:: subscription_quota:: gemini:: claude::tests:: \
