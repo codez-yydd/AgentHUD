@@ -23,17 +23,30 @@ import { formatResetStamp } from "./format";
 import { useNow } from "./nowClock";
 
 /** 凭证状态 → 状态胶囊的色调与文案（ok 为正常态，不渲染胶囊）。
- *  warn=琥珀浅底（已过期）/ danger=红浅底（查询失败）/ quiet=中性（待查询） */
+ *  warn=琥珀浅底（已过期）/ danger=红浅底（查询失败）/ quiet=中性（待查询）。
+ *  Grok 本地登录条目单独使用「登录已过期 / 登录失效」文案，避免与额度
+ *  周期重置、网络查询失败混为一谈。 */
 function statusBadge(
-  status: ProviderQuotaEntry["status"]
+  status: ProviderQuotaEntry["status"],
+  localGrokLogin = false
 ): { tone: "warn" | "danger" | "quiet"; key: MessageKey } | null {
   switch (status) {
     case "expired":
-      return { tone: "warn", key: "credentials.entryExpired" };
+      return {
+        tone: "warn",
+        key: localGrokLogin
+          ? "credentials.grokLoginExpired"
+          : "credentials.entryExpired",
+      };
     case "error":
       return { tone: "danger", key: "credentials.entryError" };
     case "pending":
-      return { tone: "quiet", key: "credentials.entryPending" };
+      return {
+        tone: "quiet",
+        key: localGrokLogin
+          ? "credentials.grokLoginInvalid"
+          : "credentials.entryPending",
+      };
     default:
       return null;
   }
@@ -136,7 +149,8 @@ function QuotaEntryCardContent({
   nowMs,
 }: QuotaEntryCardProps & { nowMs?: number }) {
   const { t } = useI18n();
-  const badge = statusBadge(entry.status);
+  const localGrokLogin = provider === "grok" && entry.credentialId === "local";
+  const badge = statusBadge(entry.status, localGrokLogin);
   const isError = entry.status === "error" || entry.status === "expired";
   // 状态点语义与状态胶囊一致：error 红 / expired 琥珀，正常态保持品牌色
   const dotColor =
@@ -245,7 +259,8 @@ function QuotaEntryCardContent({
     entry.windows.length > 0 &&
     windows.length === 0
   ) {
-    const hint = t("dashboard.quota.noCurrentQuota");
+    // 额度窗口全部越过重置边界：这是周期重置，不是登录过期或查询失败
+    const hint = t("credentials.grokQuotaResetHint");
     noticeText = noticeText ? `${noticeText} · ${hint}` : hint;
   }
   const notice = noticeText
@@ -317,6 +332,18 @@ function QuotaEntryCardContent({
       dot={dotColor}
       chips={
         <>
+          {provider === "grok" && (
+            <span
+              className="p-tag"
+              data-quota-source={localGrokLogin ? "local" : "manual"}
+            >
+              {t(
+                localGrokLogin
+                  ? "credentials.sourceLocalLogin"
+                  : "credentials.sourceManualToken"
+              )}
+            </span>
+          )}
           {entry.planName && <span className="p-chip">{entry.planName}</span>}
           {badge && (
             <span

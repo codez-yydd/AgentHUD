@@ -1256,6 +1256,13 @@ export const en: typeof zh = {
     "credentials.entryError": "Query failed",
     "credentials.entryExpired": "Expired",
     "credentials.entryPending": "Pending",
+    "credentials.grokLoginExpired": "Login expired",
+    "credentials.grokLoginInvalid": "Login invalid",
+    "credentials.grokQuotaResetHint": "Quota period reset. Refresh to see the new period.",
+    "credentials.grokNoAccount":
+      "No Grok local login or manual Token detected. Run grok login or add a Token to query quota.",
+    "credentials.sourceLocalLogin": "Local login",
+    "credentials.sourceManualToken": "Manual Token",
     "credentials.balance": "Balance",
     "credentials.balanceGranted": "{amount} granted",
     "credentials.balanceToppedUp": "{amount} topped up",
@@ -1320,6 +1327,9 @@ export const en: typeof zh = {
     // phrased around the ZCode sign-in instead of an official CLI
     "credentials.localEmptyHintDualZai":
       "Sign in to a Coding Plan in the ZCode client to read quota automatically. Without signing in it still works — add an API key (Zhipu bigmodel platform for CN, z.ai for global; the region must match the site of the key) to query plan quota straight from the official endpoint.",
+    "credentials.localEmptyTitleDualGrok": "Use local login or a manual Token",
+    "credentials.localEmptyHintDualGrok":
+      "Install the Grok CLI and run grok login to read the local account automatically; add a Token here to query other accounts.",
 
     // ===== Per-provider guides (placeholders until each service is wired up) =====
     // guideBrief.<provider> is the first sentence shown in the empty state

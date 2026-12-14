@@ -86,6 +86,16 @@ export const credentials = {
   "credentials.entryError": "查询失败",
   "credentials.entryExpired": "已过期",
   "credentials.entryPending": "待接入",
+  // Grok 本地条目把 pending/expired 分别表达为「登录失效 / 登录已过期」，
+  // 与额度周期重置（ok 且窗口全部过期）和网络查询失败（error）区分
+  "credentials.grokLoginExpired": "登录已过期",
+  "credentials.grokLoginInvalid": "登录失效",
+  "credentials.grokQuotaResetHint": "额度周期已重置，刷新后查看新周期",
+  "credentials.grokNoAccount":
+    "未检测到 Grok 本地登录，也未添加手动 Token。运行 grok login 或添加 Token 后即可查询额度。",
+  // 配额卡来源胶囊：本地 CLI 登录与手动 Token 并列展示时标明数据来自哪一路
+  "credentials.sourceLocalLogin": "本地登录",
+  "credentials.sourceManualToken": "手动 Token",
   "credentials.balance": "余额",
   "credentials.balanceGranted": "赠送 {amount}",
   "credentials.balanceToppedUp": "充值 {amount}",
@@ -148,6 +158,11 @@ export const credentials = {
   // Z.ai 同属双数据源（ZCode 客户端登录态 + 手动 API Key），口径换成 ZCode 登录
   "credentials.localEmptyHintDualZai":
     "在 ZCode 客户端登录 Coding Plan 后自动读取额度；未登录也不影响使用——添加 API Key（国内智谱 bigmodel 开放平台或国际站 z.ai，区域需与所填 Key 的获取站点一致）即可直连官方接口读取套餐额度。",
+  // Grok 同属双数据源（本地 CLI 登录态 + 手动 Token）；本地登录可能已经
+  // 生效，空态只描述两条入口，不能断言「还没有添加凭证」
+  "credentials.localEmptyTitleDualGrok": "使用本地登录或手动 Token",
+  "credentials.localEmptyHintDualGrok":
+    "安装 Grok CLI 并运行 grok login 后会自动读取本地账号；需要查询其他账号时，再在此添加 Token。",
 
   // ===== 各服务获取凭证的引导文案（键位预留，接入时按控制台路径细化）=====
   // guideBrief.<provider> 为空态首句（去哪登录/获取）；完整 guide.<provider>

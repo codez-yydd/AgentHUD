@@ -70,10 +70,11 @@ export function ProviderQuotaSection({
   const accent = color ?? AGENT_COLOR[provider];
   const guideKey = `credentials.guide.${provider}` as MessageKey;
 
-  // 有凭证但额度缓存未就绪（首次添加 / 冷启动）→ 立即补刷一轮，
-  // 不等 120s 通用轮询（照 ClaudeOtherAccounts 先例）
+  // 有凭证或本地来源（CLI 登录 / 本地库）但额度缓存未就绪（首次添加 /
+  // 冷启动）→ 立即补刷一轮，不等 120s 通用轮询（照 ClaudeOtherAccounts
+  // 先例）。Grok 只跑了 `grok login`、没有手动 Token 时也要主动查询。
   useEffect(() => {
-    if ((hasCreds || provider === "gemini") && !providerQuota[provider]) {
+    if ((hasCreds || isLocalAgent(provider)) && !providerQuota[provider]) {
       void refreshProviderQuota(provider);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -82,8 +83,8 @@ export function ProviderQuotaSection({
   // 额度空态三档：无凭证（凭证卡空态已含引导，不重复提示）/
   // 有凭证查询中（refreshing 或未完成首轮）/ 确认未接入
   // （doubao 等后端暂无查询分支的 provider，首轮返回空数组）。
-  // 本地型 provider 即使没有凭证也会真的发起查询（数据来自本地库），
-  // 因此「查询中」占位同样适用，否则纯本地用户会看到面板空白。
+  // 本地型 provider 即使没有凭证也会真的发起查询（数据来自本地库或 CLI
+  // 登录态），因此「查询中」占位同样适用，否则纯本地用户会看到面板空白。
   // 无凭证录入入口的 provider（现仅 moonshot）另给一条说明：
   // 它没有凭证卡，既无已存凭证也无本地数据时不能让面板一片空白。
   // 整体查询失败且未在刷新（错误静置态）时改由上方错误卡表达，
@@ -146,9 +147,18 @@ export function ProviderQuotaSection({
           guideKey={guideKey}
           brand={provider}
           regionOptions={regionOptions}
-          // 本地型 provider 数据来自本地库，凭证为可选：空态按「尚未检测到本地数据」
-          // 引导（此分支只对仍提供入口的 provider 生效；moonshot 已整块不渲染）
+          // 本地型 provider 数据来自本地库或 CLI 登录态，凭证为可选：空态
+          // 按「尚未检测到本地数据」引导（此分支只对仍提供入口的 provider
+          // 生效；moonshot 已整块不渲染）
           optional={isLocalAgent(provider)}
+          // Grok 的本地登录可能已经生效，凭证卡只管理并列的手动 Token；
+          // 不能复用「尚未检测到本地数据」或「还没有添加凭证」的空态
+          dualTitleKey={
+            provider === "grok" ? "credentials.localEmptyTitleDualGrok" : undefined
+          }
+          dualHintKey={
+            provider === "grok" ? "credentials.localEmptyHintDualGrok" : undefined
+          }
         />
       )}
 
@@ -170,6 +180,19 @@ export function ProviderQuotaSection({
       {provider === "gemini" && firstRoundDone && !refreshing && !quotaError && quotaEntries.length === 0 && (
         <div className="p-card--frame p-crednote"><p>{t("credentials.guide.gemini")}</p></div>
       )}
+      {/* Grok 没有任何本地登录或手动 Token：空态凭证卡负责说明两条入口，
+          这里明确「已确认没有可用账号」，避免把「未配置」误读成还在查询 */}
+      {provider === "grok" &&
+        credentials[provider] !== undefined &&
+        firstRoundDone &&
+        !refreshing &&
+        !quotaError &&
+        quotaEntries.length === 0 &&
+        !hasCreds && (
+          <div className="p-card--frame p-crednote">
+            <p>{t("credentials.grokNoAccount")}</p>
+          </div>
+        )}
       {quotaEntries.map((entry) => (
         <QuotaEntryCard key={entry.credentialId} entry={entry} provider={provider} accent={accent} />
       ))}

@@ -1160,6 +1160,66 @@ try {
   );
   assert.doesNotMatch(renderCredits(null), /100%|p-qcard__ringnum/);
   assert.match(renderCredits(0), /100%/);
+  // Grok 的本地 CLI 登录与手动 Token 是两条并列来源：卡头要标明来源，
+  // 登录失效、登录过期、查询失败与额度周期重置必须各自可辨。
+  const grokEntry = (credentialId, status = "ok", extras = {}) => ({
+    credentialId, label: credentialId === "local" ? "Grok CLI 账号" : "Grok manual",
+    status, updatedAt: 1000, windows: [], ...extras,
+  });
+  const renderGrokCard = (entry, locale) => renderWithLocale(QuotaEntryCard, {
+    provider: "grok", accent: "#1d9bf0", entry,
+  }, locale);
+  const grokCopy = {
+    zh: {
+      local: "本地登录", manual: "手动 Token", loginExpired: "登录已过期",
+      loginInvalid: "登录失效", queryFailed: "查询失败",
+      reset: "额度周期已重置", pending: "待接入",
+      noCurrent: /暂无当前额度/,
+    },
+    en: {
+      local: "Local login", manual: "Manual Token", loginExpired: "Login expired",
+      loginInvalid: "Login invalid", queryFailed: "Query failed",
+      reset: "Quota period reset", pending: "Pending",
+      noCurrent: /No current quota/,
+    },
+  };
+  for (const [locale, copy] of Object.entries(grokCopy)) {
+    const local = renderGrokCard(grokEntry("local"), locale);
+    assert.ok(local.includes('data-quota-source="local"') && local.includes(copy.local),
+      `Missing ${locale} Grok local source badge`);
+    const manual = renderGrokCard(grokEntry("manual"), locale);
+    assert.ok(manual.includes('data-quota-source="manual"') &&
+      manual.includes(copy.manual) && !manual.includes(copy.local),
+    `Grok manual source badge wrong in ${locale}`);
+    const pending = renderGrokCard(grokEntry("local", "pending", {
+      message: "Grok 登录态不可用",
+    }), locale);
+    assert.ok(pending.includes(copy.loginInvalid) && !pending.includes(copy.pending),
+      `Grok invalid login was not distinguished in ${locale}`);
+    const expired = renderGrokCard(grokEntry("local", "expired", {
+      message: "Token 已过期，请重新运行 grok login",
+    }), locale);
+    assert.ok(expired.includes(copy.loginExpired),
+      `Grok expired login was not distinguished in ${locale}`);
+    const failed = renderGrokCard(grokEntry("local", "error", {
+      message: "Grok 额度网络错误",
+    }), locale);
+    assert.ok(failed.includes(copy.queryFailed),
+      `Grok query failure was not distinguished in ${locale}`);
+    const reset = renderGrokCard(grokEntry("local", "ok", {
+      windows: [{ key: "weekly", usedPercent: 20, resetsAt: 1000 }],
+    }), locale);
+    assert.ok(reset.includes(copy.reset) && !copy.noCurrent.test(reset),
+      `Grok quota reset was not distinguished in ${locale}`);
+  }
+  for (const key of [
+    "credentials.grokLoginExpired", "credentials.grokLoginInvalid",
+    "credentials.grokQuotaResetHint", "credentials.grokNoAccount",
+    "credentials.sourceLocalLogin", "credentials.sourceManualToken",
+    "credentials.localEmptyTitleDualGrok", "credentials.localEmptyHintDualGrok",
+  ]) {
+    for (const lang of [zh, en]) assert(lang[key], `Missing ${key}`);
+  }
   const creditOnly = renderClaude(25, 100);
   assert.match(creditOnly, /75%/);
   assert.match(creditOnly, /\$25\.00/);
@@ -1173,6 +1233,12 @@ try {
   assert(agents.PRESENCE_PROVIDERS.includes("gemini"));
   assert(agents.CREDENTIAL_AGENTS.includes("gemini"));
   assert(!agents.canAddCredential("gemini"));
+  // Grok: local CLI login and manual Tokens are parallel sources.
+  assert(agents.isLocalAgent("grok"));
+  assert(agents.isDualModeAgent("grok"));
+  assert(agents.canAddCredential("grok"));
+  assert.equal(agents.localOnlyMode("grok", false), true);
+  assert.equal(agents.localOnlyMode("grok", true), false);
   assert(agents.isLocalCollectAgent("gemini"));
   assert(overview.USAGE_AGENT_IDS.includes("gemini"));
   assert(logs.LOG_SOURCES.includes("gemini"));

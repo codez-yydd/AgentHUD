@@ -31,6 +31,7 @@ let copilotReads = 0;
 let grokQuotaEntries = [];
 let grokManualCredentials = [];
 let grokQuotaCalls = 0;
+let failGrokQuota = false;
 const copilotPlanByPeriod = { first: "enterprise", other: "proPlus", new: "max" };
 const openedUrls = [];
 let delayCopilotRead = false;
@@ -148,6 +149,7 @@ mockIPC(async (cmd, args) => {
   }
   if (cmd === "get_provider_quota" && args.provider === "grok") {
     grokQuotaCalls++;
+    if (failGrokQuota) throw Error("Grok quota unavailable");
     return grokQuotaEntries;
   }
   if (cmd === "refresh_cli_quota") {
@@ -1569,8 +1571,28 @@ async function checkGrokQuotaPanel(shell) {
 
   const zh = document.documentElement.lang.toLowerCase().startsWith("zh");
   const copy = zh
-    ? { weekly: "本周", monthly: "本月", credits: "积分" }
-    : { weekly: "Weekly", monthly: "Monthly", credits: "Credits" };
+    ? {
+        weekly: "本周", monthly: "本月", credits: "积分",
+        sourceLocal: "本地登录", sourceManual: "手动 Token",
+        loginExpired: "登录已过期", loginInvalid: "登录失效",
+        queryFailed: "查询失败", pending: "待接入",
+        localEmptyTitle: "使用本地登录或手动 Token",
+        oldEmptyTitle: "还没有添加凭证",
+        addCredential: "添加凭证",
+        noAccount: "未检测到 Grok 本地登录",
+        quotaReset: /额度周期已重置/,
+      }
+    : {
+        weekly: "Weekly", monthly: "Monthly", credits: "Credits",
+        sourceLocal: "Local login", sourceManual: "Manual Token",
+        loginExpired: "Login expired", loginInvalid: "Login invalid",
+        queryFailed: "Query failed", pending: "Pending",
+        localEmptyTitle: "Use local login or a manual Token",
+        oldEmptyTitle: "No credentials yet",
+        addCredential: "Add credential",
+        noAccount: "No Grok local login",
+        quotaReset: /Quota period reset/,
+      };
   const localLabel = "Grok CLI 账号";
   const manualCredential = (id, label) => ({
     id, label, kind: "token", maskedSecret: `${id}***`,
@@ -1631,6 +1653,12 @@ async function checkGrokQuotaPanel(shell) {
     assert(root, "Missing Grok panel content");
     return root;
   };
+  const refreshGrok = async () => {
+    const button = shell.querySelector(".panel-body .p-pagehead__end .toolbar-btn");
+    assert(button && !button.disabled, "Missing Grok panel refresh button");
+    button.click();
+    await pause(320);
+  };
   const card = label => [...content().querySelectorAll(".p-qcard")].find(
     node => node.querySelector(".p-qcard__titletext")?.textContent === label
   );
@@ -1640,7 +1668,6 @@ async function checkGrokQuotaPanel(shell) {
   const rowPct = (node, label) =>
     row(node, label)?.querySelector(".p-qrow__pct")?.textContent.trim();
   const balance = node => node.querySelector(".p-qbal__num")?.textContent.trim();
-  const noCurrent = /暂无当前额度|No current quota/;
   assert(tab.getAttribute("aria-pressed") === "true" && grokQuotaCalls === 1,
     "Opening Grok did not load quota once");
 
@@ -1652,28 +1679,30 @@ async function checkGrokQuotaPanel(shell) {
   assert(rowPct(cli, copy.weekly) === "80%" &&
     row(cli, copy.monthly)?.textContent.includes("3.25 $") &&
     cli.querySelectorAll(".p-qrow").length === 2 &&
+    cli.querySelector('[data-quota-source="local"]')?.textContent === copy.sourceLocal &&
     cli.querySelector(".p-qcard__ringnum")?.textContent.trim() === "65%" &&
     cli.querySelector(".p-qcard__leftname")?.textContent.includes(copy.credits) &&
     !cli.textContent.includes("20%") && !cli.textContent.includes("4.5 $"),
   "Valid or undated Grok windows were dropped or expired windows remained");
   assert(cli.textContent.includes("SuperGrok") && cli.textContent.includes("Local note") &&
     balance(cli) === "$12.50" &&
-    !cli.querySelector(".p-chip--warn, .p-chip--danger") && !noCurrent.test(cli.textContent),
+    !cli.querySelector(".p-chip--warn, .p-chip--danger") && !copy.quotaReset.test(cli.textContent),
   "Expired Grok windows damaged card metadata or notice");
   assert(row(manual, copy.monthly)?.textContent.includes("30 $") &&
     !manual.querySelector(".p-qcard__ringnum") && manual.textContent.includes("Manual plan") &&
     manual.textContent.includes("Manual note") &&
+    manual.querySelector('[data-quota-source="manual"]')?.textContent === copy.sourceManual &&
     balance(manual) === "$8.25" &&
-    !manual.querySelector(".p-chip--warn, .p-chip--danger") && !noCurrent.test(manual.textContent),
+    !manual.querySelector(".p-chip--warn, .p-chip--danger") && !copy.quotaReset.test(manual.textContent),
   "Manual Grok window or metadata was lost");
-  assert(empty.textContent.includes("Empty note") && !noCurrent.test(empty.textContent) &&
+  assert(empty.textContent.includes("Empty note") && !copy.quotaReset.test(empty.textContent) &&
     !empty.querySelector(".p-qrow, .p-qcard__ring"),
   "Windowless Grok entry showed a refresh hint");
   assert(failure.querySelector(".p-chip--danger") &&
     failure.querySelector(".p-qcard__notice--danger")?.textContent.includes("Grok request failed") &&
     failure.querySelector(".p-qcard__ringnum")?.textContent.trim() === "75%" &&
     failure.querySelector(".p-qcard__leftname")?.textContent.includes(copy.weekly) &&
-    !failure.textContent.includes("40%") && !noCurrent.test(failure.textContent),
+    !failure.textContent.includes("40%") && !copy.quotaReset.test(failure.textContent),
   "Grok error status, message or active window changed");
 
   await pause(2200);
@@ -1688,14 +1717,14 @@ async function checkGrokQuotaPanel(shell) {
   const manualNotice = manual?.querySelector(".p-qcard__notice--neutral")?.textContent ?? "";
   assert(manual && !manual.querySelector(".p-qrow, .p-qcard__ring") &&
     !manual.querySelector(".p-chip--warn, .p-chip--danger") &&
-    manualNotice.includes("Manual note") && noCurrent.test(manualNotice) &&
+    manualNotice.includes("Manual note") && copy.quotaReset.test(manualNotice) &&
     manual.textContent.includes("Manual plan") &&
     balance(manual) === "$8.25",
   "All-expired Grok card lost its neutral refresh hint or metadata");
   const emptyLater = card("Grok empty");
   const errorLater = card("Grok error");
-  assert(emptyLater && errorLater && !noCurrent.test(emptyLater.textContent) &&
-    !noCurrent.test(errorLater.textContent) &&
+  assert(emptyLater && errorLater && !copy.quotaReset.test(emptyLater.textContent) &&
+    !copy.quotaReset.test(errorLater.textContent) &&
     errorLater.querySelector(".p-qcard__ringnum")?.textContent.trim() === "75%" &&
     errorLater.querySelector(".p-qcard__leftname")?.textContent.includes(copy.weekly) &&
     errorLater.querySelector(".p-chip--danger") &&
@@ -1710,7 +1739,7 @@ async function checkGrokQuotaPanel(shell) {
   reopenedTab.click();
   await pause(180);
   manual = card("Grok manual");
-  assert(manual && !manual.querySelector(".p-qrow") && noCurrent.test(manual.textContent) &&
+  assert(manual && !manual.querySelector(".p-qrow") && copy.quotaReset.test(manual.textContent) &&
     grokQuotaCalls === 1,
   "Reopening Grok restored expired cached windows or refetched");
 
@@ -1727,11 +1756,115 @@ async function checkGrokQuotaPanel(shell) {
   manual = card("Grok manual");
   assert(grokQuotaCalls === 2 && card(localLabel) &&
     manual && row(manual, copy.monthly)?.textContent.includes("12.25 $") &&
-    !noCurrent.test(manual.textContent) && manual.textContent.includes("Manual note") &&
+    !copy.quotaReset.test(manual.textContent) && manual.textContent.includes("Manual note") &&
     manual.textContent.includes("Manual plan") &&
     balance(manual) === "$8.25" &&
     !manual.querySelector(".p-chip--warn, .p-chip--danger"),
   "Fresh Grok data did not restore the window or preserve metadata");
+
+  // Local-only account: the credential card must not claim there are no
+  // credentials or ask for a Token again; the local quota card and the add
+  // entry stay visible.
+  const localOnly = grokQuotaEntries.find(entry => entry.credentialId === "local");
+  grokManualCredentials = [];
+  grokQuotaEntries = [localOnly];
+  await refreshGrok();
+  let credentialsEmpty = content().querySelector(".p-credempty");
+  assert(credentialsEmpty &&
+    credentialsEmpty.textContent.includes(copy.localEmptyTitle) &&
+    !credentialsEmpty.textContent.includes(copy.oldEmptyTitle) &&
+    credentialsEmpty.textContent.includes("grok login") &&
+    credentialsEmpty.querySelector(".p-credempty__add")?.textContent === copy.addCredential &&
+    card(localLabel)?.querySelector('[data-quota-source="local"]')?.textContent === copy.sourceLocal &&
+    !content().querySelector(".p-credrow"),
+  "Local-only Grok was shown as having no account");
+
+  // Login invalid: pending is specific to a broken local login for Grok; it
+  // must read as an invalid login, not as a not-yet-integrated provider.
+  grokQuotaEntries = [{
+    credentialId: "local", label: localLabel, status: "pending",
+    updatedAt: Date.now(), windows: [],
+    message: "Grok 登录态不可用，请在终端重新运行 grok login",
+  }];
+  await refreshGrok();
+  let localCard = card(localLabel);
+  assert(localCard && localCard.textContent.includes(copy.loginInvalid) &&
+    !localCard.textContent.includes(copy.pending) &&
+    localCard.textContent.includes("grok login") &&
+    localCard.querySelector('[data-quota-source="local"]') &&
+    !copy.quotaReset.test(localCard.textContent),
+  "Invalid Grok login was confused with pending integration");
+
+  // Login expired is distinct from a quota period reset.
+  grokQuotaEntries = [{
+    credentialId: "local", label: localLabel, status: "expired",
+    updatedAt: Date.now(), windows: [],
+    message: "Token 已过期，请重新运行 grok login",
+  }];
+  await refreshGrok();
+  localCard = card(localLabel);
+  assert(localCard && localCard.querySelector(".p-chip--warn")?.textContent === copy.loginExpired &&
+    !localCard.textContent.includes(copy.loginInvalid) &&
+    !copy.quotaReset.test(localCard.textContent),
+  "Expired Grok login was confused with another state");
+
+  // Network/query failure is an error card, not a login failure.
+  grokQuotaEntries = [{
+    credentialId: "local", label: localLabel, status: "error",
+    updatedAt: Date.now(), windows: [],
+    message: "Grok 额度网络错误",
+  }];
+  await refreshGrok();
+  localCard = card(localLabel);
+  assert(localCard && localCard.querySelector(".p-chip--danger")?.textContent === copy.queryFailed &&
+    localCard.textContent.includes("Grok 额度网络错误") &&
+    !localCard.textContent.includes(copy.loginExpired) &&
+    !localCard.textContent.includes(copy.loginInvalid) &&
+    !copy.quotaReset.test(localCard.textContent),
+  "Grok network failure was confused with login or quota reset");
+
+  // Switching the CLI login must replace the old local card.
+  const switchedLabel = `${localLabel}（new@example.invalid）`;
+  grokQuotaEntries = [{
+    credentialId: "local", label: switchedLabel, status: "ok",
+    updatedAt: Date.now(), windows: [monthlyAmount(1, Date.now() + 86400000)],
+  }];
+  await refreshGrok();
+  assert(card(switchedLabel) && !card(localLabel),
+    "Switched Grok login left the old local account on screen");
+
+  // A failed command must drop the unverifiable local account (saved manual
+  // credentials would remain); with no manual credentials the panel becomes
+  // an error banner, not a stale account card.
+  failGrokQuota = true;
+  await refreshGrok();
+  const failureBanner = content().querySelector(".p-quotaerr");
+  assert(!card(switchedLabel) && failureBanner &&
+    failureBanner.textContent.includes("Grok quota unavailable"),
+  "Failed Grok refresh kept a stale local account");
+  failGrokQuota = false;
+  grokQuotaEntries = [{
+    credentialId: "local", label: switchedLabel, status: "ok",
+    updatedAt: Date.now(), windows: [monthlyAmount(1, Date.now() + 86400000)],
+  }];
+  await refreshGrok();
+  assert(card(switchedLabel) && !content().querySelector(".p-quotaerr"),
+    "Recovered Grok query did not restore the local card");
+
+  // No local login and no manual Token: explicit onboarding remains.
+  grokQuotaEntries = [];
+  grokManualCredentials = [];
+  await refreshGrok();
+  credentialsEmpty = content().querySelector(".p-credempty");
+  const noAccountNote = [...content().querySelectorAll(".p-crednote")]
+    .find(node => node.textContent.includes(copy.noAccount));
+  assert(credentialsEmpty &&
+    credentialsEmpty.textContent.includes(copy.localEmptyTitle) &&
+    !credentialsEmpty.textContent.includes(copy.oldEmptyTitle) &&
+    credentialsEmpty.querySelector(".p-credempty__add") &&
+    noAccountNote && !content().querySelectorAll(".p-qcard").length &&
+    !content().querySelector(".p-quotaerr"),
+  "Grok without any account lost its onboarding");
 }
 
 async function run() {

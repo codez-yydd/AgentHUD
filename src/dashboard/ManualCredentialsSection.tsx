@@ -239,7 +239,7 @@ export function ManualCredentialsSection() {
       setConfirmRemove(null);
       // 删到最后一条凭证：回退该服务的展示偏好，悬浮窗 tab 不再因残留的
       // 「有凭证自动开启」而常驻（与悬浮窗卡片同一套豁免：kimi 纯偏好型、
-      // 双数据源型的 tab 显隐不随凭证走）
+      // 含本地登录态的双数据源型 tab 显隐不随手动凭证走）
       if (
         (lists[row.service.id]?.length ?? 0) === 1 &&
         isCredentialAgent(row.service.id) &&

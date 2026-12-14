@@ -164,11 +164,14 @@ export function isCredentialAgent(id: string): id is CredentialAgentId {
  * gemini（Gemini CLI 的 OAuth 登录态）与 opencodego 同属本地直读型；
  * minimax 自合并 MiniMax Code 本地用量（~/.minimax）后也归此类——用量来自本地
  * 库，凭证只决定「有没有套餐额度卡」。
+ * grok 的本地来源是 `~/.grok/auth.json` 的 CLI 登录态：没有手动 Token 也能
+ * 直接查询额度，凭证卡此时只是「手动 Token」入口，不能按无账号展示。
  */
 export const LOCAL_AGENTS: readonly CredentialAgentId[] = [
   "opencodego",
   "gemini",
   "minimax",
+  "grok",
 ];
 
 /** id 是否属于本地型 provider（GenericQuotaPanel 据此切换凭证卡空态文案）。 */
@@ -185,6 +188,8 @@ export function isLocalAgent(id: string): boolean {
  * - minimax：本地 ~/.minimax 读的是 MiniMax Code 的逐次调用用量；套餐额度
  *   （5h + 周窗口）是另一条路，由已存的 sk-cp- Key 查官方接口得到——两条
  *   链路在面板里并列展示，缺任一条都不影响另一条。
+ * - grok：本地 ~/.grok/auth.json 的 CLI 登录态与手动添加的 Token 是两条
+ *   并列凭证路径，任一存在即可查询，同 secret 的手动 Token 由后端去重。
  * 这类 provider 的**双源能力**与**双源入口**都保留：后端按 OR 语义查询，
  * 面板底部的手动 API Key 录入区（ProviderAccountsSection）与「＋添加服务」
  * 浮层都能新增凭证——没装 CLI 只想用 Key 的用户正是靠它们拿到数据
@@ -193,6 +198,7 @@ export function isLocalAgent(id: string): boolean {
 export const DUAL_MODE_AGENTS: readonly CredentialAgentId[] = [
   "opencodego",
   "minimax",
+  "grok",
 ];
 
 /** id 是否属于双数据源 provider（凭证入口据此放行）。 */

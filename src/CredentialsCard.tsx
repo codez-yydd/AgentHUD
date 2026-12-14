@@ -66,6 +66,10 @@ interface CredentialsCardProps {
    *  是 OpenCode 口径；MiniMax Code 等其它双源 provider 传自己的键，
    *  避免在自家面板上出现「可安装 OpenCode CLI」的错位引导）。 */
   dualHintKey?: MessageKey;
+  /** 覆盖双数据源空态标题（缺省 credentials.localEmptyTitleDual）。Grok
+   *  的本地登录可能已经生效，空态标题不能写「尚未检测到本地数据」，改以
+   *  「本地登录或手动 Token」描述两条入口。 */
+  dualTitleKey?: MessageKey;
 }
 
 /**
@@ -82,6 +86,7 @@ export function CredentialsCard({
   regionOptions,
   optional = false,
   dualHintKey = "credentials.localEmptyHintDual",
+  dualTitleKey = "credentials.localEmptyTitleDual",
 }: CredentialsCardProps) {
   const { t } = useI18n();
   const { credentials, refreshCredentials } = useDataCache();
@@ -200,8 +205,9 @@ export function CredentialsCard({
       // tab 不再因残留的「有凭证自动开启」而常驻（设置页可随时手动重开）。
       // kimi 属纯偏好控制的首批 provider（tab 承载本地 CLI 主面板），
       // 删凭证不影响其 tab 显隐（见 PURE_PREFERENCE_AGENTS）；
-      // 双数据源 provider（opencodego）同理豁免：本地 opencode.db 仍在时删掉
-      // API Key 不该把 tab 一起收起，故显隐交由用户与 presence 决定
+      // 双数据源 provider（opencodego、grok）同理豁免：本地数据源或 CLI
+      // 登录态仍在时删掉手动 Key/Token 不该把 tab 一起收起，故显隐交由
+      // 用户与 presence 决定
       if (
         entries.length === 1 &&
         isCredentialAgent(provider) &&
@@ -283,7 +289,7 @@ export function CredentialsCard({
                 {localOnly
                   ? t(
                       isDualModeAgent(provider)
-                        ? "credentials.localEmptyTitleDual"
+                        ? dualTitleKey
                         : "credentials.localEmptyTitle"
                     )
                   : t("credentials.emptyTitle")}
