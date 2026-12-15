@@ -23,11 +23,17 @@
 //!   不得当作已用量；已用量 = total - usage_count；
 //! - 百分比一律以 `*_remaining_percent` 为准：usedPercent = 100 - 剩余百分比；
 //!   缺失时用 (total - usage_count)/total 计数回退；
-//! - `start_time/end_time/remains_time` 是 epoch 秒或毫秒（>10^12 判毫秒）
-//!   自适应；窗口重置时间 = end_time（或 now + remains_time 兜底）。
+//! - 重置时间优先取绝对结束时间：interval 用 `end_time`，weekly 用
+//!   `weekly_end_time`；绝对时间兼容 epoch 秒/毫秒（>10^12 判毫秒），已过期
+//!   的结束时间也原样保留，绝不被倒计时覆盖。
+//! - 周窗口没有结束时间时保留旧回退 `weekly_start_time + 7 天`；两者都缺
+//!   才用各自的 `remains_time` / `weekly_remains_time` 作为相对倒计时。
+//!   倒计时默认按毫秒（MiniMax-AI/cli #165 样例 14,998,196 / 547,798,196），只有存在
+//!   秒级 `start_time` 且数值很短、单位确有歧义时才按旧秒值兼容；无证据的
+//!   小值宁可只保留额度、不填重置时间。
 //!
 //! 窗口映射：model_remains 多条时取剩余百分比最低（最接近耗尽）的一条做
-//! 主窗口，其余忽略；primary key="interval"（title「当前窗口」，5h 由
+//! 主窗口，其余忽略；primary key="interval"（title「当前窗口」，5h/24h 由
 //! end-start 可推断但 title 固定），secondary key="weekly"（title「本周」；
 //! title 为硬编码中文，前端 QuotaEntryCard 按 window.key 做 i18n 映射）。
 //! status_code==1004 或 status_msg 含 "cookie"/"login" 或 HTTP 401/403 →
@@ -151,14 +157,86 @@ fn fetch_remains_with_fallback(
     primary
 }
 
-/// epoch 秒/毫秒自适应（纯函数）：>10^12 视为毫秒，否则按秒 ×1000，
-/// 统一归一为毫秒时间戳（前端 resetsAt/展示均为 ms 口径）。
-fn epoch_to_ms(raw: f64) -> i64 {
-    if raw > 1_000_000_000_000.0 {
-        raw as i64
-    } else {
-        (raw * 1000.0) as i64
+/// 前端 resetsAt/展示统一为毫秒；绝对时间 >10^12 按毫秒，否则按秒 ×1000。
+const MAX_ABSOLUTE_MS: f64 = 8_640_000_000_000_000.0;
+const EPOCH_MILLIS_THRESHOLD: f64 = 1_000_000_000_000.0;
+const EPOCH_SECONDS_MIN: f64 = 1_000_000_000.0;
+const MAX_INTERVAL_COUNTDOWN_MS: i64 = 24 * 60 * 60 * 1000;
+const WEEK_MS: i64 = 7 * 86_400_000;
+
+/// 绝对 epoch 秒/毫秒 → 毫秒。拒绝负数、非有限值、超出展示范围与溢出。
+fn absolute_ms(raw: f64) -> Option<i64> {
+    if !raw.is_finite() || raw <= 0.0 {
+        return None;
     }
+    let ms = if raw > EPOCH_MILLIS_THRESHOLD {
+        raw
+    } else {
+        raw * 1000.0
+    };
+    if !ms.is_finite() || ms < 1.0 || ms >= MAX_ABSOLUTE_MS {
+        return None;
+    }
+    Some(ms as i64)
+}
+
+/// start_time 自身的 epoch 单位，可作为同窗口倒计时单位的佐证。
+#[derive(Clone, Copy)]
+enum EpochScale {
+    Seconds,
+    Milliseconds,
+    Unknown,
+}
+
+fn start_epoch_scale(raw: Option<f64>) -> EpochScale {
+    match raw {
+        Some(value)
+            if value.is_finite()
+                && value >= EPOCH_SECONDS_MIN
+                && value < EPOCH_MILLIS_THRESHOLD =>
+        {
+            EpochScale::Seconds
+        }
+        Some(value)
+            if value.is_finite()
+                && value >= EPOCH_MILLIS_THRESHOLD
+                && value < MAX_ABSOLUTE_MS =>
+        {
+            EpochScale::Milliseconds
+        }
+        _ => EpochScale::Unknown,
+    }
+}
+
+/// 相对倒计时 → 毫秒。新接口明确是毫秒；短值可能是旧接口秒值，但只有在
+/// 秒级 start_time 佐证时才转换。秒级起点超过窗口上限不降级为毫秒；无单位
+/// 证据的短值返回 None，不猜精确时间。
+fn countdown_ms(raw: f64, max_ms: i64, start_scale: EpochScale) -> Option<i64> {
+    if !raw.is_finite() || raw <= 0.0 {
+        return None;
+    }
+    let max_sec = (max_ms / 1000) as f64;
+    let ms = match start_scale {
+        EpochScale::Seconds if raw <= max_sec => raw * 1000.0,
+        EpochScale::Seconds => return None,
+        EpochScale::Milliseconds if raw <= max_ms as f64 => raw,
+        EpochScale::Milliseconds => return None,
+        EpochScale::Unknown if raw > max_sec && raw <= max_ms as f64 => raw,
+        EpochScale::Unknown => return None,
+    };
+    if !ms.is_finite() || ms < 1.0 || ms > max_ms as f64 {
+        return None;
+    }
+    Some(ms as i64)
+}
+
+fn countdown_reset_ms(
+    raw: Option<f64>,
+    now_ms: i64,
+    max_ms: i64,
+    start_scale: EpochScale,
+) -> Option<i64> {
+    now_ms.checked_add(countdown_ms(raw?, max_ms, start_scale)?)
 }
 
 /// 只接受可换算的读数。usage_count 在这两个窗口都表示剩余次数。
@@ -190,7 +268,7 @@ fn model_window(model: &serde_json::Value, key: &str, title: &str) -> Option<Pro
 }
 
 /// 优先选当前窗口剩余最少的模型。只有周额度时按周额度选择，始终保留同一模型的窗口。
-fn primary_windows(models: &[serde_json::Value]) -> Vec<ProviderQuotaWindow> {
+fn primary_windows(models: &[serde_json::Value], now_ms: i64) -> Vec<ProviderQuotaWindow> {
     let selected = models
         .iter()
         .filter_map(|model| {
@@ -207,20 +285,38 @@ fn primary_windows(models: &[serde_json::Value]) -> Vec<ProviderQuotaWindow> {
     let Some((model, mut interval, mut weekly, _)) = selected else {
         return vec![];
     };
-    let time_ms = |key: &str| {
-        model
-            .get(key)
-            .and_then(parse_flexible_f64)
-            .filter(|n| n.is_finite() && *n > 0.0)
-            .map(epoch_to_ms)
-            .filter(|ms| *ms > 0 && *ms < 8_640_000_000_000_000)
-    };
+    let number = |key: &str| model.get(key).and_then(parse_flexible_f64);
     if let Some(win) = &mut interval {
-        win.resets_at =
-            time_ms("end_time").or_else(|| now_ms().checked_add(time_ms("remains_time")?));
+        let start_scale = start_epoch_scale(number("start_time"));
+        win.resets_at = number("end_time")
+            .and_then(absolute_ms)
+            .or_else(|| countdown_reset_ms(
+                number("remains_time"),
+                now_ms,
+                MAX_INTERVAL_COUNTDOWN_MS,
+                start_scale,
+            ));
     }
     if let Some(win) = &mut weekly {
-        win.resets_at = time_ms("weekly_start_time").and_then(|ms| ms.checked_add(7 * 86_400_000));
+        let weekly_start_raw = number("weekly_start_time");
+        let weekly_start_plus_week = weekly_start_raw
+            .and_then(absolute_ms)
+            .and_then(|ms| ms.checked_add(WEEK_MS))
+            .filter(|ms| *ms > 0 && (*ms as f64) < MAX_ABSOLUTE_MS);
+        let start_scale = if weekly_start_plus_week.is_some() {
+            start_epoch_scale(weekly_start_raw)
+        } else {
+            EpochScale::Unknown
+        };
+        win.resets_at = number("weekly_end_time")
+            .and_then(absolute_ms)
+            .or(weekly_start_plus_week)
+            .or_else(|| countdown_reset_ms(
+                number("weekly_remains_time"),
+                now_ms,
+                WEEK_MS,
+                start_scale,
+            ));
     }
     interval.into_iter().chain(weekly).collect()
 }
@@ -301,7 +397,7 @@ fn entry_from_raw(
     else {
         return fail("error", "MiniMax 额度响应缺少 model_remains".to_string());
     };
-    let windows = primary_windows(models);
+    let windows = primary_windows(models, now_ms());
     if windows.is_empty() {
         return fail("error", "MiniMax 未返回有效的额度读数".to_string());
     }
@@ -609,6 +705,13 @@ mod tests {
         Ok((200, Some(body.to_string())))
     }
 
+    fn window_reset(model: serde_json::Value, key: &str, now: i64) -> Option<i64> {
+        primary_windows(&[model], now)
+            .into_iter()
+            .find(|window| window.key == key)
+            .and_then(|window| window.resets_at)
+    }
+
     /// 任务给定的样例响应（成功路径：双窗口 + 百分比反推 + 秒级时间戳）。
     const SAMPLE_BODY: &str = r#"{
         "base_resp": {"status_code": 0, "status_msg": ""},
@@ -724,11 +827,14 @@ mod tests {
         assert_eq!(interval.resets_at, None);
     }
 
-    /// 时间戳秒/毫秒自适应（>10^12 判毫秒）。
+    /// 绝对时间戳秒/毫秒自适应（>10^12 判毫秒），并拒绝脏值。
     #[test]
     fn epoch_seconds_and_ms_adaptive() {
-        assert_eq!(epoch_to_ms(1_730_018_000.0), 1_730_018_000_000);
-        assert_eq!(epoch_to_ms(1_730_018_000_000.0), 1_730_018_000_000);
+        assert_eq!(absolute_ms(1_730_018_000.0), Some(1_730_018_000_000));
+        assert_eq!(absolute_ms(1_730_018_000_000.0), Some(1_730_018_000_000));
+        for invalid in [-1.0, f64::NAN, f64::INFINITY, 1e20, MAX_ABSOLUTE_MS] {
+            assert_eq!(absolute_ms(invalid), None, "invalid absolute time={invalid}");
+        }
 
         // end_time 直接给毫秒 → 原样保留
         let raw = ok_raw(
@@ -740,6 +846,241 @@ mod tests {
         );
         let entry = entry_from_raw(CRED_ID, LABEL, None, &raw);
         assert_eq!(entry.windows[0].resets_at, Some(1_730_018_000_000));
+    }
+
+    /// 倒计时按毫秒处理，不能当 epoch 秒再乘 1000（MiniMax-AI/cli #165 样例）。
+    #[test]
+    fn countdown_milliseconds_are_not_scaled() {
+        let now = 1_800_000_000_000;
+        assert_eq!(
+            window_reset(
+                serde_json::json!({
+                    "current_interval_total_count": 100,
+                    "current_interval_usage_count": 10,
+                    "current_interval_remaining_percent": 90,
+                    "remains_time": 14_998_196
+                }),
+                "interval",
+                now
+            ),
+            Some(now + 14_998_196)
+        );
+        assert_eq!(
+            window_reset(
+                serde_json::json!({
+                    "current_weekly_total_count": 100,
+                    "current_weekly_usage_count": 10,
+                    "current_weekly_remaining_percent": 90,
+                    "weekly_remains_time": 547_798_196
+                }),
+                "weekly",
+                now
+            ),
+            Some(now + 547_798_196)
+        );
+        // 溢出后的周起点不能佐证短倒计时单位。
+        assert_eq!(
+            window_reset(
+                serde_json::json!({
+                    "current_weekly_total_count": 100,
+                    "current_weekly_usage_count": 10,
+                    "current_weekly_remaining_percent": 90,
+                    "weekly_start_time": 8_639_999_999_999_999_i64,
+                    "weekly_remains_time": 7200
+                }),
+                "weekly",
+                now
+            ),
+            None
+        );
+    }
+
+    /// MiniMax 日窗口（24h）：缺 end_time 时 23,965,834 毫秒倒计时必须保留。
+    #[test]
+    fn daily_interval_without_end_uses_millisecond_countdown() {
+        let now = 1_800_000_000_000;
+        assert_eq!(
+            window_reset(
+                serde_json::json!({
+                    "current_interval_total_count": 100,
+                    "current_interval_usage_count": 10,
+                    "current_interval_remaining_percent": 90,
+                    "start_time": 1_780_848_000_000_i64,
+                    "remains_time": 23_965_834
+                }),
+                "interval",
+                now
+            ),
+            Some(now + 23_965_834)
+        );
+    }
+
+    /// 亚毫秒绝对时间/倒计时截断后为 0 必须拒绝。
+    #[test]
+    fn sub_millisecond_values_do_not_truncate_to_zero() {
+        let now = 1_800_000_000_000;
+        assert_eq!(absolute_ms(0.00001), None);
+        for scale in [
+            EpochScale::Seconds,
+            EpochScale::Milliseconds,
+            EpochScale::Unknown,
+        ] {
+            assert_eq!(
+                countdown_ms(0.00001, MAX_INTERVAL_COUNTDOWN_MS, scale),
+                None
+            );
+        }
+        assert_eq!(
+            window_reset(
+                serde_json::json!({
+                    "current_interval_total_count": 100,
+                    "current_interval_usage_count": 10,
+                    "current_interval_remaining_percent": 90,
+                    "end_time": 0.00001
+                }),
+                "interval",
+                now
+            ),
+            None
+        );
+        assert_eq!(
+            window_reset(
+                serde_json::json!({
+                    "current_weekly_total_count": 100,
+                    "current_weekly_usage_count": 10,
+                    "current_weekly_remaining_percent": 90,
+                    "weekly_end_time": 0.00001
+                }),
+                "weekly",
+                now
+            ),
+            None
+        );
+    }
+
+    /// 绝对结束时间优先于倒计时，即使已过期也必须保留。
+    #[test]
+    fn absolute_end_wins_even_when_expired() {
+        let now = 1_800_000_000_000;
+        assert_eq!(
+            window_reset(
+                serde_json::json!({
+                    "current_interval_total_count": 100,
+                    "current_interval_usage_count": 10,
+                    "current_interval_remaining_percent": 90,
+                    "end_time": 1_730_018_000,
+                    "remains_time": 14_998_196
+                }),
+                "interval",
+                now
+            ),
+            Some(1_730_018_000_000)
+        );
+        assert_eq!(
+            window_reset(
+                serde_json::json!({
+                    "current_weekly_total_count": 100,
+                    "current_weekly_usage_count": 10,
+                    "current_weekly_remaining_percent": 90,
+                    "weekly_end_time": 1_730_018_000,
+                    "weekly_start_time": 1_600_000_000,
+                    "weekly_remains_time": 547_798_196
+                }),
+                "weekly",
+                now
+            ),
+            Some(1_730_018_000_000)
+        );
+    }
+
+    /// weekly_end_time 缺失才回退 weekly_start_time + 7 天，再缺才用倒计时。
+    #[test]
+    fn weekly_absolute_fallbacks_precede_countdown() {
+        let now = 1_800_000_000_000;
+        assert_eq!(
+            window_reset(
+                serde_json::json!({
+                    "current_weekly_total_count": 100,
+                    "current_weekly_usage_count": 10,
+                    "current_weekly_remaining_percent": 90,
+                    "weekly_start_time": 1_730_000_000,
+                    "weekly_remains_time": 547_798_196
+                }),
+                "weekly",
+                now
+            ),
+            Some(1_730_000_000_000 + WEEK_MS)
+        );
+        assert_eq!(
+            window_reset(
+                serde_json::json!({
+                    "current_weekly_total_count": 100,
+                    "current_weekly_usage_count": 10,
+                    "current_weekly_remaining_percent": 90,
+                    "weekly_start_time": 8_639_999_999_999_999_i64,
+                    "weekly_remains_time": 547_798_196
+                }),
+                "weekly",
+                now
+            ),
+            Some(now + 547_798_196)
+        );
+    }
+
+    /// 短倒计时单位：无 start_time 不猜；秒级 start_time 兼容旧秒值；
+    /// 毫秒级 start_time 明确按毫秒。
+    #[test]
+    fn short_countdowns_need_unit_evidence() {
+        let now = 1_800_000_000_000;
+        let interval = |extras: serde_json::Value| {
+            let mut model = serde_json::json!({
+                "current_interval_total_count": 100,
+                "current_interval_usage_count": 10,
+                "current_interval_remaining_percent": 90,
+                "remains_time": 7200
+            });
+            model.as_object_mut().unwrap().extend(
+                extras.as_object().cloned().unwrap_or_default()
+            );
+            window_reset(model, "interval", now)
+        };
+        assert_eq!(interval(serde_json::json!({})), None);
+        assert_eq!(
+            interval(serde_json::json!({"start_time": 1_730_000_000})),
+            Some(now + 7_200_000)
+        );
+        assert_eq!(
+            interval(serde_json::json!({"start_time": 1_730_000_000_000_i64})),
+            Some(now + 7_200)
+        );
+        // 秒级起点 + 超过 24h 秒数：拒绝，不能降级成 100 秒级毫秒值。
+        assert_eq!(
+            interval(serde_json::json!({
+                "start_time": 1_730_000_000,
+                "remains_time": 86_401
+            })),
+            None
+        );
+        assert_eq!(
+            window_reset(
+                serde_json::json!({
+                    "current_weekly_total_count": 100,
+                    "current_weekly_usage_count": 10,
+                    "current_weekly_remaining_percent": 90,
+                    "weekly_remains_time": 7200
+                }),
+                "weekly",
+                now
+            ),
+            None
+        );
+        for invalid in [-1.0, f64::NAN, f64::INFINITY, 1e20] {
+            assert_eq!(
+                countdown_ms(invalid, MAX_INTERVAL_COUNTDOWN_MS, EpochScale::Milliseconds),
+                None,
+                "invalid countdown={invalid}"
+            );
+        }
     }
 
     /// HTTP 401/403 → expired（假 Key 手测链路的预期分支，不做端点回退）；

@@ -125,7 +125,9 @@ interface QuotaEntryCardProps {
 }
 
 export function QuotaEntryCard(props: QuotaEntryCardProps) {
-  return props.provider === "grok" || props.provider === "opencodego" ? (
+  return props.provider === "grok" ||
+    props.provider === "opencodego" ||
+    props.provider === "minimax" ? (
     <TimedQuotaEntryCard {...props} />
   ) : (
     <QuotaEntryCardContent {...props} />
@@ -275,7 +277,7 @@ function QuotaEntryCardContent({
     ].filter(Boolean).join(" · ");
   }
   if (
-    (provider === "grok" || provider === "opencodego") &&
+    (provider === "grok" || provider === "opencodego" || provider === "minimax") &&
     entry.status === "ok" &&
     entry.windows.length > 0 &&
     windows.length === 0

@@ -525,10 +525,51 @@ try {
   assert.equal(providerQuotaFrom(
     "opencodego", [quotaEntry("local", [quotaWindow("hour5", 25)])], quotaNow
   ).remainingPct, 75);
-  // MiniMax keeps its existing source-agnostic behavior.
+  // MiniMax now expires stale interval/weekly windows; missing reset time
+  // still stays usable and account priority is unchanged.
   assert.equal(providerQuotaFrom(
     "minimax", [quotaEntry("local", [quotaWindow("interval", 25, quotaNow - 1)])], quotaNow
+  ), null);
+  assert.equal(providerQuotaFrom(
+    "minimax", [quotaEntry("local", [quotaWindow("interval", 25)])], quotaNow
   ).remainingPct, 75);
+  const minimaxPartial = providerQuotaFrom("minimax", [
+    quotaEntry("local", [
+      quotaWindow("interval", 94, quotaNow - 1),
+      quotaWindow("weekly", 12, quotaNow + 1),
+    ]),
+  ], quotaNow);
+  assert.equal(minimaxPartial.window, "weekly");
+  assert.equal(minimaxPartial.remainingPct, 88);
+  assert.equal(minimaxPartial.hour5, null);
+  assert.equal(providerQuotaFrom("minimax", [
+    quotaEntry("local", [
+      quotaWindow("interval", 25, quotaNow + 1),
+      quotaWindow("weekly", 50, quotaNow - 1),
+    ]),
+  ], quotaNow).remainingPct, 75);
+  assert.equal(preferredPlanEntry("minimax", [
+    quotaEntry("local", [quotaWindow("interval", 10, quotaNow + 1)]),
+    quotaEntry("manual-mini", [quotaWindow("weekly", 20, quotaNow + 1)]),
+  ], quotaNow).credentialId, "manual-mini");
+  const minimaxNextManual = preferredPlanEntry("minimax", [
+    quotaEntry("manual-a", [quotaWindow("interval", 94, quotaNow - 1)]),
+    quotaEntry("manual-b", [quotaWindow("weekly", 12, quotaNow + 1)]),
+  ], quotaNow);
+  assert.equal(minimaxNextManual.credentialId, "manual-b");
+  assert.deepEqual(minimaxNextManual.windows.map(w => w.key), ["weekly"]);
+  const minimaxManualA = providerQuotaFrom("minimax", [
+    quotaEntry("manual-a", [quotaWindow("interval", 10, quotaNow + 1)]),
+    quotaEntry("manual-b", [quotaWindow("weekly", 20, quotaNow + 1)]),
+  ], quotaNow);
+  assert.equal(minimaxManualA.window, "hour5");
+  assert.equal(minimaxManualA.monthly, null);
+  assert.equal(nextProviderQuotaResetAt("minimax", [
+    quotaEntry("local", [
+      quotaWindow("interval", 94, quotaNow - 1),
+      quotaWindow("weekly", 12, quotaNow + 1),
+    ]),
+  ], quotaNow), quotaNow + 1);
 
   assert.equal(nextProviderQuotaResetAt("opencodego", [
     quotaEntry("manual-a", [
@@ -564,7 +605,16 @@ try {
   ], quotaNow), true);
   assert.equal(hasValidPercentageQuota("minimax", [
     quotaEntry("local", [quotaWindow("interval", 25, quotaNow - 1)]),
+  ], quotaNow), false);
+  assert.equal(hasValidPercentageQuota("minimax", [
+    quotaEntry("local", [quotaWindow("interval", 25, quotaNow + 1)]),
   ], quotaNow), true);
+  assert.equal(hasValidPercentageQuota("minimax", [
+    quotaEntry("local", [
+      quotaWindow("interval", 25, quotaNow + 1),
+      quotaWindow("weekly", 50, quotaNow - 1),
+    ]),
+  ], quotaNow), false);
   assert(!providerRefreshFailed([], false));
   assert(!providerRefreshFailed([official], true));
   assert(providerRefreshFailed([plan("fuel", { fuel: 50 })], true, "longcat"));
@@ -705,6 +755,36 @@ try {
       grokRefreshWindow(20, grokNow + 1),
     ])],
     true, "opencodego", grokNow
+  ));
+  const minimaxRefreshEntry = (windows) => ({
+    credentialId: "local", label: "MiniMax", status: "ok", updatedAt: 1, windows,
+  });
+  const minimaxRefreshWindow = (usedPercent, resetsAt) => ({
+    key: "interval", title: "5h", usedPercent,
+    ...(resetsAt === undefined ? {} : { resetsAt }),
+  });
+  assert(providerRefreshFailed(
+    [minimaxRefreshEntry([minimaxRefreshWindow(94, grokNow - 1)])],
+    true, "minimax", grokNow
+  ));
+  assert(providerRefreshFailed(
+    [minimaxRefreshEntry([minimaxRefreshWindow(94, grokNow)])],
+    true, "minimax", grokNow
+  ));
+  assert(!providerRefreshFailed(
+    [minimaxRefreshEntry([minimaxRefreshWindow(94, grokNow + 1)])],
+    true, "minimax", grokNow
+  ));
+  assert(!providerRefreshFailed(
+    [minimaxRefreshEntry([minimaxRefreshWindow(94)])],
+    true, "minimax", grokNow
+  ));
+  assert(!providerRefreshFailed(
+    [minimaxRefreshEntry([
+      minimaxRefreshWindow(94, grokNow - 1),
+      minimaxRefreshWindow(12, grokNow + 1),
+    ])],
+    true, "minimax", grokNow
   ));
   const mixed = mergeAgentQuotaSnapshots([
     { ...snapshot("codex", 1000, "weekly", 98), login_period: "x" },
@@ -2273,6 +2353,64 @@ try {
     }
   }
 
+  const minimaxExpiredEntry = (credentialId, windows, status = "ok", message = null) => ({
+    credentialId,
+    label: credentialId === "local" ? "MiniMax 本地登录" : "MiniMax Key",
+    status, updatedAt: 1000, windows,
+    ...(message ? { message } : {}),
+  });
+  for (const [locale, lang] of [["zh", zh], ["en", en]]) {
+    const miniPartial = renderWithLocale(QuotaEntryCard, {
+      provider: "minimax", accent: "#fe5f1e",
+      entry: minimaxExpiredEntry("local", [
+        {
+          key: "interval", title: "当前窗口", usedPercent: 94,
+          used: 47, total: 50, unit: "次", resetsAt: 1000,
+        },
+        { key: "weekly", title: "本周", usedPercent: 12, resetsAt: Date.now() + 60_000 },
+      ]),
+    }, locale);
+    assert.ok(miniPartial.includes("88%") && !miniPartial.includes("6%") &&
+      !miniPartial.includes("47") && !miniPartial.includes("p-qcard__rows") &&
+      !miniPartial.includes(lang["credentials.grokQuotaResetHint"]),
+    `${locale} MiniMax detail kept an expired window or dropped valid weekly`);
+    for (const credentialId of ["local", "manual"]) {
+      const miniExpired = renderWithLocale(QuotaEntryCard, {
+        provider: "minimax", accent: "#fe5f1e",
+        entry: minimaxExpiredEntry(credentialId, [
+          {
+            key: "interval", title: "当前窗口", usedPercent: 94,
+            used: 47, total: 50, unit: "次", resetsAt: 1000,
+          },
+          {
+            key: "weekly", title: "本周", usedPercent: 12,
+            used: 121, total: 123, unit: "次", resetsAt: 1000,
+          },
+        ]),
+      }, locale);
+      assert.ok(miniExpired.includes(lang["credentials.grokQuotaResetHint"]) &&
+        !miniExpired.includes("p-qcard__ringnum") &&
+        !miniExpired.includes("p-qcard__rows") &&
+        !miniExpired.includes("100%") &&
+        !miniExpired.includes("6%") && !miniExpired.includes("88%") &&
+        !miniExpired.includes("47") && !miniExpired.includes("121"),
+      `${locale} MiniMax all-expired card fabricated an old reading`);
+    }
+    for (const [status, badgeKey, message] of [
+      ["pending", "credentials.entryPending", "MiniMax 待接入"],
+      ["expired", "credentials.entryExpired", "MiniMax Token 已过期"],
+      ["error", "credentials.entryError", "MiniMax 查询失败"],
+    ]) {
+      const failed = renderWithLocale(QuotaEntryCard, {
+        provider: "minimax", accent: "#fe5f1e",
+        entry: minimaxExpiredEntry("local", [], status, message),
+      }, locale);
+      assert.ok(failed.includes(lang[badgeKey]) && failed.includes(message) &&
+        !failed.includes(lang["credentials.grokQuotaResetHint"]),
+      `${locale} MiniMax ${status} semantics changed with provider passthrough`);
+    }
+  }
+
   const opencodeRows = (origin, period, ts) => ({
     source: "opencodego", ts, label: "本地估算", login_period: period,
     windows: [{ key: "hour5", used_pct: 20, reset_at: null }],
@@ -2411,6 +2549,37 @@ try {
   assert.ok(expiredClockCard.includes(zh["dashboard.quota.noCurrentQuota"]),
     "Expired OpenCode cockpit window was still rendered as current");
 
+  const minimaxClock = providerSeries([{
+    source: "minimax", ts: 1, label: "MiniMax", login_period: "minimax-clock",
+    windows: [
+      { key: "interval", used_pct: 94, reset_at: cockpitNow - 1 },
+      { key: "weekly", used_pct: 12, reset_at: cockpitNow + 50 },
+    ],
+  }]);
+  assert.deepEqual(
+    model.currentRowsOf(minimaxClock[0], cockpitNow).map(r => r.windowKey),
+    ["weekly"]
+  );
+  const minimaxClockSummary = model.summarizeCockpit(minimaxClock, cockpitNow);
+  assert.equal(minimaxClockSummary.windowCount, 1);
+  assert.equal(minimaxClockSummary.rows[0].remainingPct, 88);
+  assert.equal(minimaxClockSummary.riskCounts.healthy, 1);
+  assert.deepEqual(minimaxClockSummary.resets.map(r => r.windowKey), ["weekly"]);
+  assert.equal(model.remainingPointsOf(minimaxClock[0], "interval").length, 1);
+
+  const minimaxExpiredClock = providerSeries([{
+    source: "minimax", ts: 1, label: "MiniMax", login_period: "minimax-clock-expired",
+    windows: [
+      { key: "interval", used_pct: 94, reset_at: cockpitNow },
+      { key: "weekly", used_pct: 12, reset_at: cockpitNow },
+    ],
+  }]);
+  assert.deepEqual(model.currentRowsOf(minimaxExpiredClock[0], cockpitNow), []);
+  const minimaxExpiredSummary = model.summarizeCockpit(minimaxExpiredClock, cockpitNow);
+  assert.equal(minimaxExpiredSummary.windowCount, 0);
+  assert.deepEqual(minimaxExpiredSummary.resets, []);
+  assert.equal(model.remainingPointsOf(minimaxExpiredClock[0], "weekly").length, 1);
+
   const agentTableRow = (quota) => ({
     id: "opencodego", label: "OpenCode", color: "#f97316",
     todayTokens: 0, rangeTokens: 0, rangeRequests: 0,
@@ -2471,11 +2640,16 @@ try {
   assert.equal(expiredWindow("grok", expiryNow - 1), true, "Past Grok credits/month stayed current");
   assert.equal(expiredWindow("grok", expiryNow), true, "Grok stayed current at its reset boundary");
   assert.equal(expiredWindow("grok", expiryNow + 1), false, "Future Grok window expired early");
+  assert.equal(expiredWindow("minimax", expiryNow - 1), true, "Past MiniMax window stayed current");
+  assert.equal(expiredWindow("minimax", expiryNow), true, "MiniMax stayed current at its reset boundary");
+  assert.equal(expiredWindow("minimax", expiryNow + 1), false, "Future MiniMax window expired early");
   for (const resetAt of [null, undefined, NaN, Infinity]) {
     assert.equal(expiredWindow("grok", resetAt), false, "Undated or invalid Grok reset expired");
+    assert.equal(expiredWindow("minimax", resetAt), false, "Undated or invalid MiniMax reset expired");
   }
   assert.equal(expiredWindow("grok", expiryNow, NaN), false, "Invalid clock expired Grok");
-  for (const provider of ["cursor", "claude", "codex", "minimax", "alibaba", "other"]) {
+  assert.equal(expiredWindow("minimax", expiryNow, NaN), false, "Invalid clock expired MiniMax");
+  for (const provider of ["cursor", "claude", "codex", "alibaba", "other"]) {
     assert.equal(expiredWindow(provider, expiryNow - 1), false, provider + " past reset was hidden");
   }
   const grok = providerSeries([

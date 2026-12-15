@@ -148,6 +148,7 @@ export function MinimaxPanel(props: Props) {
                 <QuotaEntryCard
                   key={entry.credentialId}
                   entry={entry}
+                  provider="minimax"
                   accent={AGENT_COLOR.minimax}
                 />
               ))

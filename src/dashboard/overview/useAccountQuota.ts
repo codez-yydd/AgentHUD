@@ -107,7 +107,7 @@ export function useAccountQuota(source: PlanProvider | "zai", enabled: boolean) 
     nowMs: number
   ) => {
     clearTimer();
-    if (!enabled || source !== "opencodego") return;
+    if (!enabled || source === "zai") return;
     const request = generation.current;
     const next = nextProviderQuotaResetAt(source, entries, nowMs);
     if (next == null) return;
@@ -144,7 +144,7 @@ export function useAccountQuota(source: PlanProvider | "zai", enabled: boolean) 
         const entries = await fetchProviderQuota(source);
         if (!current()) return;
         const nowMs = Date.now();
-        if (source === "opencodego") entriesRef.current = entries;
+        entriesRef.current = entries;
         setQuota(providerQuotaFrom(source, entries, nowMs));
         scheduleRecompute(entries, nowMs);
       }
@@ -179,7 +179,7 @@ export function useAccountQuota(source: PlanProvider | "zai", enabled: boolean) 
   // Timers can be throttled while hidden; re-check retained candidates on
   // return without issuing a query. Reset boundaries are the only clock.
   useLayoutEffect(() => {
-    if (!enabled || source !== "opencodego") return;
+    if (!enabled || source === "zai") return;
     const onVisible = () => {
       if (document.visibilityState !== "visible") return;
       const entries = entriesRef.current;

@@ -36,14 +36,15 @@ export function isValidCursorWeek(
 }
 
 /** Cached windows stop being current at their known reset boundary. OpenCode
- * Go (local and official) and Grok expire; other providers keep their rules. */
+ * Go, MiniMax Code (local and manual) and Grok expire; other providers keep
+ * their own currentness rules. */
 export function isExpiredProviderQuotaWindow(
   provider: string | undefined,
   resetAt: number | null | undefined,
   nowMs: number
 ): boolean {
   return (
-    (provider === "grok" || provider === "opencodego") &&
+    (provider === "grok" || provider === "opencodego" || provider === "minimax") &&
     resetAt != null &&
     Number.isFinite(resetAt) &&
     Number.isFinite(nowMs) &&
