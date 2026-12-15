@@ -116,6 +116,20 @@ export const PRESENCE_PROVIDERS: readonly string[] = [
 ];
 
 /**
+ * 窗口恢复或首次发现时需要补本地 presence 的混合来源。
+ *
+ * minimax / opencodego 的 presence 也可能只来自本机用量数据（未必有生效订阅），
+ * 因此这里只负责发现「来源是否存在」，不代表已验证订阅或额度；额度仍由原有
+ * provider quota 链路按实际凭证/本地数据查询。
+ */
+export const RESUME_PRESENCE_PROVIDERS: readonly string[] = [
+  "grok",
+  "deepseek",
+  "minimax",
+  "opencodego",
+];
+
+/**
  * 凭证 provider id ≠ 面板 agent id 的联动补充（provider 有凭证 → 显示 agent）。
  *
  * 目前只有一条：DeepSeek Harness 面板承载 DeepSeek 平台余额，而 dsh 自己没有

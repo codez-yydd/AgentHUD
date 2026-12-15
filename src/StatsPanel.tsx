@@ -44,6 +44,7 @@ import {
   AGENT_COLOR,
   CREDENTIAL_AGENT_KIND,
   enableAgentByCredential,
+  isAgentManuallyDisabled,
   isCredentialAgent,
   isPurePreferenceAgent,
   notifyCredentialsChanged,
@@ -355,22 +356,36 @@ export function StatsPanel({
     setTab(provider);
   };
 
+  // presence 兜底不能绕过显式关闭标记。只在「偏好未开 + 仍有 presence」
+  // 的必要路径按来源读取并缓存，避免渲染时每个 tab 各自访问 localStorage。
+  const presenceFallbackBlocked = useMemo<Record<string, boolean>>(() => {
+    const blocked: Record<string, boolean> = {};
+    for (const option of AGENT_VISIBILITY_OPTIONS) {
+      const id = option.id;
+      if (!agentVisibility[id] && credentialPresence[id] &&
+          isCredentialAgent(id) && !isPurePreferenceAgent(id)) {
+        blocked[id] = isAgentManuallyDisabled(id);
+      }
+    }
+    return blocked;
+  }, [agentVisibility, credentialPresence]);
+
+  // tab 栏过滤与选中态回落共用同一判定：显式开启 > 显式关闭 >
+  // presence 自动发现；纯偏好 agent 仍只由偏好控制。
+  const tabAvailable = useCallback((id: StatsTab) => {
+    if (id === "summary" || id === "projects" || id === "speed") return true;
+    if (agentVisibility[id]) return true;
+    return isCredentialAgent(id) && !isPurePreferenceAgent(id) &&
+      !!credentialPresence[id] && !presenceFallbackBlocked[id];
+  }, [agentVisibility, credentialPresence, presenceFallbackBlocked]);
+
   useEffect(() => {
-    if (
-      tab !== "summary" &&
-      tab !== "projects" &&
-      tab !== "speed" &&
-      !agentVisibility[tab] &&
-      // 凭证驱动的新 provider：有凭证时即使偏好未开也保留（「有凭证自动显示」）；
-      // kimi 属首批 5 个（纯偏好控制，见 PURE_PREFERENCE_AGENTS），不参与该保留
-      !(isCredentialAgent(tab) && !isPurePreferenceAgent(tab) && credentialPresence[tab]) &&
-      // 「＋添加服务」流程中临时保留目标 tab（添加成功前 visibility/presence
-      // 均未就绪；取消添加后无此保留，tab 回落汇总——本来就没有该 tab）
-      tab !== addProvider
-    ) {
+    // 「＋添加服务」流程中临时保留目标 tab（添加成功前 visibility/presence
+    // 均未就绪；取消添加后无此保留，tab 回落汇总——本来就没有该 tab）。
+    if (!tabAvailable(tab) && tab !== addProvider) {
       setTab("summary");
     }
-  }, [agentVisibility, credentialPresence, tab, addProvider]);
+  }, [tab, addProvider, tabAvailable]);
 
   // 模式 C：「汇总」/「项目」标签走词典（其余是品牌名），语言切换时随 t 重建；
   // 「速度」同为词典标签（模型速度统计面板，本地库数据与 Agent 无关）
@@ -390,16 +405,7 @@ export function StatsPanel({
     [t]
   );
 
-  const visibleTabs = statTabs.filter((item) =>
-    item.id === "summary" || item.id === "projects" || item.id === "speed"
-      ? true
-      : // 凭证驱动的新 provider：「已启用或有凭证」才显示 tab（默认隐藏，
-        // 添加凭证 / 手动开启后出现）；kimi 属首批 5 个，tab 仍纯偏好控制
-        //（presence 只驱动「其他账号」区的补刷/轮询，见 PURE_PREFERENCE_AGENTS）
-        isCredentialAgent(item.id) && !isPurePreferenceAgent(item.id)
-        ? agentVisibility[item.id] || credentialPresence[item.id]
-        : agentVisibility[item.id]
-  );
+  const visibleTabs = statTabs.filter((item) => tabAvailable(item.id));
 
   // tab 栏溢出检测：横向可滚动时右缘渐隐（暗示还有更多 tab，可拖动查看）
   const tabScrollRef = useRef<HTMLDivElement | null>(null);

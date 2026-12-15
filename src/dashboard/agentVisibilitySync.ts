@@ -7,10 +7,11 @@
  *     同窗 window 事件与跨窗 Tauri 事件（zbar://credentials-changed）双路：
  *     凭证操作 UI 全在悬浮窗（CredentialsCard / 添加服务表单），跨窗事件
  *     让本 hook 在主窗口在场时接住联动（= 升级前悬浮窗内联动的等价行为）；
- *     主窗聚焦/恢复可见时仅对尚未发现的 Grok 与 DeepSeek 补一次本地检查
- *     （合并连续的 visibilitychange/focus，识别外部终端刚完成的 grok login
- *     或 DSH 登录；不轮询，已有账号的周期切换与退出仍由 useLoginChange 和
- *     本地历史负责）；
+ *     主窗聚焦/恢复可见时仅对尚未发现的 Grok、DeepSeek、MiniMax Code、
+ *     OpenCode 补一次本地检查（合并连续的 visibilitychange/focus，识别
+ *     外部终端新出现的来源；minimax/opencodego 的 presence 也可能只来自
+ *     本机用量，不代表已验证订阅；不轮询，已有账号的周期切换与退出仍由
+ *     useLoginChange 和本地历史负责）；
  *  2) 「有凭证自动显示」：presence 由无到有的瞬间 enableAgentByCredential
  *     （幂等；显式关闭过的 agent 不再自动开启）；
  *  3) visibility 变化监听：同窗 window 事件 + 跨窗 zbar://agent-visibility-
@@ -38,6 +39,7 @@ import {
   CREDENTIAL_AGENT_ALIAS,
   CREDENTIAL_AGENTS,
   PRESENCE_PROVIDERS,
+  RESUME_PRESENCE_PROVIDERS,
   REMOTE_SOURCE_AGENTS,
   broadcastAgentVisibilityChanged,
   clearAgentManuallyDisabled,
@@ -146,17 +148,17 @@ export function useAgentVisibilitySync(): {
       onCredentialsChanged((e as CustomEvent<{ provider: string }>).detail?.provider);
     };
     // 恢复可见时系统常先发 visibilitychange 再发 focus，用一个短定时器
-    // 合并这对连续事件；仅补查尚未发现的 Grok 与 DeepSeek，已有账号的登录
-    // 周期切换与退出仍由 useLoginChange 和本地历史负责。卸载或已切回隐藏
-    // 窗口时丢弃待执行的检查。
+    // 合并这对连续事件；仅补查尚未发现的 Grok/DeepSeek/minimax/opencodego，
+    // 已有账号的登录周期切换与退出仍由 useLoginChange 和本地历史负责。
+    // 卸载或已切回隐藏窗口时丢弃待执行的检查。
     const scheduleResumeCheck = () => {
       if (resumeTimer !== undefined) return;
       resumeTimer = window.setTimeout(() => {
         resumeTimer = undefined;
         if (!alive || document.visibilityState !== "visible") return;
-        const missing: string[] = [];
-        if (!credentialPresenceRef.current.grok) missing.push("grok");
-        if (!credentialPresenceRef.current.deepseek) missing.push("deepseek");
+        const missing = RESUME_PRESENCE_PROVIDERS.filter(
+          (provider) => !credentialPresenceRef.current[provider]
+        );
         if (missing.length > 0) probe(missing);
       }, 50);
     };

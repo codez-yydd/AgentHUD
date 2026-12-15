@@ -44,6 +44,12 @@ let deepseekGrantProbeDelay = 0;
 let failDeepseekKeyProbe = false;
 let failDeepseekGrantProbe = false;
 let failDeepseekQuota = false;
+const recoveryProviders = ["minimax", "opencodego"];
+const recoveryPresent = { minimax: false, opencodego: false };
+const recoveryProbes = { minimax: 0, opencodego: 0 };
+const recoveryQuotaEntries = { minimax: [], opencodego: [] };
+const recoveryQuotaCalls = { minimax: 0, opencodego: 0 };
+const recoveryProviderPeriods = {};
 const copilotPlanByPeriod = { first: "enterprise", other: "proPlus", new: "max" };
 const openedUrls = [];
 let delayCopilotRead = false;
@@ -130,6 +136,11 @@ mockIPC(async (cmd, args) => {
     if (failDeepseekKeyProbe) throw Error("private DeepSeek API key probe failure");
     return deepseekPresent;
   }
+  if (cmd === "has_provider_credentials" &&
+      recoveryProviders.includes(args.provider)) {
+    recoveryProbes[args.provider]++;
+    return recoveryPresent[args.provider];
+  }
   if (cmd === "has_dsh_platform_grant") {
     deepseekGrantProbes++;
     if (failDeepseekGrantProbe) throw Error("private DSH grant probe failure");
@@ -187,6 +198,11 @@ mockIPC(async (cmd, args) => {
     if (failDeepseekQuota) throw Error("private DeepSeek quota failure");
     return deepseekQuotaEntries;
   }
+  if (cmd === "get_provider_quota" &&
+      recoveryProviders.includes(args.provider)) {
+    recoveryQuotaCalls[args.provider]++;
+    return recoveryQuotaEntries[args.provider];
+  }
   if (cmd === "refresh_cli_quota") {
     cliQueries.push(args.source);
     cliPeriods[args.source] = "current-" + args.source;
@@ -241,7 +257,11 @@ mockIPC(async (cmd, args) => {
     }, ...cli] : cli;
   }
   if (cmd === "get_provider_quota_history") return providerHistory;
-  if (cmd === "get_agent_quota_periods") return { cursor: cursorPeriod, kimi: null, gemini: geminiRow?.login_period ?? null, ...cliPeriods, codex_forecast_suspended: suspended };
+  if (cmd === "get_agent_quota_periods") return {
+    cursor: cursorPeriod, kimi: null, gemini: geminiRow?.login_period ?? null,
+    ...cliPeriods, codex_forecast_suspended: suspended,
+    providers: { ...recoveryProviderPeriods },
+  };
   if (["refresh_cursor_quota", "get_cursor_usage", "get_cursor_usage_events"].includes(cmd)) {
     cursorQueries.push(cmd);
     if (cmd === "refresh_cursor_quota") {
@@ -1900,6 +1920,165 @@ async function checkDashboardDeepSeekDiscovery(shell) {
   }
 }
 
+async function checkDashboardResumeProviders(shell) {
+  const {
+    loadAgentVisibility, saveAgentVisibility, AGENT_VISIBILITY_EVENT,
+    CREDENTIALS_CHANGED_EVENT, markAgentManuallyDisabled,
+    clearAgentManuallyDisabled, isAgentManuallyDisabled,
+  } = await import("../src/agentVisibility");
+  const providers = recoveryProviders;
+  const tabLabel = { minimax: "MiniMax Code", opencodego: "OpenCode" };
+  const original = {
+    visibility: loadAgentVisibility(),
+    history: providerHistory,
+    periods: { ...recoveryProviderPeriods },
+    present: { ...recoveryPresent },
+    entries: { ...recoveryQuotaEntries },
+    probes: { ...recoveryProbes },
+    quotaCalls: { ...recoveryQuotaCalls },
+    disabled: Object.fromEntries(
+      providers.map((provider) => [provider, isAgentManuallyDisabled(provider)])
+    ),
+  };
+  const notify = (provider) =>
+    window.dispatchEvent(new CustomEvent(CREDENTIALS_CHANGED_EVENT, {
+      detail: { provider },
+    }));
+  const setVisible = async (sources) => {
+    const enabled = new Set(sources);
+    saveAgentVisibility(Object.fromEntries(
+      Object.keys(loadAgentVisibility()).map((id) => [id, enabled.has(id)])
+    ));
+    window.dispatchEvent(new Event(AGENT_VISIBILITY_EVENT));
+    await pause(150);
+  };
+  const setPresence = async (present) => {
+    for (const provider of providers) {
+      recoveryPresent[provider] = present;
+      notify(provider);
+    }
+    await pause(160);
+  };
+  const cardFor = (label) => [...shell.querySelectorAll(".db-qc-instrument")].find(
+    (node) => node.querySelector(".db-qc-instrument__title")?.textContent === label
+  );
+  const cardTitle = (provider, label) => `${tabLabel[provider]}·${label}`;
+  const row = (provider, period, label, used) => ({
+    source: provider, ts: Date.now() - 10, login_period: period, plan_type: null,
+    label, plan_name: null, message: null, balance: null,
+    windows: [{
+      key: provider === "minimax" ? "interval" : "hour5",
+      used_pct: used, reset_at: Date.now() + 3600000,
+    }],
+  });
+  try {
+    await emit("zbar://dashboard-navigate", "quota");
+    await pause(250);
+    for (const provider of providers) {
+      clearAgentManuallyDisabled(provider);
+      recoveryProviderPeriods[provider] = "resume-old";
+    }
+    providerHistory = [
+      row("minimax", "resume-old", "Minimax old", 37),
+      row("opencodego", "resume-old", "OpenCode old", 42),
+    ];
+    await setVisible([]);
+    await setPresence(false);
+    show(false);
+    await pause(60);
+    for (const provider of providers) recoveryPresent[provider] = true;
+    const discovered = {
+      probes: { ...recoveryProbes },
+      quotaCalls: { ...recoveryQuotaCalls },
+    };
+    show(true);
+    await pause(360);
+    assert(providers.every((provider) => loadAgentVisibility()[provider] &&
+      recoveryProbes[provider] === discovered.probes[provider] + 1 &&
+      recoveryQuotaCalls[provider] === discovered.quotaCalls[provider]),
+      "Main window resume did not discover MiniMax/OpenCode once or queried live");
+    assert(cardFor(cardTitle("minimax", "Minimax old")) &&
+      cardFor(cardTitle("opencodego", "OpenCode old")),
+      "Main window resume did not render existing MiniMax/OpenCode history");
+
+    const settled = {
+      probes: { ...recoveryProbes },
+      quotaCalls: { ...recoveryQuotaCalls },
+    };
+    window.dispatchEvent(new Event("focus"));
+    await pause(180);
+    assert(providers.every((provider) =>
+      recoveryProbes[provider] === settled.probes[provider] &&
+      recoveryQuotaCalls[provider] === settled.quotaCalls[provider]),
+      "Main window re-probed a discovered provider or queried live");
+
+    for (const provider of providers) markAgentManuallyDisabled(provider);
+    await setVisible([]);
+    await setPresence(false);
+    for (const provider of providers) recoveryPresent[provider] = true;
+    const closed = {
+      probes: { ...recoveryProbes },
+      quotaCalls: { ...recoveryQuotaCalls },
+    };
+    window.dispatchEvent(new Event("focus"));
+    await pause(360);
+    assert(providers.every((provider) => !loadAgentVisibility()[provider] &&
+      isAgentManuallyDisabled(provider) &&
+      recoveryProbes[provider] === closed.probes[provider] + 1 &&
+      recoveryQuotaCalls[provider] === closed.quotaCalls[provider]) &&
+      !cardFor(cardTitle("minimax", "Minimax old")) &&
+      !cardFor(cardTitle("opencodego", "OpenCode old")),
+      "Main window reopened a manually closed MiniMax/OpenCode or queried live");
+
+    for (const provider of providers) clearAgentManuallyDisabled(provider);
+    await setVisible(providers);
+    await pause(120);
+    for (const provider of providers) recoveryProviderPeriods[provider] = "resume-new";
+    providerHistory = [
+      row("minimax", "resume-new", "Minimax new", 51),
+      row("opencodego", "resume-new", "OpenCode new", 58),
+    ];
+    const switched = {
+      quotaCalls: { ...recoveryQuotaCalls },
+    };
+    window.dispatchEvent(new Event("focus"));
+    await pause(360);
+    assert(!cardFor(cardTitle("minimax", "Minimax old")) &&
+      !cardFor(cardTitle("opencodego", "OpenCode old")) &&
+      cardFor(cardTitle("minimax", "Minimax new")) &&
+      cardFor(cardTitle("opencodego", "OpenCode new")) &&
+      providers.every((provider) =>
+        recoveryQuotaCalls[provider] === switched.quotaCalls[provider]),
+      "Main window did not replace MiniMax/OpenCode history on account switch");
+
+    for (const provider of providers) recoveryProviderPeriods[provider] = null;
+    providerHistory = [];
+    window.dispatchEvent(new Event("focus"));
+    await pause(360);
+    assert(providers.every((provider) =>
+      recoveryQuotaCalls[provider] === switched.quotaCalls[provider]) &&
+      !cardFor(cardTitle("minimax", "Minimax new")) &&
+      !cardFor(cardTitle("opencodego", "OpenCode new")),
+      "Main window did not clear MiniMax/OpenCode history after logout");
+  } finally {
+    providerHistory = original.history;
+    for (const key of Object.keys(recoveryProviderPeriods)) {
+      delete recoveryProviderPeriods[key];
+    }
+    Object.assign(recoveryProviderPeriods, original.periods);
+    for (const provider of providers) {
+      recoveryPresent[provider] = original.present[provider];
+      recoveryQuotaEntries[provider] = original.entries[provider];
+      recoveryProbes[provider] = original.probes[provider];
+      recoveryQuotaCalls[provider] = original.quotaCalls[provider];
+      if (original.disabled[provider]) markAgentManuallyDisabled(provider);
+      else clearAgentManuallyDisabled(provider);
+    }
+    saveAgentVisibility(original.visibility);
+    window.dispatchEvent(new Event(AGENT_VISIBILITY_EVENT));
+  }
+}
+
 async function checkCursorRefresh(shell) {
   cursorQueries.length = 0;
   await emit("zbar://dashboard-navigate", "quota");
@@ -2597,6 +2776,184 @@ async function checkDshQuotaPanel(shell) {
   }
 }
 
+async function checkPanelResumeProviders(shell) {
+  const {
+    loadAgentVisibility, saveAgentVisibility, AGENT_VISIBILITY_EVENT,
+    CREDENTIALS_CHANGED_EVENT, markAgentManuallyDisabled,
+    clearAgentManuallyDisabled, isAgentManuallyDisabled,
+  } = await import("../src/agentVisibility");
+  const providers = recoveryProviders;
+  const tabLabel = { minimax: "MiniMax Code", opencodego: "OpenCode" };
+  const original = {
+    visibility: loadAgentVisibility(),
+    present: { ...recoveryPresent },
+    entries: { ...recoveryQuotaEntries },
+    probes: { ...recoveryProbes },
+    quotaCalls: { ...recoveryQuotaCalls },
+    disabled: Object.fromEntries(
+      providers.map((provider) => [provider, isAgentManuallyDisabled(provider)])
+    ),
+  };
+  const notify = (provider) =>
+    window.dispatchEvent(new CustomEvent(CREDENTIALS_CHANGED_EVENT, {
+      detail: { provider },
+    }));
+  const setVisible = async (sources) => {
+    const enabled = new Set(sources);
+    saveAgentVisibility(Object.fromEntries(
+      Object.keys(loadAgentVisibility()).map((id) => [id, enabled.has(id)])
+    ));
+    window.dispatchEvent(new Event(AGENT_VISIBILITY_EVENT));
+    await pause(150);
+  };
+  const findTab = (provider) => [...shell.querySelectorAll(".p-tabs .p-tab")]
+    .find((node) => node.textContent.includes(tabLabel[provider]));
+  const panelBody = () => shell.querySelector(".panel-body");
+  const card = (label) => [...(panelBody()?.querySelectorAll(".p-qcard") ?? [])].find(
+    (node) => node.querySelector(".p-qcard__titletext")?.textContent === label
+  );
+  const clickTab = async (provider) => {
+    const tab = findTab(provider);
+    assert(tab, "Missing " + provider + " panel tab");
+    tab.click();
+    await pause(140);
+  };
+  const refreshQuota = async () => {
+    const button = shell.querySelector(
+      ".panel-body .p-pagehead__end .toolbar-btn"
+    );
+    assert(button && !button.disabled, "Missing provider quota refresh button");
+    button.click();
+    await pause(220);
+  };
+  const entry = (provider, label, used) => ({
+    credentialId: "local", label, status: "ok", updatedAt: Date.now(),
+    windows: [{
+      key: provider === "minimax" ? "interval" : "hour5",
+      title: provider === "minimax" ? "Current" : "5h",
+      usedPercent: used, resetsAt: Date.now() + 3600000,
+    }],
+  });
+  try {
+    for (const provider of providers) clearAgentManuallyDisabled(provider);
+    await setVisible([]);
+    for (const provider of providers) recoveryQuotaEntries[provider] = [];
+    const discovered = {
+      probes: { ...recoveryProbes },
+      quotaCalls: { ...recoveryQuotaCalls },
+    };
+    show(false);
+    await pause(60);
+    for (const provider of providers) recoveryPresent[provider] = true;
+    show(true);
+    await pause(320);
+    assert(providers.every((provider) => loadAgentVisibility()[provider] &&
+      recoveryProbes[provider] === discovered.probes[provider] + 1 &&
+      recoveryQuotaCalls[provider] === discovered.quotaCalls[provider] + 1) &&
+      findTab("minimax") && findTab("opencodego"),
+      "Tray resume did not discover MiniMax/OpenCode once or refill their quota");
+
+    const settled = { probes: { ...recoveryProbes } };
+    window.dispatchEvent(new Event("focus"));
+    await pause(100);
+    assert(providers.every((provider) =>
+      recoveryProbes[provider] === settled.probes[provider]),
+      "Tray focus re-probed a discovered provider");
+
+    for (const provider of providers) {
+      await clickTab(provider);
+      assert(!panelBody()?.querySelector(".p-qcard"),
+        "Tray presence-only source fabricated a quota account");
+    }
+    assert(findTab("opencodego")?.getAttribute("aria-pressed") === "true",
+      "Tray did not select OpenCode before the manual-close check");
+
+    for (const provider of providers) markAgentManuallyDisabled(provider);
+    await setVisible([]);
+    const selectedTab = [...shell.querySelectorAll(".p-tabs .p-tab")]
+      .find((node) => node.getAttribute("aria-pressed") === "true");
+    assert(!findTab("minimax") && !findTab("opencodego") &&
+      !!selectedTab &&
+      !selectedTab.textContent.includes("MiniMax Code") &&
+      !selectedTab.textContent.includes("OpenCode"),
+      "Manually closed tabs stayed visible or kept the selected old panel");
+    for (const provider of providers) {
+      recoveryPresent[provider] = false;
+      notify(provider);
+    }
+    await pause(160);
+    for (const provider of providers) {
+      recoveryQuotaEntries[provider] = [
+        entry(provider, tabLabel[provider] + " cached", 37),
+      ];
+    }
+    const refilled = {
+      probes: { ...recoveryProbes },
+      quotaCalls: { ...recoveryQuotaCalls },
+    };
+    show(false);
+    await pause(60);
+    for (const provider of providers) recoveryPresent[provider] = true;
+    show(true);
+    await pause(320);
+    assert(providers.every((provider) => !loadAgentVisibility()[provider] &&
+      isAgentManuallyDisabled(provider) &&
+      recoveryProbes[provider] === refilled.probes[provider] + 1 &&
+      recoveryQuotaCalls[provider] === refilled.quotaCalls[provider] + 1) &&
+      !findTab("minimax") && !findTab("opencodego"),
+      "Tray reopened a manually closed source or did not refill its empty cache");
+
+    for (const provider of providers) clearAgentManuallyDisabled(provider);
+    await setVisible(providers);
+    await pause(100);
+    for (const provider of providers) {
+      await clickTab(provider);
+      assert(card(tabLabel[provider] + " cached"),
+        "Tray cached-empty refill did not render after reopening");
+    }
+
+    for (const provider of providers) {
+      recoveryQuotaEntries[provider] = [
+        entry(provider, tabLabel[provider] + " new", 51),
+      ];
+    }
+    for (const provider of providers) {
+      await clickTab(provider);
+      await refreshQuota();
+      assert(card(tabLabel[provider] + " new") &&
+        !card(tabLabel[provider] + " cached"),
+        "Tray did not replace MiniMax/OpenCode quota on account switch");
+    }
+
+    for (const provider of providers) {
+      recoveryQuotaEntries[provider] = [];
+      recoveryPresent[provider] = false;
+      notify(provider);
+    }
+    await pause(260);
+    assert(!card(tabLabel.opencodego + " new"),
+      "Tray logout left the OpenCode quota account");
+    await clickTab("minimax");
+    assert(!card(tabLabel.minimax + " new") &&
+      !card(tabLabel.minimax + " cached"),
+      "Tray logout left the MiniMax quota account");
+    await clickTab("opencodego");
+    assert(!card(tabLabel.opencodego + " new"),
+      "Tray logout restored the OpenCode quota account");
+  } finally {
+    for (const provider of providers) {
+      recoveryPresent[provider] = original.present[provider];
+      recoveryQuotaEntries[provider] = original.entries[provider];
+      recoveryProbes[provider] = original.probes[provider];
+      recoveryQuotaCalls[provider] = original.quotaCalls[provider];
+      if (original.disabled[provider]) markAgentManuallyDisabled(provider);
+      else clearAgentManuallyDisabled(provider);
+    }
+    saveAgentVisibility(original.visibility);
+    window.dispatchEvent(new Event(AGENT_VISIBILITY_EVENT));
+  }
+}
+
 async function checkGrokQuotaPanel(shell) {
   const { loadAgentVisibility, saveAgentVisibility, AGENT_VISIBILITY_EVENT } =
     await import("../src/agentVisibility");
@@ -2972,6 +3329,7 @@ async function run() {
     await checkDashboardGrokDiscovery(shell);
     await checkDashboardDeepSeekBalance(shell);
     await checkDashboardDeepSeekDiscovery(shell);
+    await checkDashboardResumeProviders(shell);
   } else {
     assert(shell.querySelector(".p-tabs") && ranges.length === 1, "Unexpected first request count");
     show(false);
@@ -2986,6 +3344,7 @@ async function run() {
     await checkCursorWeeklyPanel(shell);
     await checkGrokQuotaPanel(shell);
     await checkDshQuotaPanel(shell);
+    await checkPanelResumeProviders(shell);
   }
   await checkCopilotLogin(shell);
 }

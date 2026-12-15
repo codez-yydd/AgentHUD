@@ -35,6 +35,7 @@ import {
   CREDENTIAL_AGENTS,
   CREDENTIAL_AGENT_ALIAS,
   PRESENCE_PROVIDERS,
+  RESUME_PRESENCE_PROVIDERS,
   enableAgentByCredential,
   loadAgentVisibility,
   type AgentId,
@@ -88,7 +89,7 @@ export default function App() {
   // visibility 监听在挂载时注册一次，用 ref 读取最新 presence 决定是否补探。
   const credentialPresenceRef = useRef(credentialPresence);
   credentialPresenceRef.current = credentialPresence;
-  // Grok/DeepSeek 各自的探测请求版本：启动/凭证事件/可见性探测可能并发，
+  // 恢复来源各自的探测请求版本：启动/凭证事件/可见性探测可能并发，
   // 只允许各自最新一次请求的结果落状态，避免旧结果覆盖较新的凭证状态。
   // 其他 provider 维持原有逻辑。
   const presenceProbeSeqRef = useRef(new Map<string, number>());
@@ -156,7 +157,7 @@ export default function App() {
   useEffect(() => {
     const probe = (providers: readonly string[]) => {
       for (const p of providers) {
-        const tracked = p === "grok" || p === "deepseek";
+        const tracked = RESUME_PRESENCE_PROVIDERS.includes(p);
         const seq = tracked
           ? (presenceProbeSeqRef.current.get(p) ?? 0) + 1
           : 0;
@@ -196,14 +197,14 @@ export default function App() {
         probe([provider]);
       }
     };
-    // 窗口隐藏期间在外部终端完成 grok login 或 DSH 登录不会触发凭证事件，
-    // 恢复可见时只补探尚未发现的 Grok/DeepSeek；已存在账号的补刷仍由
-    // DataCache 的 visibilitychange 恢复逻辑负责，避免重复查询。
+    // 窗口隐藏期间在外部终端完成登录或出现新的本机来源不会触发凭证事件，
+    // 恢复可见时只补探尚未发现的 Grok/DeepSeek/minimax/opencodego；已存在账号
+    // 的补刷仍由 DataCache 的 visibilitychange 恢复逻辑负责，避免重复查询。
     const onVisibility = () => {
       if (document.visibilityState !== "visible") return;
-      const missing: string[] = [];
-      if (!credentialPresenceRef.current.grok) missing.push("grok");
-      if (!credentialPresenceRef.current.deepseek) missing.push("deepseek");
+      const missing = RESUME_PRESENCE_PROVIDERS.filter(
+        (provider) => !credentialPresenceRef.current[provider]
+      );
       if (missing.length > 0) probe(missing);
     };
     window.addEventListener(CREDENTIALS_CHANGED_EVENT, onCredentialsChanged);

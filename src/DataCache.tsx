@@ -84,7 +84,11 @@ import {
 } from "./merge";
 import { loadCache, saveCache, removeCache, loadCacheByPrefix } from "./cache";
 import { useI18n } from "./i18n";
-import { CREDENTIALS_CHANGED_EVENT, PROVIDER_HISTORY_UPDATED } from "./agentVisibility";
+import {
+  CREDENTIALS_CHANGED_EVENT,
+  PROVIDER_HISTORY_UPDATED,
+  RESUME_PRESENCE_PROVIDERS,
+} from "./agentVisibility";
 import {
   ANCHOR_MAX_AGE_MS,
   calculateAgentQuotaDeltas,
@@ -1180,14 +1184,18 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
   useEffect(() => {
     providerQuotaRef.current = providerQuota;
   }, [providerQuota]);
+  const providerQuotaErrorsRef = useRef(providerQuotaErrors);
+  useEffect(() => {
+    providerQuotaErrorsRef.current = providerQuotaErrors;
+  }, [providerQuotaErrors]);
   // credentialPresence 的 ref 镜像：120s 定时器 / visibilitychange 读最新值，
   // 避免把 presence 列入依赖导致定时器反复重建
   const credentialPresenceRef = useRef(credentialPresence);
   useEffect(() => {
     credentialPresenceRef.current = credentialPresence;
   }, [credentialPresence]);
-  // Grok/DeepSeek 上一次的 presence：用于识别「原本无账号 → 现在有账号」的
-  // 迁移，只在迁移时补查空缓存，避免其他 provider 的状态变化误触发重复查询。
+  // 恢复来源上一次的 presence：用于识别「原本无来源 → 现在有来源」的迁移，
+  // 只在迁移时补查空缓存，避免其他 provider 的状态变化误触发重复查询。
   const previousPresenceRef = useRef<Record<string, boolean>>({});
 
   /** 刷新某 provider 的额度（120s 轮询与手动刷新共用）：inflight 去重，
@@ -1297,24 +1305,26 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     for (const [provider, has] of Object.entries(credentialPresence)) {
       const cached = providerQuotaRef.current[provider];
       const entries = cached?.entries;
-      const tracked = provider === "grok" || provider === "deepseek";
+      const tracked = RESUME_PRESENCE_PROVIDERS.includes(provider);
       const becamePresent = tracked && has && !previous[provider];
       if (!has && (provider === "gemini" ? entries?.length : entries?.some(e => e.credentialId === "local"))) {
         void refreshProviderQuota(provider, { force: true });
       } else if (
         has &&
         (!cached ||
-          // Grok/DeepSeek 本地登录可能在空结果之后才被发现：已有缓存但
+          // 恢复来源可能在空结果之后才被发现：已有缓存但
           // 没有条目时也要补一轮，否则会一直显示无账号。
           (becamePresent && entries?.length === 0))
       ) {
         void refreshProviderQuota(provider);
       }
     }
-    previousPresenceRef.current = {
-      grok: !!credentialPresence.grok,
-      deepseek: !!credentialPresence.deepseek,
-    };
+    previousPresenceRef.current = Object.fromEntries(
+      RESUME_PRESENCE_PROVIDERS.map((provider) => [
+        provider,
+        !!credentialPresence[provider],
+      ])
+    );
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [credentialPresence, refreshProviderQuota]);
 
@@ -2535,6 +2545,17 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
           balance.currency.trim().length > 0;
       });
     };
+    const hasValidPercentageQuota = (provider: "minimax" | "opencodego") => {
+      const entries = providerQuotaRef.current[provider]?.entries ?? [];
+      return entries.length > 0 && entries.every((entry) =>
+        entry.status === "ok" && entry.windows.length > 0 &&
+        entry.windows.every((window) => {
+          const pct = window.usedPercent;
+          return typeof pct === "number" && Number.isFinite(pct) &&
+            pct >= 0 && pct <= 100;
+        })
+      );
+    };
     const tick = (initial = false) => {
       // 窗口隐藏时跳过本轮刷新（内存压降专项，恢复可见由下方补刷 effect 兜底）
       if (isDocHidden()) return;
@@ -2542,9 +2563,14 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
         credentialPresenceRef.current
       )) {
         if (!has) continue;
-        // 启动首轮只跳过启动期已经拿到的完整余额，避免与首次发现查询撞车；
+        // 启动首轮只跳过启动期已经拿到的完整结果，避免与首次发现查询撞车；
         // 空列表、失败或不完整结果仍按原逻辑首刷。
-        if (initial && provider === "deepseek" && hasValidDeepSeekBalance()) {
+        if (initial &&
+          !providerQuotaErrorsRef.current[provider] &&
+          (provider === "deepseek"
+            ? hasValidDeepSeekBalance()
+            : (provider === "minimax" || provider === "opencodego") &&
+              hasValidPercentageQuota(provider))) {
           continue;
         }
         void refreshProviderQuota(provider);
