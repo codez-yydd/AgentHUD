@@ -249,34 +249,65 @@ pub(crate) fn backfill(
     let Some(period) = limits.login_period.as_ref() else {
         return Ok(());
     };
-    let from = history::today_start_ms();
     let mut last = LAST
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let key = (from, period.clone());
-    if last.as_ref() == Some(&key) {
+    let checked = backfill_window(now_ms_epoch(), period);
+    if last.as_ref() == Some(&checked.key) {
         return Ok(());
     }
     // Usage queries already prepared the index. A quota refresh needs it
     // only on the first backfill for this day and verified login.
     prepare_index()?;
-    let rows = indexed_today(&open_codex_db()?, limits, from, now_ms_epoch())
+    // Re-read the clock after the index build: a lock wait or a slow prepare
+    // crossing midnight must query today's actual local-day window and cache
+    // exactly that day, never mix yesterday with today.
+    let window = backfill_window(now_ms_epoch(), period);
+    let rows = indexed_today(&open_codex_db()?, limits, window.from, window.to)
         .map_err(|e| e.to_string())?;
     if !rows.is_empty() {
         let mut seconds = HashSet::new();
         history::visit_history(&history::history_path()?, |s| {
-            if s.source == "codex" && s.login_period == limits.login_period && s.ts >= from {
+            if s.source == "codex"
+                && s.login_period == limits.login_period
+                && s.ts >= window.from
+            {
                 seconds.insert(s.ts / 1000);
             }
         })?;
-        for row in rows {
-            if seconds.insert(row.ts / 1000) {
-                history::append_snapshot(&row);
-            }
+        append_backfill_rows(&rows, &mut seconds, history::try_append_snapshot)?;
+    }
+    *last = Some(window.key);
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct BackfillWindow {
+    from: i64,
+    to: i64,
+    key: (i64, String),
+}
+
+fn backfill_window(now_ms: i64, period: &str) -> BackfillWindow {
+    let from = crate::today_usage::local_day_start(now_ms);
+    BackfillWindow {
+        from,
+        to: now_ms,
+        key: (from, period.to_string()),
+    }
+}
+
+fn append_backfill_rows(
+    rows: &[AgentQuotaSnapshot],
+    seconds: &mut HashSet<i64>,
+    mut append: impl FnMut(&AgentQuotaSnapshot) -> Result<(), String>,
+) -> Result<(), String> {
+    for row in rows {
+        if seconds.insert(row.ts / 1000) {
+            append(row)?;
         }
     }
-    *last = Some(key);
     Ok(())
 }
 
@@ -469,5 +500,50 @@ mod tests {
             select_reading(Err(Failure::Unavailable), || Some(sample(None).limits)).unwrap();
         assert_eq!(fallback.primary_pct, Some(12.));
         assert!(fallback.login_period.is_none());
+    }
+
+    #[test]
+    fn backfill_window_uses_local_day_start_and_same_now_for_query_and_key() {
+        let now = crate::today_usage::local_day_start(1_700_000_000_000) + 10_000;
+        let day = crate::today_usage::local_day_start(now);
+        let window = backfill_window(now, "period-a");
+        assert_eq!(window.from, day);
+        assert_eq!(window.to, now);
+        assert_eq!(window.key, (day, "period-a".to_string()));
+        assert_eq!(backfill_window(now + 2_000, "period-a").key, window.key);
+        assert_ne!(backfill_window(now, "period-b").key, window.key);
+        let next_day = crate::today_usage::local_day_start(now + 2 * 86_400_000);
+        assert_ne!(backfill_window(next_day, "period-a").key, window.key);
+    }
+
+    #[test]
+    fn backfill_append_failure_keeps_rows_retryable_with_written_second_deduped() {
+        let limits = sample(Some("period-a")).limits;
+        let rows = vec![
+            snapshot(&limits, 1_000, Vec::new()),
+            snapshot(&limits, 2_000, Vec::new()),
+            snapshot(&limits, 3_000, Vec::new()),
+        ];
+        let mut written = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let error = append_backfill_rows(&rows, &mut seen, |row| {
+            if row.ts == 2_000 {
+                return Err("write failed".into());
+            }
+            written.push(row.ts);
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(error, "write failed");
+        assert_eq!(written, [1_000], "失败那一行及后续行不得继续写");
+
+        let mut retry_seen: std::collections::HashSet<i64> =
+            written.iter().map(|ts| ts / 1000).collect();
+        append_backfill_rows(&rows, &mut retry_seen, |row| {
+            written.push(row.ts);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(written, [1_000, 2_000, 3_000], "重试跳过已写入的同秒行");
     }
 }

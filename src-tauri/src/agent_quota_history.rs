@@ -4,7 +4,6 @@
 //! Agent 额度窗口则使用可扩展的 windows 数组，供今日增量和多设备同步使用。
 
 use chrono::Local;
-use chrono::TimeZone;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::collections::HashMap;
@@ -107,12 +106,17 @@ fn sanitize_snapshot(snapshot: &AgentQuotaSnapshot) -> Option<AgentQuotaSnapshot
 /// 追加一条快照。同一来源同一秒内的重复调用只保留第一条，
 /// 避免同一轮不同时间范围查询把同一份实时额度重复计入采样数。
 pub fn append_snapshot(snapshot: &AgentQuotaSnapshot) {
-    let Some(snapshot) = sanitize_snapshot(snapshot) else {
-        return;
-    };
-    if let Err(e) = try_append(&snapshot) {
+    if let Err(e) = try_append_snapshot(snapshot) {
         eprintln!("[agenthud-agent-history] 写额度快照失败: {e}");
     }
+}
+
+/// 与 append_snapshot 相同的清洗 / 同秒去重 / 写入，但把错误交给调用方。
+pub(crate) fn try_append_snapshot(snapshot: &AgentQuotaSnapshot) -> Result<(), String> {
+    let Some(snapshot) = sanitize_snapshot(snapshot) else {
+        return Ok(());
+    };
+    try_append(&snapshot)
 }
 
 /// Cursor 合成的当日零点基线补录：只允许 Cursor 登录快照，普通采样不走这里。
@@ -541,20 +545,9 @@ pub fn clear_history() -> Result<(), String> {
     Ok(())
 }
 
-/// 本地时区今日零点（毫秒）。
-pub fn today_start_ms() -> i64 {
-    Local::now()
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .and_then(|naive| Local.from_local_datetime(&naive).single())
-        .map(|value| value.timestamp_millis())
-        .unwrap_or_else(|| Local::now().timestamp_millis())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Timelike;
 
     fn sample(ts: i64, pct: f64, reset_at: Option<i64>) -> AgentQuotaSnapshot {
         AgentQuotaSnapshot {
@@ -652,15 +645,6 @@ mod tests {
         let json = serde_json::to_string(&value).unwrap();
         let parsed: AgentQuotaSnapshot = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, value);
-    }
-
-    #[test]
-    fn today_start_is_at_midnight() {
-        let start = today_start_ms();
-        let local = Local.timestamp_millis_opt(start).single().unwrap();
-        assert_eq!(local.hour(), 0);
-        assert_eq!(local.minute(), 0);
-        assert_eq!(local.second(), 0);
     }
 
     #[test]
