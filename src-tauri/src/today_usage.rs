@@ -373,6 +373,27 @@ pub(crate) fn hud_source(name: &str) -> Option<&'static str> {
     row_of(name).map(|(hud, _, _)| *hud)
 }
 
+/// 把一份来源 token 按 HUD 命名累加进分来源汇总；同一来源的多行、本机与
+/// 其他设备都相加，未知来源忽略，零值也会保留键。
+pub(crate) fn add_source_tokens(totals: &mut BTreeMap<String, i64>, source: &str, tokens: i64) {
+    if let Some(hud) = hud_source(source) {
+        *totals.entry(hud.to_string()).or_insert(0) += tokens;
+    }
+}
+
+/// 今日用量远端请求门槛：同步启用、有凭证且能可靠排除本机时，原样返回本机
+/// device_id；缺/空白 ID 时服务端会返回本机已上传副本，和本地直读重复计算。
+pub(crate) fn remote_usage_exclusion<'a>(
+    enabled: bool,
+    device_token: &str,
+    device_id: &'a str,
+) -> Option<&'a str> {
+    if !enabled || device_token.is_empty() || device_id.trim().is_empty() {
+        return None;
+    }
+    Some(device_id)
+}
+
 /// 任一命名域的名字 → 同步服务 source。该来源不进明细同步时返回 None
 /// （Cursor 的用量在 Cursor 自己的 events 接口里）。
 pub(crate) fn sync_source(name: &str) -> Option<&'static str> {
@@ -429,6 +450,77 @@ mod tests {
         // Cursor 不走明细同步：本地有数据也不该让 HUD 去同步服务查
         assert_eq!(sync_source("cursor"), None);
         assert_eq!(sync_source("unknown"), None);
+    }
+
+    /// 分来源累加：远端同一来源多行先到，本机 0 不覆盖、正数相加。
+    #[test]
+    fn source_tokens_merge_remote_rows_then_local_zero_and_positive() {
+        let mut totals = BTreeMap::new();
+        add_source_tokens(&mut totals, "codex", 400);
+        add_source_tokens(&mut totals, "codex", 200);
+        add_source_tokens(&mut totals, "claude", 300);
+        add_source_tokens(&mut totals, "dsh", 70);
+        // 本机查询失败/无数据时就是没有这次 add，远端结果应保持。
+        assert_eq!(totals.get("codex"), Some(&600));
+        assert_eq!(totals.get("claude"), Some(&300));
+        assert_eq!(totals.get("dsh"), Some(&70));
+
+        add_source_tokens(&mut totals, "codex", 0);
+        add_source_tokens(&mut totals, "claude", 0);
+        assert_eq!(totals.get("codex"), Some(&600));
+        assert_eq!(totals.get("claude"), Some(&300));
+
+        add_source_tokens(&mut totals, "codex", 10);
+        add_source_tokens(&mut totals, "claude", 10);
+        assert_eq!(totals.get("codex"), Some(&610));
+        assert_eq!(totals.get("claude"), Some(&310));
+        assert_eq!(totals.get("dsh"), Some(&70));
+        assert_eq!(totals.len(), 3);
+    }
+
+    /// 别名累加、未知来源忽略、零值保留，本地与同步各自单独可用。
+    #[test]
+    fn source_tokens_map_aliases_ignore_unknown_and_keep_zero() {
+        let mut remote_only = BTreeMap::new();
+        add_source_tokens(&mut remote_only, "zcode", 5);
+        add_source_tokens(&mut remote_only, "cursor", 0);
+        add_source_tokens(&mut remote_only, "mystery", 99);
+        assert_eq!(remote_only.get("zai"), Some(&5));
+        assert_eq!(remote_only.get("cursor"), Some(&0));
+        assert_eq!(remote_only.get("mystery"), None);
+        assert_eq!(remote_only.len(), 2);
+
+        let mut local_only = BTreeMap::new();
+        add_source_tokens(&mut local_only, "zai", 3);
+        add_source_tokens(&mut local_only, "opencode", 2);
+        add_source_tokens(&mut local_only, "opencodego", 3);
+        add_source_tokens(&mut local_only, "minimaxcode", 4);
+        add_source_tokens(&mut local_only, "minimax", 1);
+        add_source_tokens(&mut local_only, "dsh", 70);
+        add_source_tokens(&mut local_only, "unknown", 7);
+        assert_eq!(local_only.get("zai"), Some(&3));
+        assert_eq!(local_only.get("opencodego"), Some(&5));
+        assert_eq!(local_only.get("minimax"), Some(&5));
+        assert_eq!(local_only.get("dsh"), Some(&70));
+        assert_eq!(local_only.get("opencode"), None);
+        assert_eq!(local_only.get("minimaxcode"), None);
+        assert_eq!(local_only.get("unknown"), None);
+        assert_eq!(local_only.len(), 4);
+    }
+
+    /// 缺本机 device_id 时不能拉远端，否则空 exclude_device 会返回含本机的
+    /// 全部设备；正常 ID 必须原样传给请求。
+    #[test]
+    fn remote_usage_requires_reliable_local_exclusion() {
+        assert_eq!(remote_usage_exclusion(true, "token", "dev-1"), Some("dev-1"));
+        assert_eq!(
+            remote_usage_exclusion(true, "token", " dev-1 "),
+            Some(" dev-1 ")
+        );
+        assert_eq!(remote_usage_exclusion(false, "token", "dev-1"), None);
+        assert_eq!(remote_usage_exclusion(true, "", "dev-1"), None);
+        assert_eq!(remote_usage_exclusion(true, "token", ""), None);
+        assert_eq!(remote_usage_exclusion(true, "token", " \t\n "), None);
     }
 
     /// 今日 0 点必须落在当天：区间 [day_start, day_start + 1s) 的日期等于 now

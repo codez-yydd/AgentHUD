@@ -2843,17 +2843,20 @@ fn collect_today_usage() -> crate::today_usage::TodayUsageCollected {
     // 查询失败的来源不写键 = 0，语义正好是"今日没用过"。
     let mut by_source: BTreeMap<String, i64> = BTreeMap::new();
     if let Ok(stats) = &stats {
-        by_source.insert("zai".to_string(), stats.overall.total_tokens);
+        crate::today_usage::add_source_tokens(&mut by_source, "zai", stats.overall.total_tokens);
     }
 
     // 多设备同步：合并远端（其他设备）今日数据
     let cfg = sync::load_sync_config().unwrap_or_default();
-    if cfg.enabled && !cfg.device_token.is_empty() {
+    // 无法可靠排除本机（缺/空白 device_id）时跳过远端，避免本机副本双计。
+    if let Some(exclude_device) =
+        crate::today_usage::remote_usage_exclusion(cfg.enabled, &cfg.device_token, &cfg.device_id)
+    {
         let req = sync::RemoteUsageRequest {
             from_ms: today_start,
             to_ms: now_ms,
             bucket: "day".to_string(),
-            exclude_device: cfg.device_id.clone(),
+            exclude_device: exclude_device.to_string(),
             devices: String::new(),
             source: String::new(),
         };
@@ -2889,9 +2892,11 @@ fn collect_today_usage() -> crate::today_usage::TodayUsageCollected {
             // minimaxcode→minimax），供停靠条做「今日是否用过量」判定；
             // HUD 不展示的来源（未来新增）忽略即可。
             for model in &remote.by_model {
-                if let Some(hud) = crate::today_usage::hud_source(&model.source) {
-                    *by_source.entry(hud.to_string()).or_insert(0) += model.total_tokens;
-                }
+                crate::today_usage::add_source_tokens(
+                    &mut by_source,
+                    &model.source,
+                    model.total_tokens,
+                );
             }
         }
     }
@@ -2903,7 +2908,7 @@ fn collect_today_usage() -> crate::today_usage::TodayUsageCollected {
     {
         total += cursor_tokens;
         cost += cursor_cost_usd;
-        by_source.insert("cursor".to_string(), cursor_tokens);
+        crate::today_usage::add_source_tokens(&mut by_source, "cursor", cursor_tokens);
     }
 
     // Codex：合并今日用量（本地导入库；未安装/失败静默降级，
@@ -2915,7 +2920,7 @@ fn collect_today_usage() -> crate::today_usage::TodayUsageCollected {
             .iter()
             .map(|m| cost_for(m, &pricing.usd))
             .sum::<f64>();
-        by_source.insert("codex".to_string(), stats.overall.total_tokens);
+        crate::today_usage::add_source_tokens(&mut by_source, "codex", stats.overall.total_tokens);
     }
 
     // Claude：合并今日用量（本地导入库；未安装/失败静默降级，同上）
@@ -2926,7 +2931,7 @@ fn collect_today_usage() -> crate::today_usage::TodayUsageCollected {
             .iter()
             .map(|m| cost_for_source(m, &pricing.usd, "claude"))
             .sum::<f64>();
-        by_source.insert("claude".to_string(), stats.overall.total_tokens);
+        crate::today_usage::add_source_tokens(&mut by_source, "claude", stats.overall.total_tokens);
     }
 
     // 注册表内的本地读取型 agent（kimi/dsh/opencode/未来新增）：合并今日用量。
@@ -2942,9 +2947,7 @@ fn collect_today_usage() -> crate::today_usage::TodayUsageCollected {
             .sum::<f64>();
         // 后端来源名 → HUD source（opencode → opencodego、minimaxcode →
         // minimax）；注册表未来新增但 HUD 不展示的来源会被忽略。
-        if let Some(hud) = crate::today_usage::hud_source(source) {
-            *by_source.entry(hud.to_string()).or_insert(0) += stats.overall.total_tokens;
-        }
+        crate::today_usage::add_source_tokens(&mut by_source, source, stats.overall.total_tokens);
     }
 
     let display_cost = to_display(cost);
