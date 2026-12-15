@@ -461,6 +461,9 @@ export function latestQuotaAnchors(snapshots: AgentQuotaSnapshot[], dayStartMs: 
  * 发生过重置但两端 reset_at 同值，例如双方都是 null）时不前置——前置会让首段
  * 从更高的锚点值起算，结果比不前置还少；不前置则与无锚点完全一致（Rust 端
  * 同场景下锚点单独成段贡献 0，两端结果仍同口径）。samples 为含锚点后的条数。
+ * Cursor 例外：cursor_auto/cursor_api 排序后的首条今日记录若落在 dayStartMs
+ * 所在首秒（合成的零点基线，含 +999ms），说明今日已有起点，不前置昨日锚点，
+ * samples 也不计该锚点；没有这条基线或下一格才开始今日记录时仍沿用跨日空档规则。
  * 已知取舍：跨零点空档内的消耗无法区分发生在零点前还是零点后，统一归到恢复
  * 采样的这一天。
  * 与 Rust 端 quota_history::today_deltas_from 的锚点规则同口径，两端勿单独改动。
@@ -493,22 +496,29 @@ export function calculateAgentQuotaDeltas(
   const result: AgentQuotaDeltaMap = {};
   for (const [key, items] of grouped) {
     items.sort((a, b) => a.ts - b.ts);
+    const [source, windowKey] = key.split(":") as [AgentQuotaSource, AgentQuotaWindowKey];
     // 锚点前置：锚点 ts 已保证早于今日 0 点（必然早于今日首条），
     // 只需再校验 24h 年龄上限；samples 取含锚点后的 items.length。
     // 值守卫：锚点 used_pct 高于今日首条（空档内重置过但 reset_at 同值，
     // 含双方都是 null）时不前置——前置会让首段从更高值起算、结果偏少；
     // 不前置与无锚点时完全一致。
+    // Cursor 合成零点基线（今日首条落在 dayStartMs 所在首秒）自带起点，
+    // 既不前置昨日锚点，也不把锚点计入 samples；锚点缓存本身保留给其他池。
     const anchor = anchors.get(key);
     const anchorPct = anchor?.windows[0]?.used_pct ?? 0;
     const firstPct = items[0].window.used_pct;
+    const cursorDayBaseline = source === "cursor"
+      && (windowKey === "cursor_auto" || windowKey === "cursor_api")
+      && items[0].ts >= dayStartMs
+      && Math.floor(items[0].ts / 1000) === Math.floor(dayStartMs / 1000);
     if (
       anchor &&
+      !cursorDayBaseline &&
       anchorPct <= firstPct &&
       items[0].ts - anchor.ts <= ANCHOR_MAX_AGE_MS
     ) {
       items.unshift({ ts: anchor.ts, window: anchor.windows[0] });
     }
-    const [source, windowKey] = key.split(":") as [AgentQuotaSource, AgentQuotaWindowKey];
     // 每段只需起点与峰值，不再复制整段窗口或展开为 Math.max 的参数。
     let start = items[0].window.used_pct;
     let peak = start;

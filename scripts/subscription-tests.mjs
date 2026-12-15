@@ -2135,6 +2135,125 @@ try {
     assert.deepEqual(merged[0].windows, cursorKnown.windows);
   }
 
+  const cursorAnchorDay = 1_000_000_000;
+  const cursorAnchorNoon = cursorAnchorDay + 12 * 3_600_000;
+  const cursorAnchorReset = cursorAnchorDay + 10 * 86_400_000;
+  const cursorAnchorOldReset = cursorAnchorDay + 11 * 3_600_000;
+  const cursorMergedDeltas = (rows, dayStartMs = cursorAnchorDay, nowMs = cursorAnchorNoon + 1) =>
+    calculateAgentQuotaDeltas(mergeAgentQuotaSnapshots(rows), dayStartMs, nowMs);
+  const cursorPrev = cursorHistoryRow(cursorAnchorDay - 6 * 3_600_000, [
+    cursorHistoryWindow("cursor_auto", 40, cursorAnchorReset),
+    cursorHistoryWindow("cursor_api", 40, cursorAnchorReset),
+  ]);
+  const cursorBase = cursorHistoryRow(cursorAnchorDay, [
+    cursorHistoryWindow("cursor_auto", 49, cursorAnchorReset),
+    cursorHistoryWindow("cursor_api", 48, cursorAnchorReset),
+  ]);
+  const cursorNow = cursorHistoryRow(cursorAnchorNoon, [
+    cursorHistoryWindow("cursor_auto", 50, cursorAnchorReset),
+    cursorHistoryWindow("cursor_api", 50, cursorAnchorReset),
+  ]);
+  const cursorFuture = cursorHistoryRow(cursorAnchorNoon + 2000, [
+    cursorHistoryWindow("cursor_auto", 90, cursorAnchorReset),
+    cursorHistoryWindow("cursor_api", 90, cursorAnchorReset),
+  ]);
+  const cursorBoth = cursorMergedDeltas([cursorNow, cursorFuture, cursorPrev, cursorBase]).cursor;
+  assert.equal(cursorBoth.cursor_auto.pct, 1);
+  assert.equal(cursorBoth.cursor_auto.samples, 2);
+  assert.equal(cursorBoth.cursor_api.pct, 2);
+  assert.equal(cursorBoth.cursor_api.samples, 2);
+
+  const cursorPartialBase = cursorHistoryRow(cursorAnchorDay, [
+    cursorHistoryWindow("cursor_auto", 49, cursorAnchorReset),
+  ]);
+  const cursorPartialNow = cursorHistoryRow(cursorAnchorNoon, [
+    cursorHistoryWindow("cursor_auto", 50, cursorAnchorReset),
+    cursorHistoryWindow("cursor_api", 50, cursorAnchorReset),
+  ]);
+  const cursorPartial = cursorMergedDeltas([cursorPartialNow, cursorPrev, cursorPartialBase]).cursor;
+  assert.equal(cursorPartial.cursor_auto.pct, 1);
+  assert.equal(cursorPartial.cursor_auto.samples, 2);
+  assert.equal(cursorPartial.cursor_api.pct, 10);
+  assert.equal(cursorPartial.cursor_api.samples, 2);
+
+  const cursorEdgeAuto = cursorHistoryRow(cursorAnchorDay + 999, [
+    cursorHistoryWindow("cursor_auto", 49, cursorAnchorReset),
+  ]);
+  const cursorEdgeApi = cursorHistoryRow(cursorAnchorDay + 1000, [
+    cursorHistoryWindow("cursor_api", 48, cursorAnchorReset),
+  ]);
+  const cursorEdge = cursorMergedDeltas([cursorEdgeApi, cursorNow, cursorEdgeAuto, cursorPrev]).cursor;
+  assert.equal(cursorEdge.cursor_auto.pct, 1);
+  assert.equal(cursorEdge.cursor_auto.samples, 2);
+  assert.equal(cursorEdge.cursor_api.pct, 10);
+  assert.equal(cursorEdge.cursor_api.samples, 3);
+
+  const cursorNoBaseline = cursorMergedDeltas([
+    cursorHistoryRow(cursorAnchorDay + 2 * 3_600_000, [
+      cursorHistoryWindow("cursor_auto", 50, cursorAnchorReset),
+      cursorHistoryWindow("cursor_api", 50, cursorAnchorReset),
+    ]),
+    cursorPrev,
+  ]).cursor;
+  assert.equal(cursorNoBaseline.cursor_auto.pct, 10);
+  assert.equal(cursorNoBaseline.cursor_auto.samples, 2);
+  assert.equal(cursorNoBaseline.cursor_api.pct, 10);
+  assert.equal(cursorNoBaseline.cursor_api.samples, 2);
+
+  const cursorOldLogin = cursorHistoryRow(cursorAnchorDay - 6 * 3_600_000, [
+    cursorHistoryWindow("cursor_auto", 40, cursorAnchorReset),
+    cursorHistoryWindow("cursor_api", 40, cursorAnchorReset),
+  ], "old");
+  const cursorOldPlan = {
+    ...cursorHistoryRow(cursorAnchorDay - 5 * 3_600_000, [
+      cursorHistoryWindow("cursor_auto", 40, cursorAnchorReset),
+      cursorHistoryWindow("cursor_api", 40, cursorAnchorReset),
+    ]),
+    plan_type: "max",
+  };
+  const cursorIsolated = cursorMergedDeltas([cursorNow, cursorOldLogin, cursorOldPlan, cursorBase]).cursor;
+  assert.equal(cursorIsolated.cursor_auto.pct, 1);
+  assert.equal(cursorIsolated.cursor_auto.samples, 2);
+  assert.equal(cursorIsolated.cursor_api.pct, 2);
+  assert.equal(cursorIsolated.cursor_api.samples, 2);
+
+  const cursorTotalPrev = cursorHistoryRow(cursorAnchorDay - 6 * 3_600_000, [
+    cursorHistoryWindow("cursor_total", 40, cursorAnchorReset),
+  ]);
+  const cursorTotalBase = cursorHistoryRow(cursorAnchorDay, [
+    cursorHistoryWindow("cursor_total", 49, cursorAnchorReset),
+  ]);
+  const cursorTotalNow = cursorHistoryRow(cursorAnchorNoon, [
+    cursorHistoryWindow("cursor_total", 50, cursorAnchorReset),
+  ]);
+  const cursorTotal = cursorMergedDeltas([cursorTotalNow, cursorTotalPrev, cursorTotalBase]).cursor.cursor_total;
+  assert.equal(cursorTotal.pct, 10);
+  assert.equal(cursorTotal.samples, 3);
+
+  const cursorAutoResetPrev = cursorHistoryRow(cursorAnchorDay - 6 * 3_600_000, [
+    cursorHistoryWindow("cursor_auto", 40, cursorAnchorOldReset),
+  ]);
+  const cursorAutoResetBase = cursorHistoryRow(cursorAnchorDay, [
+    cursorHistoryWindow("cursor_auto", 49, cursorAnchorReset),
+  ]);
+  const cursorAutoResetNow = cursorHistoryRow(cursorAnchorNoon, [
+    cursorHistoryWindow("cursor_auto", 50, cursorAnchorReset),
+  ]);
+  const cursorAutoReset = cursorMergedDeltas([
+    cursorAutoResetNow, cursorAutoResetPrev, cursorAutoResetBase,
+  ]).cursor.cursor_auto;
+  assert.equal(cursorAutoReset.pct, 1);
+  assert.equal(cursorAutoReset.samples, 2);
+
+  const cursorResetPrev = cursorHistoryRow(cursorAnchorDay - 6 * 3_600_000, [
+    cursorHistoryWindow("cursor_total", 40, cursorAnchorOldReset),
+  ]);
+  const cursorReset = cursorMergedDeltas([
+    cursorTotalNow, cursorResetPrev, cursorTotalBase,
+  ]).cursor.cursor_total;
+  assert.equal(cursorReset.pct, 1);
+  assert.equal(cursorReset.samples, 3);
+
   const gemini = (ts, login_period, values) => ({
     source: "gemini", ts, login_period, plan_type: "Workspace",
     windows: Object.entries(values).map(([key, used_pct]) => ({ key, used_pct, reset_at: null })),
