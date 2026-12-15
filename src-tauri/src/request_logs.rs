@@ -1761,29 +1761,51 @@ fn query_source_model_usage_trend(
     Ok(merged)
 }
 
-/// 预期桶列表 (桶键, from_ms, to_ms)：today → 当天 24 个小时桶；
-/// 7d / 30d → 区间内每个自然日；all → 最近 24 个月（含当月）。
-/// 时区转换失败（极罕见 DST 跳变）按区间起点 + 倍数时长兜底，桶键不变。
+/// 本地某小时最早可表示时刻：整点先走共享的严格本地解析，缺失或伪候选
+/// 才按分钟有界扫描；整小时缺失返回 None，重复小时取较早时间戳。
+fn earliest_local_hour_start(date: chrono::NaiveDate, hour: u32) -> Option<i64> {
+    let start = date.and_hms_opt(hour, 0, 0)?;
+    crate::today_usage::local_datetime_ms(start).or_else(|| {
+        (1..60).find_map(|minute| {
+            let naive = date.and_hms_opt(hour, minute, 0)?;
+            crate::today_usage::local_datetime_ms(naive)
+        })
+    })
+}
+
+/// 预期桶列表 (桶键, from_ms, to_ms)：today → 当天所有真实可表示的小时
+/// 桶（整点缺失跳过、重复小时按同标签合并）；7d / 30d → 区间内每个可表示
+/// 自然日；all → 最近 24 个月（含当月）。所有边界都取真实日历起点，
+/// 不用固定小时 / 24 小时 / 30 天毫秒数兜底；极值无法解析时返回空列表。
 fn expected_usage_buckets(bucket: &str, from_ms: i64, to_ms: i64) -> Vec<(String, i64, i64)> {
-    use chrono::TimeZone;
     let Some(from_dt) = chrono::Local.timestamp_millis_opt(from_ms).single() else {
         return Vec::new();
     };
     match bucket {
         "hour" => {
-            let day = from_dt.date_naive();
-            let day_start = from_dt.timestamp_millis();
-            (0..24)
-                .map(|hour| {
-                    let key = format!("{}T{hour:02}", day.format("%Y-%m-%d"));
-                    let precise = day
-                        .and_hms_opt(hour, 0, 0)
-                        .and_then(|naive| naive.and_local_timezone(chrono::Local).earliest())
-                        .map(|dt| dt.timestamp_millis());
-                    let start = precise.unwrap_or_else(|| day_start + hour as i64 * 3_600_000);
-                    (key, start, start + 3_600_000)
+            let date = from_dt.date_naive();
+            let Some(next_day) = date
+                .succ_opt()
+                .and_then(crate::today_usage::local_day_start_on_or_after_date)
+            else {
+                return Vec::new();
+            };
+            let mut hours: Vec<(String, i64)> = (0..24)
+                .filter_map(|hour| {
+                    let start = earliest_local_hour_start(date, hour)?;
+                    Some((format!("{}T{hour:02}", date.format("%Y-%m-%d")), start))
                 })
-                .collect()
+                .collect();
+            hours.sort_by_key(|(_, start)| *start);
+            let mut out = Vec::with_capacity(hours.len());
+            for index in 0..hours.len() {
+                let to = hours
+                    .get(index + 1)
+                    .map(|(_, start)| *start)
+                    .unwrap_or(next_day);
+                out.push((hours[index].0.clone(), hours[index].1, to));
+            }
+            out
         }
         "day" => {
             let Some(to_dt) = chrono::Local.timestamp_millis_opt(to_ms).single() else {
@@ -1792,20 +1814,17 @@ fn expected_usage_buckets(bucket: &str, from_ms: i64, to_ms: i64) -> Vec<(String
             let mut out = Vec::new();
             let mut date = from_dt.date_naive();
             let last = to_dt.date_naive();
-            let mut index = 0i64;
             while date <= last && out.len() < 400 {
-                let key = date.format("%Y-%m-%d").to_string();
-                let precise = date
-                    .and_hms_opt(0, 0, 0)
-                    .and_then(|naive| naive.and_local_timezone(chrono::Local).earliest())
-                    .map(|dt| dt.timestamp_millis());
-                let start = precise.unwrap_or_else(|| from_ms + index * 86_400_000);
-                out.push((key, start, start + 86_400_000));
-                match date.succ_opt() {
-                    Some(next) => date = next,
-                    None => break,
+                if let Some(start) = crate::today_usage::local_day_start_on_date(date) {
+                    let end = date
+                        .succ_opt()
+                        .and_then(crate::today_usage::local_day_start_on_or_after_date);
+                    if let Some(end) = end {
+                        out.push((date.format("%Y-%m-%d").to_string(), start, end));
+                    }
                 }
-                index += 1;
+                let Some(next) = date.succ_opt() else { break };
+                date = next;
             }
             out
         }
@@ -1830,21 +1849,13 @@ fn expected_usage_buckets(bucket: &str, from_ms: i64, to_ms: i64) -> Vec<(String
             months
                 .into_iter()
                 .filter_map(|(y, m)| {
-                    let first =
-                        chrono::NaiveDate::from_ymd_opt(y, m, 1)?.and_hms_opt(0, 0, 0)?;
+                    let first = chrono::NaiveDate::from_ymd_opt(y, m, 1)?;
                     let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
-                    let next_first =
-                        chrono::NaiveDate::from_ymd_opt(ny, nm, 1)?.and_hms_opt(0, 0, 0)?;
-                    let start = first
-                        .and_local_timezone(chrono::Local)
-                        .earliest()
-                        .map(|dt| dt.timestamp_millis())
-                        .unwrap_or_else(|| to_ms - 86_400_000 * 30);
-                    let end = next_first
-                        .and_local_timezone(chrono::Local)
-                        .earliest()
-                        .map(|dt| dt.timestamp_millis())
-                        .unwrap_or(start + 86_400_000 * 30);
+                    let next_first = chrono::NaiveDate::from_ymd_opt(ny, nm, 1)?;
+                    let start =
+                        crate::today_usage::local_day_start_on_or_after_date(first)?;
+                    let end =
+                        crate::today_usage::local_day_start_on_or_after_date(next_first)?;
                     Some((format!("{y}-{m:02}"), start, end))
                 })
                 .collect()
@@ -5002,10 +5013,11 @@ mod tests {
         assert!((rate - 900.0 / 3000.0).abs() < 1e-12);
     }
 
-    /// 灵动岛趋势：小时桶按当天 24 小时补零（未来小时也占位），各桶
-    /// total_tokens 之和与查询窗口内的总量一致；桶起止时间单调递增。
+    /// 灵动岛趋势：小时桶按当天所有真实可表示小时补零（后续小时也占位），
+    /// 各桶 total_tokens 之和与查询窗口内的总量一致；桶首尾严格相邻。
     #[test]
     fn model_usage_trend_pads_hour_buckets_to_full_day() {
+        use chrono::TimeZone as _;
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE model_usage (started_at INTEGER, model_id TEXT, \
@@ -5014,17 +5026,26 @@ mod tests {
              computed_total_tokens INTEGER);",
         )
         .unwrap();
-        let day = chrono::Local::now().date_naive();
-        let at = |h: u32, m: u32| {
-            day.and_hms_opt(h, m, 0)
-                .unwrap()
-                .and_local_timezone(chrono::Local)
-                .earliest()
-                .unwrap()
-                .timestamp_millis()
-        };
-        // 当天只有 2 个小时有数据（03:10 与 21:05，其余 22 个桶应为零值占位）
-        let (t1, t2) = (at(3, 10), at(21, 5));
+        let now = 1_700_000_000_000_i64;
+        let from = crate::today_usage::local_day_start(now);
+        let date = chrono::Local
+            .timestamp_millis_opt(from)
+            .single()
+            .unwrap()
+            .date_naive();
+        let next = crate::today_usage::local_day_start_on_or_after_date(
+            date.succ_opt().unwrap(),
+        )
+        .unwrap();
+        let expected = expected_usage_buckets("hour", from, next);
+        assert!(expected.len() > 2);
+        // to 只到当前时刻时，小时列表仍覆盖完整当天，未来小时保持占位。
+        let expected_to_now = expected_usage_buckets("hour", from, now);
+        assert_eq!(expected_to_now.len(), expected.len());
+        assert_eq!(expected_to_now.last().unwrap().2, next);
+        // 数据只落最早与中间小时；后面的真实小时仍应补零占位。
+        let second = expected.len() / 2;
+        let (t1, t2) = (expected[0].1, expected[second].1);
         conn.execute(
             "INSERT INTO model_usage VALUES
              (?1,'m-a',1000000,0,250000,50000,1000000),
@@ -5032,24 +5053,34 @@ mod tests {
             params![t1, t2],
         )
         .unwrap();
-        let (model_rows, _, _) =
-            query_source_model_usage(&conn, "zcode", at(0, 0), at(23, 59), &BTreeMap::new(), 7.0)
-                .unwrap();
+        let (model_rows, _, _) = query_source_model_usage(
+            &conn,
+            "zcode",
+            from,
+            next,
+            &BTreeMap::new(),
+            7.0,
+        )
+        .unwrap();
         let map = query_source_model_usage_trend(
             &conn,
             "zcode",
-            at(0, 0),
-            at(23, 59),
+            from,
+            next,
             trend_bucket_expr("hour").unwrap(),
             &BTreeMap::new(),
         )
         .unwrap();
         let per_source = vec![("zcode", map)];
         let (trend, truncated) =
-            assemble_model_usage_trend(&per_source, "hour", at(0, 0), at(23, 59), 7.0);
+            assemble_model_usage_trend(&per_source, "hour", from, next, 7.0);
         assert!(!truncated);
         assert_eq!(trend.bucket, "hour");
-        assert_eq!(trend.buckets.len(), 24, "当天 24 个小时桶应全部补零占位");
+        assert_eq!(
+            trend.buckets.len(),
+            expected.len(),
+            "桶数须等于当天真实可表示小时数"
+        );
         let total: i64 = trend.buckets.iter().map(|b| b.total_tokens).sum();
         assert_eq!(total, 9_200_000, "补零后总和必须等于窗口内实际总量");
         // 四拆之和与模型行口径严格一致（缓存列与合计列沿用既有口径）
@@ -5061,14 +5092,20 @@ mod tests {
         assert_eq!(sum_out, model_rows.iter().map(|r| r.output_tokens).sum::<i64>());
         assert_eq!(sum_read, model_rows.iter().map(|r| r.cache_read_tokens).sum::<i64>());
         assert_eq!(sum_write, model_rows.iter().map(|r| r.cache_write_tokens).sum::<i64>());
-        assert_eq!(trend.buckets[3].input_tokens, 1_000_000);
-        assert_eq!(trend.buckets[3].cache_read_tokens, 250_000);
-        assert_eq!(trend.buckets[3].cache_write_tokens, 50_000);
-        assert_eq!(trend.buckets[21].output_tokens, 7_000_000);
-        assert_eq!(trend.buckets[5].input_tokens, 0);
-        assert_eq!(trend.buckets[5].output_tokens, 0);
-        assert_eq!(trend.buckets[5].cache_read_tokens, 0);
-        assert_eq!(trend.buckets[5].cache_write_tokens, 0);
+        assert_eq!(trend.buckets[0].input_tokens, 1_000_000);
+        assert_eq!(trend.buckets[0].cache_read_tokens, 250_000);
+        assert_eq!(trend.buckets[0].cache_write_tokens, 50_000);
+        assert_eq!(trend.buckets[second].output_tokens, 7_000_000);
+        let last = trend.buckets.len() - 1;
+        assert!(last > second, "中间小时之后仍应有完整当天占位");
+        assert_eq!(trend.buckets[last].total_tokens, 0, "后续真实小时补零占位");
+        let empty_idx = (0..trend.buckets.len())
+            .find(|index| *index != 0 && *index != second)
+            .unwrap();
+        assert_eq!(trend.buckets[empty_idx].input_tokens, 0);
+        assert_eq!(trend.buckets[empty_idx].output_tokens, 0);
+        assert_eq!(trend.buckets[empty_idx].cache_read_tokens, 0);
+        assert_eq!(trend.buckets[empty_idx].cache_write_tokens, 0);
         let non_empty: Vec<_> = trend
             .buckets
             .iter()
@@ -5076,19 +5113,95 @@ mod tests {
             .filter(|(_, b)| b.total_tokens > 0)
             .collect();
         assert_eq!(non_empty.len(), 2);
-        assert_eq!(non_empty[0].0, 3, "03 点桶");
-        assert_eq!(non_empty[1].0, 21, "21 点桶");
-        // 桶起止时间单调递增且等距（补零桶才有等距柱）
+        assert_eq!(non_empty[0].0, 0);
+        assert_eq!(non_empty[1].0, second);
+        // 真实相邻边界：首尾相接，不重叠不留空，最后一柱止于下一可表示日界。
         for pair in trend.buckets.windows(2) {
             assert!(pair[1].from_ms > pair[0].from_ms);
-            assert_eq!(pair[1].from_ms - pair[0].from_ms, pair[0].to_ms - pair[0].from_ms);
+            assert_eq!(pair[1].from_ms, pair[0].to_ms);
         }
+        assert_eq!(trend.buckets[last].to_ms, next);
         // 带数据的桶要挂 bySource 堆叠段；零值桶 bySource 为空
-        assert_eq!(trend.buckets[3].by_source.len(), 1);
-        assert_eq!(trend.buckets[3].by_source[0].source, "zcode");
-        assert_eq!(trend.buckets[5].by_source.len(), 0);
-        // 峰值桶 label 是小时短标签 "HH:00"
-        assert_eq!(trend.buckets[21].label, "21:00");
+        assert_eq!(trend.buckets[0].by_source.len(), 1);
+        assert_eq!(trend.buckets[0].by_source[0].source, "zcode");
+        assert_eq!(trend.buckets[empty_idx].by_source.len(), 0);
+        let hour = expected[second].0.rsplit('T').next().unwrap();
+        assert_eq!(trend.buckets[second].label, format!("{hour}:00"));
+    }
+
+    /// 小时预期桶必须严格递增、首尾相接且标签唯一；缺失小时跳过、重复
+    /// 小时合并，不按固定 24 个或固定 1 小时长度假定。
+    #[test]
+    fn model_usage_expected_hour_buckets_are_adjacent_and_unique() {
+        use chrono::TimeZone as _;
+        let now = 1_700_000_000_000_i64;
+        let from = crate::today_usage::local_day_start(now);
+        let date = chrono::Local
+            .timestamp_millis_opt(from)
+            .single()
+            .unwrap()
+            .date_naive();
+        let next = crate::today_usage::local_day_start_on_or_after_date(
+            date.succ_opt().unwrap(),
+        )
+        .unwrap();
+        let buckets = expected_usage_buckets("hour", from, next);
+        assert!(!buckets.is_empty());
+        assert!(buckets.len() <= 24);
+        assert_eq!(buckets[0].1, from);
+        let mut keys = std::collections::HashSet::new();
+        for (key, start, end) in &buckets {
+            assert!(keys.insert(key.as_str()), "小时标签重复: {key}");
+            assert!(*start < *end);
+        }
+        for pair in buckets.windows(2) {
+            assert!(pair[1].1 > pair[0].1);
+            assert_eq!(pair[1].1, pair[0].2);
+        }
+        assert_eq!(buckets.last().unwrap().2, next);
+    }
+
+    /// 日 / 月预期桶使用真实日界和月界；日保留至 to 所在日期、400 上限；
+    /// 非法极值返回空列表而不 panic。
+    #[test]
+    fn expected_usage_buckets_day_and_month_use_real_boundaries() {
+        use chrono::TimeZone as _;
+        let now = 1_700_000_000_000_i64;
+        let from = crate::today_usage::local_day_start_days_ago(now, 6);
+        let days = expected_usage_buckets("day", from, now);
+        assert!(!days.is_empty());
+        for pair in days.windows(2) {
+            assert!(pair[1].1 > pair[0].1);
+            assert_eq!(pair[1].1, pair[0].2);
+        }
+        let to_date = chrono::Local
+            .timestamp_millis_opt(now)
+            .single()
+            .unwrap()
+            .date_naive();
+        assert_eq!(days.last().unwrap().0, to_date.format("%Y-%m-%d").to_string());
+        assert_eq!(expected_usage_buckets("day", 0, now).len(), 400);
+
+        let months = expected_usage_buckets("month", from, now);
+        assert_eq!(months.len(), 24);
+        for pair in months.windows(2) {
+            assert!(pair[1].1 > pair[0].1);
+            assert_eq!(pair[1].1, pair[0].2);
+        }
+        for (key, start, end) in &months {
+            assert!(key.len() == 7 && key.as_bytes()[4] == b'-');
+            assert!(*start < *end);
+        }
+        assert_eq!(
+            months.last().unwrap().0,
+            to_date.format("%Y-%m").to_string(),
+            "月列表包含 to 所在月"
+        );
+        for bucket in ["hour", "day", "month"] {
+            assert!(expected_usage_buckets(bucket, i64::MIN, 0).is_empty());
+        }
+        assert!(expected_usage_buckets("day", 0, i64::MAX).is_empty());
+        assert!(expected_usage_buckets("month", 0, i64::MAX).is_empty());
     }
 
     /// 失败 / 中断计数与活跃日期键：按 status 精确统计（不过滤空模型名）；
