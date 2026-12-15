@@ -35,15 +35,15 @@ export function isValidCursorWeek(
   );
 }
 
-/** Grok cached windows stop being current at their known reset boundary.
- * Other providers keep their own currentness rules. */
+/** Cached windows stop being current at their known reset boundary. OpenCode
+ * Go (local and official) and Grok expire; other providers keep their rules. */
 export function isExpiredProviderQuotaWindow(
   provider: string | undefined,
   resetAt: number | null | undefined,
   nowMs: number
 ): boolean {
   return (
-    provider === "grok" &&
+    (provider === "grok" || provider === "opencodego") &&
     resetAt != null &&
     Number.isFinite(resetAt) &&
     Number.isFinite(nowMs) &&
@@ -107,7 +107,8 @@ export function opencodeGoQuotaBadge(
  * entries additionally need a trusted local/manual provenance. */
 export function hasValidPercentageQuota(
   provider: "opencodego" | "minimax",
-  entries: ProviderQuotaEntry[] = []
+  entries: ProviderQuotaEntry[] = [],
+  nowMs = Date.now()
 ): boolean {
   return entries.length > 0 && entries.every((entry) => {
     if (
@@ -118,20 +119,26 @@ export function hasValidPercentageQuota(
     }
     return entry.status === "ok" && entry.windows.length > 0 &&
       entry.windows.every((window) =>
-        window.usedPercent != null && isValidUsedPct(window.usedPercent)
+        window.usedPercent != null && isValidUsedPct(window.usedPercent) &&
+        !isExpiredProviderQuotaWindow(provider, window.resetsAt, nowMs)
       );
   });
 }
 
 /** OpenCode may return local estimates before the official Go reading.
  * Keep the selected account's windows together, even if another has more. */
-export function preferredPlanEntry(provider: "opencodego" | "minimax", entries: ProviderQuotaEntry[] = []) {
+export function preferredPlanEntry(
+  provider: "opencodego" | "minimax",
+  entries: ProviderQuotaEntry[] = [],
+  nowMs = Date.now()
+) {
   const keys = provider === "opencodego" ? ["hour5", "weekly", "monthly"] : ["interval", "weekly"];
   let local;
   for (const entry of entries) {
     if (entry.status !== "ok") continue;
     const windows = entry.windows.filter((w): w is ProviderQuotaWindow & { usedPercent: number } =>
-      keys.includes(w.key) && w.usedPercent != null && isValidUsedPct(w.usedPercent));
+      keys.includes(w.key) && w.usedPercent != null && isValidUsedPct(w.usedPercent) &&
+      !isExpiredProviderQuotaWindow(provider, w.resetsAt, nowMs));
     if (!windows.length) continue;
     if (provider === "opencodego") {
       const origin = opencodeGoCredentialSource(entry.credentialId);

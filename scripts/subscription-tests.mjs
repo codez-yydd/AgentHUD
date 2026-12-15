@@ -33,7 +33,7 @@ try {
   const { mergeAgentQuotaSnapshots, calculateAgentQuotaDeltas, currentLoginDeltas } = await server.ssrLoadModule("/src/agentQuota.ts");
   const [
     { agentQuotasFrom, overviewLedger, codexQuotaFromRate, overviewQuotaSources, loadOverview },
-    { providerQuotaFrom, zaiQuotaFrom }, { changedLoginSources }, { buildAgentRows, scopeView },
+    { providerQuotaFrom, zaiQuotaFrom, nextProviderQuotaResetAt }, { changedLoginSources }, { buildAgentRows, scopeView },
     { reusableLocalTotals, loadLocalTokenTotals }, { matchingCodexAnalysis, providerRefreshFailed, providerRefreshTargets, localizeCockpitSeries }, { codexSampleInfo },
   ] = await Promise.all([
     "/src/dashboard/overview/useOverviewData.ts", "/src/dashboard/overview/useAccountQuota.ts",
@@ -460,6 +460,111 @@ try {
   assert.equal(minimaxCompat.window, "weekly");
   assert.equal(minimaxCompat.remainingPct, 80);
   assert.equal(minimaxCompat.localEstimate, false);
+
+  const quotaNow = 1_000_000;
+  const quotaWindow = (key, usedPercent, resetsAt) => ({
+    key, usedPercent,
+    ...(resetsAt === undefined ? {} : { resetsAt }),
+  });
+  const quotaEntry = (credentialId, windows, status = "ok") => ({
+    credentialId, status, windows,
+  });
+  assert.equal(isExpiredProviderQuotaWindow("opencodego", quotaNow - 1, quotaNow), true);
+  assert.equal(isExpiredProviderQuotaWindow("opencodego", quotaNow, quotaNow), true);
+  assert.equal(isExpiredProviderQuotaWindow("opencodego", quotaNow + 1, quotaNow), false);
+  for (const resetAt of [null, undefined, NaN, Infinity]) {
+    assert.equal(isExpiredProviderQuotaWindow("opencodego", resetAt, quotaNow), false,
+      "Undated or non-finite OpenCode Go reset expired");
+  }
+  const expiredOfficial = quotaEntry("manual-a", [
+    quotaWindow("weekly", 98, quotaNow - 1),
+  ]);
+  const nextOfficial = quotaEntry("manual-b", [
+    quotaWindow("weekly", 50, quotaNow + 2),
+  ]);
+  const currentLocal = quotaEntry("local", [
+    quotaWindow("hour5", 25, quotaNow + 1),
+  ]);
+  const expiredLocal = quotaEntry("local", [
+    quotaWindow("hour5", 25, quotaNow),
+  ]);
+
+  // Expired official weekly (2% left) must not outrank the valid local 75%.
+  const expiredToLocal = providerQuotaFrom(
+    "opencodego", [expiredOfficial, currentLocal], quotaNow
+  );
+  assert.equal(expiredToLocal.opencodeOrigin, "local");
+  assert.equal(expiredToLocal.remainingPct, 75);
+  // Official -> next official -> local -> empty.
+  assert.equal(preferredPlanEntry(
+    "opencodego", [expiredOfficial, nextOfficial, currentLocal], quotaNow
+  ).credentialId, "manual-b");
+  assert.equal(providerQuotaFrom(
+    "opencodego", [expiredOfficial, currentLocal], quotaNow
+  ).opencodeOrigin, "local");
+  assert.equal(providerQuotaFrom(
+    "opencodego", [expiredOfficial, expiredLocal], quotaNow
+  ), null);
+  // One current official window keeps the official source and never borrows
+  // a local/other account window; expired windows are removed per window.
+  const mixedOfficial = providerQuotaFrom("opencodego", [
+    quotaEntry("manual-a", [
+      quotaWindow("weekly", 98, quotaNow - 1),
+      quotaWindow("hour5", 90, quotaNow + 1),
+    ]),
+    currentLocal,
+  ], quotaNow);
+  assert.equal(mixedOfficial.opencodeOrigin, "official");
+  assert.equal(mixedOfficial.window, "hour5");
+  assert.equal(mixedOfficial.remainingPct, 10);
+  assert.equal(mixedOfficial.monthly, null);
+  assert.equal(providerQuotaFrom(
+    "opencodego", [quotaEntry("local", [quotaWindow("monthly", 80, quotaNow - 1)])], quotaNow
+  ), null);
+  // Missing/non-finite reset times remain usable.
+  assert.equal(providerQuotaFrom(
+    "opencodego", [quotaEntry("local", [quotaWindow("hour5", 25)])], quotaNow
+  ).remainingPct, 75);
+  // MiniMax keeps its existing source-agnostic behavior.
+  assert.equal(providerQuotaFrom(
+    "minimax", [quotaEntry("local", [quotaWindow("interval", 25, quotaNow - 1)])], quotaNow
+  ).remainingPct, 75);
+
+  assert.equal(nextProviderQuotaResetAt("opencodego", [
+    quotaEntry("manual-a", [
+      quotaWindow("hour5", 10, quotaNow + 50),
+      quotaWindow("weekly", 20, quotaNow + 10),
+    ]),
+  ], quotaNow), quotaNow + 10);
+  assert.equal(nextProviderQuotaResetAt(
+    "opencodego", [expiredOfficial, currentLocal], quotaNow
+  ), quotaNow + 1);
+  assert.equal(nextProviderQuotaResetAt("opencodego", [
+    quotaEntry("local", [quotaWindow("hour5", 25)]),
+  ], quotaNow), null);
+  assert.equal(nextProviderQuotaResetAt(
+    "opencodego", [expiredOfficial, expiredLocal], quotaNow
+  ), null);
+
+  // A stale/expired cache must not skip the existing 5.5s startup retry.
+  assert.equal(hasValidPercentageQuota("opencodego", [
+    quotaEntry("local", [quotaWindow("hour5", 25, quotaNow + 1)]),
+  ], quotaNow), true);
+  assert.equal(hasValidPercentageQuota("opencodego", [
+    quotaEntry("local", [quotaWindow("hour5", 25, quotaNow)]),
+  ], quotaNow), false);
+  assert.equal(hasValidPercentageQuota("opencodego", [
+    quotaEntry("local", [
+      quotaWindow("hour5", 25, quotaNow + 1),
+      quotaWindow("weekly", 50, quotaNow - 1),
+    ]),
+  ], quotaNow), false);
+  assert.equal(hasValidPercentageQuota("opencodego", [
+    quotaEntry("local", [quotaWindow("hour5", 25)]),
+  ], quotaNow), true);
+  assert.equal(hasValidPercentageQuota("minimax", [
+    quotaEntry("local", [quotaWindow("interval", 25, quotaNow - 1)]),
+  ], quotaNow), true);
   assert(!providerRefreshFailed([], false));
   assert(!providerRefreshFailed([official], true));
   assert(providerRefreshFailed([plan("fuel", { fuel: 50 })], true, "longcat"));
@@ -574,6 +679,32 @@ try {
   }
   assert(providerRefreshFailed(
     [grokRefreshEntry([grokAmountWindow(3.25, grokNow + 1)])], true, "gemini", grokNow
+  ));
+  const opencodeRefreshEntry = (windows) => ({
+    credentialId: "manual", label: "OpenCode", status: "ok", updatedAt: 1, windows,
+  });
+  assert(providerRefreshFailed(
+    [opencodeRefreshEntry([grokRefreshWindow(37, grokNow - 1)])],
+    true, "opencodego", grokNow
+  ));
+  assert(providerRefreshFailed(
+    [opencodeRefreshEntry([grokRefreshWindow(37, grokNow)])],
+    true, "opencodego", grokNow
+  ));
+  assert(!providerRefreshFailed(
+    [opencodeRefreshEntry([grokRefreshWindow(37, grokNow + 1)])],
+    true, "opencodego", grokNow
+  ));
+  assert(!providerRefreshFailed(
+    [opencodeRefreshEntry([grokRefreshWindow(37)])],
+    true, "opencodego", grokNow
+  ));
+  assert(!providerRefreshFailed(
+    [opencodeRefreshEntry([
+      grokRefreshWindow(37, grokNow - 1),
+      grokRefreshWindow(20, grokNow + 1),
+    ])],
+    true, "opencodego", grokNow
   ));
   const mixed = mergeAgentQuotaSnapshots([
     { ...snapshot("codex", 1000, "weekly", 98), login_period: "x" },
@@ -2089,6 +2220,59 @@ try {
     }
   }
 
+  const opencodeExpiredEntry = (credentialId, windows) => ({
+    credentialId, label: credentialId === "local" ? "本地估算" : "Manual",
+    status: "ok", updatedAt: 1000, windows,
+  });
+  for (const [locale, lang] of [["zh", zh], ["en", en]]) {
+    const partial = renderWithLocale(QuotaEntryCard, {
+      provider: "opencodego", accent: "#f97316",
+      entry: opencodeExpiredEntry("local", [
+        { key: "hour5", title: "5h", usedPercent: 10, resetsAt: Date.now() + 60_000 },
+        {
+          key: "weekly", title: "Weekly", usedPercent: 98,
+          used: 121, total: 123, unit: "tokens", resetsAt: 1000,
+        },
+      ]),
+    }, locale);
+    assert.ok(partial.includes("90%") && !partial.includes("2%") &&
+      !partial.includes("121") && !partial.includes("p-qcard__rows") &&
+      !partial.includes(lang["credentials.grokQuotaResetHint"]) &&
+      partial.includes(lang["summary.opencodeLocalRisk"]),
+    `${locale} OpenCode detail kept an expired window or dropped a current one`);
+    for (const credentialId of ["local", "manual"]) {
+      const allExpired = renderWithLocale(QuotaEntryCard, {
+        provider: "opencodego", accent: "#f97316",
+        entry: opencodeExpiredEntry(credentialId, [
+          { key: "hour5", title: "5h", usedPercent: 10, resetsAt: 1000 },
+          {
+            key: "weekly", title: "Weekly", usedPercent: 98,
+            used: 121, total: 123, unit: "tokens", resetsAt: 1000,
+          },
+        ]),
+      }, locale);
+      assert.ok(allExpired.includes(lang["credentials.grokQuotaResetHint"]) &&
+        allExpired.includes(
+          `data-quota-source="${credentialId === "local" ? "local" : "official"}"`
+        ) &&
+        !allExpired.includes("p-qcard__ringnum") &&
+        !allExpired.includes("p-qcard__rows") &&
+        !allExpired.includes("100%") && !allExpired.includes("121") &&
+        !allExpired.includes(lang["credentials.grokLoginInvalid"]) &&
+        !allExpired.includes(lang["credentials.grokLoginExpired"]) &&
+        !allExpired.includes(lang["credentials.entryError"]),
+      `${locale} OpenCode all-expired card fabricated a reading or failure`);
+      if (credentialId === "local") {
+        assert.ok(allExpired.includes(`>${agents.OPENCODE_GO_BRAND}</span>`) &&
+          allExpired.includes(lang["summary.opencodeLocalRisk"]),
+        `${locale} OpenCode all-expired local card lost its risk/identity`);
+      } else {
+        assert.ok(!allExpired.includes(lang["summary.opencodeLocalRisk"]),
+          `${locale} OpenCode all-expired official card claimed local risk`);
+      }
+    }
+  }
+
   const opencodeRows = (origin, period, ts) => ({
     source: "opencodego", ts, label: "本地估算", login_period: period,
     windows: [{ key: "hour5", used_pct: 20, reset_at: null }],
@@ -2179,6 +2363,53 @@ try {
     !alienCard.includes(en["summary.opencodeEstimated"]) &&
     !alienCard.includes(en["summary.opencodeLocalRisk"]),
   "Unknown OpenCode origin was rendered with a source badge");
+
+  const cockpitNow = 1_000_000;
+  const cockpitOpenCode = (origin, period, windows, ts = 1) => ({
+    source: "opencodego", ts, label: "本地估算", login_period: period,
+    windows, opencode_origin: origin,
+  });
+  const partialClock = providerSeries([
+    cockpitOpenCode("local", "opencode-clock-partial", [
+      { key: "hour5", used_pct: 20, reset_at: cockpitNow - 1 },
+      { key: "weekly", used_pct: 40, reset_at: cockpitNow + 50 },
+    ]),
+  ]);
+  assert.deepEqual(
+    model.currentRowsOf(partialClock[0], cockpitNow).map(r => r.windowKey),
+    ["weekly"]
+  );
+  assert.deepEqual(
+    model.currentRowsInOrderOf(partialClock[0], cockpitNow).map(r => r.windowKey),
+    ["weekly"]
+  );
+  const partialClockSummary = model.summarizeCockpit(partialClock, cockpitNow);
+  assert.equal(partialClockSummary.windowCount, 1);
+  assert.equal(partialClockSummary.rows[0].remainingPct, 60);
+  assert.equal(partialClockSummary.riskCounts.healthy, 1);
+  assert.deepEqual(partialClockSummary.resets.map(r => r.windowKey), ["weekly"]);
+  assert.equal(model.remainingPointsOf(partialClock[0], "hour5").length, 1);
+
+  const expiredClock = providerSeries([
+    cockpitOpenCode("official", "opencode-clock-expired", [
+      { key: "hour5", used_pct: 20, reset_at: cockpitNow },
+    ]),
+  ]);
+  assert.deepEqual(model.currentRowsOf(expiredClock[0], cockpitNow), []);
+  assert.deepEqual(model.currentRowsInOrderOf(expiredClock[0], cockpitNow), []);
+  const expiredClockSummary = model.summarizeCockpit(expiredClock, cockpitNow);
+  assert.equal(expiredClockSummary.windowCount, 0);
+  assert.equal(expiredClockSummary.averageRemaining, null);
+  assert.equal(expiredClockSummary.riskCounts.healthy +
+    expiredClockSummary.riskCounts.warning +
+    expiredClockSummary.riskCounts.critical, 0);
+  assert.deepEqual(expiredClockSummary.resets, []);
+  assert.equal(model.remainingPointsOf(expiredClock[0], "hour5").length, 1);
+  const expiredClockCard = renderWithLocale(InstrumentCard, {
+    series: expiredClock[0], nowMs: cockpitNow, t: translateLang(zh),
+  }, "zh");
+  assert.ok(expiredClockCard.includes(zh["dashboard.quota.noCurrentQuota"]),
+    "Expired OpenCode cockpit window was still rendered as current");
 
   const agentTableRow = (quota) => ({
     id: "opencodego", label: "OpenCode", color: "#f97316",

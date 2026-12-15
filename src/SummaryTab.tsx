@@ -1108,8 +1108,8 @@ export function SummaryTab({
   // 用量快照（minimaxcode，见上方 minimaxcodeCostRaw/minimaxcodeTokens），
   // 两条链路不混算。
   const geminiQuota = providerQuota.gemini?.entries.find((e) => e.status === "ok");
-  const minimaxQuotaEntry = preferredPlanEntry("minimax", providerQuota.minimax?.entries);
-  const opencodeQuotaEntry = preferredPlanEntry("opencodego", providerQuota.opencodego?.entries);
+  const minimaxQuotaEntry = preferredPlanEntry("minimax", providerQuota.minimax?.entries, now);
+  const opencodeQuotaEntry = preferredPlanEntry("opencodego", providerQuota.opencodego?.entries, now);
   const opencodeOrigin = opencodeQuotaEntry
     ? opencodeGoCredentialSource(opencodeQuotaEntry.credentialId)
     : null;

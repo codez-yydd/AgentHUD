@@ -125,16 +125,16 @@ interface QuotaEntryCardProps {
 }
 
 export function QuotaEntryCard(props: QuotaEntryCardProps) {
-  return props.provider === "grok" ? (
-    <GrokQuotaEntryCard {...props} />
+  return props.provider === "grok" || props.provider === "opencodego" ? (
+    <TimedQuotaEntryCard {...props} />
   ) : (
     <QuotaEntryCardContent {...props} />
   );
 }
 
-/** Grok cards subscribe to the shared panel clock here, so only Grok rows
- * recompute each second; other providers keep the existing path. */
-function GrokQuotaEntryCard(props: QuotaEntryCardProps) {
+/** Only providers with reset-boundary expiry subscribe to the shared clock;
+ * other rows keep the existing path. */
+function TimedQuotaEntryCard(props: QuotaEntryCardProps) {
   const nowMs = useNow();
   return <QuotaEntryCardContent {...props} nowMs={nowMs} />;
 }
@@ -275,7 +275,7 @@ function QuotaEntryCardContent({
     ].filter(Boolean).join(" · ");
   }
   if (
-    provider === "grok" &&
+    (provider === "grok" || provider === "opencodego") &&
     entry.status === "ok" &&
     entry.windows.length > 0 &&
     windows.length === 0
