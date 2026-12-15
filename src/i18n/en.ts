@@ -405,6 +405,8 @@ export const en: typeof zh = {
     // keep them apart so estimated numbers are never mistaken for official ones.
     "summary.opencodeOfficial": "Official",
     "summary.opencodeEstimated": "Local estimate",
+    "summary.opencodeLocalRisk":
+      "Estimates from OpenCode Go sessions on this device may include usage from other accounts.",
     // DSH has no subscription cap, so its summary quota row shows today's usage
     "summary.dshTodayUsage": "Today {tokens} tokens · {cost}",
     // Fallback when there is no usage today but a local platform balance exists;
@@ -1331,6 +1333,7 @@ export const en: typeof zh = {
     "credentials.localEmptyTitleDualGrok": "Use local login or a manual Token",
     "credentials.localEmptyHintDualGrok":
       "Install the Grok CLI and run grok login to read the local account automatically; add a Token here to query other accounts.",
+    "credentials.opencodego.localPending": "No OpenCode Go subscription sign-in detected.",
 
     // ===== Per-provider guides (placeholders until each service is wired up) =====
     // guideBrief.<provider> is the first sentence shown in the empty state

@@ -164,6 +164,8 @@ export const credentials = {
   "credentials.localEmptyTitleDualGrok": "使用本地登录或手动 Token",
   "credentials.localEmptyHintDualGrok":
     "安装 Grok CLI 并运行 grok login 后会自动读取本地账号；需要查询其他账号时，再在此添加 Token。",
+  // OpenCode Go 本地估算在未检测到订阅登录时的说明（卡片按来源/状态回落）
+  "credentials.opencodego.localPending": "未检测到 OpenCode Go 订阅登录",
 
   // ===== 各服务获取凭证的引导文案（键位预留，接入时按控制台路径细化）=====
   // guideBrief.<provider> 为空态首句（去哪登录/获取）；完整 guide.<provider>

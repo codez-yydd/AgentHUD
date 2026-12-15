@@ -754,7 +754,7 @@ async fn get_codex_quota_analysis() -> Result<Option<codex_quota_analysis::Quota
 #[tauri::command]
 async fn get_provider_quota_history(
     req: AgentQuotaHistoryRequest,
-) -> Result<Vec<agent_quota_history::AgentQuotaSnapshot>, String> {
+) -> Result<Vec<provider_quota_history::ProviderQuotaHistorySnapshot>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         provider_quota_history::load_range(req.from_ms, req.to_ms)
     })

@@ -289,6 +289,9 @@ export function localOnlyMode(id: string, hasCredentials: boolean): boolean {
 
 export type AgentVisibility = Record<AgentId, boolean>;
 
+/** OpenCode Go 套餐额度卡的品牌名（区别于本地用量来源标签 "OpenCode"）。 */
+export const OPENCODE_GO_BRAND = "OpenCode Go";
+
 /** 各 Agent 的品牌展示色（汇总页与对比页共用，保证跨页视觉一致）。 */
 export const AGENT_COLOR: Record<AgentId, string> = {
   zai: "#0ea5e9",

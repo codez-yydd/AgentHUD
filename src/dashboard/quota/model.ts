@@ -32,6 +32,7 @@ import {
 import {
   AGENT_COLOR,
   CREDENTIAL_AGENT_ALIAS,
+  OPENCODE_GO_BRAND,
   type AgentId,
   type AgentVisibility,
 } from "../../agentVisibility";
@@ -142,6 +143,11 @@ export function sourceBrandOf(source: QuotaCockpitSource): BrandIconName {
   return SOURCE_META[source].brand;
 }
 
+/** The wire value is untrusted: only the two explicit origins are meaningful. */
+function validOpencodeOrigin(value: unknown): "local" | "official" | null {
+  return value === "local" || value === "official" ? value : null;
+}
+
 export function sourceColorOf(source: QuotaCockpitSource): string {
   return AGENT_COLOR[source as AgentId];
 }
@@ -227,6 +233,8 @@ export interface CockpitSeries {
   source: QuotaCockpitSource;
   /** 展示名：单系列时为源名；同源多系列时「源名·账号/凭证名」 */
   label: string;
+  /** 卡头显示名：尚未拼接本地化来源后缀，保留同名编号 */
+  displayName: string;
   /** 账号维度子标签（指纹显示名 / 凭证备注名；源级粒度为 null） */
   accountName: string | null;
   /** 套餐标识（最新采样的 plan_type / plan_name / level；无则 null） */
@@ -236,6 +244,8 @@ export interface CockpitSeries {
   grokMonthly: CockpitGrokMonthly | null;
   /** DeepSeek 平台余额（独立于比例窗口；无则 null） */
   platformBalance: CockpitPlatformBalance | null;
+  /** OpenCode Go 最新快照来源（仅该 source 有值） */
+  opencodeOrigin: "local" | "official" | null;
 }
 
 /** 快照百分比统一按 0-100 收敛；非法值视为无效采样（与对比页同款） */
@@ -364,15 +374,18 @@ export function buildCockpitSeries(input: CockpitBuildInput): CockpitSeries[] {
         ? null
         : input.accounts?.find((a) => a.fingerprint === key)?.display_name?.trim() ||
           key.slice(0, 6);
+      const label = name ? `${SOURCE_META.zai.label}·${name}` : SOURCE_META.zai.label;
       series.push({
         id: `zai:${key || "history"}`,
         source: "zai",
-        label: name ? `${SOURCE_META.zai.label}·${name}` : SOURCE_META.zai.label,
+        label,
+        displayName: label,
         accountName: name,
         plan: latest ? latest.level || null : null,
         windows: sortWindows(windows),
         grokMonthly: null,
         platformBalance: null,
+        opencodeOrigin: null,
       });
     }
   }
@@ -401,15 +414,18 @@ export function buildCockpitSeries(input: CockpitBuildInput): CockpitSeries[] {
       seriesWindows = seriesWindows.filter((w) => active.has(w.key));
     }
     if (seriesWindows.length === 0) continue;
+    const label = SOURCE_META[source].label;
     series.push({
       id: source,
       source,
-      label: SOURCE_META[source].label,
+      label,
+      displayName: label,
       accountName: null,
       plan: latestPlanOf(snaps),
       windows: seriesWindows,
       grokMonthly: null,
       platformBalance: null,
+      opencodeOrigin: null,
     });
   }
 
@@ -432,6 +448,8 @@ export function buildCockpitSeries(input: CockpitBuildInput): CockpitSeries[] {
       const source = latest.source as QuotaCockpitSource;
       const monthly = validGrokMonthlyOf(latest);
       const platformBalance = validPlatformBalanceOf(latest);
+      const opencodeOrigin =
+        source === "opencodego" ? validOpencodeOrigin(latest.opencode_origin) : null;
       let seriesWindows: CockpitWindowTimeline[] = [];
       if (source === "deepseek") {
         if (latest.message) continue;
@@ -456,6 +474,7 @@ export function buildCockpitSeries(input: CockpitBuildInput): CockpitSeries[] {
         id,
         source,
         label,
+        displayName: opencodeOrigin === "local" ? OPENCODE_GO_BRAND : label,
         accountName: name,
         plan: latestPlanOf(snaps),
         windows: seriesWindows,
@@ -467,17 +486,20 @@ export function buildCockpitSeries(input: CockpitBuildInput): CockpitSeries[] {
               sampledAt: latest.ts,
             }
           : null,
+        opencodeOrigin,
       };
       series.push(item);
-      const matches = byLabel.get(label) ?? [];
+      const labelKey = opencodeOrigin ? `${label}\u0000${opencodeOrigin}` : label;
+      const matches = byLabel.get(labelKey) ?? [];
       matches.push(item);
-      byLabel.set(label, matches);
+      byLabel.set(labelKey, matches);
     }
     // Stable numbering across changes to the remaining quota and input order.
     for (const matches of byLabel.values()) {
       if (matches.length < 2) continue;
       matches.sort((a, b) => a.id.localeCompare(b.id)).forEach((item, index) => {
         item.label += ` (${index + 1})`;
+        item.displayName += ` (${index + 1})`;
       });
     }
   }

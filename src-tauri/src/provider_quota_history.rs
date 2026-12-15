@@ -21,7 +21,8 @@
 //!   否则同一 source 两路快照在服务端 / 手机端会互相覆盖展示。
 
 use chrono::Local;
-use std::collections::HashMap;
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -38,6 +39,16 @@ const CLEANUP_INTERVAL: Duration = Duration::from_secs(24 * 3600);
 const NAME_LIMIT: usize = 64;
 /// 错误原因截断上限（与服务端列口径一致）。
 const MESSAGE_LIMIT: usize = 128;
+
+/// 额度驾驶舱 IPC 专用行：只在响应中附带 OpenCode Go 的可信来源。
+/// 磁盘与同步仍使用 AgentQuotaSnapshot，不新增任何持久化字段。
+#[derive(Debug, Clone, Serialize)]
+pub struct ProviderQuotaHistorySnapshot {
+    #[serde(flatten)]
+    pub snapshot: AgentQuotaSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opencode_origin: Option<&'static str>,
+}
 
 static LAST_CLEANUP: OnceLock<Mutex<Option<SystemTime>>> = OnceLock::new();
 static APPEND_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -411,17 +422,59 @@ fn load_matching(path: &std::path::Path, keep: impl Fn(i64) -> bool) -> Result<V
     })
 }
 
-pub fn load_range(from_ms: i64, to_ms: i64) -> Result<Vec<AgentQuotaSnapshot>, String> {
+pub fn load_range(from_ms: i64, to_ms: i64) -> Result<Vec<ProviderQuotaHistorySnapshot>, String> {
     let mut rows = load_matching(&history_path()?, |ts| (from_ms..to_ms).contains(&ts))?;
-    let mut active = crate::provider_credentials::active_quota_periods();
-    for (source, label, period) in crate::provider_login::active() {
+    let manual = crate::provider_credentials::active_quota_periods();
+    let local = crate::provider_login::active();
+    let manual_opencode: HashSet<String> = manual
+        .get("opencodego")
+        .map(|labels| labels.keys().cloned().collect())
+        .unwrap_or_default();
+    let local_opencode: HashSet<String> = local
+        .iter()
+        .filter(|(source, _, _)| source == "opencodego")
+        .map(|(_, _, period)| period.clone())
+        .collect();
+    let mut active = manual;
+    for (source, label, period) in local {
         let labels = active.entry(source.clone()).or_default();
         if labels.is_empty() || !matches!(source.as_str(), "minimax" | "deepseek") {
             labels.insert(period, local_sync_label(&label, labels));
         }
     }
     retain_active(&mut rows, &active);
-    Ok(rows)
+    Ok(with_opencode_origins(rows, &local_opencode, &manual_opencode))
+}
+
+fn opencode_origin_for(
+    snapshot: &AgentQuotaSnapshot,
+    local_periods: &HashSet<String>,
+    manual_periods: &HashSet<String>,
+) -> Option<&'static str> {
+    if snapshot.source != "opencodego" {
+        return None;
+    }
+    let period = snapshot.login_period.as_deref()?;
+    if local_periods.contains(period) {
+        Some("local")
+    } else if manual_periods.contains(period) {
+        Some("official")
+    } else {
+        None
+    }
+}
+
+fn with_opencode_origins(
+    rows: Vec<AgentQuotaSnapshot>,
+    local_periods: &HashSet<String>,
+    manual_periods: &HashSet<String>,
+) -> Vec<ProviderQuotaHistorySnapshot> {
+    rows.into_iter()
+        .map(|snapshot| ProviderQuotaHistorySnapshot {
+            opencode_origin: opencode_origin_for(&snapshot, local_periods, manual_periods),
+            snapshot,
+        })
+        .collect()
 }
 
 // Never infer ownership from a display name. Old unscoped rows stay on disk.
@@ -903,6 +956,108 @@ mod tests {
         assert_eq!(rows[0].label.as_deref(), Some("renamed"));
         retain_active(&mut rows, &HashMap::new());
         assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn opencode_origin_follows_verified_periods_not_display_names() {
+        let labels = HashMap::from([("cred".to_string(), "本地估算".to_string())]);
+        let local_label = local_sync_label("本地估算", &labels);
+        assert_eq!(local_label, "本地估算 (2)");
+        let mut local = entry_to_snapshot("opencodego", &entry("ok"));
+        local.login_period = Some("local-period".into());
+        local.label = Some(local_label);
+        let mut official = local.clone();
+        official.login_period = Some("manual-period".into());
+        official.label = Some("本地估算".into());
+        let mut unknown = local.clone();
+        unknown.login_period = Some("old-period".into());
+        let mut missing = local.clone();
+        missing.login_period = None;
+        let mut other = local.clone();
+        other.source = "minimax".into();
+        let local_periods: HashSet<String> = HashSet::from(["local-period".into()]);
+        let manual_periods: HashSet<String> = HashSet::from(["manual-period".into()]);
+        let rows = with_opencode_origins(
+            vec![local, official, unknown, missing, other],
+            &local_periods,
+            &manual_periods,
+        );
+        assert_eq!(rows[0].opencode_origin, Some("local"));
+        assert_eq!(rows[1].opencode_origin, Some("official"));
+        assert_eq!(rows[2].opencode_origin, None);
+        assert_eq!(rows[3].opencode_origin, None);
+        assert_eq!(rows[4].opencode_origin, None);
+        assert_eq!(rows[0].snapshot.label.as_deref(), Some("本地估算 (2)"));
+        assert_eq!(rows[1].snapshot.label.as_deref(), Some("本地估算"));
+
+        // The IPC wrapper is flattened; disk/sync snapshots never gain the field.
+        let wire = serde_json::to_value(&rows[1]).unwrap();
+        assert_eq!(wire["source"], "opencodego");
+        assert_eq!(wire["label"], "本地估算");
+        assert_eq!(wire["opencode_origin"], "official");
+        assert!(wire.get("snapshot").is_none());
+        assert!(serde_json::to_value(&rows[2]).unwrap().get("opencode_origin").is_none());
+        let persisted = serde_json::to_string(&rows[1].snapshot).unwrap();
+        assert!(!persisted.contains("opencode_origin"));
+    }
+
+    #[test]
+    fn opencode_origin_drops_old_account_and_stays_out_of_sync() {
+        let mut old = entry_to_snapshot("opencodego", &entry("ok"));
+        old.login_period = Some("local-old".into());
+        old.label = Some("本地估算".into());
+        let mut current = old.clone();
+        current.login_period = Some("local-new".into());
+        current.label = Some("本地估算 (2)".into());
+        let mut official = old.clone();
+        official.login_period = Some("manual-new".into());
+        official.label = Some("本地估算".into());
+        let active = HashMap::from([(
+            "opencodego".to_string(),
+            HashMap::from([
+                ("local-new".to_string(), "本地估算 (2)".to_string()),
+                ("manual-new".to_string(), "本地估算".to_string()),
+            ]),
+        )]);
+        let mut rows = vec![old, current, official];
+        retain_active(&mut rows, &active);
+        assert_eq!(rows.len(), 2);
+        assert!(rows
+            .iter()
+            .all(|row| row.login_period.as_deref() != Some("local-old")));
+
+        let local_periods: HashSet<String> = HashSet::from(["local-new".into()]);
+        let manual_periods: HashSet<String> = HashSet::from(["manual-new".into()]);
+        let rows = with_opencode_origins(rows, &local_periods, &manual_periods);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.opencode_origin == Some("local"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.opencode_origin == Some("official"))
+                .count(),
+            1
+        );
+
+        let path = std::env::temp_dir().join(format!(
+            "provider-opencode-origin-{}.jsonl",
+            uuid::Uuid::new_v4()
+        ));
+        let lines = rows
+            .iter()
+            .map(|row| serde_json::to_string(&row.snapshot).unwrap())
+            .collect::<Vec<_>>();
+        fs::write(&path, lines.join("\n")).unwrap();
+        let upload = load_for_sync(&path, cursors(0, None)).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(upload.len(), 2);
+        assert!(!serde_json::to_string(&upload).unwrap().contains("opencode_origin"));
+        let ipc = serde_json::to_string(&rows).unwrap();
+        assert!(ipc.contains("\"opencode_origin\":\"local\""));
+        assert!(ipc.contains("\"opencode_origin\":\"official\""));
     }
 
     #[test]

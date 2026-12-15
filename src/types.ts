@@ -469,6 +469,8 @@ export interface ProviderQuotaHistorySnapshot {
   message?: string | null;
   /** Grok 本月已用金额（无百分比、无总量时存在）。 */
   grok_monthly?: GrokMonthlyUsage | null;
+  /** OpenCode Go 来源（仅额度驾驶舱 IPC 附带；不落盘、不同步）。 */
+  opencode_origin?: "local" | "official";
 }
 
 /** 某个来源/窗口的今日增量。 */

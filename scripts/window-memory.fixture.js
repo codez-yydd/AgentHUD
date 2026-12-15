@@ -2780,10 +2780,14 @@ async function checkPanelResumeProviders(shell) {
   const {
     loadAgentVisibility, saveAgentVisibility, AGENT_VISIBILITY_EVENT,
     CREDENTIALS_CHANGED_EVENT, markAgentManuallyDisabled,
-    clearAgentManuallyDisabled, isAgentManuallyDisabled,
+    clearAgentManuallyDisabled, isAgentManuallyDisabled, OPENCODE_GO_BRAND,
   } = await import("../src/agentVisibility");
   const providers = recoveryProviders;
   const tabLabel = { minimax: "MiniMax Code", opencodego: "OpenCode" };
+  const zh = document.documentElement.lang.toLowerCase().startsWith("zh");
+  const localEstimate = zh ? "本地估算" : "Local estimate";
+  const titleFor = (provider, state) =>
+    provider === "opencodego" ? OPENCODE_GO_BRAND : `${tabLabel[provider]} ${state}`;
   const original = {
     visibility: loadAgentVisibility(),
     present: { ...recoveryPresent },
@@ -2809,9 +2813,12 @@ async function checkPanelResumeProviders(shell) {
   const findTab = (provider) => [...shell.querySelectorAll(".p-tabs .p-tab")]
     .find((node) => node.textContent.includes(tabLabel[provider]));
   const panelBody = () => shell.querySelector(".panel-body");
-  const card = (label) => [...(panelBody()?.querySelectorAll(".p-qcard") ?? [])].find(
-    (node) => node.querySelector(".p-qcard__titletext")?.textContent === label
-  );
+  const cards = (label) => [...(panelBody()?.querySelectorAll(".p-qcard") ?? [])]
+    .filter((node) => node.querySelector(".p-qcard__titletext")?.textContent === label);
+  const card = (label) => cards(label)[0];
+  const ring = (node) => node?.querySelector(".p-qcard__ringnum")?.textContent.trim();
+  const localSource = (node) =>
+    node?.querySelector('[data-quota-source="local"]')?.textContent.trim();
   const clickTab = async (provider) => {
     const tab = findTab(provider);
     assert(tab, "Missing " + provider + " panel tab");
@@ -2826,12 +2833,16 @@ async function checkPanelResumeProviders(shell) {
     button.click();
     await pause(220);
   };
+  // The quota card displays remaining quota. OpenCode's visible readings are
+  // asserted as 37% -> 51%; only its synthetic used percent is inverted so the
+  // existing MiniMax fixtures below keep their original values.
   const entry = (provider, label, used) => ({
     credentialId: "local", label, status: "ok", updatedAt: Date.now(),
     windows: [{
       key: provider === "minimax" ? "interval" : "hour5",
       title: provider === "minimax" ? "Current" : "5h",
-      usedPercent: used, resetsAt: Date.now() + 3600000,
+      usedPercent: provider === "opencodego" ? 100 - used : used,
+      resetsAt: Date.now() + 3600000,
     }],
   });
   try {
@@ -2908,8 +2919,16 @@ async function checkPanelResumeProviders(shell) {
     await pause(100);
     for (const provider of providers) {
       await clickTab(provider);
-      assert(card(tabLabel[provider] + " cached"),
-        "Tray cached-empty refill did not render after reopening");
+      const refreshed = card(titleFor(provider, "cached"));
+      if (provider === "opencodego") {
+        assert(cards(OPENCODE_GO_BRAND).length === 1 &&
+          ring(refreshed) === "37%" &&
+          localSource(refreshed) === localEstimate,
+        "Tray cached-empty refill did not render OpenCode Go local 37% after reopening");
+      } else {
+        assert(refreshed,
+          "Tray cached-empty refill did not render after reopening");
+      }
     }
 
     for (const provider of providers) {
@@ -2920,10 +2939,32 @@ async function checkPanelResumeProviders(shell) {
     for (const provider of providers) {
       await clickTab(provider);
       await refreshQuota();
-      assert(card(tabLabel[provider] + " new") &&
-        !card(tabLabel[provider] + " cached"),
-        "Tray did not replace MiniMax/OpenCode quota on account switch");
+      if (provider === "opencodego") {
+        const switched = card(OPENCODE_GO_BRAND);
+        assert(switched && cards(OPENCODE_GO_BRAND).length === 1 &&
+          ring(switched) === "51%" &&
+          localSource(switched) === localEstimate &&
+          !switched.textContent.includes("37%"),
+        "Tray did not replace OpenCode Go local quota with 51%");
+      } else {
+        assert(card(titleFor(provider, "new")) &&
+          !card(titleFor(provider, "cached")),
+          "Tray did not replace MiniMax/OpenCode quota on account switch");
+      }
     }
+    // Leave the active tab and re-enter both panels while the new entries are
+    // live; neither may resurrect the previous card/reading.
+    await clickTab("minimax");
+    assert(card(titleFor("minimax", "new")) &&
+      !card(titleFor("minimax", "cached")),
+      "Tray re-entry restored the old MiniMax quota card");
+    await clickTab("opencodego");
+    const reentered = card(OPENCODE_GO_BRAND);
+    assert(reentered && cards(OPENCODE_GO_BRAND).length === 1 &&
+      ring(reentered) === "51%" &&
+      localSource(reentered) === localEstimate &&
+      !reentered.textContent.includes("37%"),
+      "Tray re-entry restored the old OpenCode quota card");
 
     for (const provider of providers) {
       recoveryQuotaEntries[provider] = [];
@@ -2931,14 +2972,14 @@ async function checkPanelResumeProviders(shell) {
       notify(provider);
     }
     await pause(260);
-    assert(!card(tabLabel.opencodego + " new"),
+    assert(cards(OPENCODE_GO_BRAND).length === 0,
       "Tray logout left the OpenCode quota account");
     await clickTab("minimax");
-    assert(!card(tabLabel.minimax + " new") &&
-      !card(tabLabel.minimax + " cached"),
+    assert(!card(titleFor("minimax", "new")) &&
+      !card(titleFor("minimax", "cached")),
       "Tray logout left the MiniMax quota account");
     await clickTab("opencodego");
-    assert(!card(tabLabel.opencodego + " new"),
+    assert(cards(OPENCODE_GO_BRAND).length === 0,
       "Tray logout restored the OpenCode quota account");
   } finally {
     for (const provider of providers) {

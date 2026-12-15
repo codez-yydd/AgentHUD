@@ -17,7 +17,7 @@ import { useI18n } from "./i18n";
 import { useDataCache } from "./DataCache";
 import type { AgentQuotaDelta, ProviderQuotaEntry } from "./types";
 import { isCredResettableError, resetProviderCredentials } from "./api";
-import { notifyCredentialsChanged } from "./agentVisibility";
+import { OPENCODE_GO_BRAND, notifyCredentialsChanged } from "./agentVisibility";
 import { QuotaCard, type QuotaCardRow } from "./panelCards";
 import { formatResetStamp } from "./format";
 import { useNow } from "./nowClock";
@@ -150,6 +150,22 @@ function QuotaEntryCardContent({
 }: QuotaEntryCardProps & { nowMs?: number }) {
   const { t } = useI18n();
   const localGrokLogin = provider === "grok" && entry.credentialId === "local";
+  const opencodeId = typeof entry.credentialId === "string" ? entry.credentialId : "";
+  const opencodeLocal = provider === "opencodego" && opencodeId === "local";
+  const opencodeManualId =
+    provider === "opencodego" &&
+    opencodeId.trim().length > 0 &&
+    opencodeId.trim() !== "local";
+  const opencodeOrigin =
+    provider === "opencodego" && entry.status === "ok"
+      ? (opencodeLocal ? "local" : opencodeManualId ? "official" : null)
+      : null;
+  const opencodeLocalPending =
+    provider === "opencodego" && opencodeLocal && entry.status === "pending";
+  const displayTitle =
+    provider === "opencodego" && opencodeLocal
+      ? OPENCODE_GO_BRAND
+      : entry.label;
   const badge = statusBadge(entry.status, localGrokLogin);
   const isError = entry.status === "error" || entry.status === "expired";
   // 状态点语义与状态胶囊一致：error 红 / expired 琥珀，正常态保持品牌色
@@ -249,6 +265,12 @@ function QuotaEntryCardContent({
   if (provider === "deepseek" && entry.status === "ok" && entry.balance?.apiUnavailable) {
     noticeText = t("credentials.deepseek.balanceUnavailable");
   }
+  if (opencodeOrigin === "local") {
+    noticeText = t("summary.opencodeLocalRisk");
+  }
+  if (opencodeLocalPending) {
+    noticeText = t("credentials.opencodego.localPending");
+  }
   if (provider === "longcat" && entry.status === "ok") {
     const expiry = entry.windows.find(w => w.key === "fuel")?.resetsAt;
     noticeText = [
@@ -331,10 +353,22 @@ function QuotaEntryCardContent({
 
   return (
     <QuotaCard
-      title={entry.label}
+      title={displayTitle}
       dot={dotColor}
       chips={
         <>
+          {opencodeOrigin && (
+            <span
+              className="p-tag"
+              data-quota-source={opencodeOrigin}
+            >
+              {t(
+                opencodeOrigin === "local"
+                  ? "summary.opencodeEstimated"
+                  : "summary.opencodeOfficial"
+              )}
+            </span>
+          )}
           {provider === "grok" && (
             <span
               className="p-tag"

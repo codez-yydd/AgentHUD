@@ -37,7 +37,7 @@ import {
 import { CREDENTIALS_CHANGED_EVENT, PROVIDER_HISTORY_UPDATED } from "../../agentVisibility";
 import { isExpiredProviderQuotaWindow } from "../../agentQuota";
 import { useLoginChange } from "../useLoginChange";
-import { useI18n } from "../../i18n";
+import { type TFn, useI18n } from "../../i18n";
 import {
   type QuotaScope,
   buildCockpitSeries,
@@ -49,6 +49,25 @@ import {
 
 /** 历史取数窗口：与对比页 COMPARE_HISTORY_DAYS 一致（快照保留期即 90 天） */
 export const QUOTA_COCKPIT_DAYS = 90;
+
+/** OpenCode Go 的序列标签必须带可读来源，并避免把后端本地估算标签带进英文界面。 */
+export function localizeCockpitSeries(
+  series: CockpitSeries[],
+  t: TFn
+): CockpitSeries[] {
+  return series.map((item) => {
+    if (item.source !== "opencodego" || !item.opencodeOrigin) return item;
+    const origin = t(
+      item.opencodeOrigin === "local"
+        ? "summary.opencodeEstimated"
+        : "summary.opencodeOfficial"
+    );
+    return {
+      ...item,
+      label: `${item.displayName} · ${origin}`,
+    };
+  });
+}
 
 /** Commands can succeed while one credential fails. Report only the service name.
  *  A Grok window already at or past its reset boundary cannot confirm a fresh reading. */
@@ -262,11 +281,14 @@ export function useQuotaData(scope: QuotaScope): QuotaCockpitState {
     }
     setError(null);
 
-    const series = buildCockpitSeries({
-      zai, agent, provider,
-      accounts: accounts?.accounts ?? null,
-      currentFingerprint: accounts?.current?.fingerprint ?? null,
-    });
+    const series = localizeCockpitSeries(
+      buildCockpitSeries({
+        zai, agent, provider,
+        accounts: accounts?.accounts ?? null,
+        currentFingerprint: accounts?.current?.fingerprint ?? null,
+      }),
+      t
+    );
     const sourcesWithData = new Set<QuotaCockpitSource>(series.map((s) => s.source));
     // A failed last sample hides the gauge, but must not prevent the next retry.
     historySourcesRef.current = new Set(sourcesWithData);

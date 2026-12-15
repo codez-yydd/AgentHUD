@@ -149,7 +149,7 @@ export function InstrumentCard({
         </span>
         <div className="db-qc-instrument__titles">
           <h3 className="db-qc-instrument__title" title={series.label}>
-            {series.label}
+            {series.displayName}
           </h3>
           <span
             className={`db-qc-instrument__meta ${
@@ -164,7 +164,22 @@ export function InstrumentCard({
           </span>
         </div>
         {plan && <span className="db-qc-plan">{plan}</span>}
+        {series.opencodeOrigin && (
+          <span className="db-qc-plan">
+            {t(
+              series.opencodeOrigin === "local"
+                ? "summary.opencodeEstimated"
+                : "summary.opencodeOfficial"
+            )}
+          </span>
+        )}
       </header>
+
+      {series.opencodeOrigin === "local" && (
+        <p className="db-qc-platform-balance__warning">
+          {t("summary.opencodeLocalRisk")}
+        </p>
+      )}
 
       {monthly && (
         <div className="db-qc-grok-monthly">

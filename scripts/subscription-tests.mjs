@@ -32,7 +32,7 @@ try {
   const [
     { agentQuotasFrom, overviewLedger, codexQuotaFromRate, overviewQuotaSources, loadOverview },
     { providerQuotaFrom, zaiQuotaFrom }, { changedLoginSources }, { buildAgentRows, scopeView },
-    { reusableLocalTotals, loadLocalTokenTotals }, { matchingCodexAnalysis, providerRefreshFailed, providerRefreshTargets }, { codexSampleInfo },
+    { reusableLocalTotals, loadLocalTokenTotals }, { matchingCodexAnalysis, providerRefreshFailed, providerRefreshTargets, localizeCockpitSeries }, { codexSampleInfo },
   ] = await Promise.all([
     "/src/dashboard/overview/useOverviewData.ts", "/src/dashboard/overview/useAccountQuota.ts",
     "/src/dashboard/useLoginChange.ts", "/src/dashboard/overview/derive.ts", "/src/dashboard/compare/useCompareData.ts",
@@ -1879,6 +1879,169 @@ try {
   }, "zh");
   assert.ok(!otherProviderWarning.includes("余额暂不可用于 API 调用"),
     "Non-DeepSeek provider rendered the DeepSeek warning");
+
+  const opencodeEntry = (credentialId, status = "ok", label = "本地估算", message = null) => ({
+    credentialId, label, status, updatedAt: 1000,
+    windows: status === "ok"
+      ? [{ key: "hour5", title: "5 小时窗口", usedPercent: 20 }]
+      : [],
+    ...(message ? { message } : {}),
+  });
+  for (const [locale, lang] of [["zh", zh], ["en", en]]) {
+    const localHtml = renderWithLocale(QuotaEntryCard, {
+      provider: "opencodego", accent: "#f97316",
+      entry: opencodeEntry("local"),
+    }, locale);
+    assert.ok(localHtml.includes(`>${agents.OPENCODE_GO_BRAND}</span>`) &&
+      localHtml.includes(lang["summary.opencodeEstimated"]) &&
+      localHtml.includes(lang["summary.opencodeLocalRisk"]) &&
+      localHtml.includes('data-quota-source="local"') &&
+      localHtml.split(lang["summary.opencodeEstimated"]).length - 1 === 1,
+    `${locale} OpenCode local estimate was not identified`);
+    if (locale === "en") {
+      assert.ok(!localHtml.includes("本地估算") && !localHtml.includes("可能包含"),
+        "English OpenCode estimate leaked a backend Chinese label or hint");
+    }
+    const officialHtml = renderWithLocale(QuotaEntryCard, {
+      provider: "opencodego", accent: "#f97316",
+      entry: opencodeEntry("key"),
+    }, locale);
+    assert.ok(officialHtml.includes("本地估算") &&
+      officialHtml.includes(">本地估算</span>") &&
+      officialHtml.includes(lang["summary.opencodeOfficial"]) &&
+      officialHtml.includes('data-quota-source="official"') &&
+      officialHtml.split(lang["summary.opencodeOfficial"]).length - 1 === 1 &&
+      !officialHtml.includes(lang["summary.opencodeLocalRisk"]),
+    `${locale} OpenCode official Key remark/source changed`);
+    for (const credentialId of [undefined, "", "   "]) {
+      const missing = renderWithLocale(QuotaEntryCard, {
+        provider: "opencodego", accent: "#f97316",
+        entry: opencodeEntry(credentialId),
+      }, locale);
+      assert.ok(!missing.includes("data-quota-source") &&
+        !missing.includes(lang["summary.opencodeOfficial"]),
+      `${locale} OpenCode missing credential id was labeled official`);
+    }
+    for (const credentialId of ["local", "key"]) {
+      for (const [status, message] of [
+        ["pending", "未检测到 OpenCode Go 订阅登录"],
+        ["error", "OpenCode Go 查询失败"],
+      ]) {
+        const expectedMessage =
+          credentialId === "local" && status === "pending"
+            ? lang["credentials.opencodego.localPending"]
+            : message;
+        const failed = renderWithLocale(QuotaEntryCard, {
+          provider: "opencodego", accent: "#f97316",
+          entry: opencodeEntry(credentialId, status, "本地估算", message),
+        }, locale);
+        assert.ok(!failed.includes("data-quota-source") &&
+          !failed.includes(lang["summary.opencodeOfficial"]) &&
+          failed.includes(expectedMessage) &&
+          !failed.includes(lang["summary.opencodeLocalRisk"]),
+        `${locale} OpenCode ${credentialId}/${status} row was mislabeled as a valid source`);
+        if (credentialId === "local") {
+          assert.ok(failed.includes(`>${agents.OPENCODE_GO_BRAND}</span>`),
+            `${locale} OpenCode local ${status} did not use the brand title`);
+        }
+        if (locale === "en" && credentialId === "local" && status === "pending") {
+          assert.ok(!failed.includes("本地估算") && !failed.includes("未检测到"),
+            "English OpenCode pending leaked a Chinese label or hint");
+        }
+      }
+    }
+  }
+
+  const opencodeRows = (origin, period, ts) => ({
+    source: "opencodego", ts, label: "本地估算", login_period: period,
+    windows: [{ key: "hour5", used_pct: 20, reset_at: null }],
+    opencode_origin: origin,
+  });
+  const opencodeSeries = model.buildCockpitSeries({
+    zai: [], agent: [], accounts: null,
+    provider: [
+      opencodeRows("official", "opencode-manual", 3),
+      opencodeRows("local", "opencode-local", 2),
+    ],
+  });
+  assert.equal(opencodeSeries.length, 2);
+  assert.deepEqual(
+    opencodeSeries.map(s => s.opencodeOrigin).sort(),
+    ["local", "official"]
+  );
+  for (const [locale, lang] of [["zh", zh], ["en", en]]) {
+    const localized = localizeCockpitSeries(opencodeSeries, translateLang(lang));
+    const local = localized.find(s => s.opencodeOrigin === "local");
+    const official = localized.find(s => s.opencodeOrigin === "official");
+    assert.ok(local && official, "OpenCode local and official series were not both built");
+    assert.equal(local.displayName, agents.OPENCODE_GO_BRAND);
+    assert.equal(official.displayName, "OpenCode·本地估算");
+    assert.ok(local.label.includes(lang["summary.opencodeEstimated"]) &&
+      !local.label.includes(" (2)"),
+    `${locale} local OpenCode series label kept the backend collision suffix`);
+    assert.ok(official.label.includes("本地估算") &&
+      official.label.includes(lang["summary.opencodeOfficial"]),
+    `${locale} official OpenCode series lost the user remark or source`);
+    assert.notEqual(local.label, official.label,
+      `${locale} OpenCode local/official series labels collided`);
+    if (locale === "en") {
+      assert.ok(!local.label.includes("本地估算"),
+        "English local OpenCode series label kept backend Chinese");
+    }
+    const localCard = renderWithLocale(InstrumentCard, {
+      series: local, nowMs: 3000, t: translateLang(lang),
+    }, locale);
+    const officialCard = renderWithLocale(InstrumentCard, {
+      series: official, nowMs: 3000, t: translateLang(lang),
+    }, locale);
+    assert.ok(localCard.includes(`>${agents.OPENCODE_GO_BRAND}</h3>`) &&
+      localCard.includes(`title="${local.label}"`) &&
+      localCard.includes(lang["summary.opencodeLocalRisk"]) &&
+      localCard.includes(lang["summary.opencodeEstimated"]),
+    `${locale} OpenCode estimate card lacked the readable cross-account risk`);
+    assert.ok(officialCard.includes(`>${official.displayName}</h3>`) &&
+      officialCard.includes(`title="${official.label}"`) &&
+      officialCard.includes("本地估算") &&
+      officialCard.includes(lang["summary.opencodeOfficial"]) &&
+      !officialCard.includes(lang["summary.opencodeLocalRisk"]),
+    `${locale} OpenCode official card was labeled as a local estimate`);
+  }
+
+  const duplicateOfficial = providerSeries([
+    opencodeRows("official", "opencode-manual-a", 4),
+    opencodeRows("official", "opencode-manual-b", 5),
+  ]);
+  const numberedOfficial = localizeCockpitSeries(duplicateOfficial, translateLang(en));
+  assert.deepEqual(
+    numberedOfficial.map(s => s.displayName).sort(),
+    ["OpenCode·本地估算 (1)", "OpenCode·本地估算 (2)"]
+  );
+  assert.ok(numberedOfficial.every(s => s.label.endsWith(" · Official")),
+    "OpenCode numbered official series lost the origin suffix");
+  for (const series of numberedOfficial) {
+    const html = renderWithLocale(InstrumentCard, {
+      series, nowMs: 3000, t: translateLang(en),
+    }, "en");
+    assert.ok(html.includes(`>${series.displayName}</h3>`),
+      "OpenCode card head dropped the same-name numbering");
+  }
+
+  const alienSeries = providerSeries([
+    opencodeRows("alien", "opencode-alien", 6),
+  ]);
+  assert.equal(alienSeries[0].opencodeOrigin, null,
+    "Unknown OpenCode origin fell back to a valid source");
+  const alienEnglish = localizeCockpitSeries(alienSeries, translateLang(en));
+  assert.ok(!alienEnglish[0].label.includes(en["summary.opencodeOfficial"]) &&
+    !alienEnglish[0].label.includes(en["summary.opencodeEstimated"]),
+  "Unknown OpenCode origin was localized as official/estimate");
+  const alienCard = renderWithLocale(InstrumentCard, {
+    series: alienEnglish[0], nowMs: 3000, t: translateLang(en),
+  }, "en");
+  assert.ok(!alienCard.includes(en["summary.opencodeOfficial"]) &&
+    !alienCard.includes(en["summary.opencodeEstimated"]) &&
+    !alienCard.includes(en["summary.opencodeLocalRisk"]),
+  "Unknown OpenCode origin was rendered with a source badge");
 
   for (const lang of [zh, en]) {
     assert.equal(windowLabel(k => lang[k], "qoder_org"), lang["credentials.windowTitle.qoder_org"]);

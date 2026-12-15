@@ -145,6 +145,7 @@ export function OpencodePanel(props: Props) {
                 <QuotaEntryCard
                   key={entry.credentialId}
                   entry={entry}
+                  provider="opencodego"
                   accent={AGENT_COLOR.opencodego}
                 />
               ))
