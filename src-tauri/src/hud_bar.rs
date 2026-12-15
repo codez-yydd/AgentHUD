@@ -995,6 +995,21 @@ fn provider_entry_windows(entry: &ProviderQuotaEntry) -> Vec<HudBarQuota> {
         .collect()
 }
 
+/// 仅 opencodego / minimax 的窗口有“resetAt 到期即失效”语义。过滤发生在
+/// agent 身份（多账号 id/account/plan/status）构建之后：全部过期也保留
+/// 条目本身，只清空 quotas，前端据此显示中性的“暂无当前额度”，并与真实
+/// 的 unavailable/usage 占位区分。无 reset_at 的有效读数保留。
+fn prune_expired_provider_windows(agents: &mut [HudBarAgent], now_ms: i64) {
+    for agent in agents {
+        if agent.source != "opencodego" && agent.source != "minimax" {
+            continue;
+        }
+        agent.quotas.retain(|window| {
+            !window.reset_at.is_some_and(|reset_at| reset_at <= now_ms)
+        });
+    }
+}
+
 /// provider 额度条目 → 窗口列表（单测用的薄封装）。
 #[cfg(test)]
 fn provider_windows(entries: &[ProviderQuotaEntry]) -> Option<Vec<HudBarQuota>> {
@@ -1767,6 +1782,7 @@ fn feed_loop(app: AppHandle) {
             };
             fill_placeholders(&mut agents, &evidence);
             let ts = chrono::Utc::now().timestamp_millis();
+            prune_expired_provider_windows(&mut agents, ts);
             // 变化检测：agents 序列化字节不变则不 emit（倒计时由前端本地
             // 计算，无需按秒推送）
             let key = serde_json::to_string(&agents).unwrap_or_default();
@@ -2312,6 +2328,10 @@ pub fn latest_usage() -> Option<HudBarUsage> {
     hide_changed_logins(&mut cached.usage.agents, &cached.periods, &current_periods());
     crate::provider_login::periods();
     remove_changed_providers(&mut cached.usage.agents, cached.provider_versions, provider_versions());
+    prune_expired_provider_windows(
+        &mut cached.usage.agents,
+        chrono::Utc::now().timestamp_millis(),
+    );
     Some(cached.usage)
 }
 
@@ -3965,6 +3985,151 @@ mod tests {
             vec![provider_window("weekly", Some(1.0))],
         )];
         assert!(provider_windows(&bad).is_none());
+    }
+
+    fn hud_quota(key: &str, reset_at: Option<i64>) -> HudBarQuota {
+        HudBarQuota {
+            key: key.into(),
+            label_zh: key.into(),
+            label_en: key.into(),
+            used_pct: 6.0,
+            reset_at,
+        }
+    }
+
+    fn hud_agent(
+        id: &str,
+        source: &str,
+        quotas: Vec<HudBarQuota>,
+    ) -> HudBarAgent {
+        HudBarAgent {
+            id: id.into(),
+            source: source.into(),
+            account: Some(format!("{id}-account")),
+            plan: Some("Plan".into()),
+            status: None,
+            quotas,
+            balance: None,
+        }
+    }
+
+    #[test]
+    fn prune_expired_provider_windows_边界_无时间和其它来源() {
+        let mut agents = vec![
+            hud_agent(
+                "opencodego",
+                "opencodego",
+                vec![
+                    hud_quota("interval", Some(999)),
+                    hud_quota("weekly", Some(1000)),
+                    hud_quota("interval", None),
+                ],
+            ),
+            hud_agent(
+                "minimax",
+                "minimax",
+                vec![
+                    hud_quota("interval", Some(1001)),
+                    hud_quota("weekly", Some(999)),
+                ],
+            ),
+            hud_agent("codex", "codex", vec![hud_quota("hour5", Some(999))]),
+        ];
+        prune_expired_provider_windows(&mut agents, 1000);
+        assert_eq!(
+            agents[0].quotas.iter().map(|w| w.key.as_str()).collect::<Vec<_>>(),
+            vec!["interval"]
+        );
+        assert_eq!(agents[0].quotas[0].reset_at, None);
+        assert_eq!(
+            agents[1].quotas.iter().map(|w| w.key.as_str()).collect::<Vec<_>>(),
+            vec!["interval"]
+        );
+        assert_eq!(agents[1].quotas[0].reset_at, Some(1001));
+        // 非目标来源的过期窗口保持原样
+        assert_eq!(agents[2].quotas.len(), 1);
+        assert_eq!(agents[2].quotas[0].reset_at, Some(999));
+    }
+
+    #[test]
+    fn prune_expired_provider_windows_保留账号身份与条目数量() {
+        let mut first = provider_entry(
+            "ok",
+            vec![ProviderQuotaWindow {
+                resets_at: Some(999),
+                ..provider_window("interval", Some(94.0))
+            }],
+        );
+        first.credential_id = "c1".into();
+        first.label = "甲".into();
+        first.plan_name = Some("Pro".into());
+        let mut second = provider_entry(
+            "ok",
+            vec![ProviderQuotaWindow {
+                resets_at: Some(999),
+                ..provider_window("weekly", Some(12.0))
+            }],
+        );
+        second.credential_id = "c2".into();
+        second.label = "乙".into();
+        second.plan_name = Some("Max".into());
+        let entries = vec![first, second];
+        let mut agents = build_usage(
+            None,
+            None,
+            None,
+            None,
+            Some(&entries),
+            None,
+            None,
+        );
+        assert_eq!(agents.len(), 2);
+        prune_expired_provider_windows(&mut agents, 1000);
+        assert_eq!(agents.len(), 2);
+        assert_eq!(agents[0].id, "opencodego");
+        assert_eq!(agents[1].id, "opencodego:c2");
+        assert_eq!(agents[0].account.as_deref(), Some("甲"));
+        assert_eq!(agents[1].account.as_deref(), Some("乙"));
+        assert_eq!(agents[0].plan.as_deref(), Some("Pro"));
+        assert_eq!(agents[1].plan.as_deref(), Some("Max"));
+        assert_eq!(agents[0].status, None);
+        assert_eq!(agents[1].status, None);
+        assert!(agents.iter().all(|agent| agent.quotas.is_empty()));
+    }
+
+    #[test]
+    fn prune_expired_provider_windows_部分_全部_回放与新快照() {
+        let mut agents = vec![
+            hud_agent(
+                "minimax",
+                "minimax",
+                vec![
+                    hud_quota("interval", Some(999)),
+                    hud_quota("weekly", Some(2000)),
+                ],
+            ),
+            hud_agent(
+                "minimax:c2",
+                "minimax",
+                vec![hud_quota("weekly", Some(999))],
+            ),
+        ];
+        // 回放第一拍：只清部分，条目仍在
+        prune_expired_provider_windows(&mut agents, 1000);
+        assert_eq!(agents.len(), 2);
+        assert_eq!(agents[0].quotas.len(), 1);
+        assert_eq!(agents[0].quotas[0].key, "weekly");
+        assert!(agents[1].quotas.is_empty());
+        assert_eq!(agents[1].status, None);
+        // 回放第二拍（同一缓存、更晚时刻）：周窗口也到期，仍保留条目
+        prune_expired_provider_windows(&mut agents, 2000);
+        assert_eq!(agents.len(), 2);
+        assert!(agents[0].quotas.is_empty());
+        // 新快照到达：未来窗口恢复
+        agents[0].quotas = vec![hud_quota("interval", Some(3000))];
+        prune_expired_provider_windows(&mut agents, 2500);
+        assert_eq!(agents[0].quotas.len(), 1);
+        assert_eq!(agents[0].quotas[0].reset_at, Some(3000));
     }
 
     #[test]

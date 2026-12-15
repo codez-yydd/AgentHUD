@@ -44,6 +44,7 @@ import type {
   WeatherState,
 } from "./types";
 import { tempUnitSuffix, windUnitSuffix } from "./types";
+import { isResetOnlyQuotaAgent } from "../quotaExpiry";
 import {
   agentColor,
   agentLabel,
@@ -72,6 +73,7 @@ import {
 
 function AgentCard({ agent, compact = false }: { agent: HudBarAgent; compact?: boolean }) {
   const now = useNow();
+  const resetOnly = isResetOnlyQuotaAgent(agent);
   const placeholder = agent.status === "unavailable" || agent.status === "usage";
   return (
     <div
@@ -88,7 +90,9 @@ function AgentCard({ agent, compact = false }: { agent: HudBarAgent; compact?: b
           {agent.account ? <em className="agent-account"> · {agent.account}</em> : null}
         </span>
         {agent.plan ? <span className="agent-plan">{agent.plan}</span> : null}
-        {placeholder ? (
+        {resetOnly ? (
+          <span className="agent-badge warn">已重置</span>
+        ) : placeholder ? (
           <span className="agent-badge warn">{agent.status === "unavailable" ? "暂无数据" : "仅用量"}</span>
         ) : agent.balance ? (
           <span className="agent-badge ok">按量</span>
@@ -113,7 +117,9 @@ function AgentCard({ agent, compact = false }: { agent: HudBarAgent; compact?: b
           })()}
         </div>
       ) : agent.quotas.length === 0 ? (
-        <div className="agent-empty">{placeholder ? "登录后显示额度" : "暂无额度窗口"}</div>
+        <div className="agent-empty">
+          {resetOnly ? "暂无当前额度" : placeholder ? "登录后显示额度" : "暂无额度窗口"}
+        </div>
       ) : (
         <div className="quota-list">
           {agent.quotas.map((q) => {

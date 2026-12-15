@@ -34,6 +34,11 @@ try {
   const {
     percentageQuotaWindows, summaryQuotaHasContent, summaryQuotaShowsEmpty,
   } = await server.ssrLoadModule("/src/dashboard/summaryQuota.ts");
+  const {
+    isExpiredQuotaWindow, isResetOnlyQuotaAgent, nextQuotaExpiryAt,
+    nextQuotaExpiryDelay, pruneExpiredQuotaUsage, syncQuotaExpiry,
+    QUOTA_TIMER_MAX_MS,
+  } = await server.ssrLoadModule("/src/quotaExpiry.ts");
   const [
     { agentQuotasFrom, overviewLedger, codexQuotaFromRate, overviewQuotaSources, loadOverview },
     { providerQuotaFrom, zaiQuotaFrom, nextProviderQuotaResetAt }, { changedLoginSources }, { buildAgentRows, scopeView },
@@ -668,6 +673,110 @@ try {
   ]));
   assert.deepEqual(metricWindows.map(w => w.key), ["interval", "weekly"]);
   assert.deepEqual(metricWindows.map(w => w.usedPercent), [30, 20]);
+  const expiryQuota = (key, resetAt) => ({
+    key, labelZh: key, labelEn: key, usedPct: 6, resetAt,
+  });
+  const expiryAgent = (id, source, quotas) => ({
+    id, source, account: `${id}-account`, plan: "Plan",
+    status: undefined, quotas,
+  });
+  const expiryUsage = {
+    ts: 1,
+    agents: [
+      expiryAgent("opencodego", "opencodego", [
+        expiryQuota("hour5", 999),
+        expiryQuota("weekly", 2000),
+        expiryQuota("hour5", null),
+      ]),
+      expiryAgent("minimax:c2", "minimax", [
+        expiryQuota("weekly", 999),
+        expiryQuota("interval", 1000),
+      ]),
+      expiryAgent("codex", "codex", [expiryQuota("hour5", 999)]),
+      expiryAgent("minimax:c3", "minimax", [expiryQuota("weekly", null)]),
+    ],
+  };
+  const expiryBefore = JSON.stringify(expiryUsage);
+  const expiryPruned = pruneExpiredQuotaUsage(expiryUsage, 1000);
+  assert.equal(JSON.stringify(expiryUsage), expiryBefore,
+    "quota expiry mutated its input snapshot");
+  assert.notEqual(expiryPruned, expiryUsage);
+  assert.equal(expiryPruned.agents.length, 4);
+  assert.deepEqual(
+    expiryPruned.agents[0].quotas.map(q => q.key),
+    ["weekly", "hour5"]
+  );
+  assert.deepEqual(expiryPruned.agents[1].quotas, []);
+  assert.equal(expiryPruned.agents[1].source, "minimax");
+  assert.equal(expiryPruned.agents[1].account, "minimax:c2-account");
+  assert.equal(expiryPruned.agents[1].plan, "Plan");
+  assert.deepEqual(
+    expiryPruned.agents[2].quotas.map(q => q.key),
+    ["hour5"],
+    "non-target source lost its expired window"
+  );
+  assert.deepEqual(
+    expiryPruned.agents[3].quotas.map(q => q.key),
+    ["weekly"],
+    "undated valid window was removed"
+  );
+  assert.equal(isExpiredQuotaWindow(999, 1000), true);
+  assert.equal(isExpiredQuotaWindow(1000, 1000), true,
+    "reset boundary was not treated as expired");
+  assert.equal(isExpiredQuotaWindow(1001, 1000), false);
+  for (const undated of [null, undefined, NaN, Infinity]) {
+    assert.equal(isExpiredQuotaWindow(undated, 1000), false,
+      "undated/invalid reset was treated as expired");
+  }
+  assert.equal(nextQuotaExpiryAt(expiryPruned, 1000), 2000);
+  assert.equal(nextQuotaExpiryDelay(expiryPruned, 1000), 1000);
+  const replayUsage = pruneExpiredQuotaUsage(expiryPruned, 2000);
+  assert.deepEqual(replayUsage.agents[0].quotas.map(q => q.key), ["hour5"]);
+  assert.equal(replayUsage.agents.length, 4);
+  const recoveredUsage = pruneExpiredQuotaUsage({
+    ts: 2,
+    agents: [expiryAgent("minimax", "minimax", [
+      expiryQuota("weekly", 3000),
+    ])],
+  }, 2500);
+  assert.deepEqual(recoveredUsage.agents[0].quotas.map(q => q.key), ["weekly"]);
+  const longDelay = nextQuotaExpiryDelay({
+    ts: 3,
+    agents: [expiryAgent("opencodego", "opencodego", [
+      expiryQuota("weekly", 1000 + QUOTA_TIMER_MAX_MS + 1000),
+    ])],
+  }, 1000);
+  assert.equal(longDelay, QUOTA_TIMER_MAX_MS);
+  const boundaryUsage = {
+    ts: 4,
+    agents: [expiryAgent("minimax", "minimax", [
+      expiryQuota("interval", 1001),
+    ])],
+  };
+  const beforeBoundary = syncQuotaExpiry(boundaryUsage, 1000);
+  assert.equal(beforeBoundary.changed, false);
+  assert.equal(beforeBoundary.delay, 1);
+  const atBoundary = syncQuotaExpiry(boundaryUsage, 1001);
+  assert.equal(atBoundary.changed, true,
+    "same-now cleanup missed the reset boundary");
+  assert.deepEqual(atBoundary.usage.agents[0].quotas, []);
+  assert.equal(atBoundary.delay, null);
+  assert.equal(isResetOnlyQuotaAgent({
+    source: "minimax", status: undefined, quotas: [],
+  }), true);
+  assert.equal(isResetOnlyQuotaAgent({
+    source: "minimax", status: "unavailable", quotas: [],
+  }), false);
+  assert.equal(isResetOnlyQuotaAgent({
+    source: "minimax", status: "usage", quotas: [],
+  }), false);
+  assert.equal(isResetOnlyQuotaAgent({
+    source: "codex", status: undefined, quotas: [],
+  }), false);
+  assert.equal(isResetOnlyQuotaAgent({
+    source: "opencodego", status: undefined, quotas: [],
+    balance: { amount: 1, currency: "USD" },
+  }), false);
 
   assert.equal(nextProviderQuotaResetAt("opencodego", [
     quotaEntry("manual-a", [

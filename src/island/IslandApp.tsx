@@ -358,6 +358,7 @@ import {
   WeatherGlyph,
 } from "./ui";
 import { IslandHoverHints } from "./overlays";
+import { pruneExpiredQuotaUsage, syncQuotaExpiry } from "../quotaExpiry";
 import {
   COMPACT_HEIGHT,
   LIVE_CAPTION_HEIGHT,
@@ -552,6 +553,7 @@ export default function IslandApp() {
   );
   const [tab, setTab] = useState<TabKey>("home");
   const [usage, setUsage] = useState<HudBarUsage | null>(null);
+  const [quotaNow, setQuotaNow] = useState(() => Date.now());
   const [todayUsage, setTodayUsage] = useState<TodayUsageTotals | null>(null);
   const [modelUsage, setModelUsage] = useState<ModelUsageOverview | null>(null);
   const [modelUsageDevice, setModelUsageDevice] = useState<string | null>(null);
@@ -681,14 +683,43 @@ export default function IslandApp() {
   // 预挂，见 PANEL_UNMOUNT_DELAY_MS 注释。启动时只挂载收起态。
   const [panelMounted, setPanelMounted] = useState(false);
 
+  // 折叠时 NowProvider frozen，不能靠 useNow 清到期窗口：用一次性定时把
+  // 最近 resetAt 到点变成一次 quotaNow 更新；新数据/可见恢复时重新校正。
+  const liveUsage = useMemo(
+    () => (usage ? pruneExpiredQuotaUsage(usage, quotaNow) : usage),
+    [usage, quotaNow]
+  );
+  useEffect(() => {
+    if (!liveUsage) return;
+    const now = Date.now();
+    const sync = syncQuotaExpiry(liveUsage, now);
+    if (sync.changed) {
+      setQuotaNow((prev) => Math.max(now, prev + 1));
+      return;
+    }
+    if (sync.delay == null) return;
+    const timer = window.setTimeout(
+      () => setQuotaNow((prev) => Math.max(Date.now(), prev + 1)),
+      sync.delay
+    );
+    return () => window.clearTimeout(timer);
+  }, [liveUsage, quotaNow]);
+  useEffect(() => {
+    const onVisible = () => {
+      if (!document.hidden) setQuotaNow(Date.now());
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, []);
+
   // 用户自定义顺序（设置页里上下挪）：不在表里的条目保持数据源原顺序排在后面。
   // 必须放在 config 的早退分支之前——hooks 不能有条件地跳过。
   const orderedUsage = useMemo(() => {
-    if (!usage?.agents?.length) return usage;
+    if (!liveUsage?.agents?.length) return liveUsage;
     const order = config?.agentOrder ?? [];
-    if (!order.length) return usage;
+    if (!order.length) return liveUsage;
     const rank = new Map(order.map((id, index) => [id, index]));
-    const agents = [...usage.agents].sort((a, b) => {
+    const agents = [...liveUsage.agents].sort((a, b) => {
       const ra = rank.get(a.id);
       const rb = rank.get(b.id);
       if (ra == null && rb == null) return 0;
@@ -696,8 +727,8 @@ export default function IslandApp() {
       if (rb == null) return -1;
       return ra - rb;
     });
-    return { ...usage, agents };
-  }, [usage, config]);
+    return { ...liveUsage, agents };
+  }, [liveUsage, config]);
 
   const rootRef = useRef<HTMLDivElement | null>(null);
   const islandRef = useRef<HTMLDivElement | null>(null);
@@ -951,7 +982,10 @@ export default function IslandApp() {
         setEnabled(state.enabled);
         void getQuotaSnapshot().then((data) => {
           // A live update may arrive while the initial login check is pending.
-          if (alive && data) setUsage(current => current ?? data);
+          if (alive && data) {
+            setUsage(current => current ?? data);
+            setQuotaNow(Date.now());
+          }
         });
         void getTodayUsage().then((data) => alive && data && setTodayUsage(data));
         void getWeather().then((data) => alive && data && setWeather(data));
@@ -1216,7 +1250,10 @@ export default function IslandApp() {
   // ===== 外部事件 =====
   useEffect(() => {
     const unsubs = [
-      onEvent<HudBarUsage>("zbar://hud-bar-usage", setUsage),
+      onEvent<HudBarUsage>("zbar://hud-bar-usage", (next) => {
+        setUsage(next);
+        setQuotaNow(Date.now());
+      }),
       onEvent<TodayUsageTotals>("zbar://island-today-usage", setTodayUsage),
       onEvent<WeatherState>("zbar://island-weather", setWeather),
       onEvent<StocksState>("zbar://island-stocks", setStocks),

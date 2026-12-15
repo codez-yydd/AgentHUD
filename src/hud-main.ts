@@ -61,6 +61,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { APPEARANCE_CHANGED_EVENT } from "./appearance";
+import {
+  isResetOnlyQuotaAgent,
+  syncQuotaExpiry,
+} from "./quotaExpiry";
 import { getAgentTokenSummary, type AgentTokenSummary } from "./api";
 import { loadCache, saveCache } from "./cache";
 import { dateStr } from "./format";
@@ -141,6 +145,9 @@ function isBalanceAgent(agent: HudBarAgent): boolean {
  *  没有订阅额度"（usage）都算——条上都是空环，区别只在详情卡文案。
  *  余额型条目有余额即在线，不算离线 */
 function isOffline(agent: HudBarAgent): boolean {
+  // 目标来源的窗口到期后只剩空 quotas、status 仍为 None：这是“暂无当前
+  // 额度”，不是登录失败/仅用量，走中性文案。
+  if (isResetOnlyQuotaAgent(agent)) return false;
   if (agent.status === "unavailable") return true;
   return agent.quotas.length === 0 && !isBalanceAgent(agent);
 }
@@ -394,6 +401,9 @@ interface Msg {
   /** 已开启但暂无额度数据 */
   offline: string;
   offlineHint: string;
+  /** 目标来源窗口刚到期：中性“暂无当前额度”，不提示登录 */
+  quotaReset: string;
+  quotaResetHint: string;
   /** 没有订阅额度、但今日有用量（条目按用量保留）的状态与说明 */
   usageOnly: string;
   usageOnlyHint: string;
@@ -442,6 +452,8 @@ const MESSAGES: Record<"zh" | "en", Msg> = {
     noRecent: "24h 无调用",
     offline: "未连接",
     offlineHint: "未获取到实时额度，登录对应客户端后自动出现",
+    quotaReset: "暂无当前额度",
+    quotaResetHint: "额度已重置，等待最新读数",
     usageOnly: "仅用量",
     usageOnlyHint:
       "未检测到订阅额度；今天用过这个 Agent，所以图标保留在停靠条上",
@@ -479,6 +491,8 @@ const MESSAGES: Record<"zh" | "en", Msg> = {
     noRecent: "No calls in 24h",
     offline: "Offline",
     offlineHint: "No live quota yet. Sign in to the agent to populate it.",
+    quotaReset: "No current quota",
+    quotaResetHint: "Quota reset. Waiting for updated usage.",
     usageOnly: "Usage only",
     usageOnlyHint:
       "No subscription quota found — the icon stays because this agent was used today",
@@ -1057,6 +1071,55 @@ function hydrateTokenSection(sec: HTMLElement, source: string): void {
 
 let msg: Msg = detectMsg();
 let usage: HudBarUsage | null = null;
+/** 最近到期点的一次性计时；新数据/可见恢复/到点后统一重排。 */
+let quotaExpiryTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** 用同一个时刻完成清理与续排；返回是否清掉了窗口。 */
+function syncUsageExpiry(nowMs: number): boolean {
+  if (!usage) {
+    scheduleQuotaExpiry(null);
+    return false;
+  }
+  const sync = syncQuotaExpiry(usage, nowMs);
+  usage = sync.usage;
+  scheduleQuotaExpiry(sync.delay);
+  return sync.changed;
+}
+
+/** 应用新快照：清理与下一次到期点全部基于同一个 now。 */
+function applyUsage(next: HudBarUsage | null): void {
+  usage = next;
+  syncUsageExpiry(Date.now());
+}
+
+function scheduleQuotaExpiry(delay: number | null): void {
+  if (quotaExpiryTimer != null) {
+    clearTimeout(quotaExpiryTimer);
+    quotaExpiryTimer = null;
+  }
+  if (delay == null) return;
+  quotaExpiryTimer = setTimeout(() => {
+    quotaExpiryTimer = null;
+    refreshQuotaExpiry();
+  }, delay);
+}
+
+/** 到点/恢复可见/重开卡片时共用：清过期窗口并重绘当前入口。 */
+function refreshQuotaExpiry(): void {
+  const changed = syncUsageExpiry(Date.now());
+  if (!changed) return;
+  if (CARD_MODE) {
+    if (cardSource) {
+      void openCard({ source: cardSource, edge: barEdge, animate: false });
+    }
+  } else {
+    renderItems();
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) refreshQuotaExpiry();
+});
 /** 当前布局：vertical（贴左/右）/ horizontal（贴顶） */
 let orientation: "vertical" | "horizontal" =
   window.innerWidth > window.innerHeight ? "horizontal" : "vertical";
@@ -1253,6 +1316,9 @@ const itemPool = new Map<string, { el: HTMLElement; sig: string }>();
  *  空态占位节点常驻 #hud-strip 末尾（空态撑起面板高度且自带拖拽属性
  *  可拖动），不再随渲染摘挂。 */
 function renderItems(): void {
+  // 重开/布局/语言等任何重绘都先按当前时刻校正；不是每秒路径，额外一次
+  // 过滤只遍历内存中的极少窗口。
+  syncUsageExpiry(Date.now());
   // 与主面板设置页同一份可见性偏好（同源 localStorage）：设置里关掉的
   // agent 不在停靠条出现，开启的才渲染
   const visibility = loadAgentVisibility() as Record<string, boolean>;
@@ -1266,6 +1332,7 @@ function renderItems(): void {
   const seen = new Set<string>();
   for (const agent of agents) {
     const balance = isBalanceAgent(agent) ? agent.balance! : null;
+    const resetOnly = isResetOnlyQuotaAgent(agent);
     const offline = isOffline(agent);
     const usageOnly = agent.status === "usage";
     const label = SOURCE_LABELS[agent.source] ?? agent.source;
@@ -1281,12 +1348,14 @@ function renderItems(): void {
     // 条目万金油语义仍是"没有实时额度"，但它是被今日用量保留下来的
     const className = usageOnly
       ? "hud-item usage-only"
-      : offline
+      : offline || resetOnly
         ? "hud-item offline"
         : "hud-item";
     // 完整口径留给读屏（条上不显示文字，数字只在详情卡里）
     const ariaLabel = usageOnly
       ? `${label} · ${msg.usageOnly}`
+      : resetOnly
+        ? `${label} · ${msg.quotaReset}`
       : offline
         ? `${label} · ${msg.offline}`
         : balance
@@ -1373,7 +1442,8 @@ function buildCardShell(
   tightestUsed: number,
   offline = false,
   balance: HudBarBalance | null = null,
-  usageOnly = false
+  usageOnly = false,
+  resetOnly = false
 ): HTMLElement {
   const card = document.createElement("div");
   card.className = className;
@@ -1405,13 +1475,19 @@ function buildCardShell(
   sub.textContent = balance ? msg.balanceSubtitle : msg.subtitle;
   title.append(nameRow, sub);
 
-  const lv = offline ? "hud-off" : balance ? "hud-ok" : levelOf(tightestUsed);
+  const lv = offline || resetOnly
+    ? "hud-off"
+    : balance
+      ? "hud-ok"
+      : levelOf(tightestUsed);
   const status = document.createElement("span");
   status.className = `hud-status ${lv}`;
   const dot = document.createElement("i");
   const statusText = document.createElement("span");
   statusText.textContent = usageOnly
     ? msg.usageOnly
+    : resetOnly
+      ? msg.quotaReset
     : offline
       ? msg.offline
       : balance
@@ -1452,6 +1528,7 @@ function buildDetailCard(source: string): HTMLElement | null {
   const agent = findAgent(source);
   if (!agent) return null;
   const offline = isOffline(agent);
+  const resetOnly = isResetOnlyQuotaAgent(agent);
   const usageOnly = agent.status === "usage";
   const balance = isBalanceAgent(agent) ? agent.balance! : null;
   const tight = tightestWindow(agent.quotas);
@@ -1462,7 +1539,8 @@ function buildDetailCard(source: string): HTMLElement | null {
     tight ? usedPctOf(tight) : 0,
     offline,
     balance,
-    usageOnly
+    usageOnly,
+    resetOnly
   );
   if (usageOnly) {
     // 没有订阅额度、但今日有用量：条目是被用量保留下来的，说明为什么
@@ -1485,6 +1563,13 @@ function buildDetailCard(source: string): HTMLElement | null {
     hint.textContent = source === "dsh" ? msg.balanceHint : msg.offlineHint;
     empty.append(title, hint);
     card.appendChild(empty);
+  } else if (resetOnly) {
+    const empty = document.createElement("div");
+    empty.className = "hud-offline";
+    const hint = document.createElement("span");
+    hint.textContent = msg.quotaResetHint;
+    empty.appendChild(hint);
+    card.appendChild(empty);
   } else if (balance) {
     appendBalanceRow(card, balance, msg);
   } else {
@@ -1499,6 +1584,8 @@ function buildDetailCard(source: string): HTMLElement | null {
   meta.className = "hud-foot-meta";
   meta.textContent = usageOnly
     ? `${msg.usageOnly} · ${msg.live}`
+    : resetOnly
+      ? msg.live
     : offline
       ? `${msg.offline} · ${msg.live}`
       : balance
@@ -2200,7 +2287,7 @@ const mainBar = async (): Promise<void> => {
   // 数据流：数据线程推送的额度（内容变化才推，事件停流保持最后内容）
   try {
     await listen<HudBarUsage>("zbar://hud-bar-usage", (e) => {
-      usage = e.payload;
+      applyUsage(e.payload);
       renderItems();
     });
   } catch {
@@ -2293,6 +2380,9 @@ async function waitCardViewport(target: HudCardViewport): Promise<void> {
 /** 开卡（含数据刷新时的重绘）：先隐藏量尺寸，交给 Rust 摆位，再露出入场 */
 async function openCard(payload: HudCardOpenPayload): Promise<void> {
   const seq = ++cardSeq;
+  // 卡片窗口可能被隐藏一段时间，timer 被节流；每次重开/重绘都先按当前
+  // 时刻校正，旧缓存不会把已重置的窗口画回来。
+  syncUsageExpiry(Date.now());
   if (cardExitTimer) {
     clearTimeout(cardExitTimer);
     cardExitTimer = null;
@@ -2374,7 +2464,7 @@ const mainCard = async (): Promise<void> => {
   document.documentElement.dataset.mode = "card";
   try {
     await listen<HudBarUsage>("zbar://hud-bar-usage", (e) => {
-      usage = e.payload;
+      applyUsage(e.payload);
       // 卡开着就按新数据重绘（不重放入场动画）
       if (cardSource) {
         void openCard({ source: cardSource, edge: barEdge, animate: false });
