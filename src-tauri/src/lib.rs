@@ -2811,21 +2811,12 @@ fn toggle_panel(app: &AppHandle, click_pos: Option<(f64, f64)>) {
     }
 }
 
-/// 计算今日（自然日）的总花费（已按币种偏好折算成展示币种的数值）+
-/// 总 token + 币种是否美元，供今日用量快照与灵动岛推送使用。副作用：写今日用量快照
-/// （HUD 停靠条消费），幂等可重复调用。
-fn today_usage_totals() -> (f64, i64, bool) {
-    // 当地时间今日 0 点
-    let now = chrono::Local::now();
-    let today_start = now
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_local_timezone(chrono::Local)
-        .single()
-        .map(|d| d.timestamp_millis())
-        .unwrap_or_else(|| now.timestamp_millis() - 86_400_000);
-    let now_ms = now.timestamp_millis();
+/// 采集今日（自然日）的总花费（已按币种偏好折算成展示币种的数值）+
+/// 总 token + 来源明细。只读 DB/同步服务；共享缓存、种子与事件由
+/// `refresh_today_usage` 在提交批次时统一写入/发布。
+fn collect_today_usage() -> crate::today_usage::TodayUsageCollected {
+    let now_ms = crate::today_usage::now_ms();
+    let today_start = crate::today_usage::local_day_start(now_ms);
 
     let stats = db::query_stats(today_start, now_ms);
     let pricing = load_pricing().unwrap_or_default();
@@ -2956,27 +2947,33 @@ fn today_usage_totals() -> (f64, i64, bool) {
         }
     }
 
-    // 写今日用量快照（HUD 停靠条据此隐藏"没有订阅也没有用量"的 agent、
-    // 有用量时动态加回）。放在最后：本拍各来源都已累加完。
-    crate::today_usage::store(today_start, by_source);
-
     let display_cost = to_display(cost);
-    crate::today_usage::store_totals(total, display_cost, is_usd);
-
-    (display_cost, total, is_usd)
+    crate::today_usage::TodayUsageCollected {
+        day_start: today_start,
+        tokens: by_source,
+        total_tokens: total,
+        display_cost,
+        is_usd,
+    }
 }
 
-/// 刷新今日（自然日）用量：算一遍总花费 / 总 token（顺带写入今日用量快照），
-/// 再把合计推给灵动岛收起态（事件 + 内置缓存两条路，后者服务首帧补拉）。
+/// 刷新今日（自然日）用量：先取批次序号再采集；采集、提交与发布分离，
+/// 只有最新批次能写快照/种子/汇总并推给灵动岛（后者服务首帧补拉）。
 ///
 /// 菜单栏不再显示任何文字（只有图标），所以这里不返回标题、也不调用
 /// `set_title`；函数保留是因为「采集 + 推岛」这套副作用仍需要 30 秒一轮。
 fn refresh_today_usage(app: &AppHandle) {
-    let _ = today_usage_totals();
-    if let Some(summary) = crate::today_usage::totals() {
-        update_tray_tooltip(app, &summary);
-        let _ = app.emit("zbar://island-today-usage", summary);
-    }
+    let batch = crate::today_usage::begin_collection();
+    let collected = collect_today_usage();
+    let _ = crate::today_usage::commit_collection(
+        batch,
+        collected,
+        crate::today_usage::now_ms,
+        |summary| {
+            update_tray_tooltip(app, summary);
+            let _ = app.emit("zbar://island-today-usage", summary.clone());
+        },
+    );
 }
 
 /// token 紧凑格式（亿 / 万；不足一万给原值）：tooltip 只有一行，量级比精确值更有用

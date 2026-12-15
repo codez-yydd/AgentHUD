@@ -20,7 +20,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// 快照多久没更新就视为不可信（生产线程 30s 一写，留 10 倍余量）
@@ -74,13 +74,7 @@ fn totals_slot() -> &'static Mutex<Option<TodayUsageTotals>> {
     TOTALS.get_or_init(|| Mutex::new(None))
 }
 
-pub(crate) fn store_totals(tokens: i64, cost: f64, is_usd: bool) {
-    let summary = TodayUsageTotals {
-        tokens,
-        cost,
-        currency: if is_usd { "USD" } else { "CNY" }.to_string(),
-        updated_at: now_ms(),
-    };
+fn store_totals_value(summary: TodayUsageTotals) {
     if let Ok(mut guard) = totals_slot().lock() {
         *guard = Some(summary);
     }
@@ -88,6 +82,63 @@ pub(crate) fn store_totals(tokens: i64, cost: f64, is_usd: bool) {
 
 pub(crate) fn totals() -> Option<TodayUsageTotals> {
     totals_slot().lock().ok().and_then(|guard| guard.clone())
+}
+
+/// 增量采集批次。批次号在真正开始采集前取得；提交时只接受当前最新批次。
+static COLLECTION_SEQ: AtomicU64 = AtomicU64::new(0);
+static COMMIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn commit_lock() -> &'static Mutex<()> {
+    COMMIT_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// 一次采集的结果。提交前不得写任何共享状态。
+pub(crate) struct TodayUsageCollected {
+    pub(crate) day_start: i64,
+    pub(crate) tokens: BTreeMap<String, i64>,
+    pub(crate) total_tokens: i64,
+    pub(crate) display_cost: f64,
+    pub(crate) is_usd: bool,
+}
+
+/// 在采集开始前取得递增序号；旧批次提交时据此被丢弃。
+pub(crate) fn begin_collection() -> u64 {
+    COLLECTION_SEQ.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+/// 提交并发布同一份已验收汇总。提交/发布在独立锁内串行，时钟也在拿到
+/// 锁之后读取；旧批次在检查最新序号与本地自然日后直接被丢弃，不会写
+/// 快照/汇总/种子或触发发布。
+pub(crate) fn commit_collection<C, F>(
+    sequence: u64,
+    collected: TodayUsageCollected,
+    clock: C,
+    publish: F,
+) -> bool
+where
+    C: FnOnce() -> i64,
+    F: FnOnce(&TodayUsageTotals),
+{
+    let _guard = commit_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = clock();
+    // 只允许最新批次发布；同时拒绝跨午夜后才提交的昨日采集。
+    if sequence != COLLECTION_SEQ.load(Ordering::Acquire)
+        || collected.day_start != local_day_start(now)
+    {
+        return false;
+    }
+    let summary = TodayUsageTotals {
+        tokens: collected.total_tokens,
+        cost: collected.display_cost,
+        currency: if collected.is_usd { "USD" } else { "CNY" }.to_string(),
+        updated_at: now,
+    };
+    store(collected.day_start, collected.tokens);
+    store_totals_value(summary.clone());
+    publish(&summary);
+    true
 }
 
 fn slot() -> &'static Mutex<Option<TodayUsage>> {
@@ -164,28 +215,75 @@ fn persist(day_start: i64, tokens: &BTreeMap<String, i64>) {
     }
 }
 
+#[cfg(test)]
+static SEED_PERSIST_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+
+fn persist_if_changed(day_start: i64, tokens: &BTreeMap<String, i64>, unchanged: bool) {
+    if unchanged {
+        return;
+    }
+    #[cfg(test)]
+    {
+        SEED_PERSIST_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+    }
+    // 单测不落盘：否则会写真实 ~/.agenthud 的用户数据（种子的读写逻辑
+    // 由下面的临时文件用例单独覆盖）。
+    if !cfg!(test) {
+        persist(day_start, tokens);
+    }
+}
+
 /// 当前时刻（毫秒）。抽成函数便于单测替换语义（单测直接构造结构体，
 /// 不依赖真实时钟）。
 pub(crate) fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// 本地自然日 0 点（毫秒）。夏令时跳过 0 点的极端时区回退到 `now_ms`
-/// 本身（此时"今日"退化成"最近 24h"，不会 panic）。
+/// 在指定本地日期内按分钟找第一个可表示的本地时刻。
+/// DST 可能让 00:00 不存在或重复；最多找 24 小时，找不到返回 None。
+fn first_valid_day_start<F>(date: chrono::NaiveDate, mut resolve: F) -> Option<i64>
+where
+    F: FnMut(chrono::NaiveDateTime) -> Option<i64>,
+{
+    for minute in 0..(24_u32 * 60) {
+        let Some(time) = chrono::NaiveTime::from_hms_opt(minute / 60, minute % 60, 0) else {
+            continue;
+        };
+        if let Some(ms) = resolve(date.and_time(time)) {
+            return Some(ms);
+        }
+    }
+    None
+}
+
+fn earliest_local_ms(
+    result: chrono::LocalResult<chrono::DateTime<chrono::Local>>,
+) -> Option<i64> {
+    match result {
+        chrono::LocalResult::Single(dt) => Some(dt.timestamp_millis()),
+        chrono::LocalResult::Ambiguous(a, b) => {
+            Some(a.timestamp_millis().min(b.timestamp_millis()))
+        }
+        chrono::LocalResult::None => None,
+    }
+}
+
+/// 本地自然日 0 点（毫秒）。DST 让 00:00 不存在时用当天第一个可表示时刻
+/// （而非把区间退化成最近 24h）；找不到才回退 `now_ms`，不会无限循环。
 pub(crate) fn local_day_start(now_ms: i64) -> i64 {
     use chrono::TimeZone as _;
-    chrono::Local
-        .timestamp_millis_opt(now_ms)
-        .single()
-        .and_then(|dt| dt.date_naive().and_hms_opt(0, 0, 0))
-        .and_then(|naive| chrono::Local.from_local_datetime(&naive).single())
-        .map(|dt| dt.timestamp_millis())
-        .unwrap_or(now_ms)
+    let Some(now) = chrono::Local.timestamp_millis_opt(now_ms).single() else {
+        return now_ms;
+    };
+    first_valid_day_start(now.date_naive(), |naive| {
+        earliest_local_ms(chrono::Local.from_local_datetime(&naive))
+    })
+    .unwrap_or(now_ms)
 }
 
 /// 生产端：托盘标题线程每次算完覆盖写一份（`now` 由本函数取，保证
 /// 新鲜度判定与写入时刻一致）。
-pub(crate) fn store(day_start: i64, tokens: BTreeMap<String, i64>) {
+fn store(day_start: i64, tokens: BTreeMap<String, i64>) {
     // 内容没变就不落盘：空闲时每 30s 一拍不该产生磁盘写入
     let unchanged = slot()
         .lock()
@@ -205,11 +303,7 @@ pub(crate) fn store(day_start: i64, tokens: BTreeMap<String, i64>) {
         tokens: tokens.clone(),
     });
     drop(guard);
-    // 单测不落盘：否则会写真实 ~/.agenthud 的用户数据（种子的读写逻辑
-    // 由下面的临时文件用例单独覆盖）
-    if !cfg!(test) && !unchanged {
-        persist(day_start, &tokens);
-    }
+    persist_if_changed(day_start, &tokens, unchanged);
 }
 
 /// 消费端：取一份快照（从未写入时 None）。拷贝量只有几个条目，开销可忽略。
@@ -288,6 +382,34 @@ pub(crate) fn sync_source(name: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex as TestMutex;
+
+    static TEST_STATE_LOCK: TestMutex<()> = TestMutex::new(());
+
+    fn lock_test_state() -> std::sync::MutexGuard<'static, ()> {
+        TEST_STATE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 清空进程内缓存并禁止 snapshot 回退读取真实种子文件。
+    fn reset_test_state() {
+        *slot()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        *totals_slot()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        seed_tried().store(true, Ordering::Relaxed);
+        COLLECTION_SEQ.store(0, Ordering::SeqCst);
+        SEED_PERSIST_ATTEMPTS.store(0, Ordering::Relaxed);
+    }
+
+    fn test_day_and_now() -> (i64, i64) {
+        let base = local_day_start(1_700_000_000_000);
+        let now = base + 12 * 60 * 60 * 1000;
+        (local_day_start(now), now)
+    }
 
     /// 三域名字两两互查：HUD id / 服务端 source / 本地 source 都能落到同一行。
     #[test]
@@ -325,15 +447,58 @@ mod tests {
             (now_date.year(), now_date.month(), now_date.day()),
             (start_date.year(), start_date.month(), start_date.day())
         );
-        assert!(start <= now && now - start < 86_400_000);
+        assert!(start <= now && now - start <= 25 * 60 * 60 * 1000);
+    }
+
+    /// DST 午夜不存在时跳到当天第一个有效时刻；找不到时必须终止。
+    #[test]
+    fn first_valid_day_start_handles_missing_midnight() {
+        use chrono::NaiveDate;
+        let date = NaiveDate::from_ymd_opt(2024, 1, 1).unwrap();
+        let midnight = date.and_hms_opt(0, 0, 0).unwrap();
+        let first = first_valid_day_start(date, |naive| {
+            if naive == midnight {
+                None
+            } else {
+                Some(naive.and_utc().timestamp_millis())
+            }
+        })
+        .expect("00:01 应可用");
+        assert_eq!(
+            first,
+            date.and_hms_opt(0, 1, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp_millis()
+        );
+        assert!(first_valid_day_start(date, |_| None).is_none());
+    }
+
+    /// DST 回拨时午夜有两个本地时刻，必须显式取时间戳较小者。
+    #[test]
+    fn ambiguous_midnight_uses_earliest_timestamp() {
+        use chrono::{Local, TimeZone as _};
+        let earlier = 1_730_606_400_000;
+        let later = 1_730_610_000_000;
+        let early = Local.timestamp_millis_opt(earlier).single().unwrap();
+        let late = Local.timestamp_millis_opt(later).single().unwrap();
+        assert_eq!(
+            earliest_local_ms(chrono::LocalResult::Ambiguous(late.clone(), early.clone())),
+            Some(earlier)
+        );
+        assert_eq!(
+            earliest_local_ms(chrono::LocalResult::Ambiguous(early, late)),
+            Some(earlier)
+        );
     }
 
     /// 快照新鲜度：同一自然日 + 未过期才算 fresh；跨日/过期都不算。
     #[test]
     fn snapshot_freshness_covers_day_and_staleness() {
         let now = now_ms();
+        let today_start = local_day_start(now);
         let today = TodayUsage {
-            day_start: local_day_start(now),
+            day_start: today_start,
             at: now,
             tokens: BTreeMap::from([("zai".to_string(), 42)]),
         };
@@ -342,7 +507,7 @@ mod tests {
         assert!(!today.used("codex"));
 
         let yesterday = TodayUsage {
-            day_start: local_day_start(now - 86_400_000),
+            day_start: local_day_start(today_start - 1),
             ..today.clone()
         };
         assert!(!yesterday.fresh());
@@ -377,9 +542,177 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// 正常提交：缓存、发布使用同一份汇总；分来源未变不重写种子；
+    /// 合法零值/下降与币种切换仍照常整份更新。
+    #[test]
+    fn commit_publishes_same_summary_and_seeds_on_change() {
+        let _guard = lock_test_state();
+        reset_test_state();
+        let (day_start, now) = test_day_and_now();
+        let mut published = Vec::new();
+        assert!(commit_collection(
+            begin_collection(),
+            TodayUsageCollected {
+                day_start,
+                tokens: BTreeMap::from([("zai".to_string(), 132)]),
+                total_tokens: 132,
+                display_cost: 0.34,
+                is_usd: false,
+            },
+            || now,
+            |summary| published.push(summary.clone()),
+        ));
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].tokens, 132);
+        assert_eq!(published[0].cost, 0.34);
+        assert_eq!(published[0].currency, "CNY");
+        assert_eq!(published[0].updated_at, now);
+        assert_eq!(totals(), Some(published[0].clone()));
+        assert_eq!(snapshot().unwrap().tokens.get("zai"), Some(&132));
+        assert_eq!(SEED_PERSIST_ATTEMPTS.load(Ordering::Relaxed), 1);
+
+        assert!(commit_collection(
+            begin_collection(),
+            TodayUsageCollected {
+                day_start,
+                tokens: BTreeMap::from([("zai".to_string(), 132)]),
+                total_tokens: 200,
+                display_cost: 2.0,
+                is_usd: true,
+            },
+            || now + 1,
+            |_| {},
+        ));
+        assert_eq!(
+            SEED_PERSIST_ATTEMPTS.load(Ordering::Relaxed),
+            1,
+            "unchanged per-source snapshot rewrote the seed"
+        );
+        assert_eq!(totals().unwrap().currency, "USD");
+
+        assert!(commit_collection(
+            begin_collection(),
+            TodayUsageCollected {
+                day_start,
+                tokens: BTreeMap::new(),
+                total_tokens: 0,
+                display_cost: 0.0,
+                is_usd: false,
+            },
+            || now + 2,
+            |_| {},
+        ));
+        let zero = totals().expect("零值汇总应被接受");
+        assert_eq!((zero.tokens, zero.cost, zero.currency.as_str()), (0, 0.0, "CNY"));
+        assert_eq!(SEED_PERSIST_ATTEMPTS.load(Ordering::Relaxed), 2);
+    }
+
+    /// 批次校验用的时钟必须在拿到提交锁之后读取，避免等锁跨日后用旧时间。
+    #[test]
+    fn commit_reads_clock_inside_commit_lock() {
+        let _guard = lock_test_state();
+        reset_test_state();
+        let (day_start, now) = test_day_and_now();
+        assert!(commit_collection(
+            begin_collection(),
+            TodayUsageCollected {
+                day_start,
+                tokens: BTreeMap::from([("zai".to_string(), 1)]),
+                total_tokens: 1,
+                display_cost: 1.0,
+                is_usd: false,
+            },
+            || {
+                assert!(
+                    commit_lock().try_lock().is_err(),
+                    "clock must be read after acquiring the commit lock"
+                );
+                now
+            },
+            |_| {},
+        ));
+    }
+
+    /// A 先开始、B 后开始且先提交；A 晚到提交时不能写任何缓存/种子，
+    /// 也不能触发发布回调（生产中的 tooltip / 岛事件）。
+    #[test]
+    fn stale_batch_cannot_write_or_publish_after_newer_batch() {
+        let _guard = lock_test_state();
+        reset_test_state();
+        let (day_start, now) = test_day_and_now();
+        let a_sequence = begin_collection();
+        let b_sequence = begin_collection();
+        let mut published = Vec::new();
+        assert!(commit_collection(
+            b_sequence,
+            TodayUsageCollected {
+                day_start,
+                tokens: BTreeMap::from([("zai".to_string(), 98765)]),
+                total_tokens: 98765,
+                display_cost: 15.8,
+                is_usd: true,
+            },
+            || now,
+            |summary| published.push(summary.clone()),
+        ));
+        let totals_b = totals().expect("B 应已发布");
+        let snapshot_b = snapshot().expect("B 应已写快照");
+        let seed_count = SEED_PERSIST_ATTEMPTS.load(Ordering::Relaxed);
+
+        let mut stale_publish = 0;
+        assert!(!commit_collection(
+            a_sequence,
+            TodayUsageCollected {
+                day_start,
+                tokens: BTreeMap::from([("zai".to_string(), 132)]),
+                total_tokens: 132,
+                display_cost: 0.34,
+                is_usd: false,
+            },
+            || now + 1,
+            |_| stale_publish += 1,
+        ));
+        assert_eq!(stale_publish, 0, "stale batch published");
+        assert_eq!(totals().as_ref(), Some(&totals_b));
+        assert_eq!(snapshot().as_ref(), Some(&snapshot_b));
+        assert_eq!(
+            SEED_PERSIST_ATTEMPTS.load(Ordering::Relaxed),
+            seed_count,
+            "stale batch attempted a seed write"
+        );
+        assert_eq!(published, vec![totals_b]);
+    }
+
+    /// 昨天开始的采集在跨日后提交时必须整体丢弃。
+    #[test]
+    fn previous_day_collection_cannot_commit() {
+        let _guard = lock_test_state();
+        reset_test_state();
+        let (day_start, now) = test_day_and_now();
+        let mut published = 0;
+        assert!(!commit_collection(
+            begin_collection(),
+            TodayUsageCollected {
+                day_start: day_start - 86_400_000,
+                tokens: BTreeMap::from([("zai".to_string(), 42)]),
+                total_tokens: 42,
+                display_cost: 4.2,
+                is_usd: false,
+            },
+            || now,
+            |_| published += 1,
+        ));
+        assert_eq!(published, 0);
+        assert_eq!(totals(), None);
+        assert_eq!(snapshot(), None);
+        assert_eq!(SEED_PERSIST_ATTEMPTS.load(Ordering::Relaxed), 0);
+    }
+
     /// store/snapshot 往返：写入即读到，覆盖写生效。
     #[test]
     fn store_and_snapshot_round_trip() {
+        let _guard = lock_test_state();
+        reset_test_state();
         let now = now_ms();
         let day_start = local_day_start(now);
         store(
