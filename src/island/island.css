@@ -1804,6 +1804,11 @@ html.island-preview .island::after {
 }
 
 .agent-name {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-width: 0;
   font-size: calc(11.5px * var(--fs-scale, 1));
   font-weight: 650;
   white-space: nowrap;
@@ -1811,7 +1816,42 @@ html.island-preview .island::after {
   text-overflow: ellipsis;
 }
 
+.agent-name-label {
+  flex: none;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-source {
+  flex: none;
+  padding: 1px 4px;
+  border-radius: 4px;
+  font-size: calc(9px * var(--fs-scale, 1));
+  font-weight: 700;
+  line-height: 1.1;
+  white-space: nowrap;
+  color: var(--muted);
+  background: var(--panel-strong);
+}
+
+.agent-source[data-origin="local"] {
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
+}
+
+.agent-source[data-origin="official"] {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
 .agent-account {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-style: normal;
   font-weight: 500;
   font-size: calc(9px * var(--fs-scale, 1));
@@ -1819,6 +1859,12 @@ html.island-preview .island::after {
 }
 
 .agent-plan {
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: 25%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: calc(8px * var(--fs-scale, 1));
   font-weight: 700;
   letter-spacing: 0.04em;
@@ -9095,7 +9141,8 @@ html.island-preview .island::after {
 }
 
 .agent-plan,
-.agent-badge {
+.agent-badge,
+.agent-source {
   font-size: calc(10.5px * var(--fs-scale, 1));
 }
 

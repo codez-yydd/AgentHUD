@@ -358,6 +358,7 @@ import {
   WeatherGlyph,
 } from "./ui";
 import { IslandHoverHints } from "./overlays";
+import { islandOpencodeGoBadge } from "./opencodeGoBadge";
 import { pruneExpiredQuotaUsage, syncQuotaExpiry } from "../quotaExpiry";
 import { orderHudAgents } from "../hudAgentIdentity";
 import {
@@ -3360,6 +3361,7 @@ export default function IslandApp() {
         return (
           <HomePage
             usage={orderedUsage}
+            quotaNow={quotaNow}
             weather={weather}
             media={media}
             muted={system.muted}
@@ -4188,6 +4190,7 @@ export default function IslandApp() {
                         <PillAgent
                           key={agent.id}
                           agent={agent}
+                          now={quotaNow}
                           plan=""
                           periods={ringPeriods(agent.quotas)}
                           ringsOnly
@@ -4221,6 +4224,7 @@ export default function IslandApp() {
                 <CollapsedPill
                   config={config}
                   usage={orderedUsage}
+                  quotaNow={quotaNow}
                   todayUsage={todayUsage}
                   weather={weather}
                   system={system}
@@ -4345,6 +4349,7 @@ function fmtTokensSide(value: number): string {
 interface CollapsedPillProps {
   config: IslandConfig;
   usage: HudBarUsage | null;
+  quotaNow: number;
   todayUsage: TodayUsageTotals | null;
   weather: WeatherState | null;
   system: SystemState;
@@ -4370,6 +4375,7 @@ function CollapsedPill({ edge, ...props }: CollapsedPillProps) {
 function QuotaPill({
   config,
   usage,
+  quotaNow,
   todayUsage,
   weather,
   system,
@@ -4493,6 +4499,7 @@ function QuotaPill({
             <PillAgent
               key={agent.id}
               agent={agent}
+              now={quotaNow}
               plan={plan}
               periods={periods}
               ringsOnly={ringsOnly}
@@ -4575,8 +4582,9 @@ function planTag(agent: HudBarAgent): string {
   return "";
 }
 
-function PillAgent({ agent, plan, periods, ringsOnly, dynamicColor }: {
+function PillAgent({ agent, now, plan, periods, ringsOnly, dynamicColor }: {
   agent: HudBarAgent;
+  now: number;
   plan: string;
   periods: ReturnType<typeof ringPeriods>;
   ringsOnly: boolean;
@@ -4607,8 +4615,10 @@ function PillAgent({ agent, plan, periods, ringsOnly, dynamicColor }: {
   // 是金额；金额需要和旁边的百分比列同一视觉档位，故单独挂 is-amount。
   const amountOnly = Boolean(balance) && !quota && periods.length === 0;
   const offline = !quota && !balance && agent.status === "unavailable";
+  const badge = islandOpencodeGoBadge(agent, now);
   const ariaBits: string[] = [agentLabel(agent.source)];
-  if (agent.account) ariaBits.push(`· ${agent.account}`);
+  if (badge.sourceLabel) ariaBits.push(`来源：${badge.sourceLabel}`);
+  if (badge.accountText) ariaBits.push(badge.accountText);
   if (agent.plan) ariaBits.push(`(${agent.plan})`);
   if (periods.length) {
     ariaBits.push(`剩余 ${periods.map(({ text }) => text).join("、")}`);
@@ -4619,7 +4629,8 @@ function PillAgent({ agent, plan, periods, ringsOnly, dynamicColor }: {
   } else {
     ariaBits.push(offline ? "额度暂不可用" : "暂无额度");
   }
-  const ariaLabel = ariaBits.join(" ");
+  if (badge.localRisk) ariaBits.push(badge.localRisk);
+  const ariaLabel = ariaBits.join(" · ");
 
   return (
     <span

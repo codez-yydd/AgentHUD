@@ -45,6 +45,7 @@ import type {
 } from "./types";
 import { tempUnitSuffix, windUnitSuffix } from "./types";
 import { isResetOnlyQuotaAgent } from "../quotaExpiry";
+import { islandOpencodeGoBadge } from "./opencodeGoBadge";
 import {
   agentColor,
   agentLabel,
@@ -71,10 +72,21 @@ import {
 // 主页
 // ============================================================
 
-function AgentCard({ agent, compact = false }: { agent: HudBarAgent; compact?: boolean }) {
+function AgentCard({ agent, quotaNow, compact = false }: {
+  agent: HudBarAgent;
+  quotaNow: number;
+  compact?: boolean;
+}) {
   const now = useNow();
   const resetOnly = isResetOnlyQuotaAgent(agent);
   const placeholder = agent.status === "unavailable" || agent.status === "usage";
+  const badge = islandOpencodeGoBadge(agent, quotaNow);
+  const nameTitle = [
+    agentLabel(agent.source),
+    badge.sourceLabel ? `来源：${badge.sourceLabel}` : "",
+    badge.accountText,
+    badge.localRisk,
+  ].filter(Boolean).join(" · ");
   return (
     <div
       className={`agent-card ${compact ? "compact" : ""} ${placeholder ? "placeholder" : ""} ${
@@ -85,11 +97,27 @@ function AgentCard({ agent, compact = false }: { agent: HudBarAgent; compact?: b
         <span className="agent-icon" style={{ background: `${agentColor(agent.source)}22` }}>
           <BrandMark source={agent.source} size={compact ? 16 : 18} />
         </span>
-        <span className="agent-name" title={agent.account ? `${agentLabel(agent.source)} · ${agent.account}` : agentLabel(agent.source)}>
-          {agentLabel(agent.source)}
-          {agent.account ? <em className="agent-account"> · {agent.account}</em> : null}
+        <span
+          className="agent-name"
+          title={nameTitle}
+          aria-label={nameTitle}
+        >
+          <span className="agent-name-label">{agentLabel(agent.source)}</span>
+          {badge.sourceLabel ? (
+            <span
+              className="agent-source"
+              data-origin={badge.origin ?? undefined}
+            >
+              {badge.sourceLabel}
+            </span>
+          ) : null}
+          {badge.accountText ? (
+            <em className="agent-account"> · {badge.accountText}</em>
+          ) : null}
         </span>
-        {agent.plan ? <span className="agent-plan">{agent.plan}</span> : null}
+        {agent.plan ? (
+          <span className="agent-plan" title={agent.plan}>{agent.plan}</span>
+        ) : null}
         {resetOnly ? (
           <span className="agent-badge warn">已重置</span>
         ) : placeholder ? (
@@ -144,6 +172,7 @@ const HOME_PET_SCALE = 2.3;
 
 export function HomePage({
   usage,
+  quotaNow,
   weather,
   media,
   muted,
@@ -166,6 +195,7 @@ export function HomePage({
   onToggleLive,
 }: {
   usage: HudBarUsage | null;
+  quotaNow: number;
   weather: WeatherState | null;
   media: MediaState;
   muted: boolean;
@@ -581,7 +611,7 @@ export function HomePage({
                   aria-hidden={index !== safePage}
                 >
                   {items.map((agent) => (
-                    <AgentCard key={agent.id} agent={agent} compact />
+                    <AgentCard key={agent.id} agent={agent} quotaNow={quotaNow} compact />
                   ))}
                 </div>
               ))}

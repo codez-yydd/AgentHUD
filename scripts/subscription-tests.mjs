@@ -45,6 +45,9 @@ try {
   const {
     hudAccountDisplay, hudOpencodeGoOrigin,
   } = await server.ssrLoadModule("/src/hudOpencodeOrigin.ts");
+  const {
+    islandOpencodeGoBadge,
+  } = await server.ssrLoadModule("/src/island/opencodeGoBadge.ts");
   const [
     { agentQuotasFrom, overviewLedger, codexQuotaFromRate, overviewQuotaSources, loadOverview },
     { providerQuotaFrom, zaiQuotaFrom, nextProviderQuotaResetAt }, { changedLoginSources }, { buildAgentRows, scopeView },
@@ -478,6 +481,68 @@ try {
   assert.equal(hudAccountDisplay(originAgent({
     account: 42,
   })), null, "non-string account note was accepted");
+  const localIsland = islandOpencodeGoBadge(originAgent(), originNow);
+  assert.deepEqual(localIsland, {
+    origin: "local",
+    sourceLabel: "本地估算",
+    accountText: null,
+    localRisk: "本机估算可能包含其他账号的用量",
+  }, "island local source/account/risk mismatch");
+  const officialIsland = islandOpencodeGoBadge(originAgent({
+    id: "opencodego:manual-a", account: "本地估算",
+  }), originNow);
+  assert.deepEqual(officialIsland, {
+    origin: "official",
+    sourceLabel: "官方",
+    accountText: "备注「本地估算」",
+    localRisk: null,
+  }, "island official same-name note lost its account label");
+  assert.deepEqual(islandOpencodeGoBadge(originAgent({
+    id: "opencodego:manual-b", account: "工作账号",
+  }), originNow), {
+    origin: "official",
+    sourceLabel: "官方",
+    accountText: "工作账号",
+    localRisk: null,
+  });
+  assert.deepEqual(islandOpencodeGoBadge(originAgent({
+    account: "本地估算", quotas: [originQuota(originNow - 1)],
+  }), originNow), {
+    origin: null,
+    sourceLabel: null,
+    accountText: null,
+    localRisk: null,
+  }, "expired local entry kept its source or fixed note");
+  assert.deepEqual(islandOpencodeGoBadge(originAgent({
+    id: "opencodego:manual-a", account: "本地估算",
+    quotas: [originQuota(originNow - 1)],
+  }), originNow), {
+    origin: null,
+    sourceLabel: null,
+    accountText: "备注「本地估算」",
+    localRisk: null,
+  }, "expired official same-name note was dropped or labeled as source");
+  assert.deepEqual(islandOpencodeGoBadge(originAgent({
+    status: "usage", account: "本地估算",
+  }), originNow), {
+    origin: null,
+    sourceLabel: null,
+    accountText: null,
+    localRisk: null,
+  }, "usage placeholder kept a source label");
+  assert.equal(islandOpencodeGoBadge({
+    source: "minimax", id: "minimax:local", account: "本地估算",
+    quotas: [originQuota()],
+  }, originNow).sourceLabel, null,
+  "minimax:local was labeled as OpenCode Go provenance");
+  assert.equal(islandOpencodeGoBadge(originAgent({
+    id: "opencodego", account: "本地估算",
+  }), originNow).sourceLabel, null,
+  "invalid OpenCode Go id produced a source label");
+  assert.equal(islandOpencodeGoBadge(originAgent({
+    quotas: [], balance: { amount: 10, currency: "USD" },
+  }), originNow).sourceLabel, null,
+  "balance-only OpenCode Go entry produced a source label");
 
   // Local 25% must beat a 79% entry whose manual credential ID is missing/invalid.
   const invalidManual = {
