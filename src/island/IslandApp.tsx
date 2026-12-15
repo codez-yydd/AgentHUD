@@ -89,6 +89,8 @@ import {
   isCompleteIslandConfigSnapshot,
   resolveInitialIslandSnapshot,
 } from "./startupState";
+import { mergeTodayUsage } from "./todayUsage";
+import type { TodayUsageRecord } from "./todayUsage";
 const DEFAULT_QUOTA_SIZES: IslandDragSizes = {
   horizontal: { width: 300, height: 54 },
   vertical: { width: 64, height: 160 },
@@ -563,6 +565,8 @@ export default function IslandApp() {
   const [usage, setUsage] = useState<HudBarUsage | null>(null);
   const [quotaNow, setQuotaNow] = useState(() => Date.now());
   const [todayUsage, setTodayUsage] = useState<TodayUsageTotals | null>(null);
+  const todayUsageOrderRef = useRef<TodayUsageRecord | null>(null);
+  const todayUsageSeqRef = useRef(0);
   const [modelUsage, setModelUsage] = useState<ModelUsageOverview | null>(null);
   const [modelUsageDevice, setModelUsageDevice] = useState<string | null>(null);
   const [modelUsageRange, setModelUsageRange] = useState<ModelUsageRange>("today");
@@ -915,6 +919,13 @@ export default function IslandApp() {
     }
   };
 
+  const applyTodayUsage = (value: unknown, sequence: number) => {
+    const next = mergeTodayUsage(todayUsageOrderRef.current, value, sequence);
+    if (next === todayUsageOrderRef.current) return;
+    todayUsageOrderRef.current = next;
+    if (next) setTodayUsage(next.value);
+  };
+
   // ===== 实时字幕：事件收敛 =====
   // 同一个 id 的草稿会被反复推送（覆盖同一行），定稿后不再变化；历史最多 80 条。
   // 事件回调闭包只捕获 setState，不会读到旧的 state。
@@ -978,6 +989,9 @@ export default function IslandApp() {
   // ===== 启动加载 =====
   useEffect(() => {
     let alive = true;
+    // 首帧补拉只负责补齐：等待初始状态前就预留低优先级顺序，期间先到的
+    // 推送在时间戳相同/缺失时优先；手动刷新仍按实际发起序参与比较。
+    const todayUsageSequence = ++todayUsageSeqRef.current;
     void (async () => {
       try {
         const state: IslandState = await getIslandState();
@@ -1012,7 +1026,11 @@ export default function IslandApp() {
             setQuotaNow(Date.now());
           }
         });
-        void getTodayUsage().then((data) => alive && data && setTodayUsage(data));
+        void getTodayUsage()
+          .then((data) => {
+            if (alive) applyTodayUsage(data, todayUsageSequence);
+          })
+          .catch(() => {});
         void getWeather().then((data) => alive && data && setWeather(data));
         void getStocks().then((data) => alive && data && setStocks(data));
         // 首屏数据的 ref 也要同步：后续事件处理要靠它比较「变化前」的值，
@@ -1281,7 +1299,9 @@ export default function IslandApp() {
         setUsage(next);
         setQuotaNow(Date.now());
       }),
-      onEvent<TodayUsageTotals>("zbar://island-today-usage", setTodayUsage),
+      onEvent<unknown>("zbar://island-today-usage", (payload) => {
+        applyTodayUsage(payload, ++todayUsageSeqRef.current);
+      }),
       onEvent<WeatherState>("zbar://island-weather", setWeather),
       onEvent<StocksState>("zbar://island-stocks", setStocks),
       onEvent<MediaState>("zbar://island-media", handleMedia),
@@ -2530,7 +2550,10 @@ export default function IslandApp() {
     void getMedia().then(handleMedia).catch(() => {});
     void getSystem().then(handleSystem).catch(() => {});
     void getNotify().then(applyNotifyState).catch(() => {});
-    void getTodayUsage().then((data) => data && setTodayUsage(data)).catch(() => {});
+    const todayUsageSequence = ++todayUsageSeqRef.current;
+    void getTodayUsage()
+      .then((data) => applyTodayUsage(data, todayUsageSequence))
+      .catch(() => {});
     window.setTimeout(() => setRefreshing(false), 900);
   };
 

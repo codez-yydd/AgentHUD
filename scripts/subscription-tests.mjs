@@ -62,6 +62,7 @@ try {
     isCompleteIslandConfigSnapshot,
     resolveInitialIslandSnapshot,
   } = await server.ssrLoadModule("/src/island/startupState.ts");
+  const { mergeTodayUsage } = await server.ssrLoadModule("/src/island/todayUsage.ts");
   const [
     { agentQuotasFrom, overviewLedger, codexQuotaFromRate, overviewQuotaSources, loadOverview },
     { providerQuotaFrom, zaiQuotaFrom, nextProviderQuotaResetAt }, { changedLoginSources }, { buildAgentRows, scopeView },
@@ -3840,6 +3841,203 @@ try {
   assert.equal(startupSplitFields.enabled, false);
   assert.equal(startupSplitFields.expanded, true,
     "field protection coupled enabled and expanded");
+
+  // Today usage: freshness is timestamp-first, with request/push ordering only
+  // as a fallback; the reading is always replaced as a whole.
+  const usagePush = { tokens: 98765, cost: 15.8, currency: "USD", updatedAt: 2000 };
+  let usage = mergeTodayUsage(null, null, 0);
+  assert.equal(usage, null, "an empty initial reading filled the unknown placeholder");
+  assert.equal(mergeTodayUsage(null, {}, 1), null,
+    "a malformed initial reading filled the unknown placeholder");
+  usage = mergeTodayUsage(usage, usagePush, 2);
+  usage = mergeTodayUsage(
+    usage,
+    { tokens: 132, cost: 0.34, currency: "CNY", updatedAt: 1000 },
+    1
+  );
+  assert.deepEqual(usage.value, usagePush,
+    "slow startup request rolled back a newer push");
+
+  usage = mergeTodayUsage(null, { tokens: 10, cost: 1, currency: "CNY" }, 1);
+  usage = mergeTodayUsage(usage, { tokens: 20, cost: 2, currency: "CNY" }, 2);
+  usage = mergeTodayUsage(usage, { tokens: 10, cost: 1, currency: "CNY" }, 1);
+  assert.equal(usage.value.tokens, 20, "late response from the older refresh won");
+
+  // 首帧补拉在等待 island_state 前已占用序号 1；等待期间推送为 2。
+  usage = mergeTodayUsage(null, { tokens: 98765, cost: 15.8, currency: "USD" }, 2);
+  usage = mergeTodayUsage(usage, { tokens: 132, cost: 0.34, currency: "CNY" }, 1);
+  assert.equal(usage.value.tokens, 98765,
+    "first-frame fetch without proof replaced an earlier push");
+  usage = mergeTodayUsage(usage, { tokens: 132, cost: 0.34, currency: "CNY" }, 3);
+  assert.equal(usage.value.tokens, 132, "manual refresh after a push did not apply");
+  assert.equal(usage.value.currency, "CNY");
+
+  usage = mergeTodayUsage(
+    null,
+    { tokens: 98765, cost: 15.8, currency: "USD", updatedAt: 2000 },
+    2
+  );
+  usage = mergeTodayUsage(
+    usage,
+    { tokens: 132, cost: 0.34, currency: "CNY", updatedAt: 2000 },
+    1
+  );
+  assert.equal(usage.value.tokens, 98765,
+    "same-timestamp first-frame fetch replaced an earlier push");
+
+  const firstFramePush = mergeTodayUsage(
+    null,
+    { tokens: 200, cost: 2, currency: "CNY", updatedAt: 1000 },
+    2
+  );
+  const firstFrameNewer = mergeTodayUsage(
+    firstFramePush,
+    { tokens: 300, cost: 3, currency: "USD", updatedAt: 1001 },
+    1
+  );
+  assert.equal(firstFrameNewer.value.tokens, 300,
+    "newer timestamped first-frame fetch was rejected");
+
+  usage = mergeTodayUsage(
+    null,
+    { tokens: 10, cost: 1, currency: "CNY", updatedAt: 500 },
+    1
+  );
+  usage = mergeTodayUsage(
+    usage,
+    { tokens: 20, cost: 2, currency: "CNY", updatedAt: 500 },
+    2
+  );
+  assert.equal(usage.value.tokens, 20, "equal timestamps did not use source order");
+  usage = mergeTodayUsage(
+    usage,
+    { tokens: 10, cost: 1, currency: "CNY", updatedAt: 500 },
+    1
+  );
+  assert.equal(usage.value.tokens, 20, "same-timestamp old response won");
+
+  usage = mergeTodayUsage(
+    usage,
+    { tokens: 999, cost: 9, currency: "USD" },
+    99
+  );
+  assert.equal(usage.value.tokens, 20,
+    "legacy data without updatedAt overwrote a timestamped reading");
+
+  usage = mergeTodayUsage(
+    usage,
+    { tokens: 0, cost: 0, currency: "CNY", updatedAt: 600 },
+    2
+  );
+  assert.deepEqual(usage.value, { tokens: 0, cost: 0, currency: "CNY", updatedAt: 600 },
+    "zero/lower totals or currency switch were not replaced as a whole");
+
+  usage = mergeTodayUsage(
+    usage,
+    { tokens: 300, cost: 3, currency: "USD", updatedAt: 600 },
+    3
+  );
+  assert.equal(usage.value.tokens, 300, "same-timestamp later push did not win by arrival order");
+  usage = mergeTodayUsage(
+    usage,
+    { tokens: 100, cost: 1, currency: "USD", updatedAt: 500 },
+    4
+  );
+  assert.equal(usage.value.tokens, 300, "older timestamped push replaced a newer reading");
+
+  usage = mergeTodayUsage(
+    null,
+    { tokens: 11, cost: 1, currency: "CNY", updatedAt: 500 },
+    10
+  );
+  usage = mergeTodayUsage(
+    usage,
+    { tokens: 12, cost: 1, currency: "CNY", updatedAt: 600 },
+    1
+  );
+  assert.equal(usage.value.tokens, 12,
+    "newer valid timestamp lost to an older source sequence");
+
+  for (const invalid of [
+    null,
+    undefined,
+    "",
+    [],
+    {},
+    { tokens: NaN, cost: 1, currency: "CNY", updatedAt: 700 },
+    { tokens: 1.5, cost: 1, currency: "CNY", updatedAt: 700 },
+    { tokens: Number.MAX_SAFE_INTEGER + 1, cost: 1, currency: "CNY", updatedAt: 700 },
+    { tokens: 1, cost: Infinity, currency: "CNY", updatedAt: 700 },
+    { tokens: -1, cost: 1, currency: "CNY", updatedAt: 700 },
+    { tokens: 1, cost: 1, currency: "EUR", updatedAt: 700 },
+    { tokens: 1, cost: 1, currency: "AAA", updatedAt: 700 },
+    { tokens: 1, cost: 1, currency: "", updatedAt: 700 },
+  ]) {
+    assert.equal(mergeTodayUsage(usage, invalid, 1000), usage,
+      "malformed today usage cleared the valid reading");
+  }
+  const legacyInvalidTime = mergeTodayUsage(
+    null,
+    { tokens: 5, cost: 1, currency: "CNY", updatedAt: "bad" },
+    1
+  );
+  assert.equal(legacyInvalidTime.value.tokens, 5, "legacy valid totals were rejected");
+  assert.equal(legacyInvalidTime.updatedAt, null, "invalid timestamp was treated as valid");
+  const staleValidAfterLegacy = mergeTodayUsage(
+    legacyInvalidTime,
+    { tokens: 6, cost: 1, currency: "USD", updatedAt: 700 },
+    0
+  );
+  assert.equal(staleValidAfterLegacy, legacyInvalidTime,
+    "older timestamped response overwrote a newer legacy reading");
+  const validAfterLegacy = mergeTodayUsage(
+    legacyInvalidTime,
+    { tokens: 6, cost: 1, currency: "USD", updatedAt: 700 },
+    2
+  );
+  assert.equal(validAfterLegacy.value.tokens, 6,
+    "timestamped reading did not replace legacy data");
+
+  const normalizedUsd = mergeTodayUsage(
+    null,
+    { tokens: 1, cost: 1, currency: " usd ", updatedAt: 700 },
+    1
+  );
+  assert.equal(normalizedUsd.value.currency, "USD",
+    "currency was not trimmed and uppercased");
+
+  for (const huge of [1e30, 8_640_000_000_000_001, Number.MAX_SAFE_INTEGER + 1]) {
+    const legacyHuge = mergeTodayUsage(
+      null,
+      { tokens: 7, cost: 1, currency: "CNY", updatedAt: huge },
+      1
+    );
+    assert.equal(legacyHuge.updatedAt, null,
+      `timestamp ${huge} was treated as valid`);
+    const afterHuge = mergeTodayUsage(
+      legacyHuge,
+      { tokens: 8, cost: 1, currency: "CNY", updatedAt: 2 },
+      2
+    );
+    assert.equal(afterHuge.value.tokens, 8,
+      `invalid timestamp ${huge} blocked later readings`);
+  }
+
+  usage = mergeTodayUsage(
+    null,
+    { tokens: 98765, cost: 15.8, currency: "USD", updatedAt: 800 },
+    1
+  );
+  usage = mergeTodayUsage(
+    usage,
+    { tokens: 132, cost: 0.34, currency: "CNY", updatedAt: 900 },
+    2
+  );
+  assert.deepEqual(
+    usage.value,
+    { tokens: 132, cost: 0.34, currency: "CNY", updatedAt: 900 },
+    "smaller new-day reading or currency switch was rejected"
+  );
 
   console.log("Subscription registration, translations and dashboard samples passed.");
 } finally {
