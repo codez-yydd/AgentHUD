@@ -1094,6 +1094,9 @@ pub fn plan_is_paid(membership: Option<&str>, plan: &CursorPlanInfo) -> bool {
 pub struct CursorTodayQuota {
     pub auto_pct: Option<f64>,
     pub api_pct: Option<f64>,
+    /// 该增量归属的本地自然日 0 点；仅进程内使用，不进入 IPC。
+    #[serde(skip)]
+    pub(crate) day_start: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -1249,13 +1252,34 @@ pub struct CursorSnapshot {
     pub current_model: Option<db::CurrentModelStat>,
 }
 
-fn local_day_start_ms() -> i64 {
-    let now = Local::now();
-    now.date_naive()
-        .and_hms_opt(0, 0, 0)
-        .and_then(|naive| Local.from_local_datetime(&naive).single())
-        .map(|value| value.timestamp_millis())
-        .unwrap_or_else(|| now.timestamp_millis())
+fn local_day_start_ms(now_ms: i64) -> i64 {
+    crate::today_usage::local_day_start(now_ms)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TodayEventsSource {
+    None,
+    Range,
+    Fetch,
+}
+
+/// 今日额度只在查询窗口覆盖今天时采集；历史窗口、无套餐、周套餐直接跳过。
+fn today_events_source(
+    from_ms: i64,
+    to_ms: i64,
+    day_start: i64,
+    plan: Option<&CursorPlanInfo>,
+) -> TodayEventsSource {
+    if to_ms <= day_start
+        || plan.is_none()
+        || plan.is_some_and(|plan| plan.weekly.is_some())
+    {
+        TodayEventsSource::None
+    } else if from_ms <= day_start {
+        TodayEventsSource::Range
+    } else {
+        TodayEventsSource::Fetch
+    }
 }
 
 fn cursor_event_bucket(kind: Option<&str>) -> Option<&'static str> {
@@ -1311,9 +1335,12 @@ fn daily_pct_from_cents(
     Some((daily_cents / inferred_limit_cents * 100.0).clamp(0.0, 100.0))
 }
 
-fn calculate_today_quota(events: &[UsageEvent], plan: &CursorPlanInfo) -> CursorTodayQuota {
-    let day_start = local_day_start_ms();
-    let now = Local::now().timestamp_millis();
+fn calculate_today_quota(
+    events: &[UsageEvent],
+    plan: &CursorPlanInfo,
+    day_start: i64,
+    now: i64,
+) -> CursorTodayQuota {
     let mut auto_cents = 0.0;
     let mut api_cents = 0.0;
     for event in events {
@@ -1347,7 +1374,31 @@ fn calculate_today_quota(events: &[UsageEvent], plan: &CursorPlanInfo) -> Cursor
             plan.limit_cents,
             plan.remaining_cents,
         ),
+        day_start,
     }
+}
+
+fn today_quota_from_batch(
+    batch: Option<&EventBatch>,
+    plan: Option<&CursorPlanInfo>,
+    day_start: i64,
+    now: i64,
+) -> Option<CursorTodayQuota> {
+    let plan = plan?;
+    if plan.weekly.is_some() {
+        return None;
+    }
+    let events = batch?.complete_rows()?;
+    Some(calculate_today_quota(events, plan, day_start, now))
+}
+
+/// 采集结束到今天才返回的昨日增量不能继续标为今天。
+pub(crate) fn fresh_today_quota(
+    quota: Option<CursorTodayQuota>,
+    now_ms: i64,
+) -> Option<CursorTodayQuota> {
+    let quota = quota?;
+    (quota.day_start == local_day_start_ms(now_ms)).then_some(quota)
 }
 
 /// Both login paths use the personal plan. Pooled team credit has a
@@ -1428,7 +1479,7 @@ impl CursorPlanInfo {
         self.quota_windows_at(cycle_end, Local::now().timestamp_millis())
     }
 
-    fn quota_windows_at(
+    pub(crate) fn quota_windows_at(
         &self,
         cycle_end: Option<&str>,
         now_ms: i64,
@@ -1485,6 +1536,8 @@ pub(crate) fn fetch_plan() -> Result<Option<PlanReading>, String> {
 
 /// 拉取 Cursor 完整用量快照（套餐 + events 明细）
 pub fn fetch_cursor_snapshot(from_ms: i64, to_ms: i64) -> Result<CursorSnapshot, String> {
+    let now = crate::today_usage::now_ms();
+    let day_start = local_day_start_ms(now);
     let (subscription, cookie) = login::subscription()?;
     let auth = subscription.profile(|| fetch_auth_me(&cookie));
     let summary = &subscription.summary;
@@ -1495,23 +1548,13 @@ pub fn fetch_cursor_snapshot(from_ms: i64, to_ms: i64) -> Result<CursorSnapshot,
     let range_events = fetch_events_cached(&cookie, from_ms, to_ms);
     let events_incomplete = range_events.as_ref().is_ok_and(|batch| batch.incomplete);
     // Historical windows and partial pages cannot establish a baseline for today.
-    let day_start = local_day_start_ms();
-    let uses_weekly = plan.as_ref().is_some_and(|plan| plan.weekly.is_some());
-    let today_events = if to_ms <= day_start || plan.is_none() || uses_weekly {
-        None
-    } else if from_ms <= day_start {
-        range_events.as_ref().ok().cloned()
-    } else {
-        fetch_events_cached(&cookie, day_start, to_ms).ok()
+    let today_events = match today_events_source(from_ms, to_ms, day_start, plan.as_ref()) {
+        TodayEventsSource::None => None,
+        TodayEventsSource::Range => range_events.as_ref().ok().cloned(),
+        TodayEventsSource::Fetch => fetch_events_cached(&cookie, day_start, to_ms).ok(),
     };
-    let today_quota = if uses_weekly {
-        None
-    } else {
-        today_events
-            .as_ref()
-            .and_then(EventBatch::complete_rows)
-            .and_then(|events| plan.as_ref().map(|quota| calculate_today_quota(events, quota)))
-    };
+    let today_quota =
+        today_quota_from_batch(today_events.as_ref(), plan.as_ref(), day_start, now);
     // 最近使用模型：范围内最新一条带模型名的有效事件（须在 match 移动 range_events 前计算）
     let current_model = range_events.as_ref().ok().and_then(|batch| {
         batch.rows
@@ -1555,6 +1598,7 @@ pub fn fetch_cursor_snapshot(from_ms: i64, to_ms: i64) -> Result<CursorSnapshot,
         .and_then(|usage| usage.pooled.clone());
 
     login::verify(&subscription)?;
+    let today_quota = fresh_today_quota(today_quota, crate::today_usage::now_ms());
     Ok(CursorSnapshot {
         login_period: subscription.period,
         logged_in: true,
@@ -2633,7 +2677,8 @@ mod tests {
 
     #[test]
     fn today_quota_uses_positive_events_and_plan_denominator() {
-        let now = Local::now().timestamp_millis();
+        let day_start = 1_730_606_400_000;
+        let now = day_start + 12 * 3_600_000;
         let events = vec![
             UsageEvent {
                 timestamp: Some(now),
@@ -2670,9 +2715,190 @@ mod tests {
             weekly: None,
         };
 
-        let quota = calculate_today_quota(&events, &plan);
+        let quota = calculate_today_quota(&events, &plan, day_start, now);
         assert!((quota.auto_pct.unwrap_or_default() - 1.3747).abs() < 0.01);
         assert!((quota.api_pct.unwrap_or_default() - 0.0336).abs() < 0.01);
+        assert_eq!(quota.day_start, day_start);
+    }
+
+    fn quota_plan() -> CursorPlanInfo {
+        CursorPlanInfo {
+            enabled: Some(true),
+            used_cents: Some(500),
+            limit_cents: Some(1000),
+            remaining_cents: Some(500),
+            total_pct: Some(50.0),
+            auto_pct: Some(50.0),
+            api_pct: Some(50.0),
+            weekly: None,
+        }
+    }
+
+    fn quota_event(timestamp: i64, kind: &str, cents: f64) -> UsageEvent {
+        UsageEvent {
+            timestamp: Some(timestamp),
+            model: None,
+            kind: Some(kind.into()),
+            token_usage: None,
+            charged_cents: Some(cents),
+        }
+    }
+
+    /// 回拨日凌晨即为本地日界；前一日扣费不计入，当日 Auto/API 都保留。
+    #[test]
+    fn cursor_today_quota_keeps_rollback_day_increment() {
+        let day_start = 1_730_606_400_000;
+        let now = day_start + 12 * 3_600_000;
+        let events = vec![
+            quota_event(
+                day_start - 3_600_000,
+                "USAGE_EVENT_KIND_INCLUDED_IN_PRO",
+                100.0,
+            ),
+            quota_event(day_start, "USAGE_EVENT_KIND_INCLUDED_IN_PRO", 10.0),
+            quota_event(day_start + 3_600_000, "USAGE_EVENT_KIND_ON_DEMAND", 20.0),
+        ];
+
+        let quota = calculate_today_quota(&events, &quota_plan(), day_start, now);
+
+        assert!((quota.auto_pct.unwrap() - 1.0).abs() < 1e-9);
+        assert!((quota.api_pct.unwrap() - 2.0).abs() < 1e-9);
+        assert_eq!(quota.day_start, day_start);
+    }
+
+    #[test]
+    fn cursor_today_quota_uses_inclusive_start_and_now_bounds() {
+        let day_start = 1_730_606_400_000;
+        let now = day_start + 2 * 3_600_000;
+        let events = vec![
+            quota_event(day_start - 1, "USAGE_EVENT_KIND_INCLUDED_IN_PRO", 100.0),
+            quota_event(day_start, "USAGE_EVENT_KIND_INCLUDED_IN_PRO", 10.0),
+            quota_event(now, "USAGE_EVENT_KIND_INCLUDED_IN_PRO", 5.0),
+            quota_event(now + 1, "USAGE_EVENT_KIND_INCLUDED_IN_PRO", 7.0),
+        ];
+
+        let quota = calculate_today_quota(&events, &quota_plan(), day_start, now);
+
+        assert!((quota.auto_pct.unwrap() - 1.5).abs() < 1e-9);
+        assert!(quota.api_pct.is_none());
+    }
+
+    #[test]
+    fn cursor_today_events_source_skips_history_and_weekly() {
+        let day_start = 1_730_606_400_000;
+        let plan = quota_plan();
+        assert_eq!(
+            today_events_source(
+                day_start - 3_600_000,
+                day_start,
+                day_start,
+                Some(&plan)
+            ),
+            TodayEventsSource::None
+        );
+        assert_eq!(
+            today_events_source(
+                day_start - 3_600_000,
+                day_start + 1,
+                day_start,
+                Some(&plan)
+            ),
+            TodayEventsSource::Range
+        );
+        assert_eq!(
+            today_events_source(
+                day_start + 1,
+                day_start + 2,
+                day_start,
+                Some(&plan)
+            ),
+            TodayEventsSource::Fetch
+        );
+        assert_eq!(
+            today_events_source(day_start, day_start + 1, day_start, None),
+            TodayEventsSource::None
+        );
+        let weekly = CursorPlanInfo {
+            weekly: Some(WeeklyQuota {
+                used_pct: 50.0,
+                reset_at: day_start + 7 * 86_400_000,
+            }),
+            ..plan
+        };
+        assert_eq!(
+            today_events_source(
+                day_start - 3_600_000,
+                day_start + 1,
+                day_start,
+                Some(&weekly)
+            ),
+            TodayEventsSource::None
+        );
+    }
+
+    #[test]
+    fn cursor_today_quota_requires_complete_today_events() {
+        let day_start = 1_730_606_400_000;
+        let now = day_start + 12 * 3_600_000;
+        let rows = std::sync::Arc::new(vec![quota_event(
+            day_start,
+            "USAGE_EVENT_KIND_INCLUDED_IN_PRO",
+            10.0,
+        )]);
+        let incomplete = EventBatch {
+            rows: rows.clone(),
+            incomplete: true,
+        };
+        let complete = EventBatch {
+            rows,
+            incomplete: false,
+        };
+        let plan = quota_plan();
+
+        assert!(today_quota_from_batch(
+            Some(&incomplete),
+            Some(&plan),
+            day_start,
+            now
+        )
+        .is_none());
+        let quota = today_quota_from_batch(Some(&complete), Some(&plan), day_start, now).unwrap();
+        assert!((quota.auto_pct.unwrap() - 1.0).abs() < 1e-9);
+        assert!(today_quota_from_batch(None, Some(&plan), day_start, now).is_none());
+        assert!(today_quota_from_batch(Some(&complete), None, day_start, now).is_none());
+    }
+
+    #[test]
+    fn cursor_today_quota_drops_after_local_day_changes() {
+        let now = 1_730_653_200_000;
+        let day_start = crate::today_usage::local_day_start(now);
+        let quota = CursorTodayQuota {
+            auto_pct: Some(1.0),
+            api_pct: Some(2.0),
+            day_start,
+        };
+        assert!(fresh_today_quota(Some(quota), now).is_some());
+        let stale = CursorTodayQuota {
+            auto_pct: Some(1.0),
+            api_pct: Some(2.0),
+            day_start: day_start - 1,
+        };
+        assert!(fresh_today_quota(Some(stale), now).is_none());
+        assert!(fresh_today_quota(None, now).is_none());
+    }
+
+    #[test]
+    fn cursor_today_quota_day_marker_is_not_serialized() {
+        let quota = CursorTodayQuota {
+            auto_pct: Some(1.0),
+            api_pct: Some(2.0),
+            day_start: 1,
+        };
+        let value = serde_json::to_value(&quota).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({ "auto_pct": 1.0, "api_pct": 2.0 })
+        );
     }
 
     // ===== 今日增量折算的美元口径可信度守卫 =====
