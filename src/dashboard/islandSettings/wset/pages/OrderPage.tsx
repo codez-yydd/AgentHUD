@@ -3,6 +3,7 @@
  */
 import { agentLabel, BrandMark } from "../../../../island/ui";
 import { islandOpencodeGoBadge } from "../../../../island/opencodeGoBadge";
+import { hudAgentRowKeys, moveHudAgentInOrder } from "../../../../hudAgentIdentity";
 import { useOrderedAgents } from "../../useAgentUsage";
 import { Button, IconButton, Note, PageHeader, Row, Section } from "../controls";
 import { ArrowDownIcon, ArrowUpIcon } from "../icons";
@@ -19,15 +20,18 @@ export function OrderPage({ draft }: PageProps) {
     : [];
   const { agents, now } = useOrderedAgents(order);
   const hasCustomOrder = order.length > 0;
+  const rowKeys = hudAgentRowKeys(agents);
+  const hasRowIssue = rowKeys.some((row) => row.issue !== null);
 
-  /** 上移 / 下移一位：把当前显示顺序整份写进草稿（含新账号 id，便于稳定复现） */
+  /** 上移 / 下移一位：只交换相邻两个可见账号的排序位置，保留暂缺/未匹配项 */
   const move = (index: number, delta: number) => {
-    const to = index + delta;
-    if (to < 0 || to >= agents.length) return;
-    const ids = agents.map((agent) => agent.id);
-    const [moving] = ids.splice(index, 1);
-    ids.splice(to, 0, moving);
-    draft.setValue(ORDER_KEY, ids);
+    if (hasRowIssue) return;
+    const result = moveHudAgentInOrder(agents, order, index, delta);
+    if (!result.ok) {
+      draft.setStatus(result.reason, "danger", true);
+      return;
+    }
+    draft.setValue(ORDER_KEY, result.order);
   };
 
   return (
@@ -52,9 +56,15 @@ export function OrderPage({ draft }: PageProps) {
           ) : (
             <div className="wset-agents">
               {agents.map((agent, index) => {
+                const rowKey = rowKeys[index];
                 const badge = islandOpencodeGoBadge(agent, now);
                 const brand = agentLabel(agent.source);
-                const subtitle = [badge.accountText, agent.plan?.trim()]
+                const issueText = rowKey.issue === "missing"
+                  ? "账号信息不完整，暂时不能移动，请等待刷新"
+                  : rowKey.issue === "duplicate"
+                  ? "账号信息有重复，暂时不能移动，请等待刷新"
+                  : "";
+                const subtitle = [badge.accountText, agent.plan?.trim(), issueText]
                   .filter((part): part is string => Boolean(part))
                   .join(" · ");
                 const rowTitle = [
@@ -63,9 +73,10 @@ export function OrderPage({ draft }: PageProps) {
                   badge.accountText,
                   agent.plan?.trim(),
                   badge.localRisk,
+                  issueText,
                 ].filter((part): part is string => Boolean(part)).join(" · ");
                 return (
-                  <div className="wset-agent" key={agent.id}>
+                  <div className="wset-agent" key={rowKey.key}>
                     <span className="wset-agent__icon">
                       <BrandMark source={agent.source} size={18} />
                     </span>
@@ -96,7 +107,7 @@ export function OrderPage({ draft }: PageProps) {
                         size={24}
                         ariaLabel={`第 ${index + 1} 项，${rowTitle} 上移`}
                         title={`第 ${index + 1} 项，${rowTitle} 上移`}
-                        disabled={index === 0}
+                        disabled={hasRowIssue || index === 0}
                         onClick={() => move(index, -1)}
                       >
                         <ArrowUpIcon size={12} />
@@ -105,7 +116,7 @@ export function OrderPage({ draft }: PageProps) {
                         size={24}
                         ariaLabel={`第 ${index + 1} 项，${rowTitle} 下移`}
                         title={`第 ${index + 1} 项，${rowTitle} 下移`}
-                        disabled={index === agents.length - 1}
+                        disabled={hasRowIssue || index === agents.length - 1}
                         onClick={() => move(index, 1)}
                       >
                         <ArrowDownIcon size={12} />

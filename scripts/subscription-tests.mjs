@@ -41,6 +41,7 @@ try {
   } = await server.ssrLoadModule("/src/quotaExpiry.ts");
   const {
     findHudAgent, hasMultipleHudAccounts, hudAgentKey, orderHudAgents,
+    hudAgentRowKeys, moveHudAgentInOrder,
   } = await server.ssrLoadModule("/src/hudAgentIdentity.ts");
   const {
     hudAccountDisplay, hudOpencodeGoOrigin,
@@ -1191,6 +1192,255 @@ try {
     orderData.map(a => a.id),
     "unknown source key changed other sources"
   );
+  const moveIds = (items) => items.map((item) => item.id);
+
+  // 缺席账号仍在原槽：移动可见账号不能把 MiniMax 从第二位抹掉。
+  const moveFullAgents = [
+    { id: "opencodego:manual", source: "opencodego", account: "Manual" },
+    { id: "minimax:local", source: "minimax", account: "Local" },
+    { id: "opencodego:local", source: "opencodego", account: "Local" },
+    { id: "dsh", source: "dsh", account: "DSH" },
+  ];
+  const moveInitialOrder = moveIds(moveFullAgents);
+  const moveVisible = orderHudAgents(
+    moveFullAgents.filter((agent) => agent.id !== "minimax:local"),
+    moveInitialOrder
+  );
+  assert.deepEqual(moveIds(moveVisible), [
+    "opencodego:manual", "opencodego:local", "dsh",
+  ]);
+  const movedAbsent = moveHudAgentInOrder(moveVisible, moveInitialOrder, 0, 1);
+  assert.equal(movedAbsent.ok, true, "move refused while MiniMax was absent");
+  assert.deepEqual(movedAbsent.order, [
+    "opencodego:local", "minimax:local", "opencodego:manual", "dsh",
+  ]);
+  assert.deepEqual(
+    moveIds(orderHudAgents(moveFullAgents, movedAbsent.order)),
+    ["opencodego:local", "minimax:local", "opencodego:manual", "dsh"],
+    "restored MiniMax did not stay in the second slot"
+  );
+
+  // 头、中、尾多个未匹配项都留在原位，只交换可见账号的槽位。
+  const moveGapAgents = [
+    { id: "gap:a", source: "gap" },
+    { id: "gap:b", source: "gap" },
+  ];
+  const moveGapOrder = [
+    "unknown:head", "gap:a", "unknown:middle", "gap:b", "unknown:tail",
+  ];
+  const movedGap = moveHudAgentInOrder(moveGapAgents, moveGapOrder, 0, 1);
+  assert.equal(movedGap.ok, true);
+  assert.deepEqual(movedGap.order, [
+    "unknown:head", "gap:b", "unknown:middle", "gap:a", "unknown:tail",
+  ]);
+  assert.deepEqual(moveIds(orderHudAgents(moveGapAgents, movedGap.order)), [
+    "gap:b", "gap:a",
+  ]);
+  const moveAbsentFull = [
+    { id: "absent:head", source: "absent" },
+    { id: "visible:a", source: "visible" },
+    { id: "absent:middle", source: "absent" },
+    { id: "visible:b", source: "visible" },
+    { id: "absent:tail", source: "absent" },
+  ];
+  const movedAbsentMulti = moveHudAgentInOrder(
+    [moveAbsentFull[1], moveAbsentFull[3]],
+    moveIds(moveAbsentFull),
+    0,
+    1
+  );
+  assert.deepEqual(movedAbsentMulti.order, [
+    "absent:head", "visible:b", "absent:middle", "visible:a", "absent:tail",
+  ]);
+  assert.deepEqual(
+    moveIds(orderHudAgents(moveAbsentFull, movedAbsentMulti.order)),
+    ["absent:head", "visible:b", "absent:middle", "visible:a", "absent:tail"],
+    "multiple restored absent accounts did not stay in their slots"
+  );
+
+  // 旧裸键命中后写成精确 id；无法匹配的旧裸键继续保留。
+  const moveLegacyAgents = [
+    { id: "minimax:c1", source: "minimax" },
+    { id: "minimax:c2", source: "minimax" },
+    { id: "opencodego:local", source: "opencodego" },
+  ];
+  const movedLegacyMatch = moveHudAgentInOrder(
+    moveLegacyAgents,
+    ["minimax", "minimax:c2", "opencodego:local"],
+    0,
+    1
+  );
+  assert.deepEqual(movedLegacyMatch.order, [
+    "minimax:c2", "minimax:c1", "opencodego:local",
+  ], "matched legacy bare slot was not rewritten as an exact id");
+  const movedLegacyUnmatched = moveHudAgentInOrder(
+    moveLegacyAgents.slice(0, 2),
+    ["minimax", "minimax:c2", "minimax:c1"],
+    1,
+    -1
+  );
+  assert.deepEqual(movedLegacyUnmatched.order, [
+    "minimax", "minimax:c1", "minimax:c2",
+  ], "unmatched legacy bare slot was dropped or moved");
+  const movedLegacyWhileAbsent = moveHudAgentInOrder(
+    [{ id: "legacy:a", source: "legacy" }, { id: "legacy:b", source: "legacy" }],
+    ["minimax", "legacy:a", "legacy:b"],
+    0,
+    1
+  );
+  assert.deepEqual(movedLegacyWhileAbsent.order, [
+    "minimax", "legacy:b", "legacy:a",
+  ], "temporarily unmatched legacy bare source was dropped");
+
+  // 新账号按当前显示顺序追加；它也能越过旧槽。
+  const moveNewAgents = [
+    { id: "new:a", source: "new" },
+    { id: "new:b", source: "new" },
+    { id: "new:c", source: "new" },
+    { id: "new:d", source: "new" },
+  ];
+  const movedNewDown = moveHudAgentInOrder(moveNewAgents, ["new:a", "new:b"], 0, 1);
+  assert.deepEqual(movedNewDown.order, [
+    "new:b", "new:a", "new:c", "new:d",
+  ], "new accounts were not appended in display order");
+  const movedNewUp = moveHudAgentInOrder(moveNewAgents, ["new:a", "new:b"], 2, -1);
+  assert.deepEqual(movedNewUp.order, [
+    "new:a", "new:c", "new:b", "new:d",
+  ], "new account could not move past an old slot");
+  assert.deepEqual(moveIds(orderHudAgents(moveNewAgents, movedNewUp.order)), [
+    "new:a", "new:c", "new:b", "new:d",
+  ]);
+
+  // trim / 去空 / 去重后按 Rust 口径写入。
+  const moveDirtyAgents = [
+    { id: "dirty:a", source: "dirty" },
+    { id: "dirty:b", source: "dirty" },
+    { id: "dirty:c", source: "dirty" },
+  ];
+  const movedDirty = moveHudAgentInOrder(
+    moveDirtyAgents,
+    ["", " ", "dirty:a", " dirty:a ", "dirty:b", "dirty:a"],
+    2,
+    -1
+  );
+  assert.deepEqual(movedDirty.order, [
+    "dirty:a", "dirty:c", "dirty:b",
+  ], "empty/duplicate order entries were not normalized");
+
+  // 64 项已有项完整保留；多余的新增尾部可省略时只省略它。
+  const moveLimitOld = [
+    ...Array.from({ length: 62 }, (_, i) => `unknown:${i}`),
+    "limit:a", "limit:b",
+  ];
+  const moveLimitAgents = [
+    { id: "limit:a", source: "limit" },
+    { id: "limit:b", source: "limit" },
+    { id: "limit:c", source: "limit" },
+  ];
+  const movedLimitDrop = moveHudAgentInOrder(moveLimitAgents, moveLimitOld, 0, 1);
+  assert.equal(movedLimitDrop.ok, true);
+  assert.equal(movedLimitDrop.order.length, 64);
+  assert.ok(moveLimitOld.every((id) => movedLimitDrop.order.includes(id)),
+    "64 existing order items were not preserved");
+  assert.ok(!movedLimitDrop.order.includes("limit:c"),
+    "unneeded appended tail was kept past the 64-item limit");
+  assert.deepEqual(moveIds(orderHudAgents(moveLimitAgents, movedLimitDrop.order)), [
+    "limit:b", "limit:a", "limit:c",
+  ]);
+
+  // 移动新账号越过旧槽后已经无法只省略尾部：必须提示而不是截断原项。
+  const movedLimitUp = moveHudAgentInOrder(moveLimitAgents, moveLimitOld, 2, -1);
+  assert.equal(movedLimitUp.ok, false,
+    "lossy move past the 64-item limit was silently truncated");
+  assert.ok(movedLimitUp.reason.includes("64"));
+  assert.ok(movedLimitUp.reason.includes("恢复默认顺序"));
+  assert.ok(!/重放|槽位|新增尾部/.test(movedLimitUp.reason),
+    "limit prompt exposed internal sorting jargon");
+  assert.equal("order" in movedLimitUp, false);
+
+  // 原始配置本身超过 64 个不同项时也不静默截断。
+  const movedOverflowOrder = moveHudAgentInOrder(
+    [{ id: "overflow:0", source: "overflow" }, { id: "overflow:1", source: "overflow" }],
+    Array.from({ length: 65 }, (_, i) => `overflow:${i}`),
+    0,
+    1
+  );
+  assert.equal(movedOverflowOrder.ok, false);
+  assert.ok(movedOverflowOrder.reason.includes("64"));
+
+  // 可见账号缺少或重复 id 时不能安全写回。
+  const movedMissingId = moveHudAgentInOrder(
+    [{ id: "", source: "missing" }, { id: "missing:ok", source: "missing" }],
+    ["missing:ok"],
+    0,
+    1
+  );
+  assert.equal(movedMissingId.ok, false);
+  assert.equal("order" in movedMissingId, false);
+  const movedDuplicateId = moveHudAgentInOrder(
+    [{ id: "dup", source: "dup:a" }, { id: "dup", source: "dup:b" }],
+    ["dup"],
+    0,
+    1
+  );
+  assert.equal(movedDuplicateId.ok, false);
+  assert.equal("order" in movedDuplicateId, false);
+  assert.ok(!movedDuplicateId.reason.includes("ID"),
+    "duplicate prompt used internal ID jargon");
+
+  // 重复/缺失 ID 的行不能与正常行共用 React key；后续合法推送能换回稳定 ID key。
+  const duplicateRowKeys = hudAgentRowKeys([
+    { id: "opencodego:local", source: "opencodego" },
+    { id: "opencodego:local", source: "opencodego" },
+    { id: "minimax:local", source: "minimax" },
+  ]);
+  assert.deepEqual(
+    duplicateRowKeys.map((row) => row.issue),
+    ["duplicate", "duplicate", null]
+  );
+  assert.equal(new Set(duplicateRowKeys.map((row) => row.key)).size, 3,
+    "duplicate rows shared one React key");
+  assert.notEqual(duplicateRowKeys[0].key, duplicateRowKeys[1].key);
+  const resolvedRowKeys = hudAgentRowKeys([
+    { id: "opencodego:manual", source: "opencodego" },
+    { id: "opencodego:local", source: "opencodego" },
+    { id: "minimax:local", source: "minimax" },
+  ]);
+  assert.deepEqual(resolvedRowKeys.map((row) => row.issue), [null, null, null]);
+  assert.notEqual(resolvedRowKeys[1].key, duplicateRowKeys[0].key,
+    "normal local row reused the old duplicate row key");
+  assert.notEqual(resolvedRowKeys[1].key, duplicateRowKeys[1].key);
+  const reorderedRowKeys = hudAgentRowKeys([
+    { id: "opencodego:local", source: "opencodego" },
+    { id: "opencodego:manual", source: "opencodego" },
+    { id: "minimax:local", source: "minimax" },
+  ]);
+  assert.equal(reorderedRowKeys[0].key, resolvedRowKeys[1].key,
+    "normal row key was tied to its page index");
+  assert.equal(reorderedRowKeys[1].key, resolvedRowKeys[0].key);
+  const missingRowKeys = hudAgentRowKeys([
+    { source: "opencodego" },
+    { id: "opencodego:local", source: "opencodego" },
+  ]);
+  assert.equal(missingRowKeys[0].issue, "missing");
+  assert.notEqual(missingRowKeys[0].key, missingRowKeys[1].key);
+  const missingOnlyRowKeys = hudAgentRowKeys([
+    { source: "opencodego" },
+    { source: "minimax" },
+  ]);
+  assert.equal(new Set(missingOnlyRowKeys.map((row) => row.key)).size, 2,
+    "two missing-ID rows shared one React key");
+
+  // 账号备注不参与排序身份。
+  const movedByNotes = moveHudAgentInOrder(
+    [{ id: "note:a", source: "note", account: "note:b" },
+      { id: "note:b", source: "note", account: "note:a" }],
+    ["note:a", "note:b"],
+    0,
+    1
+  );
+  assert.deepEqual(movedByNotes.order, ["note:b", "note:a"]);
+  assert.equal(moveHudAgentInOrder([], ["note:a"], 0, 1).ok, false);
 
   assert.equal(nextProviderQuotaResetAt("opencodego", [
     quotaEntry("manual-a", [
