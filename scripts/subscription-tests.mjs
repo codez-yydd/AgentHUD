@@ -58,6 +58,10 @@ try {
   const {
     mergeSavedDraft,
   } = await server.ssrLoadModule("/src/dashboard/islandSettings/wset/saveMerge.ts");
+  const {
+    isCompleteIslandConfigSnapshot,
+    resolveInitialIslandSnapshot,
+  } = await server.ssrLoadModule("/src/island/startupState.ts");
   const [
     { agentQuotasFrom, overviewLedger, codexQuotaFromRate, overviewQuotaSources, loadOverview },
     { providerQuotaFrom, zaiQuotaFrom, nextProviderQuotaResetAt }, { changedLoginSources }, { buildAgentRows, scopeView },
@@ -3678,6 +3682,165 @@ try {
   assert.deepEqual(synthetic.windows.map((w) => w.key), ["weekly"]);
   assert.equal(synthetic.windows[0].samples.length, 2);
   assert.equal(model.worstRemainingOf(synthetic), 0.5);
+
+  // Startup: a delayed initial island_state must not overwrite newer config or
+  // state fields, while an untouched initial expanded:true still restores.
+  const startupConfig = {
+    enabled: true,
+    transparency: 0,
+    fontSize: 13,
+    expandMode: "hover",
+    replaceLegacyBar: true,
+    weatherCity: "",
+    weatherLabel: "",
+    weatherLat: null,
+    weatherLon: null,
+    edge: "top",
+    posFrac: 0.5,
+    stocks: [],
+    stockIntervalSec: 5,
+    stockAlertPct: 3,
+    hotkeyToggle: "",
+    hideFullscreen: false,
+    hiddenTabs: [],
+    launcher: [],
+  };
+  const startupOldConfig = {
+    ...startupConfig,
+    agentOrder: ["B", "MM", "A", "Cash"],
+    theme: "dark",
+    excludeFromCapture: false,
+  };
+  assert.equal(isCompleteIslandConfigSnapshot(startupConfig), true);
+  assert.equal(isCompleteIslandConfigSnapshot(null), false);
+  assert.equal(isCompleteIslandConfigSnapshot({ enabled: true }), false,
+    "partial config event was accepted as a complete snapshot");
+  assert.equal(
+    isCompleteIslandConfigSnapshot({ ...startupConfig, expandMode: "sideways" }),
+    false
+  );
+
+  const startupPending = resolveInitialIslandSnapshot(
+    { config: startupOldConfig, enabled: true, expanded: true },
+    { configEventSeen: false },
+    {
+      agentOrder: ["A", "MM", "B", "Cash"],
+      theme: "auto",
+      edge: "bottom",
+      excludeFromCapture: true,
+    },
+    "left"
+  );
+  assert.deepEqual(
+    startupPending.config.agentOrder,
+    ["A", "MM", "B", "Cash"],
+    "initial config lost a pending local sort"
+  );
+  assert.equal(startupPending.config.theme, "auto");
+  assert.equal(startupPending.config.edge, "bottom");
+  assert.equal(startupPending.config.excludeFromCapture, true);
+  assert.equal(startupPending.edge, "left", "preview edge was not preserved");
+  assert.equal(startupPending.enabled, true);
+  assert.equal(startupPending.expanded, true);
+
+  const startupAfterConfigEvent = resolveInitialIslandSnapshot(
+    { config: startupOldConfig, enabled: true, expanded: true },
+    { configEventSeen: true },
+    {},
+    null
+  );
+  assert.equal(startupAfterConfigEvent.config, null,
+    "delayed initial config overwrote a newer complete config event");
+  assert.equal(startupAfterConfigEvent.edge, null,
+    "old initial edge overrode a newer config event");
+  assert.equal(startupAfterConfigEvent.expanded, true,
+    "config event swallowed initial expanded:true before boot");
+
+  const startupConfigDisabled = resolveInitialIslandSnapshot(
+    { config: startupOldConfig, enabled: true, expanded: true },
+    { configEventSeen: true, configEventEnabled: false },
+    {},
+    null
+  );
+  assert.equal(startupConfigDisabled.enabled, false,
+    "new complete config enabled was ignored");
+  assert.equal(startupConfigDisabled.expanded, true,
+    "config-only event swallowed initial expanded:true");
+
+  const startupConfigEnabled = resolveInitialIslandSnapshot(
+    { config: startupOldConfig, enabled: false, expanded: true },
+    { configEventSeen: true, configEventEnabled: true },
+    {},
+    null
+  );
+  assert.equal(startupConfigEnabled.enabled, true,
+    "old initial enabled overwrote newer config enabled");
+
+  const startupEnabledEventWins = resolveInitialIslandSnapshot(
+    { config: startupOldConfig, enabled: true, expanded: true },
+    { configEventSeen: true, configEventEnabled: false, enabledEvent: true },
+    {},
+    null
+  );
+  assert.equal(startupEnabledEventWins.enabled, true,
+    "config event overrode an explicit state.enabled event");
+
+  const startupEnabledFalseEventWins = resolveInitialIslandSnapshot(
+    { config: startupOldConfig, enabled: true, expanded: true },
+    { configEventSeen: true, configEventEnabled: true, enabledEvent: false },
+    {},
+    null
+  );
+  assert.equal(startupEnabledFalseEventWins.enabled, false,
+    "state.enabled:false was ignored");
+
+  const startupCollapsed = resolveInitialIslandSnapshot(
+    { config: startupOldConfig, enabled: true, expanded: true },
+    { configEventSeen: true, expandedIntent: false },
+    {},
+    null
+  );
+  assert.equal(startupCollapsed.expanded, false,
+    "explicit collapse was overridden by old initial expanded:true");
+
+  const startupExpanded = resolveInitialIslandSnapshot(
+    { config: startupOldConfig, enabled: true, expanded: false },
+    { configEventSeen: true, expandedIntent: true },
+    {},
+    null
+  );
+  assert.equal(startupExpanded.expanded, true,
+    "explicit expand was not kept");
+
+  const startupPreviewAfterConfig = resolveInitialIslandSnapshot(
+    { config: startupOldConfig, enabled: true, expanded: true },
+    { configEventSeen: true },
+    {},
+    "right"
+  );
+  assert.equal(startupPreviewAfterConfig.config, null);
+  assert.equal(startupPreviewAfterConfig.edge, "right",
+    "preview edge was lost after a complete config event");
+
+  const startupFalseFields = resolveInitialIslandSnapshot(
+    { config: startupOldConfig, enabled: true, expanded: true },
+    { configEventSeen: true, enabledEvent: false, expandedIntent: false },
+    {},
+    null
+  );
+  assert.equal(startupFalseFields.enabled, false, "enabled:false event was ignored");
+  assert.equal(startupFalseFields.expanded, false, "expanded:false event was ignored");
+
+  const startupSplitFields = resolveInitialIslandSnapshot(
+    { config: startupOldConfig, enabled: true, expanded: true },
+    { configEventSeen: true, enabledEvent: false },
+    {},
+    null
+  );
+  assert.equal(startupSplitFields.enabled, false);
+  assert.equal(startupSplitFields.expanded, true,
+    "field protection coupled enabled and expanded");
+
   console.log("Subscription registration, translations and dashboard samples passed.");
 } finally {
   await server.close();

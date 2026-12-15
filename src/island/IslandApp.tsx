@@ -85,6 +85,10 @@ import {
   toggleRadio,
   unbindWeatherCity,
 } from "./api";
+import {
+  isCompleteIslandConfigSnapshot,
+  resolveInitialIslandSnapshot,
+} from "./startupState";
 const DEFAULT_QUOTA_SIZES: IslandDragSizes = {
   horizontal: { width: 300, height: 54 },
   vertical: { width: 64, height: 160 },
@@ -548,6 +552,8 @@ export default function IslandApp() {
     ? `新版本 ${readyUpdateVersion} 已下载`
     : undefined;
   const [config, setConfig] = useState<IslandConfig | null>(null);
+  const [initialStateReady, setInitialStateReady] = useState(false);
+  const [booted, setBooted] = useState(false);
   const [enabled, setEnabled] = useState(true);
   const [captureExcluded, setCaptureExcluded] = useState(false);
   const [open, setOpen] = useState(
@@ -744,6 +750,8 @@ export default function IslandApp() {
   const toastTimer = useRef<number | null>(null);
   const configTimer = useRef<number | null>(null);
   const configRef = useRef<IslandConfig | null>(null);
+  const configEventSeenRef = useRef(false);
+  const configEventEnabledRef = useRef<boolean | undefined>(undefined);
   // 连续快速改配置（例如连点删除多只股票）时，串行落盘并忽略旧响应，
   // 否则后返回的旧快照会把刚删掉的股票又写回去。
   const configRevision = useRef(0);
@@ -754,6 +762,9 @@ export default function IslandApp() {
   const bootRef = useRef(false);
   /** island_state.expanded：挂载 / WebView 重载后按后端真实展开态恢复（P2-12） */
   const backendExpandedRef = useRef(false);
+  const enabledEventRef = useRef<boolean | undefined>(undefined);
+  /** 最新明确的开合意图（island-state / expand / collapse / 本地操作），false 有效。 */
+  const expandIntentRef = useRef<boolean | undefined>(undefined);
   /** boot 时从 lastTab/defaultTab 解析出的初始页；持久化 effect 等它生效再写（P2-11） */
   const bootTabRef = useRef<TabKey | null>(null);
   /** 当前标签：事件回调（剪贴板热键切页）里读，避免闭包拿到旧的 tab state */
@@ -896,6 +907,14 @@ export default function IslandApp() {
     toastTimer.current = window.setTimeout(() => setToast(""), 2000);
   };
 
+  const noteExpandIntent = (next: boolean) => {
+    expandIntentRef.current = next;
+    if (bootExpandTimer.current != null) {
+      window.clearTimeout(bootExpandTimer.current);
+      bootExpandTimer.current = null;
+    }
+  };
+
   // ===== 实时字幕：事件收敛 =====
   // 同一个 id 的草稿会被反复推送（覆盖同一行），定稿后不再变化；历史最多 80 条。
   // 事件回调闭包只捕获 setState，不会读到旧的 state。
@@ -966,13 +985,26 @@ export default function IslandApp() {
         if (state.doubleClickMs && Number.isFinite(state.doubleClickMs)) {
           doubleClickMs.current = state.doubleClickMs;
         }
-        setConfig(state.config);
-        configRef.current = state.config;
-        setCaptureExcluded(state.config.excludeFromCapture === true);
-        backendExpandedRef.current = Boolean(state.expanded);
         const wantedEdge = previewParams.get("edge");
-        setEdge(isIslandEdge(wantedEdge) ? wantedEdge : state.config.edge ?? "top");
-        setEnabled(state.enabled);
+        const resolved = resolveInitialIslandSnapshot(
+          state,
+          {
+            configEventSeen: configEventSeenRef.current,
+            configEventEnabled: configEventEnabledRef.current,
+            enabledEvent: enabledEventRef.current,
+            expandedIntent: expandIntentRef.current,
+          },
+          configPendingRef.current,
+          isIslandEdge(wantedEdge) ? wantedEdge : null
+        );
+        if (resolved.config) {
+          setConfig(resolved.config);
+          configRef.current = resolved.config;
+          setCaptureExcluded(resolved.config.excludeFromCapture === true);
+        }
+        if (resolved.edge) setEdge(resolved.edge);
+        setEnabled(resolved.enabled);
+        backendExpandedRef.current = resolved.expanded;
         void getQuotaSnapshot().then((data) => {
           // A live update may arrive while the initial login check is pending.
           if (alive && data) {
@@ -1021,6 +1053,8 @@ export default function IslandApp() {
           .catch(() => {});
       } catch (e) {
         if (alive) showToast(`灵动岛加载失败: ${String(e)}`);
+      } finally {
+        if (alive) setInitialStateReady(true);
       }
     })();
     return () => {
@@ -1269,23 +1303,39 @@ export default function IslandApp() {
         // P1-3：广播到达时可能还有本地未确认的改动，必须把它们叠回广播值，
         // 否则「后发先至」的旧广播会把刚滚出来的 compactView 打回旧值、触发
         // viewOverride 清空造成视图回跳闪烁；写前重读见 updateConfig.commit。
-        if (!next || next.enabled === undefined) return;
-        setCaptureExcluded(next.excludeFromCapture === true);
+        if (!isCompleteIslandConfigSnapshot(next)) return;
+        configEventSeenRef.current = true;
+        configEventEnabledRef.current = next.enabled;
+        // 启动首帧没有独立 state.enabled 事件时，配置里的 enabled 优先于旧
+        // island_state；已启动后仍只认 state.enabled，避免普通广播改动运行态。
+        if (!bootRef.current && enabledEventRef.current === undefined) {
+          setEnabled(next.enabled);
+        }
         const merged = { ...next, ...configPendingRef.current };
+        setCaptureExcluded(merged.excludeFromCapture === true);
         const current = configRef.current;
         if (current && sameIslandConfig(current, merged)) return;
         setConfig(merged);
         configRef.current = merged;
-        if (merged.edge && merged.edge !== current?.edge) setEdge(merged.edge);
+        if (merged.edge && merged.edge !== current?.edge) {
+          const previewEdge = previewParams.get("edge");
+          if (bootRef.current || !isIslandEdge(previewEdge)) setEdge(merged.edge);
+        }
         if (!IS_TAURI && merged.notifyModules?.join() !== current?.notifyModules?.join()) {
           void getNotify().then(applyNotifyState).catch(() => {});
         }
       }),
       onEvent<{ enabled?: boolean; expanded?: boolean }>("zbar://island-state", (payload) => {
-        if (typeof payload?.enabled === "boolean") setEnabled(payload.enabled);
+        if (typeof payload?.enabled === "boolean") {
+          enabledEventRef.current = payload.enabled;
+          setEnabled(payload.enabled);
+        }
         if (typeof payload?.expanded === "boolean") {
-          if (payload.expanded) setPanelMounted(true);
+          noteExpandIntent(payload.expanded);
           backendExpandedRef.current = payload.expanded;
+          cancelHover();
+          cancelCollapse();
+          if (payload.expanded) setPanelMounted(true);
           openRef.current = payload.expanded;
           setOpen(payload.expanded);
         }
@@ -1311,6 +1361,10 @@ export default function IslandApp() {
         if (canHoverExpand()) expand();
       }),
       onEvent("zbar://island-expand", () => {
+        noteExpandIntent(true);
+        backendExpandedRef.current = true;
+        cancelHover();
+        cancelCollapse();
         // 剪贴板热键（Rust 按下时已把 lastTab 置为 clip 并广播配置，随后广播
         // 本事件）：配置里的 lastTab 与当前页不同就切过去并回到顶部。
         // 回调闭包不随 config 重新绑定，必须读 ref；只认岛内合法标签。
@@ -1338,13 +1392,16 @@ export default function IslandApp() {
         wheelEventHandlerRef.current(payload)
       ),
       onEvent("zbar://island-collapse", () => {
+        noteExpandIntent(false);
+        backendExpandedRef.current = false;
+        cancelHover();
+        cancelCollapse();
         setOpen(false);
         openRef.current = false;
         closeMenuRef.current();
         void setKeyboard(false);
         // 窗口也要真的缩回悬浮条：截图恢复、全屏隐藏等路径只会发事件，
         // 不缩窗口的话会停在展开尺寸，且透明区域仍然算 :hover。
-        if (shrinkTimer.current != null) window.clearTimeout(shrinkTimer.current);
         shrinkTimer.current = window.setTimeout(() => {
           void setIslandExpanded(false).catch(() => {});
         }, 30);
@@ -1562,8 +1619,9 @@ export default function IslandApp() {
   // 预览参数 ?tab= 只接受岛内标签（TabKey）；设置已迁到独立窗口，没有
   // "settings" 这个岛内页，非法值一律回落到主页。
   useEffect(() => {
-    if (!config || bootRef.current) return;
+    if (!config || !initialStateReady || bootRef.current) return;
     bootRef.current = true;
+    setBooted(true);
     // 上次停留的标签优先（Rust 的 island_set_last_tab 落盘），其次是配置里的
     // defaultTab（缺省 home）。两者都必须能在当前可见标签里找到。
     const remembered = normalizeTab(config.lastTab) ?? normalizeTab(config.defaultTab) ?? "home";
@@ -1572,14 +1630,19 @@ export default function IslandApp() {
     bootTabRef.current = initialTab;
     setTab(initialTab);
     if (!enabled) return;
+    // 启动期间已有明确开合意图：事件/操作已即时生效，不能被初始展开恢复或
+    // always 延迟再覆盖一次。
+    if (expandIntentRef.current !== undefined) return;
     // mounted / WebView 重载：后端 LAST_EXPANDED 为 true 时直接恢复展开态，
     // 不只是预览参数和 always 配置（P2-12）。
     if (previewOpen || backendExpandedRef.current) {
       // 预览 / 重载恢复都不经过 expand()：同样先预挂面板子树（对称 expand 入口）
       setPanelMounted(true);
-      setOpen(true);
-      openRef.current = true;
-      void setIslandExpanded(true).catch(() => {});
+      if (previewOpen || !openRef.current) {
+        setOpen(true);
+        openRef.current = true;
+        void setIslandExpanded(true).catch(() => {});
+      }
       return;
     }
     // 常驻展开：配置生效即展开，不等悬停。160ms 让首帧的窗口尺寸/样式先落定。
@@ -1587,12 +1650,16 @@ export default function IslandApp() {
       if (bootExpandTimer.current != null) window.clearTimeout(bootExpandTimer.current);
       bootExpandTimer.current = window.setTimeout(() => {
         bootExpandTimer.current = null;
-        if (configRef.current && normalizeExpandMode(configRef.current.expandMode) === "always") {
+        if (
+          expandIntentRef.current === undefined &&
+          configRef.current &&
+          normalizeExpandMode(configRef.current.expandMode) === "always"
+        ) {
           expand();
         }
       }, 160);
     }
-  }, [config, enabled, previewOpen, previewTab]);
+  }, [config, enabled, initialStateReady, previewOpen, previewTab]);
 
   // ===== 展开 / 收起（expandMode 三态 + 可配置延迟）=====
   // hover 悬停停留 hoverExpandMs 后展开、移出 collapseDelayMs 后
@@ -1632,6 +1699,7 @@ export default function IslandApp() {
   };
 
   const expand = (immediate = false) => {
+    noteExpandIntent(true);
     // 面板子树预挂（内存压降专项 3a）：收起 10 分钟后面板被卸载，展开入口
     // 先同步挂回，距 showExpanded() 还有 setIslandExpanded → 视口等待 →
     // 双 rAF 的帧余量，面板已在 DOM，展开 CSS 过渡与常驻 DOM 时代完全一致
@@ -1678,6 +1746,7 @@ export default function IslandApp() {
   };
 
   const closeNow = () => {
+    noteExpandIntent(false);
     cancelHover();
     cancelCollapse();
     cancelClick();
@@ -2548,6 +2617,7 @@ export default function IslandApp() {
           setDragging(true);
           setCompactPressed(false);
           if (openRef.current) {
+            noteExpandIntent(false);
             openRef.current = false;
             pinUntil.current = 0;
             setOpen(false);
@@ -3150,7 +3220,7 @@ export default function IslandApp() {
   // updateConfig 的 commit 读的是 configRef.current，这里先写 ref 再写 state，
   // 已排队但尚未执行的整份保存也会自然带上新值。
   useEffect(() => {
-    if (!config) return;
+    if (!config || !booted) return;
     // 首帧 activeTab 恒为 home，而 remembered 还没解析完；此刻写 island_set_last_tab
     // 会把用户上次的页面覆盖成 home（P2-11）。等 boot 的 setTab 生效后第一个
     // activeTab 与 bootTabRef 相同的那一轮再写。
@@ -3163,7 +3233,7 @@ export default function IslandApp() {
       setConfig(next);
     }
     void islandSetLastTab(activeTab).catch(() => {});
-  }, [activeTab, Boolean(config)]);
+  }, [activeTab, booted, Boolean(config)]);
 
   // 面板高度：每个标签一张常量表（按 640 宽下内容实际高度），最大 492。
   const panelHeight = Math.min(
