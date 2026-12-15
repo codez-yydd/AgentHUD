@@ -953,29 +953,55 @@ fn fetch_hud_remote_tokens(
     today_start: i64,
     now: i64,
 ) -> Option<HudRemoteTokens> {
+    fetch_hud_remote_tokens_with(
+        backend_source,
+        today_start,
+        now,
+        sync::load_sync_config,
+        sync::fetch_remote_usage,
+        sync::fetch_remote_usage_records,
+    )
+}
+
+/// 可注入同步查询的 HUD 远端 Token 核心（单测用）；生产入口保持原签名。
+fn fetch_hud_remote_tokens_with<C, U, R>(
+    backend_source: &str,
+    today_start: i64,
+    now: i64,
+    load_config: C,
+    mut fetch_usage: U,
+    fetch_records: R,
+) -> Option<HudRemoteTokens>
+where
+    C: FnOnce() -> Result<sync::SyncConfig, String>,
+    U: FnMut(sync::RemoteUsageRequest) -> Result<sync::RemoteUsage, String>,
+    R: FnOnce(sync::RemoteUsageRecordsRequest) -> Result<sync::RemoteUsageRecords, String>,
+{
     // 后端来源名 → 同步服务 source（`zai` 在服务端叫 `zcode`、`opencode`
     // 等异名映射统一在 today_usage 的命名表里，别再手写字面量）
     let sync_source = crate::today_usage::sync_source(backend_source)?;
-    let cfg = sync::load_sync_config().ok()?;
-    if !cfg.enabled || cfg.device_token.is_empty() || cfg.device_id.is_empty() {
-        return None;
-    }
+    let cfg = load_config().ok()?;
+    let exclude_device = crate::today_usage::remote_usage_exclusion(
+        cfg.enabled,
+        &cfg.device_token,
+        &cfg.device_id,
+    )?;
     let request = |from_ms: i64, bucket: &str| sync::RemoteUsageRequest {
         from_ms,
         to_ms: now,
         bucket: bucket.to_string(),
-        exclude_device: cfg.device_id.clone(),
+        exclude_device: exclude_device.to_string(),
         devices: String::new(),
         source: sync_source.to_string(),
     };
-    let day = sync::fetch_remote_usage(request(now - 86_400_000, "hour")).ok()?;
-    let today = sync::fetch_remote_usage(request(today_start, "day")).ok()?;
-    let records = sync::fetch_remote_usage_records(sync::RemoteUsageRecordsRequest {
+    let day = fetch_usage(request(now - 86_400_000, "hour")).ok()?;
+    let today = fetch_usage(request(today_start, "day")).ok()?;
+    let records = fetch_records(sync::RemoteUsageRecordsRequest {
         from_ms: 0,
         to_ms: now,
         source: sync_source.to_string(),
         model_id: String::new(),
-        exclude_device: cfg.device_id,
+        exclude_device: exclude_device.to_string(),
         devices: String::new(),
         limit: 0,
         offset: 0,
@@ -1095,17 +1121,19 @@ fn remote_only_trend(
     }
 }
 
+/// HUD Token 的本地今日起点与滚动 24h 起点（同一个 now）。
+fn hud_token_ranges(now: i64) -> (i64, i64) {
+    (
+        crate::today_usage::local_day_start(now),
+        now - 86_400_000,
+    )
+}
+
 #[tauri::command]
 async fn get_agent_token_summary(source: String) -> Result<AgentTokenSummary, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let now = chrono::Local::now().timestamp_millis();
-        let today_start = chrono::Local::now()
-            .date_naive()
-            .and_hms_opt(0, 0, 0)
-            .and_then(|naive| chrono::Local.from_local_datetime(&naive).single())
-            .map(|value| value.timestamp_millis())
-            .unwrap_or(now);
-        let day_start = now - 86_400_000;
+        let now = crate::today_usage::now_ms();
+        let (today_start, day_start) = hud_token_ranges(now);
         let periods = vec![(today_start, now), (day_start, now)];
         // HUD 侧的 source 用 UI agent id；后端本地注册表的 source 名略有
         // 差异（opencodego → opencode、minimax → minimaxcode）。
@@ -4728,6 +4756,241 @@ mod tests {
             total_tokens: tokens,
             requests,
         }
+    }
+
+    fn hud_token_sync_config(enabled: bool, token: &str, device_id: &str) -> sync::SyncConfig {
+        sync::SyncConfig {
+            enabled,
+            device_token: token.into(),
+            device_id: device_id.into(),
+            ..Default::default()
+        }
+    }
+
+    fn hud_token_usage(
+        total_tokens: i64,
+        requests: i64,
+        trend: Vec<sync::RemoteTrendBucket>,
+    ) -> sync::RemoteUsage {
+        sync::RemoteUsage {
+            from_ms: 0,
+            to_ms: 0,
+            overall: sync::RemoteOverall {
+                requests,
+                total_tokens,
+                ..Default::default()
+            },
+            by_model: vec![],
+            trend,
+            codex_modes: None,
+        }
+    }
+
+    fn hud_token_records(total_tokens: i64, requests: i64) -> sync::RemoteUsageRecords {
+        sync::RemoteUsageRecords {
+            by_model: vec![sync::RemoteUsageModelGroup {
+                source: "zcode".into(),
+                model_id: "glm-4.6".into(),
+                provider_id: "zai".into(),
+                requests,
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
+                total_tokens,
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// HUD Token 的今日起点复用共享本地日界线，滚动 24h 严格是 now-24h。
+    #[test]
+    fn hud_token_ranges_use_shared_local_day_and_rolling_window() {
+        use chrono::TimeZone as _;
+        let now = 1_730_653_200_000;
+        let (today_start, day_start) = hud_token_ranges(now);
+        assert_eq!(today_start, crate::today_usage::local_day_start(now));
+        assert_eq!(day_start, now - 86_400_000);
+        assert!(today_start <= now);
+        let local = chrono::Local.timestamp_millis_opt(now).single().unwrap();
+        let start = chrono::Local.timestamp_millis_opt(today_start).single().unwrap();
+        assert_eq!(start.date_naive(), local.date_naive());
+    }
+
+    /// 禁用、无凭证、空/纯空白本机 ID 都不发任何远端请求。
+    #[test]
+    fn hud_token_remote_gate_skips_unusable_sync_config() {
+        let now = 1_700_000_000_000;
+        let today_start = crate::today_usage::local_day_start(now);
+        let cases = [
+            hud_token_sync_config(false, "token", "dev-1"),
+            hud_token_sync_config(true, "", "dev-1"),
+            hud_token_sync_config(true, "token", ""),
+            hud_token_sync_config(true, "token", " \t\n "),
+        ];
+        for cfg in cases {
+            let result = fetch_hud_remote_tokens_with(
+                "zai",
+                today_start,
+                now,
+                || Ok(cfg),
+                |_| -> Result<sync::RemoteUsage, String> {
+                    panic!("usage should not be requested")
+                },
+                |_| -> Result<sync::RemoteUsageRecords, String> {
+                    panic!("records should not be requested")
+                },
+            );
+            assert!(result.is_none());
+        }
+    }
+
+    /// 有效配置下三次查询都原样使用同一 exclude_device，并保持来源与汇总口径。
+    #[test]
+    fn hud_token_remote_queries_share_exclusion_and_source() {
+        let now = 1_700_000_000_000;
+        let today_start = crate::today_usage::local_day_start(now);
+        let cfg = hud_token_sync_config(true, "token", " dev-1 ");
+        let usage_requests = std::cell::RefCell::new(Vec::new());
+        let records_request = std::cell::RefCell::new(None);
+        let day_trend = vec![remote_bucket(now.to_string(), 200, 2, 80, 20, 100)];
+        let day = hud_token_usage(200, 2, day_trend.clone());
+        let today = hud_token_usage(300, 3, vec![]);
+        let records = hud_token_records(5000, 10);
+        let remote = fetch_hud_remote_tokens_with(
+            "zai",
+            today_start,
+            now,
+            || Ok(cfg),
+            |req| {
+                usage_requests.borrow_mut().push((
+                    req.from_ms,
+                    req.to_ms,
+                    req.bucket.clone(),
+                    req.exclude_device.clone(),
+                    req.devices.clone(),
+                    req.source.clone(),
+                ));
+                if req.bucket == "hour" {
+                    Ok(day.clone())
+                } else {
+                    Ok(today.clone())
+                }
+            },
+            |req| {
+                *records_request.borrow_mut() = Some(req);
+                Ok(records.clone())
+            },
+        )
+        .expect("valid sync config should return remote tokens");
+
+        assert_eq!(
+            (
+                remote.today_tokens,
+                remote.today_requests,
+                remote.day_tokens,
+                remote.day_requests,
+                remote.total_tokens,
+                remote.total_requests,
+            ),
+            (300, 3, 200, 2, 5000, 10)
+        );
+        assert_eq!(remote.trend.len(), 1);
+        assert_eq!(remote.trend[0].label, now.to_string());
+
+        let usage_requests = usage_requests.into_inner();
+        assert_eq!(usage_requests.len(), 2);
+        assert_eq!(
+            usage_requests[0],
+            (
+                now - 86_400_000,
+                now,
+                "hour".to_string(),
+                " dev-1 ".to_string(),
+                String::new(),
+                "zcode".to_string(),
+            )
+        );
+        assert_eq!(
+            usage_requests[1],
+            (
+                today_start,
+                now,
+                "day".to_string(),
+                " dev-1 ".to_string(),
+                String::new(),
+                "zcode".to_string(),
+            )
+        );
+        let records_request = records_request
+            .into_inner()
+            .expect("records query should be issued");
+        assert_eq!(records_request.from_ms, 0);
+        assert_eq!(records_request.to_ms, now);
+        assert_eq!(records_request.source, "zcode");
+        assert_eq!(records_request.model_id, "");
+        assert_eq!(records_request.exclude_device, " dev-1 ");
+        assert_eq!(records_request.devices, "");
+        assert_eq!(records_request.limit, 0);
+        assert_eq!(records_request.offset, 0);
+    }
+
+    /// 任一远端查询失败都整体回退，不返回部分汇总，也不继续请求后续接口。
+    #[test]
+    fn hud_token_remote_failure_falls_back_without_partial() {
+        let now = 1_700_000_000_000;
+        let today_start = crate::today_usage::local_day_start(now);
+        let cfg = hud_token_sync_config(true, "token", "dev-1");
+        let ok_usage = hud_token_usage(1, 1, vec![]);
+
+        let hour_failed = fetch_hud_remote_tokens_with(
+            "codex",
+            today_start,
+            now,
+            || Ok(cfg.clone()),
+            |req| -> Result<sync::RemoteUsage, String> {
+                if req.bucket == "hour" {
+                    Err("day query failed".into())
+                } else {
+                    Ok(ok_usage.clone())
+                }
+            },
+            |_| -> Result<sync::RemoteUsageRecords, String> {
+                panic!("records should not be requested")
+            },
+        );
+        assert!(hour_failed.is_none());
+
+        let today_failed = fetch_hud_remote_tokens_with(
+            "codex",
+            today_start,
+            now,
+            || Ok(cfg.clone()),
+            |req| -> Result<sync::RemoteUsage, String> {
+                if req.bucket == "day" {
+                    Err("today query failed".into())
+                } else {
+                    Ok(ok_usage.clone())
+                }
+            },
+            |_| -> Result<sync::RemoteUsageRecords, String> {
+                panic!("records should not be requested")
+            },
+        );
+        assert!(today_failed.is_none());
+
+        let records_failed = fetch_hud_remote_tokens_with(
+            "codex",
+            today_start,
+            now,
+            || Ok(cfg),
+            |_| Ok(ok_usage.clone()),
+            |_| -> Result<sync::RemoteUsageRecords, String> {
+                Err("records query failed".into())
+            },
+        );
+        assert!(records_failed.is_none());
     }
 
     /// 远端时间兼容毫秒、秒、UTC 与带偏移 RFC3339；无效/负值/极大值丢弃。
