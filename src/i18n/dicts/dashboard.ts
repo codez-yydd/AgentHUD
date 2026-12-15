@@ -785,6 +785,13 @@ export const dashboard = {
     "暂无模型数据。请确认已产生使用记录，或手动新增模型定价。",
   "dashboard.pricing.footnote":
     "价格为模型单价的本地配置，仅用于本应用的花费估算（不代表账单金额）；应用参考价不会自动覆盖未勾选的条目。",
+  // 价格配置整页读取失败（如 pricing.json 损坏）的错误态与重试；模型列表
+  // 加载失败不阻断价格配置渲染，按空列表继续并给非阻塞提示
+  "dashboard.pricing.loadErrorTitle": "加载失败",
+  "dashboard.pricing.loadErrorReason": "原因：{error}",
+  "dashboard.pricing.retry": "重新加载",
+  "dashboard.pricing.modelsLoadFailed":
+    "模型列表加载失败，已按空列表继续：{error}",
 
   // ===== 价格差异面板（内置参考表 / models.dev）=====
   "dashboard.pricing.diffTitle": "价格更新 · 内置参考表",

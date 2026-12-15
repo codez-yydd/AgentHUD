@@ -2249,6 +2249,13 @@ export const en: typeof zh = {
       "No model data yet. Make sure some usage has been recorded, or add a model price manually.",
     "dashboard.pricing.footnote":
       "Prices are a local unit-price configuration used only for this app's cost estimates (not a billable amount); applying reference prices never overwrites unselected entries.",
+    // Full-page pricing load error (e.g. corrupt pricing.json) with retry; model
+    // list failures do not block rendering and fall back to an empty list
+    "dashboard.pricing.loadErrorTitle": "Failed to load",
+    "dashboard.pricing.loadErrorReason": "Reason: {error}",
+    "dashboard.pricing.retry": "Reload",
+    "dashboard.pricing.modelsLoadFailed":
+      "Failed to load the model list; continuing with an empty list: {error}",
 
     // ===== Price diff panel (built-in reference / models.dev) =====
     "dashboard.pricing.diffTitle": "Price updates · built-in reference",

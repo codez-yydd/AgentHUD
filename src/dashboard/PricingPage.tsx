@@ -125,6 +125,11 @@ export function PricingPage() {
   // 应用价格更新成功后的轻提示（「已应用 N 项」，2s 后自动消失）
   const [appliedCount, setAppliedCount] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // 价格配置首载/重试状态与错误：读取失败（如 pricing.json 损坏）时渲染
+  // db-errorstate 错误态并提供重试；模型列表失败只降级为空列表，不阻断本页
+  const [pricingLoading, setPricingLoading] = useState(true);
+  const [pricingLoadError, setPricingLoadError] = useState<string | null>(null);
+  const [modelsLoadError, setModelsLoadError] = useState<string | null>(null);
   // USD→CNY 汇率：¥ 视图的折算展示用（价格只存美元，人民币一律实时折算）
   const [fxRate, setFxRate] = useState(7.2);
   const [fxLoading, setFxLoading] = useState(false);
@@ -194,17 +199,37 @@ export function PricingPage() {
   const [remoteUpdate, setRemoteUpdate] = useState(false);
   const dirtyRef = useRef(false);
 
+  // 读取价格配置（首载与错误态重试共用）：失败时保留错误态，重试期间
+  // pricingLoading=true 让重试按钮进入加载态
+  const loadPricingConfig = useCallback(async () => {
+    setPricingLoading(true);
+    try {
+      const config = await fetchPricing();
+      setPricing(config);
+      setSavedJson(JSON.stringify(config));
+      setPricingLoadError(null);
+    } catch (e) {
+      setPricingLoadError(String(e));
+    } finally {
+      setPricingLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
-    Promise.all([fetchPricing(), fetchModels()])
-      .then(([config, list]) => {
-        setPricing(config);
-        setSavedJson(JSON.stringify(config));
+    void loadPricingConfig();
+    // 模型列表是增量数据源：失败不阻断价格配置渲染，按空列表继续并给弱提示
+    fetchModels()
+      .then((list) => {
         setModels(list);
+        setModelsLoadError(null);
       })
-      .catch((e) => setError(String(e)));
+      .catch((e) => {
+        setModels([]);
+        setModelsLoadError(String(e));
+      });
     // 汇率与 Cursor 设置共用同一来源（设置页可改、每日自动更新）
     loadFxRate().then(setFxRate).catch(() => {});
-  }, []);
+  }, [loadPricingConfig]);
 
   // 全局币种变化（语言切换推导值变化 / 设置页手动指定变化）时本页回到
   // 全局口径（与升级前「切语言回语言默认」同款回跟规则）。本页不做任何
@@ -621,7 +646,32 @@ export function PricingPage() {
             desc={t("dashboard.pricing.desc")}
           />
         </header>
-        <PricingSkeleton />
+        {pricingLoadError ? (
+          /* 价格配置读取失败（如 pricing.json 损坏）：与 Speed/Quota 页同款
+             db-errorstate 错误态 + 重试；重试中按钮禁用并显示加载文案 */
+          <div className="db-errorstate">
+            <div className="db-errorstate__title">
+              {t("dashboard.pricing.loadErrorTitle")}
+            </div>
+            <div className="db-errorstate__reason">
+              {t("dashboard.pricing.loadErrorReason", {
+                error: pricingLoadError,
+              })}
+            </div>
+            <button
+              type="button"
+              className="db-btn"
+              onClick={() => void loadPricingConfig()}
+              disabled={pricingLoading}
+            >
+              {pricingLoading
+                ? t("common.loading")
+                : t("dashboard.pricing.retry")}
+            </button>
+          </div>
+        ) : (
+          <PricingSkeleton />
+        )}
       </div>
     );
   }
@@ -767,6 +817,13 @@ export function PricingPage() {
       {remoteUpdate && (
         <AlertBanner type="warning">
           {t("dashboard.pricing.remoteUpdated")}
+        </AlertBanner>
+      )}
+      {modelsLoadError && (
+        <AlertBanner type="warning">
+          {t("dashboard.pricing.modelsLoadFailed", {
+            error: modelsLoadError,
+          })}
         </AlertBanner>
       )}
       {error && <AlertBanner type="error">{error}</AlertBanner>}
