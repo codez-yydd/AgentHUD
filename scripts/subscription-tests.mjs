@@ -63,6 +63,7 @@ try {
     resolveInitialIslandSnapshot,
   } = await server.ssrLoadModule("/src/island/startupState.ts");
   const { mergeTodayUsage } = await server.ssrLoadModule("/src/island/todayUsage.ts");
+  const { buildTokenCardModel } = await server.ssrLoadModule("/src/hudToken.ts");
   const [
     { agentQuotasFrom, overviewLedger, codexQuotaFromRate, overviewQuotaSources, loadOverview },
     { providerQuotaFrom, zaiQuotaFrom, nextProviderQuotaResetAt }, { changedLoginSources }, { buildAgentRows, scopeView },
@@ -72,6 +73,221 @@ try {
     "/src/dashboard/useLoginChange.ts", "/src/dashboard/overview/derive.ts", "/src/dashboard/compare/useCompareData.ts",
     "/src/dashboard/quota/useQuotaData.ts", "/src/agentQuota.ts",
   ].map(path => server.ssrLoadModule(path)));
+
+  // HUD Token 卡：汇总和小时趋势各自判断，Cache 换新数据后不保留旧桶。
+  const tokenBucket = (label, tokens, requests = 0) => ({
+    label, tokens, requests, inputTokens: tokens, outputTokens: 0, cacheTokens: 0,
+  });
+  const tokenCard = (overrides = {}) => buildTokenCardModel({
+    todayTokens: 0, todayRequests: 0, dayTokens: 0, dayRequests: 0,
+    totalTokens: 0, totalRequests: 0, buckets: [],
+    ...overrides,
+  });
+  const cursorToken = tokenCard({
+    todayTokens: 1200, todayRequests: 2, dayTokens: 1200, dayRequests: 3,
+  });
+  assert.deepEqual(cursorToken.header, {
+    visible: true, parts: [{ kind: "day", tokens: 1200 }], fallbackZeroDay: false,
+  }, "Cursor summary lost or fabricated a cumulative token total");
+  assert.deepEqual(cursorToken.summary, {
+    visible: true, todayTokens: 1200, dayTokens: 1200, dayRequests: 3, totalTokens: 0,
+  });
+  assert.deepEqual(cursorToken.hourly, {
+    hasBuckets: false, hasData: false, buckets: [], sums: null, peak: null,
+  }, "Cursor summary fabricated an hourly chart, peak, or legend");
+  assert.equal(cursorToken.emptyState, "hourlyUnavailable",
+    "Cursor summary without hourly buckets was reported as no data");
+
+  const normalToken = tokenCard({
+    todayTokens: 250, todayRequests: 4, dayTokens: 400, dayRequests: 3,
+    totalTokens: 1000, totalRequests: 10,
+    buckets: [tokenBucket("09", 100, 1), tokenBucket("10", 300, 2)],
+  });
+  assert.deepEqual(normalToken.header.parts, [
+    { kind: "day", tokens: 400 }, { kind: "total", tokens: 1000 },
+  ]);
+  assert.equal(normalToken.summary.todayTokens, 250);
+  assert.equal(normalToken.summary.dayRequests, 3);
+  assert.equal(normalToken.hourly.hasBuckets, true);
+  assert.equal(normalToken.hourly.hasData, true);
+  assert.deepEqual(normalToken.hourly.sums, { input: 400, output: 0, cache: 0 });
+  assert.equal(normalToken.hourly.peak.label, "10");
+  assert.equal(normalToken.emptyState, null);
+
+  const trendOnly = buildTokenCardModel({ buckets: [tokenBucket("11", 50, 1)] });
+  assert.equal(trendOnly.summary.visible, false);
+  assert.equal(trendOnly.header.visible, false);
+  assert.equal(trendOnly.summary.todayTokens, null,
+    "missing summary fields were filled as zero");
+  assert.equal(trendOnly.hourly.hasBuckets, true);
+  assert.equal(trendOnly.hourly.hasData, true,
+    "a valid hourly trend was hidden because summary fields were absent");
+
+  const trendOnlyZero = buildTokenCardModel({ buckets: [tokenBucket("09", 0)] });
+  assert.equal(trendOnlyZero.summary.visible, false);
+  assert.equal(trendOnlyZero.summary.todayTokens, null);
+  assert.equal(trendOnlyZero.hourly.hasBuckets, true);
+  assert.equal(trendOnlyZero.hourly.hasData, false);
+  assert.equal(trendOnlyZero.emptyState, "noRecent");
+
+  const summaryOnly = tokenCard({
+    todayTokens: 300, todayRequests: 4, dayTokens: 300, dayRequests: 4,
+    totalTokens: 5000, totalRequests: 20,
+  });
+  assert.deepEqual(summaryOnly.header.parts, [
+    { kind: "day", tokens: 300 }, { kind: "total", tokens: 5000 },
+  ]);
+  assert.equal(summaryOnly.hourly.hasBuckets, false);
+  assert.equal(summaryOnly.emptyState, "hourlyUnavailable",
+    "missing hourly query was reported as no calls");
+
+  const blankTrend = tokenCard({
+    todayTokens: 1200, todayRequests: 2, dayTokens: 1200, dayRequests: 3,
+    buckets: [tokenBucket("09", 0), tokenBucket("10", 0)],
+  });
+  assert.equal(blankTrend.hourly.hasBuckets, true);
+  assert.equal(blankTrend.hourly.hasData, false);
+  assert.equal(blankTrend.hourly.buckets.length, 2);
+  assert.equal(blankTrend.hourly.sums, null);
+  assert.equal(blankTrend.hourly.peak, null);
+  assert.equal(blankTrend.emptyState, "hourlyUnavailable");
+  assert.equal(blankTrend.summary.todayTokens, 1200);
+
+  const noToken = tokenCard({});
+  assert.equal(noToken.header.visible, false);
+  assert.equal(noToken.summary.visible, false);
+  assert.equal(noToken.summary.todayTokens, null);
+  assert.equal(noToken.hourly.hasBuckets, false);
+  assert.equal(noToken.emptyState, "unknown",
+    "all-zero summary without buckets stopped using the unknown placeholder");
+
+  const historical = tokenCard({
+    totalTokens: 5000, totalRequests: 20,
+  });
+  assert.deepEqual(historical.header.parts, [{ kind: "total", tokens: 5000 }]);
+  assert.equal(historical.hourly.hasBuckets, false);
+  assert.deepEqual(
+    [historical.summary.todayTokens, historical.summary.dayRequests],
+    [0, 0],
+    "known zero-day values were hidden for a historical-only source"
+  );
+  assert.equal(historical.emptyState, "noRecent");
+
+  const zeroWithTrend = tokenCard({
+    buckets: [tokenBucket("12", 10, 1)],
+  });
+  assert.equal(zeroWithTrend.summary.visible, true);
+  assert.equal(zeroWithTrend.header.fallbackZeroDay, true);
+  assert.equal(zeroWithTrend.summary.todayTokens, 0);
+  assert.equal(zeroWithTrend.hourly.hasBuckets, true);
+  assert.equal(zeroWithTrend.hourly.hasData, true);
+
+  const zeroBlank = tokenCard({
+    buckets: [tokenBucket("09", 0), tokenBucket("10", 0)],
+  });
+  assert.equal(zeroBlank.summary.visible, true);
+  assert.deepEqual(zeroBlank.header, {
+    visible: true, parts: [], fallbackZeroDay: true,
+  });
+  assert.equal(zeroBlank.summary.todayTokens, 0);
+  assert.equal(zeroBlank.summary.dayRequests, 0);
+  assert.equal(zeroBlank.hourly.hasBuckets, true);
+  assert.equal(zeroBlank.hourly.hasData, false);
+  assert.equal(zeroBlank.emptyState, "noRecent");
+
+  const boundaryTrend = tokenCard({
+    buckets: [
+      tokenBucket("old", 900),
+      ...Array.from({ length: 23 }, (_, index) => tokenBucket(String(index), 0)),
+      null,
+    ],
+  });
+  assert.equal(boundaryTrend.hourly.hasBuckets, true);
+  assert.equal(boundaryTrend.hourly.hasData, false,
+    "the out-of-window 900-token bucket leaked into the 24h chart");
+  assert.equal(boundaryTrend.hourly.buckets.length, 23);
+  assert.equal(
+    boundaryTrend.hourly.buckets.some((bucket) => bucket.tokens === 900),
+    false
+  );
+  assert.equal(boundaryTrend.hourly.peak, null);
+  assert.equal(boundaryTrend.emptyState, "noRecent");
+
+  const blankLabelToken = tokenCard({
+    todayTokens: 70,
+    buckets: [tokenBucket("   ", 70, 1)],
+  });
+  assert.equal(blankLabelToken.hourly.hasBuckets, false);
+  assert.equal(blankLabelToken.hourly.peak, null,
+    "a whitespace-only hour label was kept as a peak");
+  assert.equal(blankLabelToken.emptyState, "hourlyUnavailable");
+
+  const invalidSummaryCounts = buildTokenCardModel({
+    todayTokens: 0.3, todayRequests: -1, dayTokens: -1, dayRequests: 1.5,
+    totalTokens: Number.MAX_SAFE_INTEGER + 1, totalRequests: 2, buckets: [],
+  });
+  assert.equal(invalidSummaryCounts.summary.todayTokens, null);
+  assert.equal(invalidSummaryCounts.summary.dayTokens, null);
+  assert.equal(invalidSummaryCounts.summary.dayRequests, null);
+  assert.equal(invalidSummaryCounts.summary.totalTokens, null,
+    "fractional, negative, or unsafe counts were displayed as integers");
+  assert.deepEqual(invalidSummaryCounts.header, {
+    visible: true, parts: [], fallbackZeroDay: false,
+  });
+
+  const invalidBucketCounts = tokenCard({
+    todayTokens: 70,
+    buckets: [{
+      label: "09", tokens: 0.3, requests: 1.5,
+      inputTokens: 0, outputTokens: 0, cacheTokens: 0,
+    }],
+  });
+  assert.equal(invalidBucketCounts.hourly.hasBuckets, false);
+  assert.equal(invalidBucketCounts.hourly.peak, null);
+  assert.equal(invalidBucketCounts.emptyState, "hourlyUnavailable");
+
+  const requestOnly = tokenCard({ todayRequests: 2, dayRequests: 3, totalRequests: 3 });
+  assert.equal(requestOnly.summary.visible, true);
+  assert.deepEqual(requestOnly.header, {
+    visible: true, parts: [], fallbackZeroDay: true,
+  });
+  assert.equal(requestOnly.summary.dayRequests, 3);
+  assert.equal(requestOnly.hourly.hasBuckets, false);
+  assert.equal(requestOnly.emptyState, "hourlyUnavailable");
+
+  const partialSummary = buildTokenCardModel({
+    todayTokens: 100, dayRequests: 2, buckets: [],
+  });
+  assert.equal(partialSummary.summary.todayTokens, 100);
+  assert.equal(partialSummary.summary.dayTokens, null);
+  assert.equal(partialSummary.summary.totalTokens, null);
+  assert.deepEqual(partialSummary.header.parts, []);
+  assert.equal(partialSummary.hourly.hasBuckets, false);
+  assert.equal(partialSummary.emptyState, "hourlyUnavailable");
+
+  const chartThenSummary = tokenCard({
+    todayTokens: 100, dayTokens: 100, dayRequests: 2,
+    totalTokens: 1000, buckets: [tokenBucket("09", 100, 2)],
+  });
+  const summaryAfterCache = tokenCard({
+    todayTokens: 100, dayTokens: 100, dayRequests: 2, totalTokens: 1000,
+  });
+  const chartRestored = tokenCard({
+    todayTokens: 100, dayTokens: 100, dayRequests: 2,
+    totalTokens: 1000, buckets: [tokenBucket("09", 100, 2)],
+  });
+  assert.equal(chartThenSummary.hourly.hasBuckets, true);
+  assert.equal(chartThenSummary.hourly.hasData, true);
+  assert.equal(summaryAfterCache.hourly.hasBuckets, false);
+  assert.equal(summaryAfterCache.hourly.hasData, false);
+  assert.deepEqual(summaryAfterCache.hourly.buckets, []);
+  assert.equal(summaryAfterCache.hourly.peak, null);
+  assert.equal(summaryAfterCache.hourly.sums, null);
+  assert.equal(summaryAfterCache.emptyState, "hourlyUnavailable");
+  assert.equal(summaryAfterCache.summary.todayTokens, 100);
+  assert.equal(chartRestored.hourly.hasData, true);
+  assert.equal(chartRestored.hourly.peak.label, "09");
+  assert.deepEqual(chartRestored.hourly.sums, { input: 100, output: 0, cache: 0 });
 
   // A cached dashboard may contain Cursor tokens in three different places.
   const day = (total) => new Map([["12-14", { ...overview.emptyDay(), total }]]);

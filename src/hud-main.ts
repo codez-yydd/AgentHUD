@@ -79,6 +79,7 @@ import {
   hudAccountDisplay,
   hudOpencodeGoOrigin,
 } from "./hudOpencodeOrigin";
+import { buildTokenCardModel, TOKEN_CHART_BARS } from "./hudToken";
 
 // 禁用 WebView2 默认右键菜单（返回/刷新/打印等原生菜单）；
 // 输入框类元素放行，保留复制/粘贴的原生菜单，与其他窗口入口对齐。
@@ -435,6 +436,8 @@ interface Msg {
   noTrend: string;
   /** 有本地库、但最近 24h 没有调用 */
   noRecent: string;
+  /** 有汇总但拿不到可用小时明细 */
+  noHourly: string;
   /** 已开启但暂无额度数据 */
   offline: string;
   offlineHint: string;
@@ -492,6 +495,7 @@ const MESSAGES: Record<"zh" | "en", Msg> = {
     live: "30s 刷新",
     noTrend: "暂无 Token 数据",
     noRecent: "24h 无调用",
+    noHourly: "小时明细不可用",
     offline: "未连接",
     offlineHint: "未获取到实时额度，登录对应客户端后自动出现",
     quotaReset: "暂无当前额度",
@@ -537,6 +541,7 @@ const MESSAGES: Record<"zh" | "en", Msg> = {
     live: "30s refresh",
     noTrend: "No token data",
     noRecent: "No calls in 24h",
+    noHourly: "Hourly detail unavailable",
     offline: "Offline",
     offlineHint: "No live quota yet. Sign in to the agent to populate it.",
     quotaReset: "No current quota",
@@ -817,7 +822,7 @@ for (const [source, entry] of loadStoredTokenCache()) {
  *  （否则每次刷新都像数据"重新长出来"，正是用户感知到的跳动来源之一） */
 const CHART_ANIMATED = new Set<string>();
 /** 直方图柱数/绘图高度（逻辑 px）：固定尺寸，异步回填不改变卡片高度 */
-const CHART_BARS = 24;
+const CHART_BARS = TOKEN_CHART_BARS;
 const CHART_H = 56;
 
 /** 详情卡 Token 区：标题 + 口径标签（全部设备/仅本机）+ 24h 堆叠直方图
@@ -994,6 +999,7 @@ function paintTokenSection(
   const empty = sec.querySelector<HTMLElement>(".hud-chart-empty");
   const values = sec.querySelectorAll<HTMLElement>(".hud-stat-value");
   const scopeEl = sec.querySelector<HTMLElement>(".hud-scope");
+  const legendValues = sec.querySelectorAll<HTMLElement>(".hud-legend-value");
   sec.classList.remove("loading");
   if (!data) {
     if (totalEl) totalEl.textContent = "—";
@@ -1002,7 +1008,9 @@ function paintTokenSection(
       scopeEl.setAttribute("aria-hidden", "true");
     }
     values.forEach((el) => (el.textContent = "—"));
-    empty?.classList.add("on");
+    legendValues.forEach((el) => (el.textContent = "—"));
+    if (empty) empty.textContent = msg.noTrend;
+    paintChart(sec, [], false);
     return;
   }
   // 口径标签：多设备同步可用时后端已并入其他设备，卡片明确标注，
@@ -1018,77 +1026,69 @@ function paintTokenSection(
       data.allDevices ? msg.scopeAllHint : msg.scopeLocalHint
     );
   }
-  const buckets = data.buckets ?? [];
-  // 没有任何小时桶 = 本机与其他设备都没有该来源的 Token 数据（Cursor 的
-  // 用量在远端 events 接口），此时显示「—」而不是误导性的 0。有桶但 24h
-  // 全空（如 OpenCode 只剩历史会话）则回落到"累计"，仍给出实据。
-  const hasLibrary = buckets.length > 0;
-  const recent = buckets.slice(-CHART_BARS);
+  const model = buildTokenCardModel(data);
   if (totalEl) {
-    if (!hasLibrary) {
+    if (!model.header.visible) {
       totalEl.textContent = "—";
     } else {
       // 头部一行同时给出 24h 与累计：24h 为空时累计是唯一实据，
       // 不再占一个统计格（4 格在 304 宽下会把峰值挤成省略号）
-      const parts: string[] = [];
-      if (data.dayTokens > 0) {
-        parts.push(`${msg.day24h} ${fmtTokensShort(data.dayTokens)}`);
-      }
-      if (
-        data.totalTokens > 0 &&
-        (data.dayTokens === 0 || data.totalTokens > data.dayTokens)
-      ) {
-        parts.push(`${msg.total} ${fmtTokensShort(data.totalTokens)}`);
-      }
-      totalEl.textContent = parts.length > 0 ? parts.join(" · ") : `${msg.day24h} 0`;
+      const parts = model.header.parts.map(
+        (part) =>
+          `${part.kind === "day" ? msg.day24h : msg.total} ${fmtTokensShort(part.tokens)}`
+      );
+      totalEl.textContent =
+        parts.length > 0
+          ? parts.join(" · ")
+          : model.header.fallbackZeroDay
+            ? `${msg.day24h} 0`
+            : "—";
     }
   }
   if (empty) {
     empty.textContent =
-      data.totalTokens > 0 ? msg.noRecent : msg.noTrend;
+      model.emptyState === "hourlyUnavailable"
+        ? msg.noHourly
+        : model.emptyState === "noRecent"
+          ? msg.noRecent
+          : msg.noTrend;
   }
   // 图例右侧补 24h 三段总量（输入/输出/缓存），与柱体同口径（不重叠、
   // 三段之和 = 总量；input 取「总量 − 缓存 − 输出」的剩余部分）
-  const sums = { input: 0, output: 0, cache: 0 };
-  for (const b of recent) {
-    const bucketTotal = Math.max(0, b.tokens);
-    const cache = Math.min(bucketTotal, Math.max(0, b.cacheTokens));
-    const output = Math.min(bucketTotal - cache, Math.max(0, b.outputTokens));
-    sums.input += Math.max(0, bucketTotal - cache - output);
-    sums.output += output;
-    sums.cache += cache;
-  }
-  sec.querySelectorAll<HTMLElement>(".hud-legend-value").forEach((el) => {
-    const key = el.dataset.seg as keyof typeof sums | undefined;
-    const v = key ? sums[key] : 0;
+  const sums = model.hourly.sums;
+  legendValues.forEach((el) => {
+    const key = el.dataset.seg as "input" | "output" | "cache" | undefined;
+    const v = sums && key ? sums[key] : 0;
     el.textContent = v > 0 ? fmtTokensShort(v) : "—";
   });
-  const peak = recent.reduce<AgentTokenSummary["buckets"][number] | null>(
-    (best, b) => (!best || b.tokens > best.tokens ? b : best),
-    null
-  );
+  const peak = model.hourly.peak;
   const today = sec.querySelector<HTMLElement>('[data-key="today"] .hud-stat-value');
   const requests = sec.querySelector<HTMLElement>('[data-key="requests"] .hud-stat-value');
   const peakEl = sec.querySelector<HTMLElement>('[data-key="peak"] .hud-stat-value');
   if (today) {
-    today.textContent = hasLibrary ? `${fmtTokensShort(data.todayTokens)} tok` : "—";
+    today.textContent =
+      model.summary.todayTokens === null
+        ? "—"
+        : `${fmtTokensShort(model.summary.todayTokens)} tok`;
   }
   if (requests) {
-    requests.textContent = hasLibrary ? fmtCount(data.dayRequests) : "—";
+    requests.textContent =
+      model.summary.dayRequests === null
+        ? "—"
+        : fmtCount(model.summary.dayRequests);
   }
   if (peakEl) {
     peakEl.textContent =
-      peak && peak.tokens > 0 ? `${peak.label} · ${fmtTokensShort(peak.tokens)}` : "—";
-  }
-  if (buckets.length === 0) {
-    empty?.classList.add("on");
-    CHART_ANIMATED.add(source);
-    return;
+      peak && peak.tokens > 0
+        ? `${peak.label} · ${fmtTokensShort(peak.tokens)}`
+        : "—";
   }
   // 每个 source 只播一次入场动画：30s 重建、后台刷新、反复悬停都直接落最终高度
   const animate = !wasLoading && !CHART_ANIMATED.has(source);
   CHART_ANIMATED.add(source);
-  paintChart(sec, buckets, animate);
+  // 无小时数据也调用 paintChart 清空前一轮的柱子/tooltip，避免缓存残留；
+  // 新数据恢复小时桶时同一个入口会重画图例、峰值与柱体。
+  paintChart(sec, model.hourly.buckets, animate);
 }
 
 function hydrateTokenSection(sec: HTMLElement, source: string): void {
