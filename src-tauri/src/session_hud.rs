@@ -2128,7 +2128,8 @@ pub(crate) fn collect_session_snapshot(
 
     // ZCode 组：今日合计 + 活跃会话（今日合计为该组今日值，快照级
     // total/today_total 由 normalize_snapshot 在全部组就位后求和）
-    let today = collect_today_total(conn, today_start_ms(now_ms))?;
+    let today_start = crate::today_usage::local_day_start(now_ms);
+    let today = collect_today_total(conn, today_start, now_ms)?;
     let zcode_group = HudAgentGroup {
         agent: AGENT_ZCODE.to_string(),
         today,
@@ -2297,7 +2298,7 @@ fn append_agent_groups(snapshot: &mut HudSnapshot, window_minutes: u32, now_ms: 
         window_minutes
     };
     let window_start = now_ms - minutes as i64 * 60_000;
-    let today_start = today_start_ms(now_ms);
+    let today_start = crate::today_usage::local_day_start(now_ms);
 
     // Claude / Codex：注册表外的固定组（形态自成一派，见 local_agents 模块头）。
     // 活跃会话行 + 今日合计（两者独立查询，任一成功即成组——今日查询失败时
@@ -2368,7 +2369,9 @@ fn append_agent_groups(snapshot: &mut HudSnapshot, window_minutes: u32, now_ms: 
 
     // Cursor：纯汇总组（仅今日 Σ token，无输入/输出拆分、无会话行）。
     // API 内部有 120 秒缓存，每 DB 拍调用安全。
-    if let Ok((_, tokens)) = crate::cursor::fetch_cursor_usage_totals(today_start, now_ms) {
+    if let Ok((_, tokens)) =
+        crate::cursor::fetch_cursor_usage_totals(today_start, now_ms.saturating_add(1))
+    {
         snapshot.groups.push(HudAgentGroup {
             agent: AGENT_CURSOR.to_string(),
             today: HudTodayTotal {
@@ -2387,12 +2390,13 @@ fn append_agent_groups(snapshot: &mut HudSnapshot, window_minutes: u32, now_ms: 
 /// claude / codex 是注册表外的固定来源，显式分发；其余（kimi/dsh/opencode/
 /// 未来新增）走注册表，新增 agent 不需要改本函数。
 fn today_stats(agent: &str, today_start: i64, now_ms: i64) -> Result<HudTodayTotal, String> {
+    let today_end = now_ms.saturating_add(1);
     let stats = match agent {
-        AGENT_CLAUDE => crate::claude::query_stats(today_start, now_ms)?,
-        AGENT_CODEX => crate::codex::query_stats(today_start, now_ms)?,
+        AGENT_CLAUDE => crate::claude::query_stats(today_start, today_end)?,
+        AGENT_CODEX => crate::codex::query_stats(today_start, today_end)?,
         other => local_agents::find(other)
             .ok_or_else(|| format!("未知 agent 今日统计源: {agent}"))?
-            .query_stats(today_start, now_ms)?,
+            .query_stats(today_start, today_end)?,
     };
     Ok(hud_today_from_overall(&stats.overall))
 }
@@ -2433,32 +2437,18 @@ fn normalize_snapshot(snapshot: &mut HudSnapshot) {
     });
 }
 
-/// 本地时区自然日零点（毫秒，纯函数供测试）：与主面板 today /
-/// lib.rs today_tray_title 的零点口径一致（不能用 UTC——东八区午前 UTC
-/// 零点会把昨天 8 小时计入"今日"）。零点解析异常（DST 切换窄边缘）回
-/// 退 now − 24h。pub(crate)：usage_feed 的顶层 today 合计（V33）复用同
-/// 一零点口径，避免各处私有实现漂移。
-pub(crate) fn today_start_ms(now_ms: i64) -> i64 {
-    let Some(dt) = chrono::DateTime::from_timestamp_millis(now_ms) else {
-        return now_ms - 86_400_000;
-    };
-    let local = dt.with_timezone(&chrono::Local);
-    local
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .and_then(|midnight| midnight.and_local_timezone(chrono::Local).single())
-        .map(|d| d.timestamp_millis())
-        .unwrap_or(now_ms - 86_400_000)
-}
-
-/// 今日合计（自然日本地零点起全库 model_usage）：与主面板 today /
+/// 今日合计（自然日本地零点到 now 含两端，全库 model_usage）：与主面板 today /
 /// 菜单栏 today_tray_title 同口径（全库不分会话树，input 用原值）。
 /// total = Σcomputed_total_tokens（实测 computed = input+output；列
 /// 缺失的老库等价退化为 input+output）。注意数据源不同：本函数直读
 /// 主库 model_usage 实时值，today_tray_title 走派生库（30 秒节流导
 /// 入），公式与本地零点口径一致但数值允许最长约 30 秒的瞬时差异。
 /// 调用方已守卫核心列存在。
-fn collect_today_total(conn: &Connection, today_start: i64) -> Result<HudTodayTotal, String> {
+fn collect_today_total(
+    conn: &Connection,
+    today_start: i64,
+    now_ms: i64,
+) -> Result<HudTodayTotal, String> {
     let has = |col: &str| crate::db::has_column(conn, "model_usage", col);
     let num = |ok: bool, col: &str| {
         if ok {
@@ -2480,13 +2470,13 @@ fn collect_today_total(conn: &Connection, today_start: i64) -> Result<HudTodayTo
     };
     let sql = format!(
         "SELECT {}, {}, {}, {}, COUNT(*) \
-         FROM model_usage WHERE started_at >= ?1",
+         FROM model_usage WHERE started_at >= ?1 AND started_at < ?2",
         num(has("input_tokens"), "input_tokens"),
         num(has("output_tokens"), "output_tokens"),
         num(has("cache_read_input_tokens"), "cache_read_input_tokens"),
         total_expr,
     );
-    conn.query_row(&sql, [today_start], |row| {
+    conn.query_row(&sql, [today_start, now_ms.saturating_add(1)], |row| {
         Ok(HudTodayTotal {
             in_tokens: row.get::<_, i64>(0)?.max(0),
             out_tokens: row.get::<_, i64>(1)?.max(0),
@@ -4600,7 +4590,7 @@ mod tests {
     fn 组会话行_窗口无活跃时回退今日并打标() {
         let now = 1_791_840_000_000_i64;
         let window_start = now - 10 * 60_000;
-        let today_start = today_start_ms(now);
+        let today_start = crate::today_usage::local_day_start(now);
 
         let brief = |session_id: &str, last_at: i64| AgentSessionBrief {
             session_id: session_id.to_string(),
@@ -5241,7 +5231,7 @@ mod tests {
         use chrono::Timelike as _;
         let (conn, path) = hud_db("today");
         let now = 15_000_000_000_i64;
-        let start = today_start_ms(now);
+        let start = crate::today_usage::local_day_start(now);
         // 零点落在 [now−24h, now] 内且为本地零点整点
         assert!(start <= now && start > now - 86_400_000, "{start}");
         let dt = chrono::DateTime::from_timestamp_millis(start).unwrap();
@@ -5259,7 +5249,7 @@ mod tests {
             t0 = start - 1, /* 零点前一行（昨日）不计入 */
         ))
         .unwrap();
-        let today = collect_today_total(&conn, start).unwrap();
+        let today = collect_today_total(&conn, start, now).unwrap();
         assert_eq!(today.in_tokens, 110, "失败轮（error）同样计入今日合计");
         assert_eq!(today.out_tokens, 220);
         assert_eq!(today.cache_read, 45, "⟲ = 40 + 5（两行 cache_read 合计）");
@@ -5267,7 +5257,7 @@ mod tests {
         assert_eq!(today.req_count, 2);
         // 无今日行 → 全 0（前端不显示今日行）
         assert_eq!(
-            collect_today_total(&conn, now - 500).unwrap(),
+            collect_today_total(&conn, now - 500, now).unwrap(),
             HudTodayTotal::default()
         );
         drop(conn);
@@ -5290,11 +5280,41 @@ mod tests {
         conn.execute_batch("INSERT INTO model_usage VALUES
             ('s1', 't1', 1000, 'M', 'completed', 300, 50, 100);")
             .unwrap();
-        let today = collect_today_total(&conn, 0).unwrap();
+        let today = collect_today_total(&conn, 0, 1_000).unwrap();
         assert_eq!(today.in_tokens, 300);
         assert_eq!(today.total, 350, "缺 computed 列时 total = in + out");
         drop(conn);
         let _ = fs::remove_file(&path2);
+    }
+
+    #[test]
+    fn 今日合计_含now边界并排除日界前与未来() {
+        let day_start = crate::today_usage::local_day_start(1_700_000_000_000);
+        let now = day_start + 10_000;
+        assert_eq!(crate::today_usage::local_day_start(now), day_start);
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE model_usage (
+                started_at INTEGER, input_tokens INTEGER, output_tokens INTEGER,
+                cache_read_input_tokens INTEGER, computed_total_tokens INTEGER);",
+        )
+        .unwrap();
+        conn.execute_batch(&format!(
+            "INSERT INTO model_usage VALUES
+               ({before}, 999, 999, 999, 999),
+               ({day_start}, 10, 20, 3, 27),
+               ({now}, 30, 40, 5, 65),
+               ({future}, 100, 200, 10, 300);",
+            before = day_start - 1,
+            future = now + 1,
+        ))
+        .unwrap();
+        let today = collect_today_total(&conn, day_start, now).unwrap();
+        assert_eq!(today.in_tokens, 40, "日界前不计，now 当行计入");
+        assert_eq!(today.out_tokens, 60);
+        assert_eq!(today.cache_read, 8);
+        assert_eq!(today.total, 92);
+        assert_eq!(today.req_count, 2, "未来 now+1 不计");
     }
 
     #[test]

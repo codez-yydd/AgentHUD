@@ -27,9 +27,9 @@
  * 交互：
  *  - 时间范围 = CustomRangeMenu（总览 / 日志 / 对比三页共用件）：四档预设
  *    （今日 / 近 7 天 / 近 30 天 / 近 90 天）+ 自定义起止自然日历，两模式互斥
- *    （选预设清自定义，应用自定义后预设失效仅作回退档）。预设档前端折算窗口
- *    （今日 = 本地零点、7d / 30d / 90d = 滚动窗口，与后端 days 口径一致）；
- *    自定义区间固定透传（历史区间不按此刻推算）。90 天窗口 zcode 约 12 万行
+ *    （选预设清自定义，应用自定义后预设失效仅作回退档）。今日不传显式窗口，
+ *    由后端以同一时刻取本地日界和 now+1 上界；7d / 30d / 90d 由前端折算滚动
+ *    窗口；自定义区间固定透传（历史区间不按此刻推算）。90 天窗口 zcode 约 12 万行
  *    进内存聚合仍可控——近 7 天 <1 万行的既有评估 ×12，逐行累加 + 组内
  *    几十级分位排序毫秒级完成；
  *  - 数据范围（本机 / 全部设备，db-seg）：scope=local 不触网。同步未启用时
@@ -92,7 +92,7 @@ import {
   readSyncConfigCached,
 } from "./syncConfig";
 
-/** 时间档位（后端 days 参数：今日 = 0 自然日零点起，其余 = 滚动窗口） */
+/** 时间档位（后端 days 参数：今日 = 0 由后端同刻定界，其余 = 滚动窗口） */
 type SpeedDays = "today" | "7d" | "30d" | "90d";
 
 const DAYS_VALUE: Record<SpeedDays, number> = {
@@ -184,16 +184,10 @@ function loadCustom(): CustomRangeValue | null {
   return null;
 }
 
-/** 预设档窗口折算（与后端 days 口径一致：今日 = 本地时区自然日零点、
- *  7d / 30d = 滚动窗口 now − N×24h）。自定义区间不走这里——原样透传，
- *  历史区间固定、不按此刻推算（日志页先例） */
-function daysWindow(days: SpeedDays): { fromMs: number; toMs: number } {
+/** 非今日预设档窗口折算（7d / 30d / 90d = 滚动窗口 now − N×24h）。
+ *  自定义区间原样透传，今日交给后端 days=0 以同一时刻定界。 */
+function daysWindow(days: Exclude<SpeedDays, "today">): { fromMs: number; toMs: number } {
   const now = Date.now();
-  if (days === "today") {
-    const midnight = new Date();
-    midnight.setHours(0, 0, 0, 0);
-    return { fromMs: midnight.getTime(), toMs: now };
-  }
   return { fromMs: now - DAYS_VALUE[days] * 86_400_000, toMs: now };
 }
 
@@ -604,11 +598,16 @@ export function SpeedPage() {
       // 静默刷新（30 秒定时）不置 loading：刷新按钮不转圈、表格与指标不压
       // 暗、不闪骨架（LogsPage 明文先例）
       if (!silent) setLoading(true);
-      // 窗口四态折算：自定义区间固定透传（历史区间不按此刻推算）；预设档
-      // 按当前时刻折算（今日零点 / 滚动窗口，与后端 days 口径一致——后端
-      // 收到 from+to 后走区间模式并忽略 days，days 仅供窄窗兼容继续下发）
-      const win = custom ?? daysWindow(days);
-      getModelSpeed(DAYS_VALUE[days], effectiveScope, win)
+      // 今日且无自定义区间时不传窗口，由后端用同一个 now 定本地日界和
+      // now+1 上界；自定义区间始终显式透传（即使预设仍停在今日），7d/30d/
+      // 90d 预设按当前时刻折算滚动窗口。
+      const request =
+        custom != null
+          ? getModelSpeed(DAYS_VALUE[days], effectiveScope, custom)
+          : days === "today"
+            ? getModelSpeed(0, effectiveScope)
+            : getModelSpeed(DAYS_VALUE[days], effectiveScope, daysWindow(days));
+      request
         .then((resp) => {
           if (seq !== requestSeq.current) return;
           setStats(resp.stats);

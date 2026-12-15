@@ -1113,15 +1113,17 @@ export async function setSessionHudFontScale(
 
 /**
  * 查询模型速度统计（按 model_id 分组聚合主库 model_usage）。
- * days：滚动窗口天数；0 = 今日（本地时区自然日零点起）。
+ * days：滚动窗口天数；0 = 今日（后端以同一个 now 取本地自然日界到 now，
+ * 含两端）。
  */
 export async function getModelSpeed(
   days: number,
   scope?: ModelSpeedScope,
   window?: ModelSpeedWindow,
 ): Promise<ModelSpeedResponse> {
-  // 区间参数可选：窄窗 ModelSpeedPanel 只传 (days, scope) 不受影响；
-  // window 给出时后端按 [fromMs, toMs) 区间查询并忽略 days
+  // 区间参数可选：今日传 (0, scope) 不提供 window，由后端以同一时刻确定
+  // 本地日界和 now+1 上界；window 给出时后端按 [fromMs, toMs) 区间查询并
+  // 忽略 days（自定义区间及其它预设）。
   return invoke<ModelSpeedResponse>("get_model_speed", {
     days,
     scope,

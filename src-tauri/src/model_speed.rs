@@ -99,27 +99,39 @@ const REMOTE_FETCH_LIMIT: i64 = 5000;
 
 /// 查询时间范围起点（毫秒，纯函数供测试）：
 /// - days > 0：now − N×24h（滚动窗口）；
-/// - days = 0（今日）：本地时区自然日零点（与主面板 today / 菜单栏
-///   today_tray_title 的零点口径一致——不能用 UTC，否则东八区午前会把
-///   昨天计入）。
+/// - days = 0（今日）：复用 today_usage::local_day_start（与主面板 today /
+///   菜单栏 today_tray_title 的零点口径一致，能处理 DST 重复/缺失午夜）。
 fn range_start_ms(days: i64, now_ms: i64) -> i64 {
     if days > 0 {
         return now_ms - days * 86_400_000;
     }
-    let Some(dt) = chrono::DateTime::from_timestamp_millis(now_ms) else {
-        return now_ms - 86_400_000;
-    };
-    let local = dt.with_timezone(&chrono::Local);
-    local
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .and_then(|midnight| midnight.and_local_timezone(chrono::Local).single())
-        .map(|d| d.timestamp_millis())
-        .unwrap_or(now_ms - 86_400_000)
+    crate::today_usage::local_day_start(now_ms)
+}
+
+/// 查询窗口（毫秒）：自定义区间优先；否则 days=0 取今日 [本地日界, now]
+/// （远端/本地都用 now+1 作为半开上界），days>0 及默认 7 天保持滚动无上界。
+fn query_window(
+    days: Option<i64>,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+    now_ms: i64,
+) -> (i64, Option<i64>) {
+    match (from_ms, to_ms) {
+        (Some(from), Some(to)) => (from, Some(to)),
+        _ => {
+            let days = days.unwrap_or(7).max(0);
+            if days == 0 {
+                (range_start_ms(0, now_ms), Some(now_ms.saturating_add(1)))
+            } else {
+                (range_start_ms(days, now_ms), None)
+            }
+        }
+    }
 }
 
 /// Tauri command：查询模型速度统计。窗口两模式（见模块头「查询窗口」）：
-/// - days：缺省 7（近 7 天滚动）；0 = 今日（本地零点起）；无上界；
+/// - days：缺省 7（近 7 天滚动）；0 = 今日（本地零点到 now，含两端）；
+///   days>0 无上界；
 /// - from_ms + to_ms 同时给（自定义区间）：按半开区间 [from_ms, to_ms)
 ///   查询（含上界 started_at < to_ms，to 可在过去），忽略 days——窄窗
 ///   ModelSpeedPanel 只传 days 不受影响（区间参数可选）。
@@ -248,7 +260,7 @@ fn open_speed_source(source: &str) -> Result<Option<Connection>, String> {
 }
 
 /// 命令的同步实现：窗口两模式（见模块头「查询窗口」）——自定义区间
-/// （from/to 同时给，含上界）优先，否则 days 滚动窗口 / 今日零点（无上界）。
+/// （from/to 同时给，含上界）优先，否则 days 滚动窗口 / 今日 [零点, now]。
 /// 算出窗口后逐源「打开 + 聚合」。本地库不存在的来源在无远端行时按 0 条
 /// 跳过；有远端行时用空内存库走同一条聚合管线（无本地表即 0 本地行，只吃
 /// 远端行）。
@@ -259,13 +271,10 @@ fn collect_model_speed(
     to_ms: Option<i64>,
 ) -> Result<ModelSpeedResponse, String> {
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let (win_from, win_to) = match (from_ms, to_ms) {
-        (Some(from), Some(to)) => (from, Some(to)),
-        _ => (range_start_ms(days.unwrap_or(7).max(0), now_ms), None),
-    };
+    let (win_from, win_to) = query_window(days, from_ms, to_ms, now_ms);
     let all = scope_all(scope.as_deref());
     // 远端取数只在 scope="all" 时发生（惰性：本机模式不触网络）；自定义
-    // 模式 to 传自定义上界（可在过去），days 模式维持 now
+    // to 传窗口上界（自定义可在过去，今日为 now+1，days>0 维持 now）
     let remote = if all {
         Some(fetch_remote_speed_records(win_from, win_to.unwrap_or(now_ms)))
     } else {
@@ -372,8 +381,8 @@ pub(crate) fn collect_source_speed(
 /// model_usage 行 + 并入该来源的远端明细行（scope = "all"，见模块头「全部
 /// 设备口径」），按 (model_id, provider_id) 分组组装统计（来源名写进 DTO
 /// 的 source 字段，跨源合并在 collect_all_speeds）。窗口两模式（见模块头
-/// 「查询窗口」）：to_ms = Some 时自定义区间上界（半开含上界），None 时
-/// days 模式无上界。老版本库核心列缺失时本地行按 0 条降级（远端行照常
+/// 「查询窗口」）：to_ms = Some 时窗口上界（自定义或今日，半开），None 时
+/// days>0 滚动无上界。老版本库核心列缺失时本地行按 0 条降级（远端行照常
 /// 并入——本地未安装的来源在全部设备模式下仍有数据）；非核心列缺失按
 /// NULL 降级（对应统计为 null）。速度口径按池分层（见模块头）：zcode 走
 /// token_speed::speed_sample 共享行级判定（B1，缺事件时刻的行不产
@@ -431,8 +440,8 @@ pub(crate) fn collect_source_speed_with_remote(
         // 导入库的近似速度窗口原料（zcode 主库也可能有该列但速度不使用——
         // 精确口径只认事件时刻；codex 无该列按 NULL → 恒无速度样本）
         let duration = opt("duration_ms");
-        // 自定义区间上界（半开区间含上界 started_at < to；days 模式无上界
-        // 保持既有行为——未来时刻由 zcode 的 observed 拒绝兜底）
+        // 窗口上界（半开 started_at < to；今日为 now+1，自定义含上界；
+        // days>0 无上界保持既有行为——未来时刻由 zcode 的 observed 拒绝兜底）
         let upper_bound = if to_ms.is_some() {
             " AND started_at < ?2"
         } else {
@@ -444,7 +453,7 @@ pub(crate) fn collect_source_speed_with_remote(
              FROM model_usage \
              WHERE started_at >= ?1 AND model_id IS NOT NULL AND model_id != ''{upper_bound}"
         );
-        // 绑定参数随模式伸缩（days 模式 1 个、自定义模式 2 个），
+        // 绑定参数随模式伸缩（无上界 1 个、有上界 2 个），
         // params_from_iter 统一传递
         let mut binds: Vec<i64> = vec![from_ms];
         if let Some(to) = to_ms {
@@ -702,7 +711,7 @@ fn merge_remote_speed_rows(
         if row.source != source || row.model_id.is_empty() || row.started_at < from_ms {
             continue;
         }
-        // 自定义区间上界（半开含上界 started_at < to，与本地行同口径）
+        // 窗口上界（半开 started_at < to，与本地行同口径）
         if to_ms.is_some_and(|to| row.started_at >= to) {
             continue;
         }
@@ -1233,21 +1242,83 @@ mod tests {
 
     #[test]
     fn 时间范围_今日零点与滚动窗口() {
-        use chrono::Timelike as _;
         // 滚动窗口：now − N 天
         let now = 5_000_000_000_000_i64;
         assert_eq!(range_start_ms(7, now), now - 7 * 86_400_000);
         assert_eq!(range_start_ms(1, now), now - 86_400_000);
-        // 今日：本地零点（结果落在 [now−24h, now] 内，且为本地零点整点）
+        // 今日：与统一本地自然日边界一致
         let start = range_start_ms(0, now);
-        assert!(start <= now && start > now - 86_400_000, "{start}");
-        let dt = chrono::DateTime::from_timestamp_millis(start).unwrap();
-        let local = dt.with_timezone(&chrono::Local);
-        assert_eq!(local.time().second(), 0);
-        assert_eq!(local.time().minute(), 0);
-        assert_eq!(local.time().hour(), 0);
+        assert_eq!(start, crate::today_usage::local_day_start(now));
+        assert!(start <= now, "{start}");
         // 负数防御按 0 处理
         assert_eq!(range_start_ms(-3, now), range_start_ms(0, now));
+    }
+
+    #[test]
+    fn 查询窗口_今日上界now加一而滚动和自定义不变() {
+        let day_start = crate::today_usage::local_day_start(1_700_000_000_000);
+        let now = day_start + 10_000;
+        assert_eq!(crate::today_usage::local_day_start(now), day_start);
+        assert_eq!(
+            query_window(Some(0), None, None, now),
+            (day_start, Some(now + 1))
+        );
+        assert_eq!(
+            query_window(None, None, None, now),
+            (now - 7 * 86_400_000, None)
+        );
+        assert_eq!(
+            query_window(Some(1), None, None, now),
+            (now - 86_400_000, None)
+        );
+        assert_eq!(
+            query_window(Some(0), Some(1_000), Some(2_000), now),
+            (1_000, Some(2_000))
+        );
+    }
+
+    #[test]
+    fn 今日窗口_本地与远端合并排除未来且含now() {
+        let day_start = crate::today_usage::local_day_start(1_700_000_000_000);
+        let now = day_start + 10_000;
+        let (from, to) = query_window(Some(0), None, None, now);
+        assert_eq!(to, Some(now + 1));
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE model_usage (
+                started_at INTEGER, model_id TEXT, provider_id TEXT, status TEXT,
+                input_tokens INTEGER, output_tokens INTEGER, duration_ms REAL);",
+        )
+        .unwrap();
+        conn.execute_batch(&format!(
+            "INSERT INTO model_usage VALUES
+               ({before}, 'M', 'p', 'completed', 7, 70, 1000),
+               ({day_start}, 'M', 'p', 'completed', 10, 100, 1000),
+               ({now}, 'M', 'p', 'completed', 20, 200, 1000),
+               ({future}, 'M', 'p', 'completed', 30, 300, 1000);",
+            before = day_start - 1,
+            future = now + 1,
+        ))
+        .unwrap();
+        let remote = vec![
+            remote_record("opencode", "M", "p", day_start - 1, 70, Some(1000.0), None),
+            remote_record("opencode", "M", "p", day_start, 100, Some(1000.0), None),
+            remote_record("opencode", "M", "p", now, 200, Some(1000.0), None),
+            remote_record("opencode", "M", "p", now + 1, 300, Some(1000.0), None),
+        ];
+        let stats = collect_source_speed_with_remote(
+            &conn,
+            "opencode",
+            from,
+            to,
+            now,
+            &remote,
+        )
+        .unwrap();
+        assert_eq!(stats.len(), 1);
+        let m = &stats[0];
+        assert_eq!(m.requests, 4, "本机与远端各两条：日界前和 now+1 均排除");
+        assert_eq!(m.local_requests, 2, "本机仅日界与 now 两行");
     }
 
     #[test]

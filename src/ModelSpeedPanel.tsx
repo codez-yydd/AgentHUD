@@ -243,7 +243,7 @@ interface Props {
   /** 底栏刷新按钮触发的重查令牌（全局 ↻ 时递增；速度页不在 DataCache 体系内） */
   refreshToken?: number;
   /** 与外壳共享的时间范围（StatsPanel 从 useDataCache() 取了传入；
-   *  今日 = 本地零点起、7天 = 滚动 7 天，口径由 rangeToMs 统一） */
+   *  今日由后端以同一时刻取本地日界与上界，其余档位按 rangeToMs 折算） */
   preset: RangePreset;
   custom: { from: string; to: string };
   /** 数据口径（开关在外壳第二行，状态与持久化在 StatsPanel） */
@@ -286,12 +286,18 @@ export function ModelSpeedPanel({ refreshToken = 0, preset, custom, scope }: Pro
     (resetError: boolean, silent = false) => {
       const seq = ++requestSeq.current;
       if (resetError) setError(null);
-      // 后端收到 fromMs + toMs 走区间模式并忽略 days（0 仅占位，主窗口
-      // SpeedPage 同款）；rangeToMs 的 toMs 含 Date.now()，每次渲染都是
-      // 新值，不可作为 effect 依赖——依赖写稳定的 preset/custom/scope，
-      // 触发时取值即最新区间（ProjectsPanel 同款注释）
-      const [fromMs, toMs] = rangeToMs(preset, custom);
-      getModelSpeed(0, scope, { fromMs, toMs })
+      // 今日不传显式窗口，让后端用同一个 now 确定本地日界和 now+1 上界；
+      // 其余预设/自定义再由 rangeToMs 折算。rangeToMs 的 toMs 含
+      // Date.now()，每次渲染都是新值，不可作为 effect 依赖——依赖写稳定的
+      // preset/custom/scope，触发时取值即最新区间（ProjectsPanel 同款注释）
+      const request =
+        preset === "today"
+          ? getModelSpeed(0, scope)
+          : (() => {
+              const [fromMs, toMs] = rangeToMs(preset, custom);
+              return getModelSpeed(0, scope, { fromMs, toMs });
+            })();
+      request
         .then((resp) => {
           if (seq !== requestSeq.current) return;
           setStats(resp.stats);

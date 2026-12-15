@@ -11,7 +11,7 @@
 //!   pu: <待处理用户消息时刻ms>|null（V5 附加字段，见下方 pu 信号说明）,
 //!   ta: <活跃工具时刻ms>|null（V6 附加字段，见下方 ta/fe 信号说明）,
 //!   fe: <失败轮事件时刻ms>|null（V6 附加字段，同上）,
-//!   today: { tt, rq }     今日（本地自然日 0 点起）全库全量合计（V33 附加
+//!   today: { tt, rq }     今日（本地自然日 0 点到 now，含两端）全库全量合计（V33 附加
 //!                         字段：tt = Σ(up+down+cr) 与 sess 行 tt 同口径、
 //!                         rq = model_usage 行数；查询失败/表缺失时整个
 //!                         键省略，旧渲染脚本忽略未知字段；只随 2 秒大
@@ -1079,8 +1079,12 @@ fn export_once(
         // 今日合计（V33 顶层 today 键）：附加通道，查询失败省略本键
         //（.ok() → None），不阻塞 turns/runs/sess 导出；只随本 2 秒大
         // 文件发布，绝不进 1 秒速度旁路与 60 秒额度线程
-        let today =
-            collect_today_usage(&conn, crate::session_hud::today_start_ms(now_ms)).ok();
+        let today = collect_today_usage(
+            &conn,
+            crate::today_usage::local_day_start(now_ms),
+            now_ms,
+        )
+        .ok();
         let next_speed_view = SpeedView::from_rows(&runs, &sess, pending_session);
         flush_export(
             &dir,
@@ -2755,15 +2759,20 @@ fn collect_session_stats_with_catalog(
     Ok(out)
 }
 
-/// 今日合计（V33 顶层 today 键）：本地自然日零点起的全库 model_usage
-/// 全量合计——tt = Σ(↑+↓+⟲)（↑ 逐笔 clamp，与 sess 行 tt 完全同口径）、
-/// rq = model_usage 行数。零点边界复用 session_hud::today_start_ms（本地
-/// 时区自然日零点，与主面板 today / 菜单栏同口径，不能用 UTC）。一次
-/// 聚合范围查（started_at >= 零点，started_at 前缀索引）完成，只随 2 秒
-/// 大文件发布——绝不进 1 秒速度旁路与 60 秒额度线程（大小文件分工铁律，
+/// 今日合计（V33 顶层 today 键）：本地自然日零点到 now 含两端的全库
+/// model_usage 全量合计——tt = Σ(↑+↓+⟲)（↑ 逐笔 clamp，与 sess 行 tt
+/// 完全同口径）、rq = model_usage 行数。零点边界复用
+/// today_usage::local_day_start（与主面板 today / 菜单栏同口径，不能用
+/// UTC）；上界用 now+1 半开排除未来记录。一次聚合范围查
+/// （started_at >= 零点 AND started_at < now+1，started_at 前缀索引）完成；
+/// 只随 2 秒大文件发布——绝不进 1 秒速度旁路与 60 秒额度线程（大小文件分工铁律，
 /// 见模块头）。查询失败由调用方按"省略本键"降级（Err 上抛），不阻塞
 /// turns/runs/sess 导出。
-fn collect_today_usage(conn: &Connection, today_start_ms: i64) -> Result<(i64, i64), String> {
+fn collect_today_usage(
+    conn: &Connection,
+    today_start: i64,
+    now_ms: i64,
+) -> Result<(i64, i64), String> {
     if !has_table(conn, "model_usage") {
         return Err("model_usage 表缺失".into());
     }
@@ -2775,9 +2784,9 @@ fn collect_today_usage(conn: &Connection, today_start_ms: i64) -> Result<(i64, i
     );
     let sql = format!(
         "SELECT SUM(MAX({inp} - {cr}, 0)) + SUM({out}) + SUM({cr}), COUNT(*) \
-         FROM model_usage WHERE started_at >= ?1"
+         FROM model_usage WHERE started_at >= ?1 AND started_at < ?2"
     );
-    conn.query_row(&sql, [today_start_ms], |row| {
+    conn.query_row(&sql, [today_start, now_ms.saturating_add(1)], |row| {
         Ok((
             // 空表 SUM 为 NULL → 0；负值防御与 sess 行同款
             row.get::<_, Option<i64>>(0)?.unwrap_or(0).max(0),
@@ -6375,5 +6384,32 @@ mod tests {
         assert_eq!(r.sub, None, "无子代理时无 sub 聚合");
         drop(conn);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 今日合计_日界到now含两端排除未来() {
+        let day_start = crate::today_usage::local_day_start(1_700_000_000_000);
+        let now = day_start + 10_000;
+        assert_eq!(crate::today_usage::local_day_start(now), day_start);
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE model_usage (
+                started_at INTEGER, input_tokens INTEGER, output_tokens INTEGER,
+                cache_read_input_tokens INTEGER);",
+        )
+        .unwrap();
+        conn.execute_batch(&format!(
+            "INSERT INTO model_usage VALUES
+               ({before}, 999, 999, 999),
+               ({day_start}, 10, 20, 3),
+               ({now}, 30, 40, 5),
+               ({future}, 100, 200, 10);",
+            before = day_start - 1,
+            future = now + 1,
+        ))
+        .unwrap();
+        let (tokens, rows) = collect_today_usage(&conn, day_start, now).unwrap();
+        assert_eq!(tokens, 100, "日界前不计；now 当行计入；未来 now+1 不计");
+        assert_eq!(rows, 2);
     }
 }
