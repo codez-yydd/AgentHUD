@@ -1968,14 +1968,14 @@ async fn get_minimaxcode_debug() -> Result<minimaxcode::MinimaxcodeDebugInfo, St
         .map_err(|e| format!("MiniMax Code 诊断任务失败: {e}"))?
 }
 
-fn append_agent_quota_snapshot_at(
+fn agent_quota_snapshot_at(
     source: &str,
     plan_type: Option<String>,
     ts: i64,
     windows: Vec<agent_quota_history::AgentQuotaWindow>,
     login_period: Option<String>,
-) {
-    agent_quota_history::append_snapshot(&agent_quota_history::AgentQuotaSnapshot {
+) -> agent_quota_history::AgentQuotaSnapshot {
+    agent_quota_history::AgentQuotaSnapshot {
         login_period,
         source: source.to_string(),
         ts,
@@ -1986,7 +1986,23 @@ fn append_agent_quota_snapshot_at(
         balance: None,
         message: None,
         grok_monthly: None,
-    });
+    }
+}
+
+fn append_agent_quota_snapshot_at(
+    source: &str,
+    plan_type: Option<String>,
+    ts: i64,
+    windows: Vec<agent_quota_history::AgentQuotaWindow>,
+    login_period: Option<String>,
+) {
+    agent_quota_history::append_snapshot(&agent_quota_snapshot_at(
+        source,
+        plan_type,
+        ts,
+        windows,
+        login_period,
+    ));
 }
 
 /// 将 Cursor events 的今日扣费换算成 Auto / API 的今日百分比增量。
@@ -1995,7 +2011,6 @@ fn append_agent_quota_snapshot_at(
 struct CursorTodayQuotaWrites {
     baseline: Vec<agent_quota_history::AgentQuotaWindow>,
     current: Vec<agent_quota_history::AgentQuotaWindow>,
-    needs_baseline: bool,
 }
 
 fn cursor_today_quota_writes(
@@ -2018,7 +2033,10 @@ fn cursor_today_quota_writes(
         .and_then(parse_iso_ts_ms);
     let existing = existing
         .iter()
-        .filter(|row| row.login_period.as_ref() == Some(&snapshot.login_period))
+        .filter(|row| {
+            row.login_period.as_ref() == Some(&snapshot.login_period)
+                && row.ts >= day_start
+        })
         .collect::<Vec<_>>();
 
     let mut baseline_windows = Vec::new();
@@ -2042,11 +2060,21 @@ fn cursor_today_quota_writes(
             .filter(|pct| pct.is_finite())
             .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
             .unwrap_or_else(|| (current_pct.unwrap_or(daily_pct) - daily_pct).max(0.0));
-        baseline_windows.push(agent_quota_history::AgentQuotaWindow {
-            key: key.to_string(),
-            used_pct: baseline,
-            reset_at,
+        let has_day_baseline = existing.iter().any(|item| {
+            item.source == "cursor"
+                && item.ts / 1000 == day_start / 1000
+                && item
+                    .windows
+                    .iter()
+                    .any(|window| window.key == key && window.reset_at == reset_at)
         });
+        if !has_day_baseline {
+            baseline_windows.push(agent_quota_history::AgentQuotaWindow {
+                key: key.to_string(),
+                used_pct: baseline,
+                reset_at,
+            });
+        }
         current_windows.push(agent_quota_history::AgentQuotaWindow {
             key: key.to_string(),
             used_pct: (baseline + daily_pct).clamp(0.0, 100.0),
@@ -2058,19 +2086,9 @@ fn cursor_today_quota_writes(
         return None;
     }
 
-    let has_baseline = existing.iter().any(|item| {
-        item.source == "cursor"
-            && item.ts / 1000 == day_start / 1000
-            && item.windows.iter().any(|window| {
-                baseline_windows.iter().any(|baseline| {
-                    baseline.key == window.key && baseline.reset_at == window.reset_at
-                })
-            })
-    });
     Some(CursorTodayQuotaWrites {
         baseline: baseline_windows,
         current: current_windows,
-        needs_baseline: !has_baseline,
     })
 }
 
@@ -2087,14 +2105,14 @@ fn append_cursor_today_quota_snapshot(snapshot: &cursor::CursorSnapshot, now: i6
     let Some(writes) = cursor_today_quota_writes(snapshot, day_start, &existing) else {
         return;
     };
-    if writes.needs_baseline {
-        append_agent_quota_snapshot_at(
+    if !writes.baseline.is_empty() {
+        agent_quota_history::append_cursor_day_baseline(&agent_quota_snapshot_at(
             "cursor",
             snapshot.membership_type.clone(),
             day_start,
             writes.baseline,
             Some(snapshot.login_period.clone()),
-        );
+        ));
     }
     append_agent_quota_snapshot_at(
         "cursor",
@@ -5433,6 +5451,37 @@ mod tests {
         }
     }
 
+    fn cursor_quota_window(
+        key: &str,
+        used_pct: f64,
+        reset_at: Option<i64>,
+    ) -> agent_quota_history::AgentQuotaWindow {
+        agent_quota_history::AgentQuotaWindow {
+            key: key.into(),
+            used_pct,
+            reset_at,
+        }
+    }
+
+    fn cursor_quota_partial_row(
+        login_period: &str,
+        ts: i64,
+        windows: Vec<agent_quota_history::AgentQuotaWindow>,
+    ) -> agent_quota_history::AgentQuotaSnapshot {
+        agent_quota_history::AgentQuotaSnapshot {
+            login_period: Some(login_period.into()),
+            source: "cursor".into(),
+            ts,
+            plan_type: Some("pro".into()),
+            windows,
+            label: None,
+            plan_name: None,
+            balance: None,
+            message: None,
+            grok_monthly: None,
+        }
+    }
+
     fn cursor_quota_row(
         login_period: &str,
         ts: i64,
@@ -5440,29 +5489,23 @@ mod tests {
         api_pct: f64,
         reset_at: Option<i64>,
     ) -> agent_quota_history::AgentQuotaSnapshot {
-        agent_quota_history::AgentQuotaSnapshot {
-            login_period: Some(login_period.into()),
-            source: "cursor".into(),
+        cursor_quota_partial_row(
+            login_period,
             ts,
-            plan_type: Some("pro".into()),
-            windows: vec![
-                agent_quota_history::AgentQuotaWindow {
-                    key: "cursor_auto".into(),
-                    used_pct: auto_pct,
-                    reset_at,
-                },
-                agent_quota_history::AgentQuotaWindow {
-                    key: "cursor_api".into(),
-                    used_pct: api_pct,
-                    reset_at,
-                },
+            vec![
+                cursor_quota_window("cursor_auto", auto_pct, reset_at),
+                cursor_quota_window("cursor_api", api_pct, reset_at),
             ],
-            label: None,
-            plan_name: None,
-            balance: None,
-            message: None,
-            grok_monthly: None,
-        }
+        )
+    }
+
+    fn cursor_quota_pairs(
+        windows: &[agent_quota_history::AgentQuotaWindow],
+    ) -> Vec<(&str, f64)> {
+        windows
+            .iter()
+            .map(|window| (window.key.as_str(), window.used_pct))
+            .collect()
     }
 
     /// 回拨日正确日界下，今日 Auto/API 增量两头都保留，且复用当天基线。
@@ -5481,17 +5524,8 @@ mod tests {
 
         let writes = cursor_today_quota_writes(&snapshot, day_start, &existing).unwrap();
 
-        assert!(!writes.needs_baseline);
-        assert_eq!(writes.baseline.len(), 2);
+        assert!(writes.baseline.is_empty());
         assert_eq!(writes.current.len(), 2);
-        assert_eq!(
-            writes
-                .baseline
-                .iter()
-                .map(|window| (window.key.as_str(), window.used_pct))
-                .collect::<Vec<_>>(),
-            vec![("cursor_auto", 49.0), ("cursor_api", 48.0)]
-        );
         assert_eq!(
             writes
                 .current
@@ -5521,7 +5555,6 @@ mod tests {
 
         let writes = cursor_today_quota_writes(&snapshot, day_start, &existing).unwrap();
 
-        assert!(writes.needs_baseline);
         assert_eq!(
             writes
                 .baseline
@@ -5538,5 +5571,170 @@ mod tests {
         let day_start = 1_730_606_400_000;
         let snapshot = cursor_quota_snapshot("login-a", day_start - 1, 1.0, 2.0);
         assert!(cursor_today_quota_writes(&snapshot, day_start, &[]).is_none());
+    }
+
+    #[test]
+    fn cursor_today_quota_history_fills_only_missing_window_in_either_order() {
+        let day_start = 1_730_606_400_000;
+        let later = day_start + 11 * 3_600_000 + 55 * 60_000;
+        let reset_at = parse_iso_ts_ms("2024-12-01T00:00:00Z");
+        let snapshot = cursor_quota_snapshot("login-a", day_start, 1.0, 2.0);
+        let auto_baseline = cursor_quota_partial_row(
+            "login-a",
+            day_start,
+            vec![cursor_quota_window("cursor_auto", 49.0, reset_at)],
+        );
+        let auto_current = cursor_quota_partial_row(
+            "login-a",
+            later,
+            vec![cursor_quota_window("cursor_auto", 50.0, reset_at)],
+        );
+        let api_baseline = cursor_quota_partial_row(
+            "login-a",
+            day_start,
+            vec![cursor_quota_window("cursor_api", 48.0, reset_at)],
+        );
+        let api_current = cursor_quota_partial_row(
+            "login-a",
+            later,
+            vec![cursor_quota_window("cursor_api", 50.0, reset_at)],
+        );
+
+        let auto_first = cursor_today_quota_writes(
+            &snapshot,
+            day_start,
+            &[auto_baseline, auto_current],
+        )
+        .unwrap();
+        assert_eq!(
+            cursor_quota_pairs(&auto_first.baseline),
+            vec![("cursor_api", 48.0)]
+        );
+        assert_eq!(
+            cursor_quota_pairs(&auto_first.current),
+            vec![("cursor_auto", 50.0), ("cursor_api", 50.0)]
+        );
+
+        let api_first = cursor_today_quota_writes(
+            &snapshot,
+            day_start,
+            &[api_baseline, api_current],
+        )
+        .unwrap();
+        assert_eq!(
+            cursor_quota_pairs(&api_first.baseline),
+            vec![("cursor_auto", 49.0)]
+        );
+        assert_eq!(
+            cursor_quota_pairs(&api_first.current),
+            vec![("cursor_auto", 50.0), ("cursor_api", 50.0)]
+        );
+    }
+
+    #[test]
+    fn cursor_today_quota_history_repeat_does_not_rebaseline_or_drift() {
+        let day_start = 1_730_606_400_000;
+        let later = day_start + 11 * 3_600_000 + 55 * 60_000;
+        let reset_at = parse_iso_ts_ms("2024-12-01T00:00:00Z");
+        let snapshot = cursor_quota_snapshot("login-a", day_start, 1.0, 2.0);
+        let mut existing = vec![
+            cursor_quota_partial_row(
+                "login-a",
+                day_start,
+                vec![cursor_quota_window("cursor_auto", 49.0, reset_at)],
+            ),
+            cursor_quota_partial_row(
+                "login-a",
+                later,
+                vec![cursor_quota_window("cursor_auto", 50.0, reset_at)],
+            ),
+        ];
+
+        let first = cursor_today_quota_writes(&snapshot, day_start, &existing).unwrap();
+        assert_eq!(
+            cursor_quota_pairs(&first.baseline),
+            vec![("cursor_api", 48.0)]
+        );
+        existing.push(cursor_quota_partial_row(
+            "login-a",
+            day_start,
+            first.baseline,
+        ));
+        existing.push(cursor_quota_partial_row(
+            "login-a",
+            later,
+            first.current,
+        ));
+
+        let second = cursor_today_quota_writes(&snapshot, day_start, &existing).unwrap();
+        assert!(second.baseline.is_empty());
+        assert_eq!(
+            cursor_quota_pairs(&second.current),
+            vec![("cursor_auto", 50.0), ("cursor_api", 50.0)]
+        );
+
+        existing.push(cursor_quota_row(
+            "login-a",
+            later + 60_000,
+            50.0,
+            50.0,
+            reset_at,
+        ));
+        let third = cursor_today_quota_writes(&snapshot, day_start, &existing).unwrap();
+        assert!(third.baseline.is_empty());
+        assert_eq!(
+            cursor_quota_pairs(&third.current),
+            vec![("cursor_auto", 50.0), ("cursor_api", 50.0)]
+        );
+    }
+
+    #[test]
+    fn cursor_today_quota_history_same_second_baseline_is_per_window() {
+        let day_start = 1_730_606_400_000;
+        let reset_at = parse_iso_ts_ms("2024-12-01T00:00:00Z");
+        let snapshot = cursor_quota_snapshot("login-a", day_start, 1.0, 2.0);
+        let existing = vec![cursor_quota_partial_row(
+            "login-a",
+            day_start + 900,
+            vec![cursor_quota_window("cursor_auto", 49.0, reset_at)],
+        )];
+
+        let writes = cursor_today_quota_writes(&snapshot, day_start, &existing).unwrap();
+
+        assert_eq!(
+            cursor_quota_pairs(&writes.baseline),
+            vec![("cursor_api", 48.0)]
+        );
+        assert_eq!(
+            cursor_quota_pairs(&writes.current),
+            vec![("cursor_auto", 50.0), ("cursor_api", 50.0)]
+        );
+    }
+
+    #[test]
+    fn cursor_today_quota_history_isolates_source_login_reset_and_day() {
+        let day_start = 1_730_606_400_000;
+        let reset_at = parse_iso_ts_ms("2024-12-01T00:00:00Z");
+        let other_reset = reset_at.map(|ts| ts + 86_400_000);
+        let snapshot = cursor_quota_snapshot("login-a", day_start, 1.0, 2.0);
+        let mut other_source = cursor_quota_row("login-a", day_start, 10.0, 10.0, reset_at);
+        other_source.source = "codex".into();
+        let existing = vec![
+            cursor_quota_row("login-b", day_start, 10.0, 10.0, reset_at),
+            cursor_quota_row("login-a", day_start, 10.0, 10.0, other_reset),
+            other_source,
+            cursor_quota_row("login-a", day_start - 1, 10.0, 10.0, reset_at),
+        ];
+
+        let writes = cursor_today_quota_writes(&snapshot, day_start, &existing).unwrap();
+
+        assert_eq!(
+            cursor_quota_pairs(&writes.baseline),
+            vec![("cursor_auto", 49.0), ("cursor_api", 48.0)]
+        );
+        assert_eq!(
+            cursor_quota_pairs(&writes.current),
+            vec![("cursor_auto", 50.0), ("cursor_api", 50.0)]
+        );
     }
 }

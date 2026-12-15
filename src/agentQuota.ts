@@ -367,6 +367,24 @@ export function currentLoginDeltas(
   return copy;
 }
 
+function isKnownQuotaReset(resetAt: number | null | undefined): resetAt is number {
+  return typeof resetAt === "number" && Number.isFinite(resetAt) && resetAt > 0;
+}
+
+function preferCursorBillingWindow(
+  old: AgentQuotaWindow,
+  candidate: AgentQuotaWindow
+): boolean {
+  const oldReset = isKnownQuotaReset(old.reset_at) ? old.reset_at : null;
+  const candidateReset = isKnownQuotaReset(candidate.reset_at) ? candidate.reset_at : null;
+  if (oldReset !== candidateReset) {
+    if (oldReset === null) return true;
+    if (candidateReset === null) return false;
+    return candidateReset > oldReset;
+  }
+  return candidate.used_pct > old.used_pct;
+}
+
 /** Deduplicate verified local samples taken in the same second. */
 export function mergeAgentQuotaSnapshots(local: AgentQuotaSnapshot[]): AgentQuotaSnapshot[] {
   const byKey = new Map<string, AgentQuotaSnapshot>();
@@ -394,7 +412,11 @@ export function mergeAgentQuotaSnapshots(local: AgentQuotaSnapshot[]): AgentQuot
     for (const window of previous.windows) windowMap.set(window.key, { ...window });
     for (const window of validWindows) {
       const old = windowMap.get(window.key);
-      if (!old || window.used_pct > old.used_pct) {
+      const replace = !old
+        || (window.key === "cursor_auto" || window.key === "cursor_api"
+          ? preferCursorBillingWindow(old, window)
+          : window.used_pct > old.used_pct);
+      if (replace) {
         windowMap.set(window.key, { ...window });
       }
     }

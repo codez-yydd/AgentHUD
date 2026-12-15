@@ -2051,6 +2051,90 @@ try {
   assert.equal(currentLoginDeltas(delta, { cursor: "c" }).cursor.cursor_total.pct, 5);
   assert.deepEqual(mergeAgentQuotaSnapshots([snapshot("cursor", 1, "cursor_auto", 99)]), []);
 
+  const cursorHistoryWindow = (key, used_pct, reset_at) => ({ key, used_pct, reset_at });
+  const cursorHistoryRow = (ts, windows, login_period = "same") => ({
+    source: "cursor", ts, plan_type: "pro", login_period, windows,
+  });
+  const cursorMidnight = 100_000;
+  const cursorNoon = cursorMidnight + 12 * 3_600_000;
+  const cursorResetOld = cursorMidnight + 11 * 3_600_000;
+  const cursorResetNew = cursorMidnight + 10 * 86_400_000;
+  const cursorOld = cursorHistoryRow(cursorMidnight, [
+    cursorHistoryWindow("cursor_auto", 48, cursorResetOld),
+    cursorHistoryWindow("cursor_api", 92, cursorResetOld),
+    cursorHistoryWindow("cursor_total", 70, cursorResetNew),
+  ]);
+  const cursorBaseline = cursorHistoryRow(cursorMidnight, [
+    cursorHistoryWindow("cursor_auto", 48, cursorResetNew),
+    cursorHistoryWindow("cursor_api", 48, cursorResetNew),
+    cursorHistoryWindow("cursor_total", 65, cursorResetNew),
+  ]);
+  const cursorNoonRow = cursorHistoryRow(cursorNoon, [
+    cursorHistoryWindow("cursor_auto", 49, cursorResetNew),
+    cursorHistoryWindow("cursor_api", 50, cursorResetNew),
+    cursorHistoryWindow("cursor_total", 75, cursorResetNew),
+  ]);
+  for (const rows of [
+    [cursorOld, cursorBaseline, cursorNoonRow],
+    [cursorBaseline, cursorOld, cursorNoonRow],
+  ]) {
+    const merged = mergeAgentQuotaSnapshots(rows);
+    assert.deepEqual(merged.map(row => row.ts), [cursorMidnight, cursorNoon]);
+    assert.deepEqual(merged[0].windows, [
+      cursorHistoryWindow("cursor_auto", 48, cursorResetNew),
+      cursorHistoryWindow("cursor_api", 48, cursorResetNew),
+      cursorHistoryWindow("cursor_total", 70, cursorResetNew),
+    ]);
+    const cursorDelta = calculateAgentQuotaDeltas(merged, cursorMidnight, cursorNoon + 1).cursor;
+    assert.equal(cursorDelta.cursor_auto.pct, 1);
+    assert.equal(cursorDelta.cursor_api.pct, 2);
+    assert.equal(cursorDelta.cursor_total.pct, 5);
+  }
+  const cursorSameResetLow = cursorHistoryRow(cursorMidnight, [
+    cursorHistoryWindow("cursor_auto", 40, cursorResetNew),
+    cursorHistoryWindow("cursor_api", 60, cursorResetNew),
+  ]);
+  const cursorSameResetHigh = cursorHistoryRow(cursorMidnight, [
+    cursorHistoryWindow("cursor_auto", 45, cursorResetNew),
+    cursorHistoryWindow("cursor_api", 55, cursorResetNew),
+  ]);
+  for (const rows of [
+    [cursorSameResetLow, cursorSameResetHigh],
+    [cursorSameResetHigh, cursorSameResetLow],
+  ]) {
+    const merged = mergeAgentQuotaSnapshots(rows);
+    assert.deepEqual(merged[0].windows, [
+      cursorHistoryWindow("cursor_auto", 45, cursorResetNew),
+      cursorHistoryWindow("cursor_api", 60, cursorResetNew),
+    ]);
+  }
+  const cursorUnknownHigh = cursorHistoryRow(cursorMidnight, [
+    cursorHistoryWindow("cursor_auto", 92, null),
+    cursorHistoryWindow("cursor_api", 92, null),
+  ]);
+  const cursorUnknownLow = cursorHistoryRow(cursorMidnight, [
+    cursorHistoryWindow("cursor_auto", 48, null),
+    cursorHistoryWindow("cursor_api", 48, null),
+  ]);
+  for (const rows of [
+    [cursorUnknownHigh, cursorUnknownLow],
+    [cursorUnknownLow, cursorUnknownHigh],
+  ]) {
+    const merged = mergeAgentQuotaSnapshots(rows);
+    assert.deepEqual(merged[0].windows, cursorUnknownHigh.windows);
+  }
+  const cursorKnown = cursorHistoryRow(cursorMidnight, [
+    cursorHistoryWindow("cursor_auto", 48, cursorResetNew),
+    cursorHistoryWindow("cursor_api", 48, cursorResetNew),
+  ]);
+  for (const rows of [
+    [cursorKnown, cursorUnknownHigh],
+    [cursorUnknownHigh, cursorKnown],
+  ]) {
+    const merged = mergeAgentQuotaSnapshots(rows);
+    assert.deepEqual(merged[0].windows, cursorKnown.windows);
+  }
+
   const gemini = (ts, login_period, values) => ({
     source: "gemini", ts, login_period, plan_type: "Workspace",
     windows: Object.entries(values).map(([key, used_pct]) => ({ key, used_pct, reset_at: null })),

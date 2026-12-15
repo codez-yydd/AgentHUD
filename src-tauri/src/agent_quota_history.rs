@@ -85,11 +85,9 @@ pub fn history_path() -> Result<PathBuf, String> {
     Ok(config_dir()?.join("agent_quota_history.jsonl"))
 }
 
-/// 追加一条快照。同一来源同一秒内的重复调用只保留第一条，
-/// 避免同一轮不同时间范围查询把同一份实时额度重复计入采样数。
-pub fn append_snapshot(snapshot: &AgentQuotaSnapshot) {
+fn sanitize_snapshot(snapshot: &AgentQuotaSnapshot) -> Option<AgentQuotaSnapshot> {
     if snapshot.source.trim().is_empty() {
-        return;
+        return None;
     }
     let mut sanitized = snapshot.clone();
     sanitized.windows.retain(|window| is_valid_used_pct(window.used_pct));
@@ -101,18 +99,49 @@ pub fn append_snapshot(snapshot: &AgentQuotaSnapshot) {
         && sanitized.message.is_none()
         && sanitized.grok_monthly.is_none()
     {
-        return;
+        return None;
     }
-    if let Err(e) = try_append(&sanitized) {
+    Some(sanitized)
+}
+
+/// 追加一条快照。同一来源同一秒内的重复调用只保留第一条，
+/// 避免同一轮不同时间范围查询把同一份实时额度重复计入采样数。
+pub fn append_snapshot(snapshot: &AgentQuotaSnapshot) {
+    let Some(snapshot) = sanitize_snapshot(snapshot) else {
+        return;
+    };
+    if let Err(e) = try_append(&snapshot) {
         eprintln!("[agenthud-agent-history] 写额度快照失败: {e}");
     }
 }
 
-fn try_append(snapshot: &AgentQuotaSnapshot) -> Result<(), String> {
+/// Cursor 合成的当日零点基线补录：只允许 Cursor 登录快照，普通采样不走这里。
+pub(crate) fn append_cursor_day_baseline(snapshot: &AgentQuotaSnapshot) {
+    if snapshot.source != "cursor" || snapshot.login_period.is_none() {
+        return;
+    }
+    let Some(snapshot) = sanitize_snapshot(snapshot) else {
+        return;
+    };
+    let result = (|| {
+        let _guard = append_lock()?;
+        let path = prepare_history_file()?;
+        let mut seen = lock_seen(&path)?;
+        append_cursor_day_baseline_at(&path, &snapshot, &mut seen)
+    })();
+    if let Err(e) = result {
+        eprintln!("[agenthud-agent-history] 写 Cursor 基线快照失败: {e}");
+    }
+}
+
+fn append_lock() -> Result<std::sync::MutexGuard<'static, ()>, String> {
     let append_lock = APPEND_LOCK.get_or_init(|| Mutex::new(()));
-    let _guard = append_lock
+    append_lock
         .lock()
-        .map_err(|_| "Agent 额度快照写入锁已中毒".to_string())?;
+        .map_err(|_| "Agent 额度快照写入锁已中毒".to_string())
+}
+
+fn prepare_history_file() -> Result<PathBuf, String> {
     let dir = config_dir()?;
     fs::create_dir_all(&dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
     let path = history_path()?;
@@ -121,10 +150,15 @@ fn try_append(snapshot: &AgentQuotaSnapshot) -> Result<(), String> {
     if path.exists() {
         ensure_trailing_newline(&path)?;
     }
+    Ok(path)
+}
 
+fn lock_seen(
+    path: &std::path::Path,
+) -> Result<std::sync::MutexGuard<'static, HashMap<String, SampleStamp>>, String> {
     let seen = LAST_TS_BY_SOURCE.get_or_init(|| {
         let mut values: HashMap<String, SampleStamp> = HashMap::new();
-        let _ = visit_history(&path, |old| {
+        let _ = visit_history(path, |old| {
             values
                 .entry(old.source)
                 .and_modify(|stamp| {
@@ -136,24 +170,77 @@ fn try_append(snapshot: &AgentQuotaSnapshot) -> Result<(), String> {
         });
         Mutex::new(values)
     });
-    let mut seen = seen
+    seen
         .lock()
-        .map_err(|_| "Agent 额度快照去重锁已中毒".to_string())?;
-    if seen.get(&snapshot.source).is_some_and(|stamp| duplicate(stamp, snapshot)) {
-        return Ok(());
-    }
+        .map_err(|_| "Agent 额度快照去重锁已中毒".to_string())
+}
 
+fn write_snapshot_line(path: &std::path::Path, snapshot: &AgentQuotaSnapshot) -> Result<(), String> {
     let line =
         serde_json::to_string(snapshot).map_err(|e| format!("序列化 Agent 额度快照失败: {e}"))?;
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&path)
+        .open(path)
         .map_err(|e| format!("打开 Agent 额度快照文件失败: {e}"))?;
-    writeln!(file, "{line}").map_err(|e| format!("写入 Agent 额度快照失败: {e}"))?;
+    writeln!(file, "{line}").map_err(|e| format!("写入 Agent 额度快照失败: {e}"))
+}
+
+fn mark_seen(seen: &mut HashMap<String, SampleStamp>, snapshot: &AgentQuotaSnapshot) {
     if seen.get(&snapshot.source).is_none_or(|stamp| snapshot.ts >= stamp.0) {
-        seen.insert(snapshot.source.clone(), (snapshot.ts, snapshot.login_period.clone()));
+        seen.insert(
+            snapshot.source.clone(),
+            (snapshot.ts, snapshot.login_period.clone()),
+        );
     }
+}
+
+fn try_append(snapshot: &AgentQuotaSnapshot) -> Result<(), String> {
+    let _guard = append_lock()?;
+    let path = prepare_history_file()?;
+    let mut seen = lock_seen(&path)?;
+    if seen.get(&snapshot.source).is_some_and(|stamp| duplicate(stamp, snapshot)) {
+        return Ok(());
+    }
+
+    write_snapshot_line(&path, snapshot)?;
+    mark_seen(&mut seen, snapshot);
+    Ok(())
+}
+
+/// 调用方持有写入锁：重读已落盘历史，只补 Cursor 基线中缺失的窗口。
+fn append_cursor_day_baseline_at(
+    path: &std::path::Path,
+    snapshot: &AgentQuotaSnapshot,
+    seen: &mut HashMap<String, SampleStamp>,
+) -> Result<(), String> {
+    if snapshot.windows.is_empty() {
+        return Ok(());
+    }
+    let mut missing = snapshot.windows.clone();
+    visit_history(path, |old| {
+        if old.source != snapshot.source
+            || old.login_period != snapshot.login_period
+            || !same_second(old.ts, snapshot.ts)
+        {
+            return;
+        }
+        missing.retain(|window| {
+            !old
+                .windows
+                .iter()
+                .any(|old_window| {
+                    old_window.key == window.key && old_window.reset_at == window.reset_at
+                })
+        });
+    })?;
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut filtered = snapshot.clone();
+    filtered.windows = missing;
+    write_snapshot_line(path, &filtered)?;
+    mark_seen(seen, &filtered);
     Ok(())
 }
 
@@ -653,6 +740,73 @@ mod tests {
             message: None,
             grok_monthly: None,
         }
+    }
+
+    #[test]
+    fn cursor_baseline_append_filters_persisted_windows_without_rewriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let day_start = 1_730_606_400_000;
+        let reset_at = day_start + 30 * 86_400_000;
+        let old_reset = reset_at + 86_400_000;
+        let mut baseline =
+            cursor_sample(day_start, "cursor_auto", 49.0, Some(reset_at));
+        baseline.login_period = Some("login-a".into());
+        baseline.windows.push(AgentQuotaWindow {
+            key: "cursor_api".into(),
+            used_pct: 48.0,
+            reset_at: Some(reset_at),
+        });
+
+        let mut auto = cursor_sample(day_start + 900, "cursor_auto", 49.0, Some(reset_at));
+        auto.login_period = Some("login-a".into());
+        let mut old_api = cursor_sample(day_start + 100, "cursor_api", 7.0, Some(old_reset));
+        old_api.login_period = Some("login-a".into());
+        let mut other_login =
+            cursor_sample(day_start + 200, "cursor_api", 7.0, Some(reset_at));
+        other_login.login_period = Some("login-b".into());
+        let mut other_source =
+            cursor_sample(day_start + 300, "cursor_api", 7.0, Some(reset_at));
+        other_source.login_period = Some("login-a".into());
+        other_source.source = "codex".into();
+        let existing = [auto, old_api, other_login, other_source];
+        let before = existing
+            .iter()
+            .map(|row| serde_json::to_string(row).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        fs::write(&path, &before).unwrap();
+
+        let mut seen = HashMap::new();
+        seen.insert("cursor".to_string(), (day_start, Some("login-a".to_string())));
+        assert!(duplicate(&seen["cursor"], &baseline));
+
+        append_cursor_day_baseline_at(&path, &baseline, &mut seen).unwrap();
+
+        let after = fs::read_to_string(&path).unwrap();
+        assert!(after.starts_with(&before));
+        let rows = after
+            .lines()
+            .map(|line| serde_json::from_str::<AgentQuotaSnapshot>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), existing.len() + 1);
+        assert_eq!(&rows[..existing.len()], &existing[..]);
+        let appended = rows.last().unwrap();
+        assert_eq!(appended.ts, day_start);
+        assert_eq!(appended.login_period.as_deref(), Some("login-a"));
+        assert_eq!(appended.source, "cursor");
+        assert_eq!(
+            appended.windows,
+            vec![AgentQuotaWindow {
+                key: "cursor_api".into(),
+                used_pct: 48.0,
+                reset_at: Some(reset_at),
+            }]
+        );
+
+        append_cursor_day_baseline_at(&path, &baseline, &mut seen).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), after);
     }
 
     #[test]
