@@ -4,6 +4,8 @@ import {
   claudeSpending,
   codexSampleInfo,
   cursorTotalOnly,
+  opencodeGoCredentialSource,
+  opencodeGoQuotaBadge,
   preferredPlanEntry,
 } from "./agentQuota";
 import type {
@@ -135,6 +137,8 @@ interface AgentSummary {
   tintBg: string;
   nameClass: string;
   badge?: string | null;
+  /** Local OpenCode Go badge keeps the cross-account hint in its tooltip. */
+  badgeTitle?: string | null;
   badgeClass: string;
   cost: number;
   tokens: number;
@@ -217,7 +221,7 @@ function SourceRow({
               {agent.name}
             </span>
             {agent.badge && (
-              <span className="p-tag" title={agent.badge}>
+              <span className="p-tag" title={agent.badgeTitle ?? agent.badge}>
                 {agent.badge}
               </span>
             )}
@@ -1106,6 +1110,10 @@ export function SummaryTab({
   const geminiQuota = providerQuota.gemini?.entries.find((e) => e.status === "ok");
   const minimaxQuotaEntry = preferredPlanEntry("minimax", providerQuota.minimax?.entries);
   const opencodeQuotaEntry = preferredPlanEntry("opencodego", providerQuota.opencodego?.entries);
+  const opencodeOrigin = opencodeQuotaEntry
+    ? opencodeGoCredentialSource(opencodeQuotaEntry.credentialId)
+    : null;
+  const opencodeBadge = opencodeGoQuotaBadge(opencodeOrigin, t);
   const planMetrics = (entry: ReturnType<typeof preferredPlanEntry>): AgentSummary["metrics"] =>
     entry?.windows.map(w => ({
       label: w.key === "hour5" ? t("common.hour5")
@@ -1304,12 +1312,8 @@ export function SummaryTab({
       tintBg: "rgba(249, 115, 22, 0.07)",
       nameClass: "text-orange-700",
       // 官方口径与本地估算需区分：本地估算是推算值，不能冒充官方额度
-      badge:
-        opencodeQuotaEntry?.status === "ok"
-          ? opencodeQuotaEntry.credentialId === "local"
-            ? t("summary.opencodeEstimated")
-            : t("summary.opencodeOfficial")
-          : null,
+      badge: opencodeBadge?.label ?? null,
+      badgeTitle: opencodeBadge?.title ?? null,
       badgeClass: "bg-orange-500/12 text-orange-700",
       cost: opencodeCostRaw,
       tokens: opencodeTokens,
@@ -1813,7 +1817,7 @@ export function SummaryTab({
                     {a.name}
                   </span>
                   {a.badge && (
-                    <span className="p-tag" title={a.badge}>
+                    <span className="p-tag" title={a.badgeTitle ?? a.badge}>
                       {a.badge}
                     </span>
                   )}

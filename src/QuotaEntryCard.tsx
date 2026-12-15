@@ -9,6 +9,8 @@
 import {
   claudeSpending,
   isExpiredProviderQuotaWindow,
+  opencodeGoCredentialSource,
+  opencodeGoQuotaBadge,
   providerWindowLabel,
 } from "./agentQuota";
 import { useState, type ReactNode } from "react";
@@ -150,22 +152,16 @@ function QuotaEntryCardContent({
 }: QuotaEntryCardProps & { nowMs?: number }) {
   const { t } = useI18n();
   const localGrokLogin = provider === "grok" && entry.credentialId === "local";
-  const opencodeId = typeof entry.credentialId === "string" ? entry.credentialId : "";
-  const opencodeLocal = provider === "opencodego" && opencodeId === "local";
-  const opencodeManualId =
-    provider === "opencodego" &&
-    opencodeId.trim().length > 0 &&
-    opencodeId.trim() !== "local";
-  const opencodeOrigin =
-    provider === "opencodego" && entry.status === "ok"
-      ? (opencodeLocal ? "local" : opencodeManualId ? "official" : null)
-      : null;
+  const opencodeSource = provider === "opencodego"
+    ? opencodeGoCredentialSource(entry.credentialId)
+    : null;
+  const opencodeLocal = opencodeSource === "local";
+  const opencodeOrigin = entry.status === "ok" ? opencodeSource : null;
+  const opencodeBadge = opencodeGoQuotaBadge(opencodeOrigin, t);
   const opencodeLocalPending =
-    provider === "opencodego" && opencodeLocal && entry.status === "pending";
+    opencodeLocal && entry.status === "pending";
   const displayTitle =
-    provider === "opencodego" && opencodeLocal
-      ? OPENCODE_GO_BRAND
-      : entry.label;
+    opencodeLocal ? OPENCODE_GO_BRAND : entry.label;
   const badge = statusBadge(entry.status, localGrokLogin);
   const isError = entry.status === "error" || entry.status === "expired";
   // 状态点语义与状态胶囊一致：error 红 / expired 琥珀，正常态保持品牌色
@@ -357,16 +353,13 @@ function QuotaEntryCardContent({
       dot={dotColor}
       chips={
         <>
-          {opencodeOrigin && (
+          {opencodeOrigin && opencodeBadge && (
             <span
               className="p-tag"
               data-quota-source={opencodeOrigin}
+              title={opencodeBadge.title ?? undefined}
             >
-              {t(
-                opencodeOrigin === "local"
-                  ? "summary.opencodeEstimated"
-                  : "summary.opencodeOfficial"
-              )}
+              {opencodeBadge.label}
             </span>
           )}
           {provider === "grok" && (

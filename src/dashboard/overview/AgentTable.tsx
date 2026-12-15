@@ -1,4 +1,4 @@
-import { codexSampleInfo, isGeminiModel } from "../../agentQuota";
+import { codexSampleInfo, isGeminiModel, opencodeGoQuotaBadge } from "../../agentQuota";
 /**
  * Agent 统计表：每个 Agent 一行——图标/名称、今日 Token、范围内 Token、
  * 范围内成本、周额度剩余%（取不到显示 "--"）、5 小时窗口剩余%（无该窗口
@@ -17,7 +17,7 @@ import { codexSampleInfo, isGeminiModel } from "../../agentQuota";
 import { Fragment, useId, useState } from "react";
 import { BrandIcon } from "../../BrandIcon";
 import { quotaPercentText, formatCost, formatResetStamp, formatTokensLocale } from "../../format";
-import { useI18n } from "../../i18n";
+import { type TFn, useI18n } from "../../i18n";
 import { remainingGradient, remainingTextColor } from "../../widgets";
 import type { Currency } from "../../types";
 import type { CodexModeView } from "../../codexUsage";
@@ -162,8 +162,8 @@ export function AgentTable({
                           <QuotaCell row={row} />
                         </td>
                         <td className="db-table__quota--compact">
-                          {row.quota?.window === "hour5" && row.quota.localEstimate && (
-                            <div className="db-quota__label">{t("summary.opencodeEstimated")}</div>
+                          {row.quota?.window === "hour5" && row.quota.opencodeOrigin && (
+                            <QuotaSourceLabel origin={row.quota.opencodeOrigin} t={t} />
                           )}
                           {row.quota?.window === "hour5" && row.quota.codexSample?.origin === "rollout" && (
                             <div className="db-quota__label">{codexSampleInfo(row.quota.codexSample, t)?.label}</div>
@@ -268,7 +268,9 @@ function QuotaCell({ row }: { row: AgentRow }) {
   const showMonthlyReset = monthlyResetAt != null && monthlyResetAt > Date.now();
   return (
     <div className="db-quota" title={sample?.warning ?? sample?.label}>
-      {row.quota.localEstimate && <div className="db-quota__label">{t("summary.opencodeEstimated")}</div>}
+      {row.quota.opencodeOrigin && (
+        <QuotaSourceLabel origin={row.quota.opencodeOrigin} t={t} />
+      )}
       {sample?.warning && <div className="db-quota__label">{sample.label}</div>}
       <div className="db-quota__row">
         <span
@@ -329,6 +331,21 @@ function QuotaCell({ row }: { row: AgentRow }) {
       )}
     </div>
   );
+}
+
+function QuotaSourceLabel({
+  origin,
+  t,
+}: {
+  origin: "local" | "official";
+  t: TFn;
+}) {
+  const badge = opencodeGoQuotaBadge(origin, t);
+  return badge ? (
+    <div className="db-quota__label" title={badge.title ?? undefined}>
+      {badge.label}
+    </div>
+  ) : null;
 }
 
 /**

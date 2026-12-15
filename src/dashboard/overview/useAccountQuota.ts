@@ -1,7 +1,7 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { CREDENTIALS_CHANGED_EVENT } from "../../agentVisibility";
-import { preferredPlanEntry } from "../../agentQuota";
+import { opencodeGoCredentialSource, preferredPlanEntry } from "../../agentQuota";
 import { fetchProviderQuota, getQuotaHistory, hasProviderCredentials } from "../../api";
 import type { ProviderQuotaEntry, QuotaSnapshot } from "../../types";
 import { addLocalDays, QUOTA_LOOKBACK_DAYS, startOfLocalDay } from "./model";
@@ -39,6 +39,10 @@ type PlanProvider = "opencodego" | "minimax";
 export function providerQuotaFrom(provider: PlanProvider, entries: ProviderQuotaEntry[]): QuotaInfo | null {
   const entry = preferredPlanEntry(provider, entries);
   if (!entry) return null;
+  const opencodeOrigin = provider === "opencodego"
+    ? opencodeGoCredentialSource(entry.credentialId)
+    : null;
+  if (provider === "opencodego" && !opencodeOrigin) return null;
   const allowance = (key: string) => {
     const w = entry.windows.find(w => w.key === key);
     return w ? { remainingPct: 100 - w.usedPercent, resetAt: w.resetsAt ?? null } : null;
@@ -51,7 +55,8 @@ export function providerQuotaFrom(provider: PlanProvider, entries: ProviderQuota
   return {
     ...main,
     window: weekly ? "weekly" : monthly ? "monthly" : "hour5",
-    localEstimate: provider === "opencodego" && entry.credentialId === "local",
+    localEstimate: opencodeOrigin === "local",
+    opencodeOrigin,
     hour5,
     monthly: weekly ? monthly : null,
   };

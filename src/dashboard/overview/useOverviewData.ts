@@ -52,6 +52,7 @@ import {
   dashboardQuotaKind,
   isValidCursorWeek,
   type DashboardQuotaKind,
+  type OpencodeGoOrigin,
 } from "../../agentQuota";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
@@ -234,6 +235,8 @@ export interface QuotaInfo {
   /** 窗口语义：weekly = 周额度；billing = 账单周期（Cursor） */
   window: DashboardQuotaKind;
   localEstimate?: boolean;
+  /** OpenCode Go selected live credential source; null for every other source. */
+  opencodeOrigin?: OpencodeGoOrigin | null;
   codexSample?: Pick<CodexRateLimits, "origin" | "observed_at">;
   /** 5 小时窗口剩余（快照 / provider quota 有该窗口时给出，否则 null） */
   hour5?: Hour5Info | null;

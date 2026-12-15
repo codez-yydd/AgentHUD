@@ -93,6 +93,7 @@ import {
   ANCHOR_MAX_AGE_MS,
   calculateAgentQuotaDeltas,
   currentLoginDeltas,
+  hasValidPercentageQuota,
   mergeAgentQuotaSnapshots,
   latestQuotaAnchors,
   todayStartMs,
@@ -2545,17 +2546,6 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
           balance.currency.trim().length > 0;
       });
     };
-    const hasValidPercentageQuota = (provider: "minimax" | "opencodego") => {
-      const entries = providerQuotaRef.current[provider]?.entries ?? [];
-      return entries.length > 0 && entries.every((entry) =>
-        entry.status === "ok" && entry.windows.length > 0 &&
-        entry.windows.every((window) => {
-          const pct = window.usedPercent;
-          return typeof pct === "number" && Number.isFinite(pct) &&
-            pct >= 0 && pct <= 100;
-        })
-      );
-    };
     const tick = (initial = false) => {
       // 窗口隐藏时跳过本轮刷新（内存压降专项，恢复可见由下方补刷 effect 兜底）
       if (isDocHidden()) return;
@@ -2570,7 +2560,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
           (provider === "deepseek"
             ? hasValidDeepSeekBalance()
             : (provider === "minimax" || provider === "opencodego") &&
-              hasValidPercentageQuota(provider))) {
+              hasValidPercentageQuota(provider, providerQuotaRef.current[provider]?.entries))) {
           continue;
         }
         void refreshProviderQuota(provider);

@@ -27,6 +27,8 @@ try {
   assert.equal(hasRemoteUsage({ overall: { requests: 0, total_tokens: 100 } }), true);
   const {
     cursorTotalOnly, claudeModelWindows, claudeSpending, isExpiredProviderQuotaWindow,
+    preferredPlanEntry, opencodeGoCredentialSource, opencodeGoQuotaBadge,
+    hasValidPercentageQuota,
   } = await server.ssrLoadModule("/src/agentQuota.ts");
   const { mergeAgentQuotaSnapshots, calculateAgentQuotaDeltas, currentLoginDeltas } = await server.ssrLoadModule("/src/agentQuota.ts");
   const [
@@ -299,10 +301,12 @@ try {
   assert.equal(monthlyGo.window, "monthly");
   assert.equal(monthlyGo.remainingPct, 75);
   assert.equal(monthlyGo.localEstimate, false);
+  assert.equal(monthlyGo.opencodeOrigin, "official");
   assert.equal(monthlyGo.monthly, null);
   assert.equal(monthlyGo.hour5, null);
   const localGo = providerQuotaFrom("opencodego", [estimate, expired]);
   assert(localGo.localEstimate);
+  assert.equal(localGo.opencodeOrigin, "local");
   assert.equal(localGo.monthly.remainingPct, 85);
   assert.equal(providerQuotaFrom("opencodego", [plan("a", { hour5: 0.5 })]).hour5.remainingPct, 99.5);
   assert.equal(providerQuotaFrom("opencodego", [plan("a", { weekly: 40 }, "pending")]), null);
@@ -329,10 +333,133 @@ try {
   assert.equal(planOnly.perAgent.length, 0);
   assert.equal(mini.window, "hour5");
   assert.equal(mini.localEstimate, false);
+  assert.equal(mini.opencodeOrigin, null);
   assert.equal(mini.hour5.remainingPct, 100);
   assert(providerRefreshFailed([estimate, expired], true));
   assert(providerRefreshFailed([plan("b", {}, "error")], false));
   assert(providerRefreshFailed([], true));
+
+  // OpenCode Go provenance is exact: only "local" or a clean non-empty manual
+  // ID is trusted. Missing, non-string, whitespace-only and edge-padded IDs
+  // stay unknown; never infer from labels, messages or ID shape.
+  for (const [id, origin] of [
+    ["local", "local"], ["key", "official"], ["key name", "official"], ["LOCAL", "official"],
+    ["", null], ["   ", null], [" local", null], ["local ", null], [" key ", null],
+    [undefined, null], [null, null], [42, null],
+  ]) {
+    assert.equal(opencodeGoCredentialSource(id), origin,
+      `OpenCode Go source misclassified ${JSON.stringify(id)}`);
+  }
+  for (const [lang, expected] of [
+    [zh, ["本地估算", "本机 OpenCode Go 会话的估算可能包含其他账号的用量"]],
+    [en, ["Local estimate", "Estimates from OpenCode Go sessions on this device may include usage from other accounts."]],
+  ]) {
+    const t = key => lang[key];
+    const local = opencodeGoQuotaBadge("local", t);
+    assert.deepEqual([local.label, local.title], expected);
+    const official = opencodeGoQuotaBadge("official", t);
+    assert.equal(official.label, lang["summary.opencodeOfficial"]);
+    assert.equal(official.title, null);
+    assert.equal(opencodeGoQuotaBadge("alien", t), null);
+  }
+
+  // Local 25% must beat a 79% entry whose manual credential ID is missing/invalid.
+  const invalidManual = {
+    ...plan(undefined, { hour5: 79 }),
+    label: "本地估算",
+    message: "本地估算",
+  };
+  const localFallback = providerQuotaFrom("opencodego", [invalidManual, plan("local", { hour5: 25 })]);
+  assert.equal(localFallback.opencodeOrigin, "local");
+  assert.equal(localFallback.localEstimate, true);
+  assert.equal(localFallback.remainingPct, 75);
+  assert.equal(providerQuotaFrom("opencodego", [invalidManual]), null);
+  assert.equal(preferredPlanEntry("opencodego", [invalidManual]), undefined);
+  for (const invalidId of ["", "   ", " local", "local ", " key ", 7, null, undefined]) {
+    const bad = { ...plan(invalidId, { hour5: 79 }), label: "本地估算" };
+    const selected = providerQuotaFrom("opencodego", [bad, plan("local", { hour5: 25 })]);
+    assert.equal(selected.opencodeOrigin, "local");
+    assert.equal(selected.remainingPct, 75);
+    assert.equal(preferredPlanEntry("opencodego", [bad]), undefined);
+  }
+
+  // First valid manual account wins; local is only a fallback and windows
+  // can never be combined across accounts.
+  const officialFirst = providerQuotaFrom("opencodego", [
+    plan("local", { hour5: 25 }),
+    plan("manual-a", { hour5: 79 }),
+  ]);
+  assert.equal(officialFirst.opencodeOrigin, "official");
+  assert.equal(officialFirst.remainingPct, 21);
+  const manualA = plan("account-a", { hour5: 10 });
+  const manualB = plan("account-b", { weekly: 20, monthly: 30 });
+  const selectedManual = preferredPlanEntry("opencodego", [manualA, manualB]);
+  assert.equal(selectedManual.credentialId, "account-a");
+  assert.deepEqual(selectedManual.windows.map(w => w.key), ["hour5"]);
+  const selectedManualQuota = providerQuotaFrom("opencodego", [manualA, manualB]);
+  assert.equal(selectedManualQuota.window, "hour5");
+  assert.equal(selectedManualQuota.monthly, null);
+  const skippedManual = preferredPlanEntry("opencodego", [
+    plan(" bad ", { hour5: 79 }),
+    plan("manual-b", { weekly: 50 }),
+    plan("local", { hour5: 25 }),
+  ]);
+  assert.equal(skippedManual.credentialId, "manual-b");
+
+  // No qualified reading, invalid percentages and pending/error rows do not
+  // produce a quota; valid 0/100 readings remain usable.
+  assert.equal(providerQuotaFrom("opencodego", [
+    plan("local", { hour5: NaN, weekly: 101, monthly: -1 }),
+    plan("", { hour5: 79 }),
+  ]), null);
+  const edge = providerQuotaFrom("opencodego", [
+    plan("manual-edge", { hour5: 0, weekly: 100, monthly: 0 }),
+  ]);
+  assert.equal(edge.opencodeOrigin, "official");
+  assert.equal(edge.window, "weekly");
+  assert.equal(edge.remainingPct, 0);
+  assert.equal(edge.hour5.remainingPct, 100);
+  assert.equal(edge.monthly.remainingPct, 100);
+  assert.equal(providerQuotaFrom("opencodego", [
+    plan("local", { hour5: 25 }, "pending"),
+  ]), null);
+  assert.equal(providerQuotaFrom("opencodego", [
+    plan("manual", { hour5: 25 }, "error"),
+  ]), null);
+
+  // The 5.5s startup dedupe must not treat an OpenCode cache with untrusted
+  // provenance as complete; MiniMax keeps its existing source-agnostic rule.
+  assert.equal(hasValidPercentageQuota("opencodego", [
+    plan("local", { hour5: 0 }),
+    plan("manual", { weekly: 100 }),
+  ]), true);
+  assert.equal(hasValidPercentageQuota("opencodego", [
+    plan("", { hour5: 79 }),
+  ]), false);
+  assert.equal(hasValidPercentageQuota("opencodego", [
+    plan("local", { hour5: 25 }),
+    plan(undefined, { hour5: 79 }),
+  ]), false);
+  assert.equal(hasValidPercentageQuota("opencodego", [
+    plan("local", { hour5: 101 }),
+  ]), false);
+  assert.equal(hasValidPercentageQuota("opencodego", [
+    plan("local", { hour5: 25 }, "pending"),
+  ]), false);
+  assert.equal(hasValidPercentageQuota("opencodego", []), false);
+  assert.equal(hasValidPercentageQuota("minimax", [
+    plan(undefined, { interval: 0 }),
+  ]), true);
+  assert.equal(hasValidPercentageQuota("minimax", [
+    plan("anything", { interval: 100 }),
+  ]), true);
+  const minimaxCompat = providerQuotaFrom("minimax", [
+    plan("local", { interval: 10 }),
+    plan("manual-mini", { weekly: 20 }),
+  ]);
+  assert.equal(minimaxCompat.window, "weekly");
+  assert.equal(minimaxCompat.remainingPct, 80);
+  assert.equal(minimaxCompat.localEstimate, false);
   assert(!providerRefreshFailed([], false));
   assert(!providerRefreshFailed([official], true));
   assert(providerRefreshFailed([plan("fuel", { fuel: 50 })], true, "longcat"));
@@ -626,13 +753,14 @@ try {
   }
   const [
     { I18nProvider }, { QuotaEntryCard }, { CursorPanelContent }, { cursorSummaryQuota },
-    { InstrumentCard },
+    { InstrumentCard }, { AgentTable },
   ] = await Promise.all([
     server.ssrLoadModule("/src/i18n/index.tsx"),
     server.ssrLoadModule("/src/QuotaEntryCard.tsx"),
     server.ssrLoadModule("/src/CursorPanel.tsx"),
     server.ssrLoadModule("/src/SummaryTab.tsx"),
     server.ssrLoadModule("/src/dashboard/quota/InstrumentCard.tsx"),
+    server.ssrLoadModule("/src/dashboard/overview/AgentTable.tsx"),
   ]);
   const { formatResetStamp } = await server.ssrLoadModule("/src/format.ts");
   const [{ CopilotQuotaSection, CopilotQuotaReading }, { copilotErrorCode, copilotQuotaNote }, { CopilotQuotaCard, CopilotQuotaMeters }] = await Promise.all([
@@ -1895,6 +2023,7 @@ try {
     assert.ok(localHtml.includes(`>${agents.OPENCODE_GO_BRAND}</span>`) &&
       localHtml.includes(lang["summary.opencodeEstimated"]) &&
       localHtml.includes(lang["summary.opencodeLocalRisk"]) &&
+      localHtml.includes(`title="${lang["summary.opencodeLocalRisk"]}"`) &&
       localHtml.includes('data-quota-source="local"') &&
       localHtml.split(lang["summary.opencodeEstimated"]).length - 1 === 1,
     `${locale} OpenCode local estimate was not identified`);
@@ -1913,14 +2042,22 @@ try {
       officialHtml.split(lang["summary.opencodeOfficial"]).length - 1 === 1 &&
       !officialHtml.includes(lang["summary.opencodeLocalRisk"]),
     `${locale} OpenCode official Key remark/source changed`);
-    for (const credentialId of [undefined, "", "   "]) {
+    const spacedManual = renderWithLocale(QuotaEntryCard, {
+      provider: "opencodego", accent: "#f97316",
+      entry: opencodeEntry("key name"),
+    }, locale);
+    assert.ok(spacedManual.includes(lang["summary.opencodeOfficial"]) &&
+      spacedManual.includes('data-quota-source="official"'),
+    `${locale} OpenCode manual ID with an interior space was not official`);
+    for (const credentialId of [undefined, "", "   ", " key ", " local ", "local ", " local", 42, null]) {
       const missing = renderWithLocale(QuotaEntryCard, {
         provider: "opencodego", accent: "#f97316",
         entry: opencodeEntry(credentialId),
       }, locale);
       assert.ok(!missing.includes("data-quota-source") &&
+        !missing.includes(`>${agents.OPENCODE_GO_BRAND}</span>`) &&
         !missing.includes(lang["summary.opencodeOfficial"]),
-      `${locale} OpenCode missing credential id was labeled official`);
+      `${locale} OpenCode untrusted credential id was labeled official/local`);
     }
     for (const credentialId of ["local", "key"]) {
       for (const [status, message] of [
@@ -2042,6 +2179,57 @@ try {
     !alienCard.includes(en["summary.opencodeEstimated"]) &&
     !alienCard.includes(en["summary.opencodeLocalRisk"]),
   "Unknown OpenCode origin was rendered with a source badge");
+
+  const agentTableRow = (quota) => ({
+    id: "opencodego", label: "OpenCode", color: "#f97316",
+    todayTokens: 0, rangeTokens: 0, rangeRequests: 0,
+    rangeCostUsd: 0, rangeCostCny: 0, remoteRangeTokens: 0, quota,
+  });
+  const localHour5Quota = {
+    remainingPct: 63, resetAt: null, window: "hour5",
+    localEstimate: true, opencodeOrigin: "local",
+    hour5: { remainingPct: 63, resetAt: null }, monthly: null,
+  };
+  const officialHour5Quota = {
+    remainingPct: 63, resetAt: null, window: "hour5",
+    localEstimate: false, opencodeOrigin: "official",
+    hour5: { remainingPct: 63, resetAt: null }, monthly: null,
+  };
+  const localWeeklyQuota = {
+    remainingPct: 75, resetAt: null, window: "weekly",
+    localEstimate: true, opencodeOrigin: "local",
+    hour5: { remainingPct: 63, resetAt: null },
+    monthly: { remainingPct: 80, resetAt: null },
+  };
+  const officialWeeklyQuota = {
+    remainingPct: 75, resetAt: null, window: "weekly",
+    localEstimate: false, opencodeOrigin: "official",
+    hour5: { remainingPct: 63, resetAt: null },
+    monthly: { remainingPct: 80, resetAt: null },
+  };
+  for (const [locale, lang] of [["zh", zh], ["en", en]]) {
+    for (const [quota, expectedKey] of [
+      [localHour5Quota, "summary.opencodeEstimated"],
+      [officialHour5Quota, "summary.opencodeOfficial"],
+      [localWeeklyQuota, "summary.opencodeEstimated"],
+      [officialWeeklyQuota, "summary.opencodeOfficial"],
+    ]) {
+      const html = renderWithLocale(AgentTable, {
+        rows: [agentTableRow(quota)], currency: "cny",
+      }, locale);
+      const label = lang[expectedKey];
+      assert.equal(html.split(label).length - 1, 1,
+        `${locale} AgentTable repeated or omitted OpenCode source label`);
+      const otherLabel = expectedKey === "summary.opencodeEstimated"
+        ? lang["summary.opencodeOfficial"]
+        : lang["summary.opencodeEstimated"];
+      assert.ok(!html.includes(otherLabel),
+        `${locale} AgentTable showed both OpenCode source labels`);
+      assert.equal(html.includes(`title="${lang["summary.opencodeLocalRisk"]}"`),
+        expectedKey === "summary.opencodeEstimated",
+        `${locale} AgentTable local badge lost or leaked the cross-account hint`);
+    }
+  }
 
   for (const lang of [zh, en]) {
     assert.equal(windowLabel(k => lang[k], "qoder_org"), lang["credentials.windowTitle.qoder_org"]);

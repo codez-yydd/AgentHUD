@@ -80,6 +80,49 @@ export function codexSampleInfo(
   };
 }
 
+export type OpencodeGoOrigin = "local" | "official";
+
+/** OpenCode Go live credential provenance. IDs are never inferred from labels,
+ * messages or their shape; edge whitespace and missing IDs are untrusted. */
+export function opencodeGoCredentialSource(credentialId: unknown): OpencodeGoOrigin | null {
+  if (credentialId === "local") return "local";
+  if (typeof credentialId !== "string" || credentialId.length === 0) return null;
+  if (credentialId.trim() !== credentialId) return null;
+  return "official";
+}
+
+/** Reuse the same source labels and local cross-account hint everywhere. */
+export function opencodeGoQuotaBadge(
+  origin: OpencodeGoOrigin | null | undefined,
+  t: TFn
+): { label: string; title: string | null } | null {
+  if (origin !== "local" && origin !== "official") return null;
+  return {
+    label: t(origin === "local" ? "summary.opencodeEstimated" : "summary.opencodeOfficial"),
+    title: origin === "local" ? t("summary.opencodeLocalRisk") : null,
+  };
+}
+
+/** Complete percentage cache gate used by the startup dedupe. OpenCode Go
+ * entries additionally need a trusted local/manual provenance. */
+export function hasValidPercentageQuota(
+  provider: "opencodego" | "minimax",
+  entries: ProviderQuotaEntry[] = []
+): boolean {
+  return entries.length > 0 && entries.every((entry) => {
+    if (
+      provider === "opencodego" &&
+      opencodeGoCredentialSource(entry.credentialId) === null
+    ) {
+      return false;
+    }
+    return entry.status === "ok" && entry.windows.length > 0 &&
+      entry.windows.every((window) =>
+        window.usedPercent != null && isValidUsedPct(window.usedPercent)
+      );
+  });
+}
+
 /** OpenCode may return local estimates before the official Go reading.
  * Keep the selected account's windows together, even if another has more. */
 export function preferredPlanEntry(provider: "opencodego" | "minimax", entries: ProviderQuotaEntry[] = []) {
@@ -90,6 +133,13 @@ export function preferredPlanEntry(provider: "opencodego" | "minimax", entries: 
     const windows = entry.windows.filter((w): w is ProviderQuotaWindow & { usedPercent: number } =>
       keys.includes(w.key) && w.usedPercent != null && isValidUsedPct(w.usedPercent));
     if (!windows.length) continue;
+    if (provider === "opencodego") {
+      const origin = opencodeGoCredentialSource(entry.credentialId);
+      if (!origin) continue;
+      if (origin === "official") return { ...entry, windows };
+      local ??= { ...entry, windows };
+      continue;
+    }
     if (entry.credentialId !== "local") return { ...entry, windows };
     local ??= { ...entry, windows };
   }
