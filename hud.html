@@ -607,11 +607,46 @@
         border: 1px solid rgba(255, 255, 255, 0.08);
         border-radius: 5px;
       }
+      .hud-source {
+        flex: none;
+        padding: 2px 5px;
+        border-radius: 5px;
+        font-size: 9px;
+        font-weight: 650;
+        line-height: 1.1;
+        letter-spacing: 0.02em;
+        white-space: nowrap;
+        color: #c7cbd2;
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        background: rgba(255, 255, 255, 0.055);
+      }
+      .hud-source[data-origin="local"] {
+        color: #e6c47f;
+        border-color: rgba(230, 196, 127, 0.24);
+        background: rgba(230, 196, 127, 0.11);
+      }
+      .hud-source[data-origin="official"] {
+        color: #8fbfff;
+        border-color: rgba(96, 160, 255, 0.26);
+        background: rgba(96, 160, 255, 0.1);
+      }
       .hud-card-sub {
         margin-top: 3px;
         font-size: 10.5px;
         color: #7f858d;
         white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .hud-card-sub.has-origin {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+      }
+      .hud-card-account {
+        flex: 0 1 auto;
+        min-width: 0;
         overflow: hidden;
         text-overflow: ellipsis;
       }
@@ -668,6 +703,18 @@
         font-size: 10px;
         line-height: 1.45;
         color: #7d838c;
+      }
+      .hud-source-note {
+        margin-top: 10px;
+        padding: 8px 10px;
+        border: 1px solid rgba(230, 196, 127, 0.18);
+        border-radius: 9px;
+        background: rgba(230, 196, 127, 0.07);
+        color: #d8c08b;
+        font-size: 10px;
+        line-height: 1.45;
+        white-space: normal;
+        overflow-wrap: anywhere;
       }
       /* 余额行（余额型条目 dsh = DeepSeek 官方余额）：与额度行同款的
          卡片内区块，头行「官方余额 + 金额」，体行「赠送 x · 充值 y」 */

@@ -42,6 +42,9 @@ try {
   const {
     findHudAgent, hasMultipleHudAccounts, hudAgentKey, orderHudAgents,
   } = await server.ssrLoadModule("/src/hudAgentIdentity.ts");
+  const {
+    hudAccountDisplay, hudOpencodeGoOrigin,
+  } = await server.ssrLoadModule("/src/hudOpencodeOrigin.ts");
   const [
     { agentQuotasFrom, overviewLedger, codexQuotaFromRate, overviewQuotaSources, loadOverview },
     { providerQuotaFrom, zaiQuotaFrom, nextProviderQuotaResetAt }, { changedLoginSources }, { buildAgentRows, scopeView },
@@ -373,6 +376,108 @@ try {
     assert.equal(official.title, null);
     assert.equal(opencodeGoQuotaBadge("alien", t), null);
   }
+
+  // HUD provenance uses only the raw Rust id prefix/suffix plus a live quota
+  // window. Account text cannot promote an official entry to local or local to
+  // official; other services, placeholders, expired windows and balance-only
+  // records stay neutral.
+  const originNow = 1_700_000_000_000;
+  const originQuota = (resetAt = null, usedPct = 44) => ({ resetAt, usedPct });
+  const originAgent = (overrides = {}) => ({
+    id: "opencodego:local",
+    source: "opencodego",
+    account: "本地估算",
+    quotas: [originQuota()],
+    ...overrides,
+  });
+  assert.equal(hudOpencodeGoOrigin(originAgent(), originNow), "local");
+  assert.equal(hudOpencodeGoOrigin(originAgent({
+    id: "opencodego:manual-a", account: "本地估算",
+  }), originNow), "official");
+  assert.equal(hudOpencodeGoOrigin(originAgent({
+    id: "opencodego:local", account: "官方",
+  }), originNow), "local");
+  assert.equal(hudOpencodeGoOrigin(originAgent({
+    id: "opencodego:mystery-credential", account: "mystery",
+  }), originNow), "official");
+  assert.equal(hudOpencodeGoOrigin(originAgent({
+    id: "opencodego:local:extra",
+  }), originNow), "official");
+  for (const id of [
+    "opencodego", "opencodego:", "opencodego:   ", undefined, null, "",
+    "   ", " opencodego:local", "opencodego:local ",
+    "opencodego: local", 42,
+  ]) {
+    assert.equal(hudOpencodeGoOrigin(originAgent({ id }), originNow), null,
+      `HUD OpenCode Go origin accepted malformed id ${JSON.stringify(id)}`);
+  }
+  assert.equal(hudOpencodeGoOrigin(originAgent({
+    source: "minimax", id: "opencodego:local",
+  }), originNow), null);
+  assert.equal(hudOpencodeGoOrigin(originAgent({
+    source: "minimax", id: "minimax:local",
+  }), originNow), null);
+  assert.equal(hudOpencodeGoOrigin(originAgent({
+    source: "opencodego", id: "minimax:local",
+  }), originNow), null);
+  assert.equal(hudOpencodeGoOrigin(originAgent({
+    source: "unknown", id: "opencodego:local",
+  }), originNow), null);
+  assert.equal(hudOpencodeGoOrigin(originAgent({
+    quotas: [originQuota(originNow - 1)],
+  }), originNow), null);
+  assert.equal(hudOpencodeGoOrigin(originAgent({
+    quotas: [originQuota(originNow)],
+  }), originNow), null);
+  assert.equal(hudOpencodeGoOrigin(originAgent({
+    status: "usage",
+  }), originNow), null);
+  assert.equal(hudOpencodeGoOrigin(originAgent({
+    status: "unavailable",
+  }), originNow), null);
+  assert.equal(hudOpencodeGoOrigin(originAgent({
+    quotas: [], balance: { available: 10 },
+  }), originNow), null);
+  assert.deepEqual([
+    hudOpencodeGoOrigin(originAgent(), originNow),
+    hudOpencodeGoOrigin(originAgent({
+      id: "opencodego:manual-a", account: "官方",
+    }), originNow),
+    hudOpencodeGoOrigin(originAgent({
+      id: "opencodego:expired", quotas: [originQuota(originNow - 1)],
+    }), originNow),
+  ], ["local", "official", null]);
+  assert.equal(hudAccountDisplay(originAgent({
+    account: "本地估算",
+  })), null, "local fixed note was not removed");
+  assert.equal(hudAccountDisplay(originAgent({
+    account: "本地估算", status: "usage",
+  })), null, "expired/placeholder local fixed note was not removed");
+  assert.equal(hudAccountDisplay(originAgent({
+    account: "本地估算", quotas: [originQuota(originNow - 1)],
+  })), null, "expired local fixed note was not removed");
+  assert.deepEqual(hudAccountDisplay(originAgent({
+    id: "opencodego:manual-a", account: "本地估算",
+  })), { text: "本地估算", named: true },
+  "official custom local-looking name was not marked as an account name");
+  assert.deepEqual(hudAccountDisplay(originAgent({
+    id: "opencodego:manual-a", account: "Official",
+  })), { text: "Official", named: true },
+  "official custom source-like name was not marked as an account name");
+  assert.deepEqual(hudAccountDisplay(originAgent({
+    id: "opencodego:local", account: "官方",
+  })), { text: "官方", named: true },
+  "local custom source-like name was not marked as an account name");
+  assert.deepEqual(hudAccountDisplay(originAgent({
+    id: "opencodego:manual-a", account: "工作账号",
+  })), { text: "工作账号", named: false });
+  assert.deepEqual(hudAccountDisplay({
+    source: "minimax", id: "minimax:local", account: "本地估算",
+  }), { text: "本地估算", named: false },
+  "other services had their account notes rewritten");
+  assert.equal(hudAccountDisplay(originAgent({
+    account: 42,
+  })), null, "non-string account note was accepted");
 
   // Local 25% must beat a 79% entry whose manual credential ID is missing/invalid.
   const invalidManual = {
@@ -806,6 +911,44 @@ try {
     "legacy event without id guessed among multiple accounts");
   assert.equal(hudAgentKey({ source: "minimax" }), "minimax");
   assert.equal(hudAgentKey(hudB), "minimax:b");
+  assert.equal(hudAgentKey({ id: 123, source: "minimax" }), "minimax",
+    "non-string id did not fall back to the legacy source key");
+  const nonStringSingle = { id: 123, source: "minimax", account: "旧单条" };
+  assert.equal(
+    findHudAgent([nonStringSingle], undefined, "minimax"),
+    nonStringSingle,
+    "non-string id was not treated as legacy single-account data"
+  );
+  assert.equal(
+    findHudAgent([
+      { id: 123, source: "minimax" },
+      { id: 456, source: "minimax" },
+    ], undefined, "minimax"),
+    null,
+    "non-string ids guessed among multiple same-source accounts"
+  );
+  assert.equal(
+    findHudAgent([{ source: "minimax", id: "minimax:a" }], 123, "minimax"),
+    null,
+    "non-string lookup id silently opened another account"
+  );
+  assert.equal(
+    findHudAgent([{ source: "minimax" }], 123, "minimax"),
+    null,
+    "non-string lookup id fell back to the only source account"
+  );
+  assert.equal(
+    findHudAgent([{ source: "minimax" }], "   ", "minimax"),
+    null,
+    "blank lookup id fell back to the only source account"
+  );
+  assert.doesNotThrow(
+    () => orderHudAgents(
+      [{ id: 123, source: "minimax" }, { id: "minimax:b", source: "minimax" }],
+      ["minimax"]
+    ),
+    "ordering crashed on a non-string agent id"
+  );
   assert.equal(hasMultipleHudAccounts([hudA, hudB], "minimax"), true);
   assert.equal(hasMultipleHudAccounts([hudA], "minimax"), false);
   const legacyOrder = ["minimax", "codex", "opencodego", "minimax:c2"];

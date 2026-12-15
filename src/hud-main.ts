@@ -75,6 +75,10 @@ import {
   hasMultipleHudAccounts,
   hudAgentKey,
 } from "./hudAgentIdentity";
+import {
+  hudAccountDisplay,
+  hudOpencodeGoOrigin,
+} from "./hudOpencodeOrigin";
 
 // 禁用 WebView2 默认右键菜单（返回/刷新/打印等原生菜单）；
 // 输入框类元素放行，保留复制/粘贴的原生菜单，与其他窗口入口对齐。
@@ -325,6 +329,21 @@ const SOURCE_LABELS: Record<string, string> = {
   gemini: "Gemini CLI",
 };
 
+/** OpenCode Go 来源文案；只在来源判定成功后使用。 */
+function opencodeOriginText(origin: "local" | "official" | null): string | null {
+  if (origin === "local") return msg.opencodeLocal;
+  if (origin === "official") return msg.opencodeOfficial;
+  return null;
+}
+
+/** 备注与来源同名时用“备注/Name”包住，避免被读成来源标签。 */
+function accountDisplayText(
+  display: ReturnType<typeof hudAccountDisplay>
+): string | null {
+  if (!display) return null;
+  return display.named ? msg.accountName(display.text) : display.text;
+}
+
 /** XML 文本转义（首字母可能来自后端 source 字符串，进 innerHTML 前兜底） */
 function escapeXmlText(s: string): string {
   return s.replace(/[&<>"']/g, (ch) => {
@@ -387,6 +406,11 @@ interface Msg {
   tokens: string;
   /** 同服务多账号时明确 Token 是服务级汇总 */
   tokensService: string;
+  /** OpenCode Go 额度来源（只用于普通实时窗口） */
+  opencodeLocal: string;
+  opencodeOfficial: string;
+  opencodeLocalHint: string;
+  accountName: (name: string) => string;
   today: string;
   day24h: string;
   /** 卡头右侧健康状态 */
@@ -447,6 +471,10 @@ const MESSAGES: Record<"zh" | "en", Msg> = {
     windows: (n) => `${n} 个窗口`,
     tokens: "Token 用量",
     tokensService: "服务汇总",
+    opencodeLocal: "本地估算",
+    opencodeOfficial: "官方",
+    opencodeLocalHint: "本机估算可能包含其他账号的用量",
+    accountName: (name) => `备注「${name}」`,
     today: "今日",
     day24h: "24h",
     status: (used) => (used >= 90 ? "紧张" : used >= 70 ? "注意" : "正常"),
@@ -487,6 +515,11 @@ const MESSAGES: Record<"zh" | "en", Msg> = {
     windows: (n) => `${n} window${n === 1 ? "" : "s"}`,
     tokens: "Tokens",
     tokensService: "Service total",
+    opencodeLocal: "Local estimate",
+    opencodeOfficial: "Official",
+    opencodeLocalHint:
+      "Local estimates may include usage from other accounts.",
+    accountName: (name) => `Name “${name}”`,
     today: "Today",
     day24h: "24h",
     status: (used) => (used >= 90 ? "Tight" : used >= 70 ? "Watch" : "Healthy"),
@@ -1338,9 +1371,10 @@ const itemPool = new Map<string, { el: HTMLElement; sig: string }>();
  *  空态占位节点常驻 #hud-strip 末尾（空态撑起面板高度且自带拖拽属性
  *  可拖动），不再随渲染摘挂。 */
 function renderItems(): void {
+  const now = Date.now();
   // 重开/布局/语言等任何重绘都先按当前时刻校正；不是每秒路径，额外一次
   // 过滤只遍历内存中的极少窗口。
-  syncUsageExpiry(Date.now());
+  syncUsageExpiry(now);
   // 与主面板设置页同一份可见性偏好（同源 localStorage）：设置里关掉的
   // agent 不在停靠条出现，开启的才渲染
   const visibility = loadAgentVisibility() as Record<string, boolean>;
@@ -1359,10 +1393,16 @@ function renderItems(): void {
     const offline = isOffline(agent);
     const usageOnly = agent.status === "usage";
     const sourceLabel = SOURCE_LABELS[agent.source] ?? agent.source;
-    const account = agent.account?.trim();
-    const label = account && hasMultipleHudAccounts(agents, agent.source)
-      ? `${sourceLabel} · ${account}`
+    const origin = hudOpencodeGoOrigin(agent, now);
+    const originLabel = opencodeOriginText(origin);
+    const accountLabel = accountDisplayText(hudAccountDisplay(agent));
+    const showAccount = Boolean(
+      accountLabel && hasMultipleHudAccounts(agents, agent.source)
+    );
+    const baseLabel = showAccount && accountLabel
+      ? `${sourceLabel} · ${accountLabel}`
       : sourceLabel;
+    const label = originLabel ? `${baseLabel} · ${originLabel}` : baseLabel;
     // 条的环面：每个窗口一圈（最多三圈，与 RING_LAYOUTS 对齐）；余额型
     // 条目 windows 为空，只剩单圈底轨
     const quotas = offline ? [] : agent.quotas.slice(0, RING_LAYOUTS.length);
@@ -1379,7 +1419,7 @@ function renderItems(): void {
         ? "hud-item offline"
         : "hud-item";
     // 完整口径留给读屏（条上不显示文字，数字只在详情卡里）
-    const ariaLabel = usageOnly
+    const ariaBase = usageOnly
       ? `${label} · ${msg.usageOnly}`
       : resetOnly
         ? `${label} · ${msg.quotaReset}`
@@ -1388,6 +1428,8 @@ function renderItems(): void {
         : balance
           ? `${label} · ${msg.balance} ${fmtMoneyFull(balance.amount, balance.currency)}`
           : `${label} · ${quotaText}`;
+    const localRisk = origin === "local" ? msg.opencodeLocalHint : "";
+    const ariaLabel = localRisk ? `${ariaBase} · ${localRisk}` : ariaBase;
     const ring = ringSvg(quotas, agent.source, offline);
     const sig = `${className}\u0000${ariaLabel}\u0000${ring}`;
     seen.add(key);
@@ -1413,6 +1455,11 @@ function renderItems(): void {
     if (entry.sig !== sig) {
       item.className = className;
       item.setAttribute("aria-label", ariaLabel);
+      item.title = originLabel
+        ? localRisk
+          ? `${label} · ${localRisk}`
+          : label
+        : "";
       item.innerHTML = ring;
       entry.sig = sig;
     }
@@ -1477,7 +1524,9 @@ function buildCardShell(
   balance: HudBarBalance | null = null,
   usageOnly = false,
   resetOnly = false,
-  account?: string | null
+  accountLabel?: string | null,
+  origin: "local" | "official" | null = null,
+  originLabel: string | null = null
 ): HTMLElement {
   const card = document.createElement("div");
   card.className = className;
@@ -1507,9 +1556,30 @@ function buildCardShell(
   const sub = document.createElement("div");
   sub.className = "hud-card-sub";
   const subText = balance ? msg.balanceSubtitle : msg.subtitle;
-  sub.textContent = account?.trim()
-    ? `${account.trim()} · ${subText}`
-    : subText;
+  if (origin && originLabel) {
+    // OpenCode Go 有来源徽标时，副标题只留徽标和可选账号备注，避免与
+    // 通用说明争抢 304px 卡片的宽度。
+    sub.classList.add("has-origin");
+    const originBadge = document.createElement("span");
+    originBadge.className = "hud-source";
+    originBadge.dataset.origin = origin;
+    originBadge.textContent = originLabel;
+    if (origin === "local") originBadge.title = msg.opencodeLocalHint;
+    sub.appendChild(originBadge);
+    if (accountLabel) {
+      const account = document.createElement("span");
+      account.className = "hud-card-account";
+      account.textContent = accountLabel;
+      account.title = accountLabel;
+      sub.appendChild(account);
+    }
+  } else {
+    // 无来源徽标（其它服务/占位/过期）：保持基线的整行文本与省略行为，
+    // 账号备注优先于通用说明。
+    sub.textContent = accountLabel
+      ? `${accountLabel} · ${subText}`
+      : subText;
+  }
   title.append(nameRow, sub);
 
   const lv = offline || resetOnly
@@ -1561,9 +1631,14 @@ function buildOpenMainBtn(): HTMLButtonElement {
 
 /** 组装详情卡：Agent 头（含套餐/健康态）+ 各窗口两行式额度行 + Token
  *  直方图区 + 底栏（窗口数/刷新说明 + 打开主窗口）。 */
-function buildDetailCard(agent: HudBarAgent): HTMLElement {
+function buildDetailCard(agent: HudBarAgent, nowMs: number): HTMLElement {
   const source = agent.source;
   const serviceAggregate = hasMultipleHudAccounts(usage?.agents, source);
+  const origin = hudOpencodeGoOrigin(agent, nowMs);
+  const originLabel = opencodeOriginText(origin);
+  const accountLabel = serviceAggregate
+    ? accountDisplayText(hudAccountDisplay(agent))
+    : null;
   const offline = isOffline(agent);
   const resetOnly = isResetOnlyQuotaAgent(agent);
   const usageOnly = agent.status === "usage";
@@ -1578,8 +1653,17 @@ function buildDetailCard(agent: HudBarAgent): HTMLElement {
     balance,
     usageOnly,
     resetOnly,
-    serviceAggregate ? agent.account : null
+    accountLabel,
+    origin,
+    originLabel
   );
+  if (origin === "local") {
+    const note = document.createElement("div");
+    note.className = "hud-source-note";
+    note.setAttribute("role", "note");
+    note.textContent = msg.opencodeLocalHint;
+    card.appendChild(note);
+  }
   if (usageOnly) {
     // 没有订阅额度、但今日有用量：条目是被用量保留下来的，说明为什么
     // 没有百分比（下面 Token 区照常显示今日/24h 数据）
@@ -2448,7 +2532,8 @@ async function openCard(payload: HudCardOpenPayload): Promise<void> {
   const seq = ++cardSeq;
   // 卡片窗口可能被隐藏一段时间，timer 被节流；每次重开/重绘都先按当前
   // 时刻校正，旧缓存不会把已重置的窗口画回来。
-  syncUsageExpiry(Date.now());
+  const now = Date.now();
+  syncUsageExpiry(now);
   if (cardExitTimer) {
     clearTimeout(cardExitTimer);
     cardExitTimer = null;
@@ -2463,7 +2548,7 @@ async function openCard(payload: HudCardOpenPayload): Promise<void> {
   }
   const id = hudAgentKey(agent);
   const source = agent.source;
-  const card = buildDetailCard(agent);
+  const card = buildDetailCard(agent, now);
   const prev = cardEl;
   const prevHeight = prev ? Math.ceil(prev.getBoundingClientRect().height) : -1;
   card.classList.add(drawerClass());
