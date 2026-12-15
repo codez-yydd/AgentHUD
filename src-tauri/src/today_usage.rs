@@ -256,6 +256,35 @@ where
     None
 }
 
+/// 整天被本地日历跳过时，最多向后寻找的可表示日数（避免异常时区数据导致
+/// 无界扫描）。
+const DAY_START_LOOKAHEAD_DAYS: usize = 7;
+
+fn local_day_start_for_date(date: chrono::NaiveDate) -> Option<i64> {
+    use chrono::TimeZone as _;
+    first_valid_day_start(date, |naive| {
+        earliest_local_ms(chrono::Local.from_local_datetime(&naive))
+    })
+}
+
+/// 从指定日期起找最早的可表示日界；若整天被跳过，则按后续可表示日的开始
+/// 作为分界，最多向后看 DAY_START_LOOKAHEAD_DAYS 天。
+fn local_day_start_on_or_after<F>(
+    mut date: chrono::NaiveDate,
+    mut resolve: F,
+) -> Option<i64>
+where
+    F: FnMut(chrono::NaiveDateTime) -> Option<i64>,
+{
+    for _ in 0..=DAY_START_LOOKAHEAD_DAYS {
+        if let Some(ms) = first_valid_day_start(date, &mut resolve) {
+            return Some(ms);
+        }
+        date = date.succ_opt()?;
+    }
+    None
+}
+
 fn earliest_local_ms(
     result: chrono::LocalResult<chrono::DateTime<chrono::Local>>,
 ) -> Option<i64> {
@@ -275,7 +304,24 @@ pub(crate) fn local_day_start(now_ms: i64) -> i64 {
     let Some(now) = chrono::Local.timestamp_millis_opt(now_ms).single() else {
         return now_ms;
     };
-    first_valid_day_start(now.date_naive(), |naive| {
+    local_day_start_for_date(now.date_naive()).unwrap_or(now_ms)
+}
+
+/// 本地自然日 days_ago 天前的开始（毫秒）。先按本地日期 `checked_sub_days`
+/// 做日历回退（不能按固定 24 小时毫秒回退），再找当天最早可表示时刻；整天
+/// 被跳过时向后取下一可表示日的开始。日期越界/找不到可表示日时回退 `now_ms`。
+pub(crate) fn local_day_start_days_ago(now_ms: i64, days_ago: u32) -> i64 {
+    use chrono::TimeZone as _;
+    let Some(now) = chrono::Local.timestamp_millis_opt(now_ms).single() else {
+        return now_ms;
+    };
+    let Some(date) = now
+        .date_naive()
+        .checked_sub_days(chrono::Days::new(u64::from(days_ago)))
+    else {
+        return now_ms;
+    };
+    local_day_start_on_or_after(date, |naive| {
         earliest_local_ms(chrono::Local.from_local_datetime(&naive))
     })
     .unwrap_or(now_ms)
@@ -564,6 +610,38 @@ mod tests {
                 .timestamp_millis()
         );
         assert!(first_valid_day_start(date, |_| None).is_none());
+    }
+
+    /// 整天被跳过时推进到下一可表示日的开始；找不到时搜索有上限并返回 None。
+    #[test]
+    fn skipped_local_day_uses_next_representable_start() {
+        use chrono::NaiveDate;
+        let skipped = NaiveDate::from_ymd_opt(2011, 12, 30).unwrap();
+        let next = skipped.succ_opt().unwrap();
+        let next_start = next
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+        let mut dates = Vec::new();
+        let resolved = local_day_start_on_or_after(skipped, |naive| {
+            if dates.last() != Some(&naive.date()) {
+                dates.push(naive.date());
+            }
+            (naive.date() != skipped).then(|| naive.and_utc().timestamp_millis())
+        });
+        assert_eq!(resolved, Some(next_start));
+        assert_eq!(dates, vec![skipped, next]);
+        assert_eq!(local_day_start_on_or_after(skipped, |_| None), None);
+    }
+
+    /// 日历回退的零天与 today 一致；日期越界/不可表示时保留 now_ms 兜底。
+    #[test]
+    fn local_day_start_days_ago_falls_back_on_extremes() {
+        let now = 1_700_000_000_000_i64;
+        assert_eq!(local_day_start_days_ago(now, 0), local_day_start(now));
+        assert_eq!(local_day_start_days_ago(i64::MIN, 1), i64::MIN);
+        assert_eq!(local_day_start_days_ago(now, u32::MAX), now);
     }
 
     /// DST 回拨时午夜有两个本地时刻，必须显式取时间戳较小者。

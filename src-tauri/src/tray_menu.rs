@@ -435,28 +435,29 @@ pub struct TrayMenuUsage {
     pub failed_sources: Vec<String>,
 }
 
-/// 本地自然日零点（days_ago = 0 即今天）。按日历日回退而不是直接减
-/// 毫秒，跨夏令时不会偏一小时；极端时区歧义回退到毫秒近似。
-fn local_day_start(days_ago: i64) -> i64 {
-    let now = chrono::Local::now();
-    let date = (now - chrono::Duration::days(days_ago)).date_naive();
-    date.and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_local_timezone(chrono::Local)
-        .earliest()
-        .map(|dt| dt.timestamp_millis())
-        .unwrap_or_else(|| now.timestamp_millis() - days_ago * 86_400_000)
+/// 档位 → (归一档位, from_ms, to_ms, bucket)。「当天」按小时分桶，其余按
+/// 自然日分桶；「全部」从 0 开始，由趋势点决定实际起点。一次解析只取一次
+/// 时钟，所有日界都基于同一个 now。
+fn resolve_range(range: &str) -> (&'static str, i64, i64, &'static str) {
+    resolve_range_at(range, crate::today_usage::now_ms())
 }
 
-/// 档位 → (归一档位, from_ms, to_ms, bucket)。「当天」按小时分桶，其余按
-/// 自然日分桶；「全部」从 0 开始，由趋势点决定实际起点。
-fn resolve_range(range: &str) -> (&'static str, i64, i64, &'static str) {
-    let now = chrono::Local::now().timestamp_millis();
+fn resolve_range_at(range: &str, now: i64) -> (&'static str, i64, i64, &'static str) {
     match range {
-        "7d" => ("7d", local_day_start(6), now, "day"),
-        "30d" => ("30d", local_day_start(29), now, "day"),
+        "7d" => (
+            "7d",
+            crate::today_usage::local_day_start_days_ago(now, 6),
+            now,
+            "day",
+        ),
+        "30d" => (
+            "30d",
+            crate::today_usage::local_day_start_days_ago(now, 29),
+            now,
+            "day",
+        ),
         "all" => ("all", 0, now, "day"),
-        _ => ("today", local_day_start(0), now, "hour"),
+        _ => ("today", crate::today_usage::local_day_start(now), now, "hour"),
     }
 }
 
@@ -554,4 +555,35 @@ pub fn tray_menu_action(app: AppHandle, action: String) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_range_uses_fixed_now_for_all_calendar_boundaries() {
+        let now = 1_700_000_000_000_i64;
+        let today = crate::today_usage::local_day_start(now);
+        let (range, from, to, bucket) = resolve_range_at("today", now);
+        assert_eq!((range, from, to, bucket), ("today", today, now, "hour"));
+
+        let (range, from, to, bucket) = resolve_range_at("7d", now);
+        assert_eq!(range, "7d");
+        assert_eq!(from, crate::today_usage::local_day_start_days_ago(now, 6));
+        assert_eq!(to, now);
+        assert_eq!(bucket, "day");
+
+        let (range, from, to, bucket) = resolve_range_at("30d", now);
+        assert_eq!(range, "30d");
+        assert_eq!(from, crate::today_usage::local_day_start_days_ago(now, 29));
+        assert_eq!(to, now);
+        assert_eq!(bucket, "day");
+
+        let (range, from, to, bucket) = resolve_range_at("all", now);
+        assert_eq!((range, from, to, bucket), ("all", 0, now, "day"));
+
+        let (range, from, to, bucket) = resolve_range_at("nonsense", now);
+        assert_eq!((range, from, to, bucket), ("today", today, now, "hour"));
+    }
 }

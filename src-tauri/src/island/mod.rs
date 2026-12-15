@@ -2007,18 +2007,6 @@ pub const ISLAND_TAB_KEYS: [&str; 10] = [
     "home", "usage", "msg", "stock", "weather", "ctl", "clip", "shot", "translate", "tool",
 ];
 
-/// 本地自然日零点（days_ago = 0 即今天），与托盘菜单 `tray_menu::local_day_start` 同口径。
-fn local_day_start(days_ago: i64) -> i64 {
-    let now = chrono::Local::now();
-    let date = (now - chrono::Duration::days(days_ago)).date_naive();
-    date.and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_local_timezone(chrono::Local)
-        .earliest()
-        .map(|dt| dt.timestamp_millis())
-        .unwrap_or_else(|| now.timestamp_millis() - days_ago * 86_400_000)
-}
-
 /// 灵动岛「用量」页时间档解析（None 或非法值按 `today`）。
 /// 第四个返回值是上一等长周期的窗口（None = 该档无环比）：
 /// 今日对比昨日全天、近 7 天对比前 7 天、近 30 天对比前 30 天、全部无环比。
@@ -2026,27 +2014,42 @@ fn local_day_start(days_ago: i64) -> i64 {
 /// 随时间漂移，滑动窗口的对比基准每天都在变；按自然日对齐才能保证
 /// 「昨天 vs 今天」「前 7 天 vs 近 7 天」语义稳定。
 fn resolve_model_usage_range(range: Option<&str>) -> (&'static str, i64, i64, Option<(i64, i64)>) {
-    let now = chrono::Local::now().timestamp_millis();
+    resolve_model_usage_range_at(range, crate::today_usage::now_ms())
+}
+
+fn resolve_model_usage_range_at(
+    range: Option<&str>,
+    now: i64,
+) -> (&'static str, i64, i64, Option<(i64, i64)>) {
     match range.unwrap_or("today") {
-        "7d" => (
-            "7d",
-            local_day_start(6),
-            now,
-            Some((local_day_start(13), local_day_start(6))),
-        ),
-        "30d" => (
-            "30d",
-            local_day_start(29),
-            now,
-            Some((local_day_start(59), local_day_start(29))),
-        ),
+        "7d" => {
+            let from = crate::today_usage::local_day_start_days_ago(now, 6);
+            (
+                "7d",
+                from,
+                now,
+                Some((crate::today_usage::local_day_start_days_ago(now, 13), from)),
+            )
+        }
+        "30d" => {
+            let from = crate::today_usage::local_day_start_days_ago(now, 29);
+            (
+                "30d",
+                from,
+                now,
+                Some((crate::today_usage::local_day_start_days_ago(now, 59), from)),
+            )
+        }
         "all" => ("all", 0, now, None),
-        _ => (
-            "today",
-            local_day_start(0),
-            now,
-            Some((local_day_start(1), local_day_start(0))),
-        ),
+        _ => {
+            let from = crate::today_usage::local_day_start(now);
+            (
+                "today",
+                from,
+                now,
+                Some((crate::today_usage::local_day_start_days_ago(now, 1), from)),
+            )
+        }
     }
 }
 
@@ -4273,40 +4276,47 @@ mod tests {
     /// 严格不重叠、等长对齐。
     #[test]
     fn model_usage_range_resolves_prev_window_and_bucket() {
-        let day_start = |days_ago: i64| {
-            let date = (chrono::Local::now() - chrono::Duration::days(days_ago)).date_naive();
-            date.and_hms_opt(0, 0, 0)
-                .unwrap()
-                .and_local_timezone(chrono::Local)
-                .earliest()
-                .unwrap()
-                .timestamp_millis()
-        };
+        let now = 1_700_000_000_000_i64;
+        let day_start = |days_ago| crate::today_usage::local_day_start_days_ago(now, days_ago);
+        let today = crate::today_usage::local_day_start(now);
 
-        let (range, from, _to, prev) = resolve_model_usage_range(Some("today"));
+        let (range, from, to, prev) = resolve_model_usage_range_at(Some("today"), now);
         assert_eq!(range, "today");
-        assert_eq!(from, day_start(0));
-        assert_eq!(prev, Some((day_start(1), day_start(0))), "今日对比昨日全天");
+        assert_eq!(from, today);
+        assert_eq!(to, now);
+        assert_eq!(prev, Some((day_start(1), from)), "今日对比昨日全天");
 
-        let (range, from, _to, prev) = resolve_model_usage_range(Some("7d"));
+        let (range, from, to, prev) = resolve_model_usage_range_at(Some("7d"), now);
         assert_eq!(range, "7d");
         assert_eq!(from, day_start(6));
-        assert_eq!(prev, Some((day_start(13), day_start(6))), "近 7 天对比前 7 天");
+        assert_eq!(to, now);
+        assert_eq!(prev, Some((day_start(13), from)), "近 7 天对比前 7 天");
 
-        let (range, from, _to, prev) = resolve_model_usage_range(Some("30d"));
+        let (range, from, to, prev) = resolve_model_usage_range_at(Some("30d"), now);
         assert_eq!(range, "30d");
         assert_eq!(from, day_start(29));
-        assert_eq!(prev, Some((day_start(59), day_start(29))), "近 30 天对比前 30 天");
+        assert_eq!(to, now);
+        assert_eq!(prev, Some((day_start(59), from)), "近 30 天对比前 30 天");
 
-        let (range, from, _to, prev) = resolve_model_usage_range(Some("all"));
+        let (range, from, to, prev) = resolve_model_usage_range_at(Some("all"), now);
         assert_eq!(range, "all");
         assert_eq!(from, 0);
+        assert_eq!(to, now);
         assert_eq!(prev, None, "全部档无环比");
 
         // 非法值回落 today
-        let (range, _from, _to, prev) = resolve_model_usage_range(Some("nonsense"));
+        let (range, from, to, prev) = resolve_model_usage_range_at(Some("nonsense"), now);
         assert_eq!(range, "today");
-        assert_eq!(prev, Some((day_start(1), day_start(0))));
+        assert_eq!(from, today);
+        assert_eq!(to, now);
+        assert_eq!(prev, Some((day_start(1), from)));
+
+        // None 同样默认 today
+        let (range, from, to, prev) = resolve_model_usage_range_at(None, now);
+        assert_eq!(range, "today");
+        assert_eq!(from, today);
+        assert_eq!(to, now);
+        assert_eq!(prev, Some((day_start(1), from)));
     }
 
     #[test]
