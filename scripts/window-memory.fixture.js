@@ -38,6 +38,9 @@ let deepseekQuotaEntries = [];
 let deepseekQuotaCalls = 0;
 let deepseekPresent = false;
 let deepseekGrant = false;
+let deepseekKeyProbes = 0;
+let deepseekGrantProbes = 0;
+let deepseekGrantProbeDelay = 0;
 let failDeepseekKeyProbe = false;
 let failDeepseekGrantProbe = false;
 let failDeepseekQuota = false;
@@ -123,12 +126,18 @@ mockIPC(async (cmd, args) => {
     return grokPresent;
   }
   if (cmd === "has_provider_credentials" && args.provider === "deepseek") {
+    deepseekKeyProbes++;
     if (failDeepseekKeyProbe) throw Error("private DeepSeek API key probe failure");
     return deepseekPresent;
   }
   if (cmd === "has_dsh_platform_grant") {
+    deepseekGrantProbes++;
     if (failDeepseekGrantProbe) throw Error("private DSH grant probe failure");
-    return deepseekGrant;
+    const delayed = deepseekGrantProbeDelay;
+    deepseekGrantProbeDelay = 0;
+    const result = deepseekGrant;
+    if (delayed > 0) await pause(delayed);
+    return result;
   }
   if (cmd === "start_kimi_device_auth") {
     const sessionId = String(++loginStarts);
@@ -1731,6 +1740,166 @@ async function checkDashboardDeepSeekBalance(shell) {
   }
 }
 
+async function checkDashboardDeepSeekDiscovery(shell) {
+  const {
+    loadAgentVisibility, saveAgentVisibility, AGENT_VISIBILITY_EVENT,
+    CREDENTIALS_CHANGED_EVENT, markAgentManuallyDisabled,
+    clearAgentManuallyDisabled, isAgentManuallyDisabled,
+  } = await import("../src/agentVisibility");
+  const originalVisibility = loadAgentVisibility();
+  const originalHistory = providerHistory;
+  const original = {
+    present: deepseekPresent,
+    grant: deepseekGrant,
+    keyProbes: deepseekKeyProbes,
+    grantProbes: deepseekGrantProbes,
+    delay: deepseekGrantProbeDelay,
+    failKey: failDeepseekKeyProbe,
+    failGrant: failDeepseekGrantProbe,
+    disabled: isAgentManuallyDisabled("dsh"),
+  };
+  const setVisible = async sources => {
+    const enabled = new Set(sources);
+    saveAgentVisibility(Object.fromEntries(
+      Object.keys(loadAgentVisibility()).map(id => [id, enabled.has(id)])
+    ));
+    window.dispatchEvent(new Event(AGENT_VISIBILITY_EVENT));
+    await pause(150);
+  };
+  const notifyCredentials = () =>
+    window.dispatchEvent(new CustomEvent(CREDENTIALS_CHANGED_EVENT, {
+      detail: { provider: "deepseek" },
+    }));
+  try {
+    deepseekPresent = false;
+    deepseekGrant = false;
+    deepseekGrantProbeDelay = 0;
+    failDeepseekKeyProbe = false;
+    failDeepseekGrantProbe = false;
+    providerHistory = [];
+    clearAgentManuallyDisabled("dsh");
+    await setVisible([]);
+    notifyCredentials();
+    await pause(150);
+
+    const recovery = {
+      keys: deepseekKeyProbes,
+      grants: deepseekGrantProbes,
+      quota: deepseekQuotaCalls,
+    };
+    show(false);
+    await pause(80);
+    deepseekGrant = true;
+    show(true);
+    await pause(320);
+    assert(loadAgentVisibility().dsh &&
+      deepseekGrantProbes === recovery.grants + 1 &&
+      deepseekKeyProbes === recovery.keys + 1 &&
+      deepseekQuotaCalls === recovery.quota,
+      "Merged resume did not discover the DSH grant once or queried live");
+
+    const settled = {
+      keys: deepseekKeyProbes,
+      grants: deepseekGrantProbes,
+    };
+    window.dispatchEvent(new Event("focus"));
+    await pause(200);
+    assert(deepseekGrantProbes === settled.grants &&
+      deepseekKeyProbes === settled.keys &&
+      deepseekQuotaCalls === recovery.quota,
+      "Already discovered DeepSeek was probed again or queried live");
+
+    deepseekPresent = false;
+    deepseekGrant = false;
+    notifyCredentials();
+    await pause(150);
+    clearAgentManuallyDisabled("dsh");
+    await setVisible([]);
+    deepseekPresent = true;
+    const focus = {
+      keys: deepseekKeyProbes,
+      grants: deepseekGrantProbes,
+      quota: deepseekQuotaCalls,
+    };
+    window.dispatchEvent(new Event("focus"));
+    await pause(320);
+    assert(loadAgentVisibility().dsh &&
+      deepseekGrantProbes === focus.grants + 1 &&
+      deepseekKeyProbes === focus.keys + 1 &&
+      deepseekQuotaCalls === focus.quota,
+      "Focus-only API key discovery did not open DSH once or queried live");
+
+    markAgentManuallyDisabled("dsh");
+    await setVisible([]);
+    deepseekPresent = false;
+    deepseekGrant = false;
+    notifyCredentials();
+    await pause(150);
+    deepseekGrant = true;
+    const closed = {
+      keys: deepseekKeyProbes,
+      grants: deepseekGrantProbes,
+      quota: deepseekQuotaCalls,
+    };
+    window.dispatchEvent(new Event("focus"));
+    await pause(320);
+    assert(deepseekGrantProbes === closed.grants + 1 &&
+      !loadAgentVisibility().dsh &&
+      isAgentManuallyDisabled("dsh") &&
+      deepseekQuotaCalls === closed.quota,
+      "Manually closed DSH was reopened by discovery or queried live");
+
+    clearAgentManuallyDisabled("dsh");
+    await setVisible([]);
+    deepseekPresent = false;
+    deepseekGrant = false;
+    notifyCredentials();
+    await pause(150);
+    const stale = {
+      keys: deepseekKeyProbes,
+      grants: deepseekGrantProbes,
+      quota: deepseekQuotaCalls,
+    };
+    deepseekGrantProbeDelay = 600;
+    window.dispatchEvent(new Event("focus"));
+    await pause(200);
+    assert(deepseekGrantProbes === stale.grants + 1,
+      "Delayed resume probe did not start");
+    deepseekGrant = true;
+    notifyCredentials();
+    await pause(160);
+    assert(deepseekGrantProbes === stale.grants + 2 &&
+      loadAgentVisibility().dsh &&
+      deepseekQuotaCalls === stale.quota,
+      "Newer DeepSeek grant did not win over the delayed probe");
+    await pause(500);
+    const recovered = {
+      keys: deepseekKeyProbes,
+      grants: deepseekGrantProbes,
+    };
+    window.dispatchEvent(new Event("focus"));
+    await pause(200);
+    assert(deepseekGrantProbes === recovered.grants &&
+      deepseekKeyProbes === recovered.keys &&
+      deepseekQuotaCalls === stale.quota &&
+      loadAgentVisibility().dsh,
+      "Delayed old DeepSeek probe overwrote newer presence or queried live");
+  } finally {
+    deepseekPresent = original.present;
+    deepseekGrant = original.grant;
+    deepseekKeyProbes = original.keyProbes;
+    deepseekGrantProbes = original.grantProbes;
+    deepseekGrantProbeDelay = original.delay;
+    failDeepseekKeyProbe = original.failKey;
+    failDeepseekGrantProbe = original.failGrant;
+    providerHistory = originalHistory;
+    if (original.disabled) markAgentManuallyDisabled("dsh");
+    else clearAgentManuallyDisabled("dsh");
+    saveAgentVisibility(originalVisibility);
+    window.dispatchEvent(new Event(AGENT_VISIBILITY_EVENT));
+  }
+}
+
 async function checkCursorRefresh(shell) {
   cursorQueries.length = 0;
   await emit("zbar://dashboard-navigate", "quota");
@@ -2272,34 +2441,117 @@ async function checkCursorWeeklyPanel(shell) {
 }
 
 async function checkDshQuotaPanel(shell) {
-  const { loadAgentVisibility, saveAgentVisibility, AGENT_VISIBILITY_EVENT } =
-    await import("../src/agentVisibility");
+  const {
+    loadAgentVisibility, saveAgentVisibility, AGENT_VISIBILITY_EVENT,
+    CREDENTIALS_CHANGED_EVENT, markAgentManuallyDisabled,
+    clearAgentManuallyDisabled, isAgentManuallyDisabled,
+  } = await import("../src/agentVisibility");
   const originalVisibility = loadAgentVisibility();
-  const originalEntries = deepseekQuotaEntries;
-  const originalCalls = deepseekQuotaCalls;
-  try {
-    saveAgentVisibility({ ...originalVisibility, dsh: true });
-    window.dispatchEvent(new Event(AGENT_VISIBILITY_EVENT));
-    await pause(120);
-    const tab = [...shell.querySelectorAll(".p-tabs .p-tab")]
-      .find(node => node.textContent.includes("DeepSeek Harness"));
+  const original = {
+    entries: deepseekQuotaEntries,
+    calls: deepseekQuotaCalls,
+    present: deepseekPresent,
+    grant: deepseekGrant,
+    grokPresent,
+    disabled: isAgentManuallyDisabled("dsh"),
+  };
+  const notify = provider =>
+    window.dispatchEvent(new CustomEvent(CREDENTIALS_CHANGED_EVENT, {
+      detail: { provider },
+    }));
+  const findTab = () => [...shell.querySelectorAll(".p-tabs .p-tab")]
+    .find(node => node.textContent.includes("DeepSeek Harness"));
+  const zh = document.documentElement.lang.toLowerCase().startsWith("zh");
+  const quotaTitle = zh ? "DeepSeek 平台余额" : "DeepSeek platform balance";
+  const warning = zh
+    ? "余额暂不可用于 API 调用"
+    : "Balance is not currently available for API calls.";
+  const balanceEntry = label => ({
+    credentialId: "local", label, status: "ok", updatedAt: Date.now(),
+    windows: [], balance: { amount: 13.75, currency: "CNY" },
+  });
+  const panelBody = () => shell.querySelector(".panel-body");
+  const quotaHead = () => [...(panelBody()?.querySelectorAll(".p-pagehead") ?? [])].find(
+    node => node.querySelector(".p-pagehead__title")?.textContent === quotaTitle
+  );
+  const refresh = () => quotaHead()?.querySelector(".p-pagehead__end .toolbar-btn");
+  const card = label => [...(panelBody()?.querySelectorAll(".p-qcard") ?? [])].find(
+    node => node.querySelector(".p-qcard__titletext")?.textContent === label
+  );
+  const openDsh = async () => {
+    const tab = findTab();
     assert(tab, "Missing DSH panel tab");
     tab.click();
-    await pause(250);
-    const body = shell.querySelector(".panel-body");
-    assert(body, "Missing DSH panel content");
-    const zh = document.documentElement.lang.toLowerCase().startsWith("zh");
-    const quotaTitle = zh ? "DeepSeek 平台余额" : "DeepSeek platform balance";
-    const quotaHead = () => [...body.querySelectorAll(".p-pagehead")].find(
-      node => node.querySelector(".p-pagehead__title")?.textContent === quotaTitle
-    );
-    const refresh = () => quotaHead()?.querySelector(".p-pagehead__end .toolbar-btn");
-    const card = label => [...body.querySelectorAll(".p-qcard")].find(
-      node => node.querySelector(".p-qcard__titletext")?.textContent === label
-    );
-    const warning = zh
-      ? "余额暂不可用于 API 调用"
-      : "Balance is not currently available for API calls.";
+    await pause(220);
+    assert(panelBody(), "Missing DSH panel content");
+  };
+  try {
+    deepseekPresent = false;
+    deepseekGrant = false;
+    clearAgentManuallyDisabled("dsh");
+    saveAgentVisibility({ ...loadAgentVisibility(), dsh: false });
+    window.dispatchEvent(new Event(AGENT_VISIBILITY_EVENT));
+    await pause(150);
+    assert(!findTab(), "DSH tab was already visible before login");
+
+    // 未登录隐藏期间外部完成 DSH 登录：恢复可见后首次发现并查询一次余额。
+    const discoveryCalls = deepseekQuotaCalls;
+    deepseekQuotaEntries = [balanceEntry("DSH local")];
+    show(false);
+    await pause(80);
+    deepseekGrant = true;
+    show(true);
+    await pause(700);
+    assert(loadAgentVisibility().dsh &&
+      deepseekQuotaCalls === discoveryCalls + 1,
+      "Tray resume did not discover DSH once or did not load its balance");
+    await openDsh();
+    assert(card("DSH local")?.querySelector(".p-qbal__num")?.textContent.trim() === "CNY13.75",
+      "Tray DSH first discovery did not show the local balance");
+    const afterDiscovery = deepseekQuotaCalls;
+    window.dispatchEvent(new Event("focus"));
+    await pause(220);
+    assert(deepseekQuotaCalls === afterDiscovery,
+      "Focus issued an extra DeepSeek query");
+
+    // 已有缓存但为空：隐藏期间登录后再恢复，仍要补查一次。
+    deepseekQuotaEntries = [];
+    const emptyCalls = deepseekQuotaCalls;
+    assert(refresh(), "Missing DSH quota refresh button before empty query");
+    refresh().click();
+    await pause(350);
+    assert(deepseekQuotaCalls === emptyCalls + 1,
+      "Manual DSH refresh did not cache the empty result");
+    deepseekPresent = false;
+    deepseekGrant = false;
+    notify("deepseek");
+    await pause(300);
+    const restoreCalls = deepseekQuotaCalls;
+    deepseekQuotaEntries = [balanceEntry("DSH local")];
+    show(false);
+    await pause(80);
+    deepseekGrant = true;
+    show(true);
+    await pause(700);
+    assert(deepseekQuotaCalls === restoreCalls + 1 &&
+      loadAgentVisibility().dsh,
+      "Tray resume did not refill the cached empty DeepSeek result once");
+    await openDsh();
+    assert(card("DSH local")?.querySelector(".p-qbal__num")?.textContent.trim() === "CNY13.75",
+      "Refilled DeepSeek result did not render");
+
+    // 其他 provider 的 presence 变化不能重复查询 DeepSeek。
+    const stableCalls = deepseekQuotaCalls;
+    grokPresent = false;
+    notify("grok");
+    await pause(180);
+    grokPresent = true;
+    notify("grok");
+    await pause(300);
+    assert(deepseekQuotaCalls === stableCalls &&
+      card("DSH local"),
+      "Unrelated Grok presence change requeried DeepSeek");
+
     const now = Date.now();
     deepseekQuotaEntries = [
       {
@@ -2333,8 +2585,13 @@ async function checkDshQuotaPanel(shell) {
       !card("Normal key"),
       "DSH DeepSeek warning did not clear after recovery");
   } finally {
-    deepseekQuotaEntries = originalEntries;
-    deepseekQuotaCalls = originalCalls;
+    deepseekQuotaEntries = original.entries;
+    deepseekQuotaCalls = original.calls;
+    deepseekPresent = original.present;
+    deepseekGrant = original.grant;
+    grokPresent = original.grokPresent;
+    if (original.disabled) markAgentManuallyDisabled("dsh");
+    else clearAgentManuallyDisabled("dsh");
     saveAgentVisibility(originalVisibility);
     window.dispatchEvent(new Event(AGENT_VISIBILITY_EVENT));
   }
@@ -2714,6 +2971,7 @@ async function run() {
     await checkDeviceLogin(shell);
     await checkDashboardGrokDiscovery(shell);
     await checkDashboardDeepSeekBalance(shell);
+    await checkDashboardDeepSeekDiscovery(shell);
   } else {
     assert(shell.querySelector(".p-tabs") && ranges.length === 1, "Unexpected first request count");
     show(false);

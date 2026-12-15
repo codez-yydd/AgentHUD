@@ -1186,9 +1186,9 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
   useEffect(() => {
     credentialPresenceRef.current = credentialPresence;
   }, [credentialPresence]);
-  // 上一次 Grok 的 presence：用于识别「原本无账号 → 现在有账号」的迁移，
-  // 只在迁移时补查空缓存，避免其他 provider 的状态变化误触发重复查询。
-  const previousGrokPresentRef = useRef(false);
+  // Grok/DeepSeek 上一次的 presence：用于识别「原本无账号 → 现在有账号」的
+  // 迁移，只在迁移时补查空缓存，避免其他 provider 的状态变化误触发重复查询。
+  const previousPresenceRef = useRef<Record<string, boolean>>({});
 
   /** 刷新某 provider 的额度（120s 轮询与手动刷新共用）：inflight 去重，
    *  刷新期间保留旧 entries（不清空、无闪烁）；command 整体失败保留旧值并
@@ -1293,24 +1293,28 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
   // presence 变化补刷：某 provider 首次探测到有凭证（启动探测完成 / 添加
   // 首条凭证）时立即查一轮，不等下一个 120s tick
   useEffect(() => {
+    const previous = previousPresenceRef.current;
     for (const [provider, has] of Object.entries(credentialPresence)) {
       const cached = providerQuotaRef.current[provider];
       const entries = cached?.entries;
-      const becamePresent =
-        provider === "grok" && has && !previousGrokPresentRef.current;
+      const tracked = provider === "grok" || provider === "deepseek";
+      const becamePresent = tracked && has && !previous[provider];
       if (!has && (provider === "gemini" ? entries?.length : entries?.some(e => e.credentialId === "local"))) {
         void refreshProviderQuota(provider, { force: true });
       } else if (
         has &&
         (!cached ||
-          // Grok 本地登录可能在上次查询（空结果）之后才被发现：已有缓存但
+          // Grok/DeepSeek 本地登录可能在空结果之后才被发现：已有缓存但
           // 没有条目时也要补一轮，否则会一直显示无账号。
-          (provider === "grok" && becamePresent && entries?.length === 0))
+          (becamePresent && entries?.length === 0))
       ) {
         void refreshProviderQuota(provider);
       }
     }
-    previousGrokPresentRef.current = !!credentialPresence.grok;
+    previousPresenceRef.current = {
+      grok: !!credentialPresence.grok,
+      deepseek: !!credentialPresence.deepseek,
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [credentialPresence, refreshProviderQuota]);
 
@@ -2521,17 +2525,33 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
   //      provider（presence 经 ref 读最新值，定时器不因 presence 变化重建）。
   //      未接入的 provider 即使有凭证，后端也返回空数组不打网络，轮询无害。 =====
   useEffect(() => {
-    const tick = () => {
+    const hasValidDeepSeekBalance = () => {
+      const entries = providerQuotaRef.current.deepseek?.entries ?? [];
+      return entries.length > 0 && entries.every((entry) => {
+        const balance = entry.balance;
+        return entry.status === "ok" && balance != null &&
+          Number.isFinite(balance.amount) &&
+          typeof balance.currency === "string" &&
+          balance.currency.trim().length > 0;
+      });
+    };
+    const tick = (initial = false) => {
       // 窗口隐藏时跳过本轮刷新（内存压降专项，恢复可见由下方补刷 effect 兜底）
       if (isDocHidden()) return;
       for (const [provider, has] of Object.entries(
         credentialPresenceRef.current
       )) {
-        if (has) void refreshProviderQuota(provider);
+        if (!has) continue;
+        // 启动首轮只跳过启动期已经拿到的完整余额，避免与首次发现查询撞车；
+        // 空列表、失败或不完整结果仍按原逻辑首刷。
+        if (initial && provider === "deepseek" && hasValidDeepSeekBalance()) {
+          continue;
+        }
+        void refreshProviderQuota(provider);
       }
     };
     // 延后首刷（5.5s）错峰：等 App 层 presence 批量探测完成，首轮才有目标
-    const first = setTimeout(tick, 5_500);
+    const first = setTimeout(() => tick(true), 5_500);
     const timer = setInterval(tick, 120_000);
     return () => {
       clearTimeout(first);
