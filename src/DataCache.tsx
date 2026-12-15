@@ -91,11 +91,14 @@ import {
 } from "./agentVisibility";
 import {
   ANCHOR_MAX_AGE_MS,
+  agentQuotaRequestBounds,
   calculateAgentQuotaDeltas,
   currentLoginDeltas,
   hasValidPercentageQuota,
+  isAgentQuotaDayCurrent,
   mergeAgentQuotaSnapshots,
   latestQuotaAnchors,
+  nextLocalDayStartMs,
   todayStartMs,
 } from "./agentQuota";
 import { foldByModelStats, foldCursorModelRows } from "./modelName";
@@ -1377,8 +1380,11 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
   const quotaTsRef = useRef(0);
   const accountQuotasTsRef = useRef(0);
   const agentQuotaReqId = useRef(0);
+  const agentQuotaDayStartRef = useRef<number | null>(null);
+  const agentQuotaActiveRef = useRef(true);
   const agentQuotaDeltaRefreshRef = useRef<() => void>(() => {});
   const agentQuotaReloadTimer = useRef<number | null>(null);
+  const agentQuotaManualReloadTimer = useRef<number | null>(null);
 
   // ===== 额度用满自动切换（无人值守）=====
   // loadQuota 的 useCallback([]) 闭包无法直接引用后定义的检查函数，走 ref 转发
@@ -1399,11 +1405,29 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
   // 各 Agent 的额度查询完成后立即重读历史，避免网络较慢时首轮 3 秒读取
   // 先于快照写入，用户要等到下一轮 30 秒定时器才看到今日增量。
   const scheduleAgentQuotaReload = useCallback(() => {
-    if (agentQuotaReloadTimer.current != null) return;
+    if (!agentQuotaActiveRef.current || agentQuotaReloadTimer.current != null) return;
     agentQuotaReloadTimer.current = window.setTimeout(() => {
       agentQuotaReloadTimer.current = null;
+      if (!agentQuotaActiveRef.current) return;
       agentQuotaDeltaRefreshRef.current();
     }, 200);
+  }, []);
+
+  // 卸载后取消两条延迟重读，并让晚到的查询完成回调不再排新定时器；
+  // StrictMode 会清理后重建 effect，setup 必须把 active 复位为 true。
+  useEffect(() => {
+    agentQuotaActiveRef.current = true;
+    return () => {
+      agentQuotaActiveRef.current = false;
+      if (agentQuotaReloadTimer.current != null) {
+        window.clearTimeout(agentQuotaReloadTimer.current);
+        agentQuotaReloadTimer.current = null;
+      }
+      if (agentQuotaManualReloadTimer.current != null) {
+        window.clearTimeout(agentQuotaManualReloadTimer.current);
+        agentQuotaManualReloadTimer.current = null;
+      }
+    };
   }, []);
 
   // ===== refs：按需补刷 effect 读取最新缓存，避免闭包过期 / 反复触发 =====
@@ -2435,14 +2459,28 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     codexLive?.rate_limits?.login_period, claudeLive?.rate_limits?.login_period,
     kimiLive?.rate_limits?.login_period, cursorCache[rangeKey(preset, custom)]?.snapshot?.login_period,
   ]);
+  // 按“已展示值的归属日”清理，不看请求代号；今天的新结果写回后，旧请求的
+  // 迟到回调或延迟的日界定时器都不会误清它。
+  const expireStaleAgentQuotaDeltas = useCallback(() => {
+    if (
+      agentQuotaDayStartRef.current !== null
+      && !isAgentQuotaDayCurrent(agentQuotaDayStartRef.current)
+    ) {
+      agentQuotaDayStartRef.current = null;
+      setAgentQuotaDeltas({});
+    }
+  }, []);
   const loadAgentQuotaDeltas = useCallback(() => {
+    if (!agentQuotaActiveRef.current) return;
+    // 请求序号先行：旧回调从这一刻起不能再发布成功结果。
     const reqId = ++agentQuotaReqId.current;
+    expireStaleAgentQuotaDeltas();
     if (deviceFilter !== "local" && deviceFilter !== "all") {
+      agentQuotaDayStartRef.current = null;
       setAgentQuotaDeltas({});
       return;
     }
-    const from = todayStartMs();
-    const to = Date.now() + 1;
+    const { from, to } = agentQuotaRequestBounds();
     const cached = agentQuotaAnchorsRef.current;
     if (!cached || cached.dayStart !== from || cached.scope !== quotaScope) {
       const promise: Promise<AgentQuotaSnapshot[]> = getAgentQuotaHistory(from - ANCHOR_MAX_AGE_MS, from)
@@ -2455,15 +2493,29 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     }
     Promise.all([getAgentQuotaHistory(from, to), agentQuotaAnchorsRef.current!.promise])
       .then(([local, anchors]) => {
-        if (reqId !== agentQuotaReqId.current) return;
+        if (!agentQuotaActiveRef.current) return;
+        expireStaleAgentQuotaDeltas();
+        if (
+          reqId !== agentQuotaReqId.current
+          || !isAgentQuotaDayCurrent(from)
+        ) return;
+        agentQuotaDayStartRef.current = from;
         setAgentQuotaDeltas(calculateAgentQuotaDeltas(
           [...anchors, ...mergeAgentQuotaSnapshots(local)], from, to
         ));
       })
       .catch(() => {
-        if (reqId === agentQuotaReqId.current) setAgentQuotaDeltas({});
+        if (!agentQuotaActiveRef.current) return;
+        expireStaleAgentQuotaDeltas();
+        if (
+          reqId === agentQuotaReqId.current
+          && isAgentQuotaDayCurrent(from)
+        ) {
+          agentQuotaDayStartRef.current = null;
+          setAgentQuotaDeltas({});
+        }
       });
-  }, [deviceFilter, quotaScope]);
+  }, [deviceFilter, expireStaleAgentQuotaDeltas, quotaScope]);
 
   // 刷新函数定义在数据源刷新函数之后，因此用 ref 让前面的完成回调
   // 能调用到最新的设备筛选与同步配置。
@@ -2472,8 +2524,39 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
   // 设备或同步身份切换时立即作废上一轮结果，避免新筛选器短暂显示旧设备的增量。
   useEffect(() => {
     agentQuotaReqId.current += 1;
+    agentQuotaDayStartRef.current = null;
     setAgentQuotaDeltas({});
   }, [deviceFilter, syncConfig?.device_id, syncEnabled]);
+
+  // 本地日界一次性定时器：旧 Agent 增量到点即隐藏，不等 30s 轮询成功。
+  // 按下一个本地自然日 0 点重排（DST 日不是固定 24h），不做高频轮询；
+  // 恢复可见/聚焦时补查，覆盖休眠、计时器节流和系统时钟跳变。
+  useEffect(() => {
+    let timer: number | null = null;
+    const arm = () => {
+      if (timer != null) window.clearTimeout(timer);
+      const now = Date.now();
+      timer = window.setTimeout(() => {
+        timer = null;
+        expireStaleAgentQuotaDeltas();
+        arm();
+      }, Math.max(1, nextLocalDayStartMs(now) - now));
+    };
+    const onResume = () => {
+      if (document.visibilityState !== "visible") return;
+      expireStaleAgentQuotaDeltas();
+      arm();
+    };
+    expireStaleAgentQuotaDeltas();
+    arm();
+    document.addEventListener("visibilitychange", onResume);
+    window.addEventListener("focus", onResume);
+    return () => {
+      if (timer != null) window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onResume);
+      window.removeEventListener("focus", onResume);
+    };
+  }, [expireStaleAgentQuotaDeltas]);
 
   // 初次加载：同步配置 + 设备列表（仅一次）
   useEffect(() => {
@@ -2743,8 +2826,17 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
       }
     }
     // 额度采样由上述后台命令写入，稍后读取以覆盖本次手动刷新产生的快照。
-    window.setTimeout(loadAgentQuotaDeltas, 1_000);
-  }, [preset, custom, deviceFilter, trendBucket, refreshZaiRange, refreshCodexRange, refreshClaudeRange, refreshKimiRange, refreshDshRange, refreshCopilotRange, refreshGeminiRange, refreshOpencodeRange, refreshMinimaxcodeRange, refreshCursorRange, refreshProviderQuota, loadAgentQuotaDeltas]);
+    // 走 ref 取触发时最新的设备筛选闭包，避免切换设备后旧闭包写回本机额度。
+    // 多次手动刷新合并为一个 1s 后读；200ms 的查询完成重读仍独立保留。
+    if (agentQuotaManualReloadTimer.current != null) {
+      window.clearTimeout(agentQuotaManualReloadTimer.current);
+    }
+    agentQuotaManualReloadTimer.current = window.setTimeout(() => {
+      agentQuotaManualReloadTimer.current = null;
+      if (!agentQuotaActiveRef.current) return;
+      agentQuotaDeltaRefreshRef.current();
+    }, 1_000);
+  }, [preset, custom, deviceFilter, trendBucket, refreshZaiRange, refreshCodexRange, refreshClaudeRange, refreshKimiRange, refreshDshRange, refreshCopilotRange, refreshGeminiRange, refreshOpencodeRange, refreshMinimaxcodeRange, refreshCursorRange, refreshProviderQuota]);
 
   const refreshQuota = useCallback(() => loadQuota(), [loadQuota]);
   const refreshAccountQuotas = useCallback(

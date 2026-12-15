@@ -30,7 +30,10 @@ try {
     preferredPlanEntry, opencodeGoCredentialSource, opencodeGoQuotaBadge,
     hasValidPercentageQuota, MINIMAX_WEEKLY_UNLIMITED_KEY, MINIMAX_UNAVAILABLE_KEY,
   } = await server.ssrLoadModule("/src/agentQuota.ts");
-  const { mergeAgentQuotaSnapshots, calculateAgentQuotaDeltas, currentLoginDeltas } = await server.ssrLoadModule("/src/agentQuota.ts");
+  const {
+    mergeAgentQuotaSnapshots, calculateAgentQuotaDeltas, currentLoginDeltas,
+    todayStartMs, agentQuotaRequestBounds, isAgentQuotaDayCurrent, nextLocalDayStartMs,
+  } = await server.ssrLoadModule("/src/agentQuota.ts");
   const {
     percentageQuotaWindows, summaryQuotaHasContent, summaryQuotaShowsEmpty,
   } = await server.ssrLoadModule("/src/dashboard/summaryQuota.ts");
@@ -2034,6 +2037,32 @@ try {
   assert.deepEqual(calculateAgentQuotaDeltas([
     first, { ...second, windows: [{ ...second.windows[0], reset_at: 100000 }] },
   ], 1000, 4000), {});
+  // The loader's bounds and completion-day check share one local day; a request
+  // issued just before midnight must not publish after the next day starts.
+  const agentDayNow = new Date(2025, 11, 31, 23, 59, 59, 500).getTime();
+  const agentBounds = agentQuotaRequestBounds(agentDayNow);
+  assert.equal(agentBounds.from, todayStartMs(agentDayNow));
+  assert.equal(agentBounds.to, agentDayNow + 1);
+  const agentNextDay = nextLocalDayStartMs(agentDayNow);
+  assert.equal(isAgentQuotaDayCurrent(agentBounds.from, agentDayNow), true);
+  assert.equal(isAgentQuotaDayCurrent(agentBounds.from, agentNextDay + 300), false);
+  assert.equal(isAgentQuotaDayCurrent(agentNextDay, agentNextDay + 300), true);
+  const agentMidday = new Date(2026, 0, 15, 12, 0, 0, 0).getTime();
+  assert.equal(
+    nextLocalDayStartMs(agentMidday),
+    todayStartMs(new Date(2026, 0, 16, 12, 0, 0, 0).getTime()),
+  );
+  const savedTz = process.env.TZ;
+  try {
+    process.env.TZ = "America/New_York";
+    const agentSpringDay = new Date(2026, 2, 8, 0, 0, 0, 0).getTime();
+    assert.equal(nextLocalDayStartMs(agentSpringDay) - agentSpringDay, 23 * 3_600_000);
+    const agentFallDay = new Date(2026, 10, 1, 0, 0, 0, 0).getTime();
+    assert.equal(nextLocalDayStartMs(agentFallDay) - agentFallDay, 25 * 3_600_000);
+  } finally {
+    if (savedTz === undefined) delete process.env.TZ;
+    else process.env.TZ = savedTz;
+  }
   const budgetHistory = [claudeReading("two", 4000, 10, "claude_budget"), claudeReading("two", 6000, 20, "claude_budget")];
   assert.deepEqual(calculateAgentQuotaDeltas(budgetHistory, 1000, 7000), {});
   const modelOnly = claudeReading("two", 4400, 0, "opus_weekly");

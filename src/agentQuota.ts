@@ -245,6 +245,23 @@ export function todayStartMs(nowMs = Date.now()): number {
   return date.getTime();
 }
 
+/** Agent 今日增量请求的上下界必须取自同一个时刻。 */
+export function agentQuotaRequestBounds(nowMs = Date.now()): { from: number; to: number } {
+  return { from: todayStartMs(nowMs), to: nowMs + 1 };
+}
+
+/** 请求完成时用它核对：响应所属的本地自然日是否仍是当前自然日。 */
+export function isAgentQuotaDayCurrent(dayStartMs: number, nowMs = Date.now()): boolean {
+  return dayStartMs === todayStartMs(nowMs);
+}
+
+/** 下一个本地自然日 0 点，按日历推进（夏令时切换日不固定为 24 小时）。 */
+export function nextLocalDayStartMs(nowMs = Date.now()): number {
+  const date = new Date(nowMs);
+  date.setDate(date.getDate() + 1);
+  return todayStartMs(date.getTime());
+}
+
 /** 锚点最大年龄：今日首条采样与零点前锚点的时间差超过此值即不外推——好几天
  *  没采样时无法区分空档内的消耗归属，宁可漏算也不把多日消耗堆到恢复采样的
  *  那一天。与 Rust 端 quota_history::ANCHOR_MAX_AGE_MS 同值，前后端勿单独改动。 */
