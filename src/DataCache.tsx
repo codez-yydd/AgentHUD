@@ -2388,7 +2388,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
         const isTodayOfAccount = (
           s: QuotaSnapshot
         ): s is QuotaSnapshot & { account: string } =>
-          typeof s.account === "string" && !!s.account && s.ts >= from;
+          typeof s.account === "string" && !!s.account && s.ts >= from && s.ts < to;
         // 本机序列：独立保留、不与远端 concat（合并序列数据源打架时要用它
         // 重算）。后端 load_all 已按 ts 升序返回，过滤不改变顺序，可直接计算
         const localList = local.filter(isTodayOfAccount);

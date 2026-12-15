@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use crate::pricing::config_dir;
+use crate::today_usage::{local_day_start, now_ms};
 
 /// 快照保留期：超过 90 天的行在滚动清理时删除（约 430KB/天，不清理会无限增长）
 const RETENTION_MS: i64 = 90 * 86_400_000;
@@ -632,18 +633,6 @@ fn build_period(
     }
 }
 
-/// 取"今日"快照（本地 0 点之后，含全部账号）。
-/// 借用遍历缓存 Arc，只克隆今日子集（量级为一天，而非 90 天全量）。
-fn today_snapshots() -> Result<Vec<QuotaSnapshot>, String> {
-    let all = load_all()?;
-    let today_start = today_start_ms();
-    Ok(all
-        .iter()
-        .filter(|s| s.ts >= today_start)
-        .cloned()
-        .collect())
-}
-
 /// 回落切段上限：今日序列中 weekly_pct 的回落次数超过此值即判定数据源异常，
 /// 整体回退"峰值 − 首条"安全口径（见 today_deltas 文档）。
 /// 取值依据：真实重置（自然周重置 + 少量重置券/补差价）一天至多 1-3 次，
@@ -656,19 +645,6 @@ const MAX_DROP_SEGMENTS: usize = 5;
 /// 恢复采样的那一天。前端 DataCache.tsx 引用的 agentQuota::ANCHOR_MAX_AGE_MS
 /// 有同名同值常量（前端还要合并远端设备采样），前后端勿单独改动。
 const ANCHOR_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000;
-
-/// 本地今日 0 点的毫秒时间戳。时区折叠等极端情况（DST 切换瞬间无唯一定位）
-/// 取 0 兜底，与原 today_snapshots 内联计算一致。
-fn today_start_ms() -> i64 {
-    chrono::Local::now()
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_local_timezone(chrono::Local)
-        .single()
-        .map(|d| d.timestamp_millis())
-        .unwrap_or(0)
-}
 
 /// 一批账号的今日增量（多账号一次文件读取算完，避免逐账号重复解析全量历史）。
 /// 单账号增量 = 按时间升序逐条遍历今日快照、遇 weekly_pct 回落即切段，
@@ -709,17 +685,33 @@ fn today_start_ms() -> i64 {
 pub fn today_deltas(
     accounts: &[String],
 ) -> Result<std::collections::HashMap<String, (u32, u32)>, String> {
-    let today = today_snapshots()?;
-    // 锚点候选：每账号今日 0 点前的最后一条采样。load_all 返回按 ts 升序，
-    // 遇到今日快照即可停止；升序遍历 map 覆盖写 = 该账号 0 点前最后一条。
     let all = load_all()?;
-    let today_start = today_start_ms();
+    let now = now_ms();
+    Ok(today_deltas_at(&all, accounts, now))
+}
+
+/// 用同一份已按 ts 升序的历史和同一个 now 划分：锚点取严格早于本地 0 点的
+/// 最新一条，今日取 [dayStart, now]，ts > now 的未来值跳过。直接借用切片，
+/// 不复制全量历史；today_deltas_from 继续负责原有的回落切段和锚点年龄判断。
+fn today_deltas_at(
+    all: &[QuotaSnapshot],
+    accounts: &[String],
+    now: i64,
+) -> std::collections::HashMap<String, (u32, u32)> {
+    let today_start = local_day_start(now);
+    let today_start_idx = all.partition_point(|s| s.ts < today_start);
+    let today_end_idx = all.partition_point(|s| s.ts <= now);
+    let today = if today_end_idx > today_start_idx {
+        &all[today_start_idx..today_end_idx]
+    } else {
+        &[]
+    };
     let wanted: std::collections::HashSet<&str> = accounts.iter().map(|s| s.as_str()).collect();
     let mut anchor_map: std::collections::HashMap<&str, &QuotaSnapshot> =
         std::collections::HashMap::new();
-    for s in all.iter() {
-        if s.ts >= today_start {
-            break; // 此后全是今日快照，不再有锚点候选
+    for s in &all[..today_start_idx] {
+        if s.ts > now {
+            continue;
         }
         if let Some(acc) = s.account.as_deref() {
             if wanted.contains(acc) {
@@ -727,8 +719,8 @@ pub fn today_deltas(
             }
         }
     }
-    let anchors: Vec<QuotaSnapshot> = anchor_map.into_values().map(|s| s.clone()).collect();
-    Ok(today_deltas_from(&today, accounts, &anchors))
+    let anchors: Vec<&QuotaSnapshot> = anchor_map.into_values().collect();
+    today_deltas_from(today, accounts, &anchors)
 }
 
 /// today_deltas 的纯计算部分（已过滤为"今日"的快照，便于单测注入）。
@@ -739,7 +731,7 @@ pub fn today_deltas(
 fn today_deltas_from<'a>(
     today: &'a [QuotaSnapshot],
     accounts: &[String],
-    anchors: &'a [QuotaSnapshot],
+    anchors: &[&'a QuotaSnapshot],
 ) -> std::collections::HashMap<String, (u32, u32)> {
     let mut out = std::collections::HashMap::new();
     let wanted: std::collections::HashSet<&str> = accounts.iter().map(|s| s.as_str()).collect();
@@ -761,7 +753,10 @@ fn today_deltas_from<'a>(
         // 贡献 0，不会算错。返回的采样数为含锚点后的序列长度。
         let ext: Vec<&'a QuotaSnapshot> = match (
             snaps.first(),
-            anchors.iter().find(|a| a.account.as_deref() == Some(acc)),
+            anchors
+                .iter()
+                .find(|a| a.account.as_deref() == Some(acc))
+                .copied(),
         ) {
             (Some(first), Some(anchor))
                 if anchor.ts < first.ts && first.ts - anchor.ts <= ANCHOR_MAX_AGE_MS =>
@@ -1315,7 +1310,7 @@ mod tests {
             snap_of(day_start + 3_000, "A", 0), // 重置
             snap_of(day_start + 4_000, "A", 5),
         ];
-        let deltas = today_deltas_from(&snaps, &["A".to_string()], &[anchor]);
+        let deltas = today_deltas_from(&snaps, &["A".to_string()], &[&anchor]);
         assert_eq!(deltas["A"], (65, 5), "(100-40)+(5-0)=65，空档 40→57 计入今天");
     }
 
@@ -1328,7 +1323,7 @@ mod tests {
             snap_of(day_start + 1_000, "A", 50),
             snap_of(day_start + 2_000, "A", 60),
         ];
-        let with = today_deltas_from(&snaps, &["A".to_string()], &[anchor]);
+        let with = today_deltas_from(&snaps, &["A".to_string()], &[&anchor]);
         let without = today_deltas_from(&snaps, &["A".to_string()], &[]);
         assert_eq!(with, without, "过期锚点应被忽略，结果与无锚点一致");
         assert_eq!(with["A"], (10, 2), "60-50=10，采样数不含锚点");
@@ -1344,7 +1339,7 @@ mod tests {
             snap_of(day_start + 1_000, "A", 30),
             snap_of(day_start + 2_000, "A", 50),
         ];
-        let deltas = today_deltas_from(&snaps, &["A".to_string()], &[anchor]);
+        let deltas = today_deltas_from(&snaps, &["A".to_string()], &[&anchor]);
         assert_eq!(deltas["A"], (20, 3), "80→30 段差 0（空档内已重置），50−30=20");
     }
 
@@ -1355,7 +1350,7 @@ mod tests {
         let day_start = 10_000_000_000_i64;
         let anchor = snap_of(day_start - 3600_000, "A", 40);
         let snaps = vec![snap_of(day_start + 1_000, "A", 57)];
-        let deltas = today_deltas_from(&snaps, &["A".to_string()], &[anchor]);
+        let deltas = today_deltas_from(&snaps, &["A".to_string()], &[&anchor]);
         assert_eq!(deltas["A"], (17, 2), "57−40=17，采样数含锚点为 2");
     }
 
@@ -1368,8 +1363,61 @@ mod tests {
             snap_of(day_start + 1_000, "A", 50),
             snap_of(day_start + 2_000, "A", 60),
         ];
-        let deltas = today_deltas_from(&snaps, &["A".to_string()], &[anchor]);
+        let deltas = today_deltas_from(&snaps, &["A".to_string()], &[&anchor]);
         assert_eq!(deltas["A"], (10, 2), "B 的锚点不参与 A 的计算");
+    }
+
+    /// 实际划分：dayStart 与 now 都包含，严格早于 dayStart 的最新值作锚点，
+    /// ts > now 的未来值跳过；A/B 隔离，无记录账号仍返回 (0,0)。
+    #[test]
+    fn today_deltas_at_partitions_day_and_now_without_future() {
+        let day_start = local_day_start(1_700_000_000_000);
+        let now = day_start + 10_000;
+        assert_eq!(local_day_start(now), day_start);
+        let all = vec![
+            snap_of(day_start - 2, "B", 70),
+            snap_of(day_start - 1, "A", 40),
+            snap_of(day_start, "A", 45),
+            snap_of(day_start, "B", 75),
+            snap_of(now, "A", 50),
+            snap_of(now, "B", 80),
+            snap_of(now + 1, "A", 99),
+            snap_of(now + 1, "B", 100),
+        ];
+        let accounts = vec!["A".to_string(), "B".to_string(), "C".to_string()];
+        let deltas = today_deltas_at(&all, &accounts, now);
+        assert_eq!(deltas["A"], (10, 3), "锚点40、今日45→50；未来99不计");
+        assert_eq!(deltas["B"], (10, 3), "锚点70、今日75→80；未来100不计");
+        assert_eq!(deltas["C"], (0, 0), "今日无采样账号给(0,0)");
+    }
+
+    /// 跨日隔离：七天前 10% 和昨晚 41% 均早于日界，只取最近 41% 作锚点；
+    /// 今日 45/50 参与计算，得到 (9,3) 而不是把整段历史都当今天。
+    #[test]
+    fn today_deltas_at_uses_latest_anchor_before_day_and_today_only() {
+        let day_start = local_day_start(1_700_000_000_000);
+        let now = day_start + 10_000;
+        let all = vec![
+            snap_of(day_start - 7 * 86_400_000, "A", 10),
+            snap_of(day_start - 3_600_000, "A", 41),
+            snap_of(day_start + 1_000, "A", 45),
+            snap_of(day_start + 2_000, "A", 50),
+        ];
+        let deltas = today_deltas_at(&all, &["A".to_string()], now);
+        assert_eq!(deltas["A"], (9, 3), "41→45→50=9，锚点+今日共3条");
+    }
+
+    /// 24 小时年龄上限含等号：首条今日与锚点相差正好 ANCHOR_MAX_AGE_MS 时仍前置。
+    #[test]
+    fn today_deltas_at_anchor_exactly_24h_is_used() {
+        let day_start = local_day_start(1_700_000_000_000);
+        let now = day_start + 10_000;
+        let all = vec![
+            snap_of(day_start - ANCHOR_MAX_AGE_MS, "A", 40),
+            snap_of(day_start, "A", 50),
+        ];
+        let deltas = today_deltas_at(&all, &["A".to_string()], now);
+        assert_eq!(deltas["A"], (10, 2), "24h 边界应使用锚点");
     }
 
     /// 防抖联合判断：同秒不同账号的采样不得互相吞掉（多账号并行查询
