@@ -992,48 +992,83 @@ fn fetch_hud_remote_tokens(
     })
 }
 
-/// 远端桶 label → 本地小时标签 "HH:00"（与 `db::bucket_label` 同口径）。
-///
-/// 新版服务端返回桶起始毫秒字符串；旧服务端可能是 ISO 时间（兼容解析）。
-fn remote_trend_label(label: &str) -> Option<String> {
+/// 远端桶起始时间 → UTC 毫秒。兼容毫秒/秒时间戳与带偏移的 RFC3339；
+/// 无效、负值或超出时间可表示范围的输入返回 None。
+fn remote_trend_ms(label: &str) -> Option<i64> {
     let ms = match label.parse::<i64>() {
-        Ok(n) if n < 1_000_000_000_000 => n * 1000, // 秒级时间戳
+        Ok(n) if n < 0 => return None,
+        Ok(n) if n < 1_000_000_000_000 => n.checked_mul(1000)?,
         Ok(n) => n,
-        Err(_) => chrono::DateTime::parse_from_rfc3339(label)
-            .ok()?
-            .timestamp_millis(),
+        Err(_) => {
+            let ms = chrono::DateTime::parse_from_rfc3339(label)
+                .ok()?
+                .timestamp_millis();
+            if ms < 0 {
+                return None;
+            }
+            ms
+        }
     };
-    chrono::Local
-        .timestamp_millis_opt(ms)
-        .single()
-        .map(|d| d.format("%H:00").to_string())
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)?;
+    Some(ms)
 }
 
-/// 远端 24h 桶 → 本地 `AgentTokenBucket`（本机完全没有该来源的库、但其他
-/// 设备有数据时，用它撑起直方图时间轴）。
-fn remote_bucket_to_local(bucket: &sync::RemoteTrendBucket) -> Option<AgentTokenBucket> {
-    Some(AgentTokenBucket {
-        label: remote_trend_label(&bucket.label)?,
-        tokens: bucket.total_tokens,
-        requests: bucket.requests,
-        input_tokens: bucket.by_model.iter().map(|m| m.input_tokens).sum(),
-        output_tokens: bucket.by_model.iter().map(|m| m.output_tokens).sum(),
-        cache_tokens: bucket.by_model.iter().map(|m| m.cache_read_tokens).sum(),
-    })
+/// 本地 24h 轴的完整小时桶序列（含首尾对齐后的第一桶与空桶）。
+fn hour_axis(from_ms: i64, to_ms: i64) -> Vec<AgentTokenBucket> {
+    const HOUR_MS: i64 = 3_600_000;
+    let mut at = db::align_bucket_start(from_ms, "hour");
+    let mut out = Vec::new();
+    while at < to_ms {
+        out.push(AgentTokenBucket {
+            label: db::bucket_label(at, "hour"),
+            tokens: 0,
+            requests: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_tokens: 0,
+        });
+        let Some(next) = at.checked_add(HOUR_MS) else {
+            break;
+        };
+        at = next;
+    }
+    out
 }
 
-/// 把远端 24h 小时桶并入本地桶，按本地小时标签对齐。
-///
-/// 本地 `query_trend` 会返回区间内每个小时（含空桶），时间轴以本地为准：
-/// 远端只往同标签桶累加，找不到标签的桶丢弃（说明落在本地轴之外）。三段
-/// 口径与本地一致，展示层仍用「总量 − 缓存 − 输出」反推输入（见
-/// hud-main.ts 的 paintChart），故这里直接累加各段原始值即可。
-fn merge_remote_trend(buckets: &mut [AgentTokenBucket], remote: &[sync::RemoteTrendBucket]) {
+/// 把远端小时桶按真实 UTC 毫秒位置并入本地桶。桶位置以查询窗口
+/// `[from_ms, to_ms)` 与本地 `align_bucket_start` 对齐为准；同标签的
+/// 首尾/夏令时重复小时靠绝对时间区分，远端乱序或稀疏不影响位置。
+fn merge_remote_trend(
+    buckets: &mut [AgentTokenBucket],
+    remote: &[sync::RemoteTrendBucket],
+    from_ms: i64,
+    to_ms: i64,
+) {
+    const HOUR_MS: i64 = 3_600_000;
+    let start = db::align_bucket_start(from_ms, "hour");
+    if to_ms <= start {
+        return;
+    }
     for r in remote {
-        let Some(label) = remote_trend_label(&r.label) else {
+        let Some(ms) = remote_trend_ms(&r.label) else {
             continue;
         };
-        let Some(bucket) = buckets.iter_mut().find(|b| b.label == label) else {
+        // 先用未取整的原始时间校验窗口，避免 14:30 的越界标签被向下
+        // 对齐到 14:00 后落进最后一桶。
+        if ms < start || ms >= to_ms {
+            continue;
+        }
+        let at = db::align_bucket_start(ms, "hour");
+        if at < start || at >= to_ms {
+            continue;
+        }
+        let Some(index) = at
+            .checked_sub(start)
+            .and_then(|diff| usize::try_from(diff / HOUR_MS).ok())
+        else {
+            continue;
+        };
+        let Some(bucket) = buckets.get_mut(index) else {
             continue;
         };
         bucket.tokens += r.total_tokens;
@@ -1041,6 +1076,22 @@ fn merge_remote_trend(buckets: &mut [AgentTokenBucket], remote: &[sync::RemoteTr
         bucket.input_tokens += r.by_model.iter().map(|m| m.input_tokens).sum::<i64>();
         bucket.output_tokens += r.by_model.iter().map(|m| m.output_tokens).sum::<i64>();
         bucket.cache_tokens += r.by_model.iter().map(|m| m.cache_read_tokens).sum::<i64>();
+    }
+}
+
+/// 本机没有小时库时，用同一本地窗口轴承载远端桶；窗口内没有真实用量
+/// （或只有越界/无效时间）则保持空态，不伪造一整排零桶。
+fn remote_only_trend(
+    from_ms: i64,
+    to_ms: i64,
+    remote: &[sync::RemoteTrendBucket],
+) -> Vec<AgentTokenBucket> {
+    let mut buckets = hour_axis(from_ms, to_ms);
+    merge_remote_trend(&mut buckets, remote, from_ms, to_ms);
+    if buckets.iter().any(|b| b.tokens > 0 || b.requests > 0) {
+        buckets
+    } else {
+        Vec::new()
     }
 }
 
@@ -1105,14 +1156,10 @@ async fn get_agent_token_summary(source: String) -> Result<AgentTokenSummary, St
                         .iter()
                         .any(|b| b.total_tokens > 0 || b.requests > 0);
                 if has_remote_data {
-                    trend = remote
-                        .trend
-                        .iter()
-                        .filter_map(remote_bucket_to_local)
-                        .collect();
+                    trend = remote_only_trend(day_start, now, &remote.trend);
                 }
             } else {
-                merge_remote_trend(&mut trend, &remote.trend);
+                merge_remote_trend(&mut trend, &remote.trend, day_start, now);
             }
         }
         Ok(AgentTokenSummary {
@@ -4655,101 +4702,83 @@ mod tests {
         assert_eq!(merged.len(), 4);
     }
 
-    /// 远端桶 label 兼容三种形态：毫秒时间戳（新版服务端）、秒级时间戳
-    /// （旧数据）、ISO 时间；统一格式化成本地 "HH:00" 与本地桶对齐。
-    #[test]
-    fn remote_trend_label_accepts_ms_iso_and_seconds() {
-        use chrono::TimeZone as _;
-        let ms: i64 = 1_700_000_000_000;
-        let expect = chrono::Local
-            .timestamp_millis_opt(ms)
-            .single()
-            .unwrap()
-            .format("%H:00")
-            .to_string();
-        assert_eq!(
-            remote_trend_label(&ms.to_string()).as_deref(),
-            Some(expect.as_str())
-        );
-        assert_eq!(
-            remote_trend_label(&(ms / 1000).to_string()).as_deref(),
-            Some(expect.as_str())
-        );
-        let iso = chrono::Utc
-            .timestamp_millis_opt(ms)
-            .single()
-            .unwrap()
-            .to_rfc3339();
-        assert_eq!(remote_trend_label(&iso).as_deref(), Some(expect.as_str()));
-        assert_eq!(remote_trend_label("not-a-time"), None);
+    const HOUR_MS: i64 = 3_600_000;
+
+    fn remote_bucket(
+        label: impl Into<String>,
+        tokens: i64,
+        requests: i64,
+        input_tokens: i64,
+        output_tokens: i64,
+        cache_tokens: i64,
+    ) -> sync::RemoteTrendBucket {
+        sync::RemoteTrendBucket {
+            codex_modes: Default::default(),
+            label: label.into(),
+            by_model: vec![sync::RemoteTrendBucketModel {
+                source: "zcode".into(),
+                model_id: "glm-4.6".into(),
+                provider_id: "zai".into(),
+                requests,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens: cache_tokens,
+                total_tokens: tokens,
+            }],
+            total_tokens: tokens,
+            requests,
+        }
     }
 
-    /// 远端 24h 桶按本地小时标签并入：同标签累加三段与请求数，轴外桶丢弃。
+    /// 远端时间兼容毫秒、秒、UTC 与带偏移 RFC3339；无效/负值/极大值丢弃。
     #[test]
-    fn merge_remote_trend_aligns_by_local_hour_and_sums() {
-        use chrono::TimeZone as _;
-        let hour_ms = |h: u32| {
-            chrono::Local
-                .with_ymd_and_hms(2024, 1, 1, h, 0, 0)
-                .single()
-                .unwrap()
-                .timestamp_millis()
-        };
-        let label = |h: u32| {
-            chrono::Local
-                .timestamp_millis_opt(hour_ms(h))
-                .single()
-                .unwrap()
-                .format("%H:00")
-                .to_string()
-        };
-        let mut buckets = vec![
-            AgentTokenBucket {
-                label: label(14),
-                tokens: 10,
-                requests: 1,
-                input_tokens: 4,
-                output_tokens: 3,
-                cache_tokens: 3,
-            },
-            AgentTokenBucket {
-                label: label(15),
-                tokens: 100,
-                requests: 2,
-                input_tokens: 50,
-                output_tokens: 20,
-                cache_tokens: 30,
-            },
-        ];
+    fn remote_trend_ms_accepts_ms_seconds_and_offset_rfc3339() {
+        let ms: i64 = 1_700_000_000_000;
+        let utc = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms).unwrap();
+        let plus8 = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+        assert_eq!(remote_trend_ms(&ms.to_string()), Some(ms));
+        assert_eq!(remote_trend_ms(&(ms / 1000).to_string()), Some(ms));
+        assert_eq!(remote_trend_ms(&utc.to_rfc3339()), Some(ms));
+        assert_eq!(
+            remote_trend_ms(&utc.with_timezone(&plus8).to_rfc3339()),
+            Some(ms)
+        );
+        assert_eq!(remote_trend_ms("not-a-time"), None);
+        assert_eq!(remote_trend_ms("-1"), None);
+        assert_eq!(remote_trend_ms("9223372036854775807"), None);
+    }
+
+    /// 远端 24h 桶按绝对小时位置并入：总量、请求和分段逐项相加，轴外跳过。
+    #[test]
+    fn merge_remote_trend_aligns_by_hour_sum_and_skips_end_boundary() {
+        let from = 1_700_000_000_000;
+        let start = db::align_bucket_start(from, "hour");
+        let to = start + 2 * HOUR_MS;
+        let mut buckets = hour_axis(from, to);
+        let labels: Vec<String> = buckets.iter().map(|b| b.label.clone()).collect();
+        buckets[0].tokens = 10;
+        buckets[0].requests = 1;
+        buckets[0].input_tokens = 4;
+        buckets[0].output_tokens = 3;
+        buckets[0].cache_tokens = 3;
+        buckets[1].tokens = 100;
+        buckets[1].requests = 2;
+        buckets[1].input_tokens = 50;
+        buckets[1].output_tokens = 20;
+        buckets[1].cache_tokens = 30;
         let remote = vec![
-            sync::RemoteTrendBucket {
-                codex_modes: Default::default(),
-                label: hour_ms(15).to_string(),
-                by_model: vec![sync::RemoteTrendBucketModel {
-                    source: "zcode".into(),                    model_id: "glm-4.6".into(),
-                    provider_id: "zai".into(),
-                    requests: 2,
-                    input_tokens: 40,
-                    output_tokens: 10,
-                    cache_read_tokens: 50,
-                    total_tokens: 100,
-                }],
-                total_tokens: 100,
-                requests: 2,
-            },
-            // 落在本地 24h 轴之外：丢弃，不新增柱
-            sync::RemoteTrendBucket {
-                codex_modes: Default::default(),
-                label: hour_ms(23).to_string(),
-                by_model: vec![],
-                total_tokens: 999,
-                requests: 9,
-            },
+            remote_bucket((start + HOUR_MS).to_string(), 100, 2, 40, 10, 50),
+            // 恰好等于右端点，属于半开区间之外。
+            remote_bucket(to.to_string(), 999, 9, 0, 0, 0),
         ];
 
-        merge_remote_trend(&mut buckets, &remote);
+        merge_remote_trend(&mut buckets, &remote, from, to);
 
         assert_eq!(buckets.len(), 2);
+        assert_eq!(
+            buckets.iter().map(|b| b.label.clone()).collect::<Vec<_>>(),
+            labels
+        );
         assert_eq!(buckets[0].tokens, 10, "未命中的本地桶保持不变");
         assert_eq!(buckets[1].tokens, 200);
         assert_eq!(buckets[1].requests, 4);
@@ -4758,39 +4787,225 @@ mod tests {
         assert_eq!(buckets[1].cache_tokens, 80);
     }
 
-    /// 本机没有该来源的库时，远端桶要能独立撑起直方图（标签 + 三段）。
+    /// 首尾不同绝对时间但小时标签相同：必须命中各自位置，不能按字符串找。
     #[test]
-    fn remote_bucket_to_local_maps_axis_and_segments() {
-        use chrono::TimeZone as _;
-        let ms = chrono::Local
-            .with_ymd_and_hms(2024, 1, 1, 15, 0, 0)
-            .single()
-            .unwrap()
-            .timestamp_millis();
-        let remote = sync::RemoteTrendBucket {
-            codex_modes: Default::default(),
-            label: ms.to_string(),
-            by_model: vec![sync::RemoteTrendBucketModel {
-                    source: "zcode".into(),                model_id: "glm-4.6".into(),
-                provider_id: "zai".into(),
-                requests: 2,
-                input_tokens: 40,
-                output_tokens: 10,
-                cache_read_tokens: 50,
-                total_tokens: 100,
-            }],
-            total_tokens: 100,
-            requests: 2,
-        };
+    fn merge_remote_trend_matches_same_label_by_absolute_time() {
+        let from = 1_700_000_000_000;
+        let start = db::align_bucket_start(from, "hour");
+        let to = start + 25 * HOUR_MS;
+        let mut buckets = hour_axis(from, to);
+        for bucket in &mut buckets {
+            bucket.label = "14:00".into();
+        }
+        let remote = vec![
+            remote_bucket((start + 24 * HOUR_MS).to_string(), 900, 3, 500, 300, 100),
+            remote_bucket((start / 1000).to_string(), 10, 1, 4, 3, 3),
+        ];
 
-        let local = remote_bucket_to_local(&remote).expect("毫秒 label 应能映射");
+        merge_remote_trend(&mut buckets, &remote, from, to);
 
-        assert_eq!(local.label, "15:00");
-        assert_eq!(local.tokens, 100);
-        assert_eq!(local.requests, 2);
-        assert_eq!(local.input_tokens, 40);
-        assert_eq!(local.output_tokens, 10);
-        assert_eq!(local.cache_tokens, 50);
+        assert_eq!(buckets.len(), 25);
+        assert_eq!(buckets[0].tokens, 10);
+        assert_eq!(buckets[0].requests, 1);
+        assert_eq!(buckets[24].tokens, 900);
+        assert_eq!(buckets[24].requests, 3);
+        assert_eq!(buckets[24].input_tokens, 500);
+        assert_eq!(buckets[24].output_tokens, 300);
+        assert_eq!(buckets[24].cache_tokens, 100);
+    }
+
+    /// DST 回拨的连续同标签小时按绝对位置区分；远端乱序与偏移时间也正确。
+    #[test]
+    fn merge_remote_trend_matches_duplicate_labels_by_absolute_time() {
+        let from = 1_700_000_000_000;
+        let start = db::align_bucket_start(from, "hour");
+        let to = start + 4 * HOUR_MS;
+        let mut buckets = hour_axis(from, to);
+        buckets[1].label = "01:00".into();
+        buckets[2].label = "01:00".into();
+        let plus8 = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+        let offset_label = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+            start + 2 * HOUR_MS,
+        )
+        .unwrap()
+        .with_timezone(&plus8)
+        .to_rfc3339();
+        let remote = vec![
+            remote_bucket(offset_label, 70, 2, 40, 20, 10),
+            remote_bucket((start + HOUR_MS).to_string(), 30, 1, 10, 10, 10),
+        ];
+
+        merge_remote_trend(&mut buckets, &remote, from, to);
+
+        assert_eq!(buckets[1].tokens, 30);
+        assert_eq!(buckets[2].tokens, 70);
+        assert_eq!(buckets[2].input_tokens, 40);
+        assert_eq!(buckets[0].tokens, 0);
+        assert_eq!(buckets[3].tokens, 0);
+    }
+
+    /// 无效、负值、极大值和窗口外时间全部安全跳过。
+    #[test]
+    fn merge_remote_trend_skips_invalid_negative_extreme_and_out_of_window_times() {
+        let from = 1_700_000_000_000;
+        let start = db::align_bucket_start(from, "hour");
+        let to = start + 2 * HOUR_MS;
+        let mut buckets = hour_axis(from, to);
+        buckets[0].tokens = 10;
+        buckets[1].tokens = 20;
+        let remote = vec![
+            remote_bucket("not-a-time", 777, 1, 0, 0, 0),
+            remote_bucket("-1", 777, 1, 0, 0, 0),
+            remote_bucket(i64::MAX.to_string(), 777, 1, 0, 0, 0),
+            remote_bucket("1969-12-31T23:59:59Z", 777, 1, 0, 0, 0),
+            remote_bucket((start - HOUR_MS).to_string(), 777, 1, 0, 0, 0),
+            remote_bucket(to.to_string(), 777, 1, 0, 0, 0),
+            remote_bucket(start.to_string(), 5, 1, 3, 1, 1),
+        ];
+
+        merge_remote_trend(&mut buckets, &remote, from, to);
+
+        assert_eq!(buckets.len(), 2);
+        assert_eq!(buckets[0].tokens, 15);
+        assert_eq!(buckets[0].requests, 1);
+        assert_eq!(buckets[0].input_tokens, 3);
+        assert_eq!(buckets[0].output_tokens, 1);
+        assert_eq!(buckets[0].cache_tokens, 1);
+        assert_eq!(buckets[1].tokens, 20);
+    }
+
+    /// 非整点上界：原始时间等于 to_ms 或晚于它，即使向下对齐到最后一桶也
+    /// 必须排除；本地合并和仅远端两条路径一致。
+    #[test]
+    fn merge_remote_trend_excludes_non_aligned_upper_boundary() {
+        let from = 1_700_000_000_000;
+        let start = db::align_bucket_start(from, "hour");
+        let last_start = start + 2 * HOUR_MS;
+        let to = last_start + 30 * 60_000;
+        let mut buckets = hour_axis(from, to);
+        assert_eq!(buckets.len(), 3);
+        let remote = vec![
+            remote_bucket(last_start.to_string(), 900, 3, 500, 300, 100),
+            remote_bucket(to.to_string(), 777, 1, 0, 0, 0),
+            remote_bucket((to + 1).to_string(), 777, 1, 0, 0, 0),
+            remote_bucket((to + 60_000).to_string(), 777, 1, 0, 0, 0),
+        ];
+
+        merge_remote_trend(&mut buckets, &remote, from, to);
+
+        assert_eq!(
+            (
+                buckets[2].tokens,
+                buckets[2].requests,
+                buckets[2].input_tokens,
+                buckets[2].output_tokens,
+                buckets[2].cache_tokens
+            ),
+            (900, 3, 500, 300, 100)
+        );
+        assert_eq!(buckets[0].tokens, 0);
+        assert_eq!(buckets[1].tokens, 0);
+
+        let trend = remote_only_trend(from, to, &remote);
+        assert_eq!(trend.len(), 3);
+        assert_eq!(
+            (
+                trend[2].tokens,
+                trend[2].requests,
+                trend[2].input_tokens,
+                trend[2].output_tokens,
+                trend[2].cache_tokens
+            ),
+            (900, 3, 500, 300, 100)
+        );
+        assert_eq!(
+            (trend[0].tokens, trend[1].tokens),
+            (0, 0)
+        );
+        assert!(remote_only_trend(
+            from,
+            to,
+            &[
+                remote_bucket(to.to_string(), 777, 1, 0, 0, 0),
+                remote_bucket((to + 1).to_string(), 777, 1, 0, 0, 0),
+            ]
+        )
+        .is_empty());
+    }
+
+    /// 本机为空仅远端时按本地窗口轴铺桶；无窗口内数据保持空态。
+    #[test]
+    fn remote_trend_only_maps_local_axis_and_segments() {
+        let from = 1_700_000_000_000 + 30 * 60_000;
+        let start = db::align_bucket_start(from, "hour");
+        let to = start + 4 * HOUR_MS;
+        let remote = vec![
+            remote_bucket((start + 3 * HOUR_MS).to_string(), 900, 3, 500, 300, 100),
+            remote_bucket(start.to_string(), 10, 1, 4, 3, 3),
+        ];
+
+        let trend = remote_only_trend(from, to, &remote);
+
+        assert_eq!(trend.len(), 4);
+        for (index, bucket) in trend.iter().enumerate() {
+            assert_eq!(
+                bucket.label,
+                db::bucket_label(start + index as i64 * HOUR_MS, "hour")
+            );
+        }
+        assert_eq!(
+            (
+                trend[0].tokens,
+                trend[0].requests,
+                trend[0].input_tokens,
+                trend[0].output_tokens,
+                trend[0].cache_tokens
+            ),
+            (10, 1, 4, 3, 3)
+        );
+        assert_eq!(
+            (
+                trend[1].tokens,
+                trend[1].requests,
+                trend[1].input_tokens,
+                trend[1].output_tokens,
+                trend[1].cache_tokens
+            ),
+            (0, 0, 0, 0, 0)
+        );
+        assert_eq!(
+            (
+                trend[2].tokens,
+                trend[2].requests,
+                trend[2].input_tokens,
+                trend[2].output_tokens,
+                trend[2].cache_tokens
+            ),
+            (0, 0, 0, 0, 0)
+        );
+        assert_eq!(
+            (
+                trend[3].tokens,
+                trend[3].requests,
+                trend[3].input_tokens,
+                trend[3].output_tokens,
+                trend[3].cache_tokens
+            ),
+            (900, 3, 500, 300, 100)
+        );
+        assert!(remote_only_trend(from, to, &[]).is_empty());
+        assert!(remote_only_trend(
+            from,
+            to,
+            &[remote_bucket((start + 4 * HOUR_MS).to_string(), 50, 1, 0, 0, 0)]
+        )
+        .is_empty());
+        assert!(remote_only_trend(
+            from,
+            to,
+            &[remote_bucket(start.to_string(), 0, 0, 0, 0, 0)]
+        )
+        .is_empty());
     }
 
     /// 失焦隐藏判定：pin / sticky 在任意组合下都优先放行（永不隐藏）。
