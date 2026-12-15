@@ -3,6 +3,41 @@ import type { AgentTokenBucket } from "./api";
 /** 详情卡直方图的小时桶上限（与 hud-main 的 CHART_BARS 同源）。 */
 export const TOKEN_CHART_BARS = 24;
 
+export interface TokenRequest {
+  source: string;
+  seq: number;
+  day: string;
+}
+
+export type TokenRequestSettlement = "accept" | "stale" | "expired";
+export type TokenFailureAction = "ignore" | "keep" | "clear";
+
+/** 每个 source 独立按“后发请求”号判旧响应；跨本地自然日直接失效。 */
+export class TokenRequestGate {
+  private readonly latest = new Map<string, number>();
+
+  begin(source: string, day: string): TokenRequest {
+    const seq = (this.latest.get(source) ?? 0) + 1;
+    this.latest.set(source, seq);
+    return { source, seq, day };
+  }
+
+  settle(request: TokenRequest, nowDay: string): TokenRequestSettlement {
+    if (this.latest.get(request.source) !== request.seq) return "stale";
+    if (request.day !== nowDay) return "expired";
+    return "accept";
+  }
+}
+
+export function tokenFailureAction(
+  settlement: TokenRequestSettlement,
+  hasCache: boolean
+): TokenFailureAction {
+  if (settlement === "stale") return "ignore";
+  if (settlement === "expired") return "clear";
+  return hasCache ? "keep" : "clear";
+}
+
 export type TokenEmptyState = "unknown" | "noRecent" | "hourlyUnavailable";
 
 export interface TokenHeaderPart {

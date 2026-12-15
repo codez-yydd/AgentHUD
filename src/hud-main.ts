@@ -79,7 +79,12 @@ import {
   hudAccountDisplay,
   hudOpencodeGoOrigin,
 } from "./hudOpencodeOrigin";
-import { buildTokenCardModel, TOKEN_CHART_BARS } from "./hudToken";
+import {
+  buildTokenCardModel,
+  TokenRequestGate,
+  tokenFailureAction,
+  TOKEN_CHART_BARS,
+} from "./hudToken";
 
 // 禁用 WebView2 默认右键菜单（返回/刷新/打印等原生菜单）；
 // 输入框类元素放行，保留复制/粘贴的原生菜单，与其他窗口入口对齐。
@@ -760,6 +765,7 @@ const TOKEN_CACHE = new Map<string, { at: number; data: AgentTokenSummary }>();
 const TOKEN_CACHE_TTL = 60_000;
 const TOKEN_CACHE_KEY = "zbar-hud-token-cache";
 const TOKEN_CACHE_VERSION = 1;
+const TOKEN_REQUESTS = new TokenRequestGate();
 
 interface StoredTokenCache {
   version: number;
@@ -773,12 +779,13 @@ function loadStoredTokenCache(): Map<
   { at: number; data: AgentTokenSummary }
 > {
   const out = new Map<string, { at: number; data: AgentTokenSummary }>();
+  const today = dateStr(Date.now());
   try {
     const saved = loadCache<StoredTokenCache>(TOKEN_CACHE_KEY);
     if (
       !saved ||
       saved.version !== TOKEN_CACHE_VERSION ||
-      saved.day !== dateStr(Date.now()) ||
+      saved.day !== today ||
       !saved.entries
     ) {
       return out;
@@ -788,6 +795,7 @@ function loadStoredTokenCache(): Map<
         entry &&
         typeof entry.at === "number" &&
         Number.isFinite(entry.at) &&
+        dateStr(entry.at) === today &&
         entry.data
       ) {
         out.set(source, entry);
@@ -802,11 +810,14 @@ function loadStoredTokenCache(): Map<
 /** 落盘当前缓存；失败静默（缓存只是首帧优化，不影响取数） */
 function persistTokenCache(): void {
   try {
+    const today = dateStr(Date.now());
     const entries: StoredTokenCache["entries"] = {};
-    for (const [source, entry] of TOKEN_CACHE) entries[source] = entry;
+    for (const [source, entry] of TOKEN_CACHE) {
+      if (dateStr(entry.at) === today) entries[source] = entry;
+    }
     saveCache<StoredTokenCache>(TOKEN_CACHE_KEY, {
       version: TOKEN_CACHE_VERSION,
-      day: dateStr(Date.now()),
+      day: today,
       entries,
     });
   } catch {
@@ -1091,30 +1102,52 @@ function paintTokenSection(
   paintChart(sec, model.hourly.buckets, animate);
 }
 
-function hydrateTokenSection(sec: HTMLElement, source: string): void {
-  let cached = TOKEN_CACHE.get(source);
-  // 跨天缓存不可用（今日/24h 口径已过期）
-  if (cached && dateStr(cached.at) !== dateStr(Date.now())) {
+function pruneExpiredTokenCache(source: string, nowMs: number): void {
+  const cached = TOKEN_CACHE.get(source);
+  if (cached && dateStr(cached.at) !== dateStr(nowMs)) {
     TOKEN_CACHE.delete(source);
-    cached = undefined;
+    persistTokenCache();
   }
+}
+
+function hydrateTokenSection(sec: HTMLElement, source: string): void {
+  const startedAt = Date.now();
+  pruneExpiredTokenCache(source, startedAt);
+  const cached = TOKEN_CACHE.get(source);
   if (cached) {
     // 有缓存立即上屏：即使已过 60s 新鲜期也先展示旧值，再后台刷新替换，
     // 避免卡片重建时先退回「—」再填数（用户感知的跳动）
     paintTokenSection(sec, cached.data, source);
-    if (Date.now() - cached.at < TOKEN_CACHE_TTL) return;
+    if (startedAt - cached.at < TOKEN_CACHE_TTL) return;
   } else {
     sec.classList.add("loading");
   }
+  const request = TOKEN_REQUESTS.begin(source, dateStr(startedAt));
   void getAgentTokenSummary(source)
     .then((data) => {
-      TOKEN_CACHE.set(source, { at: Date.now(), data });
+      const settledAt = Date.now();
+      const settlement = TOKEN_REQUESTS.settle(request, dateStr(settledAt));
+      if (settlement === "stale") return;
+      if (settlement === "expired") {
+        pruneExpiredTokenCache(source, settledAt);
+        const current = TOKEN_CACHE.get(source);
+        paintTokenSection(sec, current?.data ?? null, source);
+        return;
+      }
+      TOKEN_CACHE.set(source, { at: settledAt, data });
       persistTokenCache();
       paintTokenSection(sec, data, source);
     })
     .catch(() => {
-      // 刷新失败保留旧值；只有从未取到过数据时才显示空态
-      if (!cached) paintTokenSection(sec, null, source);
+      const settledAt = Date.now();
+      const settlement = TOKEN_REQUESTS.settle(request, dateStr(settledAt));
+      const action = tokenFailureAction(settlement, TOKEN_CACHE.has(source));
+      if (action === "ignore") return;
+      if (action === "clear") {
+        pruneExpiredTokenCache(source, settledAt);
+        const current = TOKEN_CACHE.get(source);
+        paintTokenSection(sec, current?.data ?? null, source);
+      }
     })
     .finally(() => {
       sec.classList.remove("loading");

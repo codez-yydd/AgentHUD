@@ -63,7 +63,9 @@ try {
     resolveInitialIslandSnapshot,
   } = await server.ssrLoadModule("/src/island/startupState.ts");
   const { mergeTodayUsage } = await server.ssrLoadModule("/src/island/todayUsage.ts");
-  const { buildTokenCardModel } = await server.ssrLoadModule("/src/hudToken.ts");
+  const {
+    buildTokenCardModel, TokenRequestGate, tokenFailureAction,
+  } = await server.ssrLoadModule("/src/hudToken.ts");
   const [
     { agentQuotasFrom, overviewLedger, codexQuotaFromRate, overviewQuotaSources, loadOverview },
     { providerQuotaFrom, zaiQuotaFrom, nextProviderQuotaResetAt }, { changedLoginSources }, { buildAgentRows, scopeView },
@@ -288,6 +290,75 @@ try {
   assert.equal(chartRestored.hourly.hasData, true);
   assert.equal(chartRestored.hourly.peak.label, "09");
   assert.deepEqual(chartRestored.hourly.sums, { input: 100, output: 0, cache: 0 });
+
+  // HUD Token 请求：同源乱序不覆盖新值，异源互不干扰，跨本地日失效。
+  const tokenDay = "2026-01-02";
+  const tokenOrderGate = new TokenRequestGate();
+  const tokenOrderA = tokenOrderGate.begin("cursor", tokenDay);
+  const tokenOrderB = tokenOrderGate.begin("cursor", tokenDay);
+  const tokenOrderCache = new Map();
+  if (tokenOrderGate.settle(tokenOrderB, tokenDay) === "accept") {
+    tokenOrderCache.set("cursor", 3400);
+  }
+  if (tokenOrderGate.settle(tokenOrderA, tokenDay) === "accept") {
+    tokenOrderCache.set("cursor", 1200);
+  }
+  assert.equal(tokenOrderCache.get("cursor"), 3400,
+    "a delayed same-source response overwrote the newer cached value");
+  assert.equal(tokenOrderGate.settle(tokenOrderA, tokenDay), "stale");
+
+  const tokenSourceGate = new TokenRequestGate();
+  const tokenCursorRequest = tokenSourceGate.begin("cursor", tokenDay);
+  const tokenCodexRequest = tokenSourceGate.begin("codex", tokenDay);
+  assert.equal(tokenSourceGate.settle(tokenCodexRequest, tokenDay), "accept");
+  assert.equal(tokenSourceGate.settle(tokenCursorRequest, tokenDay), "accept",
+    "a different source's request was treated as stale");
+
+  const tokenUpdateGate = new TokenRequestGate();
+  const tokenUpdateCache = new Map();
+  const writeTokenUpdate = (source, value) => {
+    const request = tokenUpdateGate.begin(source, tokenDay);
+    if (tokenUpdateGate.settle(request, tokenDay) === "accept") {
+      tokenUpdateCache.set(source, value);
+    }
+  };
+  writeTokenUpdate("codex", 1200);
+  writeTokenUpdate("codex", 3400);
+  writeTokenUpdate("codex", 0);
+  assert.equal(tokenUpdateCache.get("codex"), 0,
+    "a legal zero update was rejected by the request gate");
+  writeTokenUpdate("codex", 100);
+  assert.equal(tokenUpdateCache.get("codex"), 100,
+    "a legal lower update was rejected by the request gate");
+
+  const tokenDayGate = new TokenRequestGate();
+  const tokenBeforeMidnight = tokenDayGate.begin("cursor", "2026-01-01");
+  assert.equal(tokenDayGate.settle(tokenBeforeMidnight, "2026-01-02"), "expired",
+    "a response from yesterday was accepted as today");
+  const tokenAfterMidnight = tokenDayGate.begin("cursor", "2026-01-02");
+  assert.equal(tokenDayGate.settle(tokenAfterMidnight, "2026-01-02"), "accept",
+    "today's request was blocked by yesterday's request");
+
+  const tokenFailureGate = new TokenRequestGate();
+  const tokenOlderRequest = tokenFailureGate.begin("claude", tokenDay);
+  const tokenNewerRequest = tokenFailureGate.begin("claude", tokenDay);
+  assert.equal(tokenFailureGate.settle(tokenNewerRequest, tokenDay), "accept");
+  assert.equal(tokenFailureGate.settle(tokenOlderRequest, tokenDay), "stale",
+    "a failed newer request let an older response rewrite the cache");
+  const tokenRetryRequest = tokenFailureGate.begin("claude", tokenDay);
+  assert.equal(tokenFailureGate.settle(tokenRetryRequest, tokenDay), "accept",
+    "a failed request locked later reads");
+  assert.equal(tokenFailureAction("accept", true), "keep");
+  assert.equal(tokenFailureAction("accept", false), "clear");
+  assert.equal(tokenFailureAction("expired", true), "clear");
+  assert.equal(tokenFailureAction("stale", true), "ignore");
+
+  const tokenHangGate = new TokenRequestGate();
+  const tokenHangingRequest = tokenHangGate.begin("kimi", tokenDay);
+  const tokenAfterHang = tokenHangGate.begin("kimi", tokenDay);
+  assert.equal(tokenHangGate.settle(tokenAfterHang, tokenDay), "accept",
+    "a hanging request locked later reads");
+  assert.equal(tokenHangGate.settle(tokenHangingRequest, tokenDay), "stale");
 
   // A cached dashboard may contain Cursor tokens in three different places.
   const day = (total) => new Map([["12-14", { ...overview.emptyDay(), total }]]);
