@@ -39,6 +39,9 @@ try {
     nextQuotaExpiryDelay, pruneExpiredQuotaUsage, syncQuotaExpiry,
     QUOTA_TIMER_MAX_MS,
   } = await server.ssrLoadModule("/src/quotaExpiry.ts");
+  const {
+    findHudAgent, hasMultipleHudAccounts, hudAgentKey, orderHudAgents,
+  } = await server.ssrLoadModule("/src/hudAgentIdentity.ts");
   const [
     { agentQuotasFrom, overviewLedger, codexQuotaFromRate, overviewQuotaSources, loadOverview },
     { providerQuotaFrom, zaiQuotaFrom, nextProviderQuotaResetAt }, { changedLoginSources }, { buildAgentRows, scopeView },
@@ -777,6 +780,66 @@ try {
     source: "opencodego", status: undefined, quotas: [],
     balance: { amount: 1, currency: "USD" },
   }), false);
+  const hudA = { id: "minimax:a", source: "minimax", account: "账号甲" };
+  const hudB = { id: "minimax:b", source: "minimax", account: "账号乙" };
+  assert.equal(findHudAgent([hudA, hudB], "minimax:a", "minimax").account, "账号甲");
+  assert.equal(findHudAgent([hudA, hudB], "minimax:b", "minimax").account, "账号乙");
+  assert.equal(findHudAgent([hudB, hudA], "minimax:b", "minimax").account, "账号乙",
+    "reorder changed the selected HUD account");
+  assert.equal(findHudAgent([hudA, hudB], "minimax:a", "opencodego"), null,
+    "id was selected across the wrong source");
+  assert.equal(findHudAgent([hudA], "minimax:b", "minimax"), null,
+    "removed HUD account still resolved");
+  assert.equal(findHudAgent([
+    { source: "minimax", account: "旧甲" },
+    { source: "minimax", account: "旧乙" },
+  ], "minimax", "minimax"), null,
+  "legacy multi-account data guessed the first row");
+  assert.equal(findHudAgent([
+    { source: "minimax", account: "旧单条" },
+  ], "minimax", "minimax").account, "旧单条");
+  assert.equal(findHudAgent([
+    { source: "minimax", account: "旧单条" },
+  ], undefined, "minimax").account, "旧单条",
+  "legacy single-card event without id did not fall back to source");
+  assert.equal(findHudAgent([hudA, hudB], undefined, "minimax"), null,
+    "legacy event without id guessed among multiple accounts");
+  assert.equal(hudAgentKey({ source: "minimax" }), "minimax");
+  assert.equal(hudAgentKey(hudB), "minimax:b");
+  assert.equal(hasMultipleHudAccounts([hudA, hudB], "minimax"), true);
+  assert.equal(hasMultipleHudAccounts([hudA], "minimax"), false);
+  const legacyOrder = ["minimax", "codex", "opencodego", "minimax:c2"];
+  const orderData = [
+    { id: "codex", source: "codex" },
+    { id: "opencodego:local", source: "opencodego" },
+    { id: "minimax:c2", source: "minimax" },
+    { id: "minimax:c1", source: "minimax" },
+  ];
+  assert.deepEqual(
+    orderHudAgents(orderData, legacyOrder).map(a => a.id),
+    ["minimax:c1", "codex", "opencodego:local", "minimax:c2"],
+    "legacy bare source order did not migrate to the first account"
+  );
+  assert.deepEqual(
+    orderHudAgents(orderData, ["minimax", "minimax:c2"]).map(a => a.id),
+    ["minimax:c1", "minimax:c2", "codex", "opencodego:local"],
+    "exact id did not outrank the legacy bare source"
+  );
+  assert.deepEqual(
+    orderHudAgents(orderData, ["minimax"]).map(a => a.id),
+    ["minimax:c2", "codex", "opencodego:local", "minimax:c1"],
+    "legacy bare source ranked more than one account"
+  );
+  assert.deepEqual(
+    orderHudAgents(orderData, []).map(a => a.id),
+    orderData.map(a => a.id),
+    "empty order did not preserve data order"
+  );
+  assert.deepEqual(
+    orderHudAgents(orderData, ["zai"]).map(a => a.id),
+    orderData.map(a => a.id),
+    "unknown source key changed other sources"
+  );
 
   assert.equal(nextProviderQuotaResetAt("opencodego", [
     quotaEntry("manual-a", [

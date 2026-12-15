@@ -70,6 +70,11 @@ import { loadCache, saveCache } from "./cache";
 import { dateStr } from "./format";
 import { loadAgentVisibility } from "./agentVisibility";
 import { LOCALE_KEY } from "./i18n/locale";
+import {
+  findHudAgent,
+  hasMultipleHudAccounts,
+  hudAgentKey,
+} from "./hudAgentIdentity";
 
 // 禁用 WebView2 默认右键菜单（返回/刷新/打印等原生菜单）；
 // 输入框类元素放行，保留复制/粘贴的原生菜单，与其他窗口入口对齐。
@@ -125,7 +130,11 @@ interface HudBarBalance {
 
 /** 单个 Agent 条目（source 与图标键一致；plan 为后端可选下发的套餐名） */
 interface HudBarAgent {
+  /** 稳定条目 id：provider 为 source:credential_id；老单条数据可缺省 */
+  id?: string;
   source: string;
+  /** 同服务多账号时的凭证备注名（单条不展示） */
+  account?: string;
   plan?: string;
   /** 后端状态：缺省 = 实时额度正常；"unavailable" = 已开启但暂无额度
    *  （未登录/凭证过期/网络失败）；"usage" = 没有订阅额度证据、但今日有
@@ -201,6 +210,8 @@ interface HudBarPointerState {
 
 /** zbar://hud-card-open 的 payload（Rust 推给卡片窗口） */
 interface HudCardOpenPayload {
+  /** 精确条目 id；老单条事件可缺省，只在 source 唯一时回退 */
+  id?: string | null;
   source: string;
   edge: "left" | "right" | "top";
   animate: boolean;
@@ -374,6 +385,8 @@ interface Msg {
   windows: (n: number) => string;
   /** 详情卡 Token 区文案 */
   tokens: string;
+  /** 同服务多账号时明确 Token 是服务级汇总 */
+  tokensService: string;
   today: string;
   day24h: string;
   /** 卡头右侧健康状态 */
@@ -433,6 +446,7 @@ const MESSAGES: Record<"zh" | "en", Msg> = {
     subtitle: "订阅额度与用量",
     windows: (n) => `${n} 个窗口`,
     tokens: "Token 用量",
+    tokensService: "服务汇总",
     today: "今日",
     day24h: "24h",
     status: (used) => (used >= 90 ? "紧张" : used >= 70 ? "注意" : "正常"),
@@ -472,6 +486,7 @@ const MESSAGES: Record<"zh" | "en", Msg> = {
     subtitle: "Subscription quota & usage",
     windows: (n) => `${n} window${n === 1 ? "" : "s"}`,
     tokens: "Tokens",
+    tokensService: "Service total",
     today: "Today",
     day24h: "24h",
     status: (used) => (used >= 90 ? "Tight" : used >= 70 ? "Watch" : "Healthy"),
@@ -776,7 +791,7 @@ const CHART_H = 56;
  *  + 三段图例 + 今日/请求/峰值。先建固定高度占位再异步回填——卡片定位后
  *  若长高会把窗口撑大（独立窗口按卡片实测尺寸落位，占位先撑住高度就不会
  *  出现"露出后再长高"）。 */
-function buildTokenSection(source: string): HTMLElement {
+function buildTokenSection(source: string, serviceAggregate = false): HTMLElement {
   const sec = document.createElement("div");
   sec.className = "hud-tokens";
 
@@ -786,11 +801,14 @@ function buildTokenSection(source: string): HTMLElement {
   titleWrap.className = "hud-tokens-title-wrap";
   const title = document.createElement("span");
   title.className = "hud-tokens-title";
-  title.textContent = msg.tokens;
+  title.textContent = serviceAggregate ? msg.tokensService : msg.tokens;
   // 口径标签：数据回来前隐藏，避免先闪「仅本机」再变「全部设备」
   const scope = document.createElement("span");
   scope.className = "hud-scope";
-  scope.hidden = true;
+  // 预留标签宽高：visibility 隐藏仍占位，异步数据回来时只换文字，
+  // 不改变标题/卡片高度。
+  scope.style.visibility = "hidden";
+  scope.setAttribute("aria-hidden", "true");
   titleWrap.append(title, scope);
   const total = document.createElement("span");
   total.className = "hud-tokens-total";
@@ -946,7 +964,10 @@ function paintTokenSection(
   sec.classList.remove("loading");
   if (!data) {
     if (totalEl) totalEl.textContent = "—";
-    if (scopeEl) scopeEl.hidden = true;
+    if (scopeEl) {
+      scopeEl.style.visibility = "hidden";
+      scopeEl.setAttribute("aria-hidden", "true");
+    }
     values.forEach((el) => (el.textContent = "—"));
     empty?.classList.add("on");
     return;
@@ -955,6 +976,8 @@ function paintTokenSection(
   // 避免「到底算的是哪台」的疑问；同步不可达则如实显示仅本机。
   if (scopeEl) {
     scopeEl.hidden = false;
+    scopeEl.style.visibility = "visible";
+    scopeEl.removeAttribute("aria-hidden");
     scopeEl.textContent = data.allDevices ? msg.scopeAll : msg.scopeLocal;
     scopeEl.dataset.scope = data.allDevices ? "all" : "local";
     scopeEl.setAttribute(
@@ -1109,9 +1132,7 @@ function refreshQuotaExpiry(): void {
   const changed = syncUsageExpiry(Date.now());
   if (!changed) return;
   if (CARD_MODE) {
-    if (cardSource) {
-      void openCard({ source: cardSource, edge: barEdge, animate: false });
-    }
+    refreshOpenCard();
   } else {
     renderItems();
   }
@@ -1129,6 +1150,7 @@ let barEdge: HudBarLayout["edge"] = orientation === "horizontal" ? "top" : "left
 let barScale = 1;
 /** 详情卡打开的 source（null = 无详情）。卡片本体在**另一个窗口**，这里
  *  只保留"哪一条开着"用于高亮与收卡判定 */
+let detailId: string | null = null;
 let detailSource: string | null = null;
 /** 鼠标是否在停靠条内（收起计时器的判定依据） */
 let pointerInside = false;
@@ -1158,9 +1180,9 @@ let pointerCheckInflight = false;
 let pointerOutsideSince = 0;
 /** 详情卡打开序号：异步流程（等 Rust 回执/卡片落位）期间被收起或切换时，旧流程作废 */
 let showSeq = 0;
-/** 上一次卡片入场的 source/时刻：短时间内同源重建不再重放入场动画
+/** 上一次卡片入场的 id/source/时刻：短时间内同一账号重建不再重放入场动画
  *  （动画从 0 重播看起来就是"卡片又冒出来一次"） */
-let lastMount: { source: string; at: number } | null = null;
+let lastMount: { id: string; source: string; at: number } | null = null;
 /** 阈值拖拽会话（pointerdown 记录起点；null = 无拖拽会话） */
 let drag: { x: number; y: number; started: boolean } | null = null;
 /** 拖拽启动后需吞掉一次 click（pointerup 后 click 仍会派发——不吞会在
@@ -1296,7 +1318,7 @@ function ringSvg(
   );
 }
 
-/** 条目节点复用池：source → (条目节点, 上次渲染签名)。数据线程每 30s
+/** 条目节点复用池：稳定条目 id → (条目节点, 上次渲染签名)。数据线程每 30s
  *  推一拍额度（活跃使用时几乎每拍都推），renderItems 若全量 innerHTML
  *  重建条目，静止压在条上的指针会被浏览器补发 pointerover（DOM 重建后
  *  hover 链重算，对"新插入到指针下方"的条目补发事件，不需要鼠标移动）
@@ -1309,7 +1331,7 @@ const itemPool = new Map<string, { el: HTMLElement; sig: string }>();
  *  两种朝向一致）；余额型条目（dsh）环内不画进度弧。
  *  复用规则：签名 = 类名 + aria-label + ringSvg 完整输出，任一变化才
  *  原地更新该节点（属性/内部 SVG），节点本身与在池条目永不销毁重建；
- *  新 source 建节点、消失的 source 移除；顺序已正确时零 DOM 操作（连
+ *  新 id 建节点、消失的 id 移除；顺序已正确时零 DOM 操作（连
  *  "同位 insertBefore"都不做——任何节点移动都可能重算 hover 链）。
  *  单条目内部 HTML 重写仍可能对压在其上的指针补发一次 pointerover，
  *  由 hover 开卡的"真实指针活动校验"兜底（见 pointerover 监听）。
@@ -1331,11 +1353,16 @@ function renderItems(): void {
   let prev: ChildNode | null = null;
   const seen = new Set<string>();
   for (const agent of agents) {
+    const key = hudAgentKey(agent);
     const balance = isBalanceAgent(agent) ? agent.balance! : null;
     const resetOnly = isResetOnlyQuotaAgent(agent);
     const offline = isOffline(agent);
     const usageOnly = agent.status === "usage";
-    const label = SOURCE_LABELS[agent.source] ?? agent.source;
+    const sourceLabel = SOURCE_LABELS[agent.source] ?? agent.source;
+    const account = agent.account?.trim();
+    const label = account && hasMultipleHudAccounts(agents, agent.source)
+      ? `${sourceLabel} · ${account}`
+      : sourceLabel;
     // 条的环面：每个窗口一圈（最多三圈，与 RING_LAYOUTS 对齐）；余额型
     // 条目 windows 为空，只剩单圈底轨
     const quotas = offline ? [] : agent.quotas.slice(0, RING_LAYOUTS.length);
@@ -1363,20 +1390,21 @@ function renderItems(): void {
           : `${label} · ${quotaText}`;
     const ring = ringSvg(quotas, agent.source, offline);
     const sig = `${className}\u0000${ariaLabel}\u0000${ring}`;
-    seen.add(agent.source);
-    let entry = itemPool.get(agent.source);
+    seen.add(key);
+    let entry = itemPool.get(key);
     if (!entry) {
       // 新条目：创建后立即按当前顺序就位（此时 previousSibling 还是
       // null，不能指望后面的顺序校正兜底——首条目的期望值恰好也是 null，
       // 会被误判为"已在位"而漏插）
       const item = document.createElement("div");
       item.dataset.source = agent.source;
+      item.dataset.agentId = key;
       stripEl.insertBefore(
         item,
         prev ? prev.nextSibling : stripEl.firstChild
       );
       entry = { el: item, sig: "" };
-      itemPool.set(agent.source, entry);
+      itemPool.set(key, entry);
     }
     const item = entry.el;
     // 原地更新（不销毁节点本身）：数据/类名/环档位变化的条目才写 DOM。
@@ -1396,11 +1424,14 @@ function renderItems(): void {
     prev = item;
     shown++;
   }
-  // 消失的 source（可见性关闭/后端不再下发）：从池与 DOM 一并移除
-  for (const [source, entry] of itemPool) {
-    if (seen.has(source)) continue;
+  // 消失的 id（可见性关闭/后端不再下发）：从池与 DOM 一并移除
+  for (const [key, entry] of itemPool) {
+    if (seen.has(key)) continue;
     entry.el.remove();
-    itemPool.delete(source);
+    itemPool.delete(key);
+  }
+  if (hoverPending && !seen.has(hoverPending)) {
+    cancelPendingHoverSwitch();
   }
   // 面板宽高由 CSS 填满窗口内容盒（窗口尺寸由 Rust bar_metrics 按
   // 条目数/缩放/拉伸维护）；这里只标记单条目，让 space-between 改居中。
@@ -1409,26 +1440,28 @@ function renderItems(): void {
   emptyEl.textContent = msg.empty;
   emptyEl.classList.toggle("on", shown === 0);
   // 详情条目可能已消失（可见性关闭/后端不再下发），统一收起（罕见路径）
-  if (detailSource && !agents.some((a) => a.source === detailSource)) {
-    closeDetail();
-  } else if (detailSource) {
-    // 详情仍有效：补挂高亮（幂等；新出现的条目没有 active 类）并按当前
-    // 条目几何重开一次卡（force：卡片页按新数据重渲染、不重放入场动画，
-    // 位置跟着条目走——这是数据刷新时卡片重绘的正常路径，不受 hover 的
-    // 指针活动校验约束）
-    const item = stripEl.querySelector<HTMLElement>(
-      `.hud-item[data-source="${detailSource}"]`
-    );
-    if (item) {
-      item.classList.add("active");
-      void showDetailCard(detailSource, item, true);
+  if (detailId) {
+    const agent = findAgentById(detailId, detailSource);
+    const entry = itemPool.get(detailId);
+    if (!agent || !entry) {
+      closeDetail();
+    } else {
+      detailSource = agent.source;
+      // 详情仍有效：补挂高亮（幂等；新出现的条目没有 active 类）并按当前
+      // 条目几何重开一次卡（force：卡片页按新数据重渲染、不重放入场动画，
+      // 位置跟着条目走——这是数据刷新时卡片重绘的正常路径，不受 hover 的
+      // 指针活动校验约束）
+      entry.el.classList.add("active");
+      void showDetailCard(detailId, detailSource, entry.el, true);
     }
   }
 }
 
-function findAgent(source: string | null): HudBarAgent | null {
-  if (!source) return null;
-  return usage?.agents.find((a) => a.source === source) ?? null;
+function findAgentById(
+  id: string | null | undefined,
+  source?: string | null
+): HudBarAgent | null {
+  return findHudAgent(usage?.agents, id, source);
 }
 
 /** 卡片骨架：品牌头像（34px 圆角瓦片）+ Agent 名/套餐徽标 + 副标题 +
@@ -1443,7 +1476,8 @@ function buildCardShell(
   offline = false,
   balance: HudBarBalance | null = null,
   usageOnly = false,
-  resetOnly = false
+  resetOnly = false,
+  account?: string | null
 ): HTMLElement {
   const card = document.createElement("div");
   card.className = className;
@@ -1472,7 +1506,10 @@ function buildCardShell(
   }
   const sub = document.createElement("div");
   sub.className = "hud-card-sub";
-  sub.textContent = balance ? msg.balanceSubtitle : msg.subtitle;
+  const subText = balance ? msg.balanceSubtitle : msg.subtitle;
+  sub.textContent = account?.trim()
+    ? `${account.trim()} · ${subText}`
+    : subText;
   title.append(nameRow, sub);
 
   const lv = offline || resetOnly
@@ -1524,9 +1561,9 @@ function buildOpenMainBtn(): HTMLButtonElement {
 
 /** 组装详情卡：Agent 头（含套餐/健康态）+ 各窗口两行式额度行 + Token
  *  直方图区 + 底栏（窗口数/刷新说明 + 打开主窗口）。 */
-function buildDetailCard(source: string): HTMLElement | null {
-  const agent = findAgent(source);
-  if (!agent) return null;
+function buildDetailCard(agent: HudBarAgent): HTMLElement {
+  const source = agent.source;
+  const serviceAggregate = hasMultipleHudAccounts(usage?.agents, source);
   const offline = isOffline(agent);
   const resetOnly = isResetOnlyQuotaAgent(agent);
   const usageOnly = agent.status === "usage";
@@ -1540,7 +1577,8 @@ function buildDetailCard(source: string): HTMLElement | null {
     offline,
     balance,
     usageOnly,
-    resetOnly
+    resetOnly,
+    serviceAggregate ? agent.account : null
   );
   if (usageOnly) {
     // 没有订阅额度、但今日有用量：条目是被用量保留下来的，说明为什么
@@ -1577,7 +1615,9 @@ function buildDetailCard(source: string): HTMLElement | null {
       appendQuotaRow(card, q, msg);
     }
   }
-  card.appendChild(buildTokenSection(source));
+  card.appendChild(
+    buildTokenSection(source, serviceAggregate)
+  );
   const foot = document.createElement("div");
   foot.className = "hud-card-foot";
   const meta = document.createElement("span");
@@ -1635,6 +1675,13 @@ function clearHoverSwitchTimer(): void {
   }
 }
 
+/** 取消排队中的换卡：计时器与 pending 目标必须一起清，否则后续
+ *  pointerover 会被旧的 pending 早退挡住。 */
+function cancelPendingHoverSwitch(): void {
+  clearHoverSwitchTimer();
+  hoverPending = null;
+}
+
 /** 真实光标是否落在某个客户端矩形内（2px 容差，缩放/圆角边缘不误判） */
 function pointerInRect(
   x: number,
@@ -1670,7 +1717,7 @@ async function checkPointer(): Promise<void> {
   // 直接让位
   if (dragging || resizing) return;
   const dockOpen = rootEl.classList.contains("hud-open");
-  if (!detailSource && !dockOpen) {
+  if (!detailId && !dockOpen) {
     // 抽屉/卡片还在排队（hover 70ms 防扫过、条目切换 250ms 防抖）时别停
     // 守护：ensurePointerWatch 会立即跑一次本函数，那一刻 .hud-open 还没
     // 加上，一停就会让"移出去不折叠"的兜底整段失效
@@ -1716,10 +1763,10 @@ async function checkPointer(): Promise<void> {
   cardHovered = false;
   if (pointerOutsideSince === 0) pointerOutsideSince = performance.now();
   // 卡片还没落位（刚 open、窗口尺寸在途）：多给一段宽限，别把刚开的卡收掉
-  const grace = detailSource && !state.card ? 650 : 220;
+  const grace = detailId && !state.card ? 650 : 220;
   if (performance.now() - pointerOutsideSince < grace) return;
   pointerOutsideSince = 0;
-  if (detailSource) {
+  if (detailId) {
     closeDetail();
     return;
   }
@@ -1755,7 +1802,7 @@ function ensurePointerWatch(): void {
  *  260ms 足够从条目跨过 8px 间隙移到卡上，又不会让卡滞留。 */
 function scheduleCardClose(waitMs = 260): void {
   clearCardCloseTimer();
-  if (!detailSource || pointerInside || cardHovered) return;
+  if (!detailId || pointerInside || cardHovered) return;
   cardCloseTimer = setTimeout(() => {
     cardCloseTimer = null;
     if (pointerInside || cardHovered) return;
@@ -1787,10 +1834,10 @@ function openDock(immediate = false): void {
 /** 悬停标记复位：详情打开或指针仍在条内时不收 */
 function closeDock(waitMs = 220): void {
   clearCollapseTimer();
-  if (detailSource || pointerInside) return;
+  if (detailId || pointerInside) return;
   collapseTimer = setTimeout(() => {
     collapseTimer = null;
-    if (detailSource || pointerInside) return;
+    if (detailId || pointerInside) return;
     rootEl.classList.remove("hud-open");
   }, waitMs);
 }
@@ -1813,20 +1860,26 @@ async function ensureDockOpen(): Promise<void> {
  *  交给 Rust，摆位与入场由 Rust + 卡片窗自己完成。
  *  force 供数据刷新时重开一次（卡片页按新数据重渲染、不重放入场动画）。 */
 async function showDetailCard(
+  id: string,
   source: string,
   item: HTMLElement,
   force = false
 ): Promise<void> {
+  const agent = findAgentById(id, source);
+  if (!agent) return;
+  id = hudAgentKey(agent);
+  source = agent.source;
   clearCardCloseTimer();
   ensurePointerWatch();
   const seq = ++showSeq;
   // 数据刷新（同一 Agent 重开）：内容变、位置不变，不重放抽屉动画
-  const refreshing = detailSource === source;
-  if (!force && refreshing && lastMount && lastMount.source === source) {
+  const refreshing = detailId === id;
+  if (!force && refreshing && lastMount && lastMount.id === id) {
     // 同一条目重复 hover（条目内部子元素切换）：刚开过的卡直接复用，
     // 不重发 open（重发会让卡片页重建 DOM，看起来就是"卡片又闪一下"）
     if (performance.now() - lastMount.at < 600) return;
   }
+  detailId = id;
   detailSource = source;
   // 条目高亮标明详情归属（closeDetail / 重建时移除）
   stripEl
@@ -1835,7 +1888,7 @@ async function showDetailCard(
   item.classList.add("active");
   await ensureDockOpen();
   // 异步准备期间被收起或切到别的条目：本次流程作废
-  if (seq !== showSeq || detailSource !== source) return;
+  if (seq !== showSeq || detailId !== id) return;
   // 条目中心 → 物理屏幕坐标（Rust 侧几何全用物理 px）
   const rect = item.getBoundingClientRect();
   let st: HudBarPointerState;
@@ -1844,16 +1897,17 @@ async function showDetailCard(
   } catch {
     return;
   }
-  if (seq !== showSeq || detailSource !== source) return;
+  if (seq !== showSeq || detailId !== id) return;
   const scale = Number.isFinite(st.scale) && st.scale > 0 ? st.scale : 1;
   const centerX = st.windowX + (rect.left + rect.width / 2) * scale;
   const centerY = st.windowY + (rect.top + rect.height / 2) * scale;
   const recent =
     lastMount !== null &&
-    lastMount.source === source &&
+    lastMount.id === id &&
     performance.now() - lastMount.at < 600;
   try {
     await invoke("hud_card_open", {
+      id,
       source,
       centerX,
       centerY,
@@ -1863,18 +1917,18 @@ async function showDetailCard(
     /* 静默：卡片窗口预热失败时下一次 hover 重试 */
     return;
   }
-  if (seq === showSeq && detailSource === source) {
-    lastMount = { source, at: performance.now() };
+  if (seq === showSeq && detailId === id) {
+    lastMount = { id, source, at: performance.now() };
   }
 }
 
 function closeDetail(): void {
-  const had = detailSource !== null;
+  const had = detailId !== null;
   clearCardCloseTimer();
-  clearHoverSwitchTimer();
-  hoverPending = null;
+  cancelPendingHoverSwitch();
   showSeq++; // 作废仍在等待抽屉动画的打开流程
   cardHovered = false;
+  detailId = null;
   detailSource = null;
   stripEl
     .querySelectorAll(".hud-item.active")
@@ -1900,10 +1954,9 @@ const DRAG_THRESHOLD_PX = 4;
 /** 拖拽态复位：卡片/抽屉/画布/高亮一次性回到"无悬浮"的默认样子 */
 function collapseForDrag(): void {
   clearCardCloseTimer();
-  clearHoverSwitchTimer();
+  cancelPendingHoverSwitch();
   clearExpandTimer();
   clearCollapseTimer();
-  hoverPending = null;
   showSeq++;
   cardHovered = false;
   pointerInside = false;
@@ -1911,6 +1964,7 @@ function collapseForDrag(): void {
     clearTimeout(hoverResumeTimer);
     hoverResumeTimer = null;
   }
+  detailId = null;
   detailSource = null;
   stripEl
     .querySelectorAll(".hud-item.active")
@@ -2176,10 +2230,11 @@ stripEl.addEventListener("click", (e) => {
     suppressClick = false;
     return;
   }
+  const id = item.dataset.agentId ?? item.dataset.source ?? "";
   const source = item.dataset.source ?? "";
-  if (source) {
-    clearHoverSwitchTimer();
-    void showDetailCard(source, item);
+  if (id) {
+    cancelPendingHoverSwitch();
+    void showDetailCard(id, source, item);
   }
 });
 
@@ -2191,21 +2246,30 @@ stripEl.addEventListener("pointerover", (e) => {
   if (drag && !drag.started) return; // 按下未超阈值：让位给点击/拖拽判定
   // 拖拽/调整中/刚松手：不展开、不换卡（松手 600ms 后或指针离开再恢复）
   if (dragging || resizing || hoverSuspended) return;
+  const id = item.dataset.agentId ?? item.dataset.source ?? "";
   const source = item.dataset.source ?? "";
-  if (!source) return;
+  if (!id) return;
   // 同一条目：已在显示或正在展开 → 直接返回。条目内部子元素（环/SVG/
   // 数字）之间移动会连续派发 pointerover，重排计时器会让卡迟迟不出现，
   // 重挂节点则会重放入场动画——这是"同一图标内移动时闪动"的根因。
-  // 注意这里**不看卡是否已挂载**：showDetailCard 先置 detailSource 再
+  // 注意这里**不看卡是否已挂载**：showDetailCard 先置 detailId 再
   // await ensureDockOpen，期间卡还不存在；若此时重排计时器，每次移动都会
   // 用新流程作废旧流程，卡会被无限推迟。
-  if (detailSource === source) return;
-  if (hoverPending === source) return;
+  if (detailId === id) {
+    // 指针回到已打开的条目：取消可能排队的另一条，避免 250ms 后错开它。
+    cancelPendingHoverSwitch();
+    return;
+  }
+  if (hoverPending === id) return;
   // 条目间移动防抖：指针在同一目标停留 250ms 才换卡——鼠标快速扫过屏幕
   // 边缘（路过条但不停留）时不会误开卡，扫过整排条目也不闪
-  hoverPending = source;
-  clearHoverSwitchTimer();
+  cancelPendingHoverSwitch();
+  hoverPending = id;
   hoverSwitchTimer = setTimeout(() => {
+    if (hoverPending !== id) {
+      hoverSwitchTimer = null;
+      return;
+    }
     hoverSwitchTimer = null;
     hoverPending = null;
     // 真实指针活动校验：距上次真实 pointermove 超过 600ms 一律不开卡。
@@ -2216,7 +2280,7 @@ stripEl.addEventListener("pointerover", (e) => {
     // click 开卡不受影响（真实点击必须照常开）
     if (performance.now() - lastPointerMoveAt > 600) return;
     if (!item.isConnected) return;
-    void showDetailCard(source, item);
+    void showDetailCard(id, source, item);
   }, 250);
 });
 stripEl.addEventListener("pointerenter", () => {
@@ -2228,10 +2292,9 @@ stripEl.addEventListener("pointerenter", () => {
 });
 stripEl.addEventListener("pointerleave", () => {
   pointerInside = false;
-  hoverPending = null;
   hoverSuspended = false; // 离开条即恢复悬停（拖拽后不必再等计时器）
   clearExpandTimer();
-  clearHoverSwitchTimer();
+  cancelPendingHoverSwitch();
   scheduleCardClose(260);
   closeDock();
 });
@@ -2239,7 +2302,7 @@ stripEl.addEventListener("pointerleave", () => {
 document.addEventListener("pointerdown", (e) => {
   const t = e.target as HTMLElement;
   if (t.closest(".hud-card") || t.closest(".hud-item")) return;
-  if (detailSource) closeDetail();
+  if (detailId) closeDetail();
 });
 
 // 可见性偏好（主面板设置页）同源 localStorage：HUD 是独立 webview，
@@ -2311,6 +2374,8 @@ const mainBar = async (): Promise<void> => {
     await listen<{ open: boolean }>("zbar://hud-bar-popover", (e) => {
       if (e.payload.open) return;
       showSeq++;
+      cancelPendingHoverSwitch();
+      detailId = null;
       detailSource = null;
       cardHovered = false;
       stripEl
@@ -2353,6 +2418,7 @@ const mainBar = async (): Promise<void> => {
 // + show → 等视口到位 → 撤 .measuring 露出并播抽屉动画。
 
 /** 卡片页当前展示的 source（null = 无卡） */
+let cardId: string | null = null;
 let cardSource: string | null = null;
 /** 开卡序号：快速换卡/收起时，旧流程作废 */
 let cardSeq = 0;
@@ -2390,11 +2456,14 @@ async function openCard(payload: HudCardOpenPayload): Promise<void> {
   // 抽屉方向跟着停靠边走（贴左从左推、贴右从右推、贴顶从上展开）
   applyOrientation(payload.edge === "top" ? "horizontal" : "vertical");
   applyEdge(payload.edge);
-  const card = buildDetailCard(payload.source);
-  if (!card) {
+  const agent = findAgentById(payload.id, payload.source);
+  if (!agent) {
     closeCard(false);
     return;
   }
+  const id = hudAgentKey(agent);
+  const source = agent.source;
+  const card = buildDetailCard(agent);
   const prev = cardEl;
   const prevHeight = prev ? Math.ceil(prev.getBoundingClientRect().height) : -1;
   card.classList.add(drawerClass());
@@ -2407,12 +2476,13 @@ async function openCard(payload: HudCardOpenPayload): Promise<void> {
   const box = card.getBoundingClientRect();
   const width = Math.ceil(box.width) || 304;
   const height = Math.ceil(box.height);
-  const sameSource = cardSource === payload.source;
+  const sameCard = cardId === id;
   cardEl = card;
-  cardSource = payload.source;
+  cardId = id;
+  cardSource = source;
   // 尺寸没变（同源重绘、倒计时刷新）：直接换 DOM，不动窗口也就不会有一帧
   // 半透明的"卡片消失再出现"
-  if (prev && prev !== card && sameSource && prevHeight === height) {
+  if (prev && prev !== card && sameCard && prevHeight === height) {
     prev.remove();
     card.classList.remove("measuring");
     return;
@@ -2441,6 +2511,7 @@ function closeCard(animate: boolean): void {
   cardSeq++;
   const card = cardEl;
   cardEl = null;
+  cardId = null;
   cardSource = null;
   const finish = (): void => {
     popEl.innerHTML = "";
@@ -2458,6 +2529,23 @@ function closeCard(animate: boolean): void {
   }, 150);
 }
 
+/** 所有卡片刷新路径的唯一入口：按当前卡片 id 重新取账号，不存在就收卡，
+ *  否则带同一 id 重绘。 */
+function refreshOpenCard(): void {
+  if (!cardId) return;
+  const agent = findAgentById(cardId, cardSource);
+  if (!agent) {
+    closeCard(false);
+    return;
+  }
+  void openCard({
+    id: cardId,
+    source: agent.source,
+    edge: barEdge,
+    animate: false,
+  });
+}
+
 /** 卡片窗口冷启动兜底：确保窗口此刻是隐藏态（Rust 建窗即 visible(false)，
  *  这里只是热重载后自愈） */
 const mainCard = async (): Promise<void> => {
@@ -2466,9 +2554,7 @@ const mainCard = async (): Promise<void> => {
     await listen<HudBarUsage>("zbar://hud-bar-usage", (e) => {
       applyUsage(e.payload);
       // 卡开着就按新数据重绘（不重放入场动画）
-      if (cardSource) {
-        void openCard({ source: cardSource, edge: barEdge, animate: false });
-      }
+      refreshOpenCard();
     });
   } catch {
     /* 静默：保持空态 */
@@ -2492,9 +2578,7 @@ const mainCard = async (): Promise<void> => {
       const next = detectMsg();
       if (next !== msg) {
         msg = next;
-        if (cardSource) {
-          void openCard({ source: cardSource, edge: barEdge, animate: false });
-        }
+        refreshOpenCard();
       }
     });
   } catch {
@@ -2502,9 +2586,7 @@ const mainCard = async (): Promise<void> => {
   }
   // 倒计时/剩余时间不随数据事件刷新：卡开着时定时重绘（同旧版 30s 节拍）
   setInterval(() => {
-    if (cardSource) {
-      void openCard({ source: cardSource, edge: barEdge, animate: false });
-    }
+    refreshOpenCard();
   }, 30_000);
   invoke("hud_bar_refresh").catch(() => {});
   void invoke("hud_card_hide").catch(() => {});
@@ -2521,7 +2603,9 @@ if (CARD_MODE) {
 if (import.meta.env.DEV) {
   (window as unknown as Record<string, unknown>).__hudDebug = () => ({
     mode: CARD_MODE ? "card" : "bar",
+    detailId,
     detailSource,
+    cardId,
     cardSource,
     dock: rootEl.classList.contains("hud-open"),
     pointerInside,

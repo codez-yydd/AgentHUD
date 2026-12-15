@@ -141,7 +141,7 @@ const MIN_STRETCH: f64 = 1.0;
 const MAX_STRETCH: f64 = 2.0;
 /// 详情卡窗口 label（独立窗口，见 hud_card 段）与事件名
 pub const HUD_CARD_WINDOW_LABEL: &str = "hud-card";
-/// 打开一张卡（payload = { source, edge, animate }）
+/// 打开一张卡（payload = { id, source, edge, animate }；id 缺失时仅老单条回退 source）
 pub const HUD_CARD_OPEN_EVENT: &str = "zbar://hud-card-open";
 /// 收回一张卡（payload = { animate }）
 pub const HUD_CARD_CLOSE_EVENT: &str = "zbar://hud-card-close";
@@ -740,24 +740,19 @@ fn push_zai_account(
 }
 
 /// 每个 provider 凭证/本地登录条目都变成独立 Agent（OpenCode Go 双 Key、
-/// MiniMax 多凭证等）。兼容旧行为：第一条 id 就是 source，后续带凭证 id。
+/// MiniMax 多凭证等）。id 恒为 source:credential_id（含首项/单项），
+/// 换序、前项失败或删除都不会让某个账号继承 source 这个可变身份。
 fn push_provider_agents(
     agents: &mut Vec<HudBarAgent>,
     source: &str,
     entries: &[ProviderQuotaEntry],
 ) {
-    let mut seen = 0usize;
     for entry in entries {
         let quotas = provider_entry_windows(entry);
         if quotas.is_empty() && entry.balance.is_none() {
             continue;
         }
-        let id = if seen == 0 {
-            source.to_string()
-        } else {
-            format!("{source}:{}", entry.credential_id)
-        };
-        seen += 1;
+        let id = format!("{source}:{}", entry.credential_id);
         agents.push(HudBarAgent {
             id,
             source: source.to_string(),
@@ -2461,6 +2456,7 @@ where
 /// 条前端只负责"哪一条 Agent、锚在哪"，尺寸与屏幕落点由 Rust + 卡片页决定。
 #[tauri::command]
 pub async fn hud_card_open(
+    id: Option<String>,
     source: String,
     center_x: f64,
     center_y: f64,
@@ -2479,6 +2475,7 @@ pub async fn hud_card_open(
                 HUD_CARD_WINDOW_LABEL,
                 HUD_CARD_OPEN_EVENT,
                 serde_json::json!({
+                    "id": id,
                     "source": source,
                     "edge": current_edge().key(),
                     "animate": animate,
@@ -4086,7 +4083,7 @@ mod tests {
         assert_eq!(agents.len(), 2);
         prune_expired_provider_windows(&mut agents, 1000);
         assert_eq!(agents.len(), 2);
-        assert_eq!(agents[0].id, "opencodego");
+        assert_eq!(agents[0].id, "opencodego:c1");
         assert_eq!(agents[1].id, "opencodego:c2");
         assert_eq!(agents[0].account.as_deref(), Some("甲"));
         assert_eq!(agents[1].account.as_deref(), Some("乙"));
@@ -4095,6 +4092,56 @@ mod tests {
         assert_eq!(agents[0].status, None);
         assert_eq!(agents[1].status, None);
         assert!(agents.iter().all(|agent| agent.quotas.is_empty()));
+    }
+
+    fn provider_entry_with_id(
+        credential_id: &str,
+        label: &str,
+        pct: f64,
+    ) -> ProviderQuotaEntry {
+        let mut entry = provider_entry(
+            "ok",
+            vec![provider_window("weekly", Some(pct))],
+        );
+        entry.credential_id = credential_id.into();
+        entry.label = label.into();
+        entry
+    }
+
+    fn provider_ids(entries: &[ProviderQuotaEntry]) -> Vec<String> {
+        build_usage(None, None, None, None, Some(entries), None, None)
+            .into_iter()
+            .map(|agent| agent.id)
+            .collect()
+    }
+
+    #[test]
+    fn provider_agent_ids_独立于顺序_失败和删除() {
+        let a = provider_entry_with_id("a", "甲", 14.0);
+        let b = provider_entry_with_id("b", "乙", 81.0);
+        assert_eq!(
+            provider_ids(&[a.clone(), b.clone()]),
+            vec!["opencodego:a", "opencodego:b"]
+        );
+        // 换序：每个账号仍带自己的 id，不会出现裸 source
+        assert_eq!(
+            provider_ids(&[b.clone(), a.clone()]),
+            vec!["opencodego:b", "opencodego:a"]
+        );
+        // 前项失败/删除：剩余项仍是自己的 id，而不是继承 source
+        let failed = provider_entry("error", vec![]);
+        assert_eq!(
+            provider_ids(&[failed, b.clone()]),
+            vec!["opencodego:b"]
+        );
+        assert_eq!(provider_ids(&[b.clone()]), vec!["opencodego:b"]);
+        assert_eq!(provider_ids(&[a.clone()]), vec!["opencodego:a"]);
+        assert!(
+            provider_ids(&[a, b])
+                .iter()
+                .all(|id| id.starts_with("opencodego:")),
+            "provider id fell back to bare source"
+        );
     }
 
     #[test]

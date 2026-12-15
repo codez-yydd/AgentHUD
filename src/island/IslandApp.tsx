@@ -359,6 +359,7 @@ import {
 } from "./ui";
 import { IslandHoverHints } from "./overlays";
 import { pruneExpiredQuotaUsage, syncQuotaExpiry } from "../quotaExpiry";
+import { orderHudAgents } from "../hudAgentIdentity";
 import {
   COMPACT_HEIGHT,
   LIVE_CAPTION_HEIGHT,
@@ -718,16 +719,7 @@ export default function IslandApp() {
     if (!liveUsage?.agents?.length) return liveUsage;
     const order = config?.agentOrder ?? [];
     if (!order.length) return liveUsage;
-    const rank = new Map(order.map((id, index) => [id, index]));
-    const agents = [...liveUsage.agents].sort((a, b) => {
-      const ra = rank.get(a.id);
-      const rb = rank.get(b.id);
-      if (ra == null && rb == null) return 0;
-      if (ra == null) return 1;
-      if (rb == null) return -1;
-      return ra - rb;
-    });
-    return { ...liveUsage, agents };
+    return { ...liveUsage, agents: orderHudAgents(liveUsage.agents, order) };
   }, [liveUsage, config]);
 
   const rootRef = useRef<HTMLDivElement | null>(null);
