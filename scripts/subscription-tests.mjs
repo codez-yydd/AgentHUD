@@ -35,6 +35,11 @@ try {
     todayStartMs, agentQuotaRequestBounds, isAgentQuotaDayCurrent, nextLocalDayStartMs,
   } = await server.ssrLoadModule("/src/agentQuota.ts");
   const {
+    acceptAccountQuotasForDay, clearAccountTodayDeltas,
+    datedTodayDeltaPayload, parseDatedTodayDelta,
+  } = await server.ssrLoadModule("/src/todayDeltaCache.ts");
+  const { dateStr } = await server.ssrLoadModule("/src/format.ts");
+  const {
     percentageQuotaWindows, summaryQuotaHasContent, summaryQuotaShowsEmpty,
   } = await server.ssrLoadModule("/src/dashboard/summaryQuota.ts");
   const {
@@ -2063,6 +2068,47 @@ try {
     if (savedTz === undefined) delete process.env.TZ;
     else process.env.TZ = savedTz;
   }
+  // Z.ai 今日增量缓存沿用 {date, delta}；旧归属日/裸数组不能恢复，落盘日期
+  // 必须取数据归属日，延迟写盘也不能重贴成当天。跨日只清账号增量回退。
+  const deltaCacheNow = new Date(2025, 11, 31, 23, 59, 59, 500).getTime();
+  const parsedTodayDelta = parseDatedTodayDelta(
+    { date: dateStr(deltaCacheNow), delta: [9, 2] },
+    deltaCacheNow,
+  );
+  assert.deepEqual(parsedTodayDelta, {
+    delta: [9, 2],
+    dayStart: todayStartMs(deltaCacheNow),
+  });
+  const deltaCacheNext = nextLocalDayStartMs(deltaCacheNow) + 300;
+  assert.equal(parseDatedTodayDelta(
+    { date: dateStr(deltaCacheNow), delta: [9, 2] },
+    deltaCacheNext,
+  ), null);
+  assert.equal(parseDatedTodayDelta([9, 2], deltaCacheNow), null);
+  assert.deepEqual(datedTodayDeltaPayload(parsedTodayDelta), {
+    date: dateStr(deltaCacheNow),
+    delta: [9, 2],
+  });
+  const accountWithDelta = {
+    id: "acc-a", display_name: "A", email: "a@example.com", fingerprint: "fp-a",
+    is_current: true, quota: { hour5: { percentage: 33 } }, today_delta: [9, 2], error: null,
+  };
+  const clearedAccounts = clearAccountTodayDeltas([accountWithDelta]);
+  assert.equal(clearedAccounts[0].today_delta, null);
+  assert.equal(clearedAccounts[0].quota, accountWithDelta.quota);
+  assert.equal(clearedAccounts[0].display_name, "A");
+  assert.equal(clearAccountTodayDeltas(clearedAccounts), clearedAccounts);
+  const sameDayAccounts = acceptAccountQuotasForDay(
+    [accountWithDelta], todayStartMs(deltaCacheNow), deltaCacheNow,
+  );
+  assert.equal(sameDayAccounts.current, true);
+  assert.equal(sameDayAccounts.entries[0], accountWithDelta);
+  const oldDayAccounts = acceptAccountQuotasForDay(
+    [accountWithDelta], todayStartMs(deltaCacheNow), deltaCacheNext,
+  );
+  assert.equal(oldDayAccounts.current, false);
+  assert.equal(oldDayAccounts.entries[0].today_delta, null);
+  assert.equal(oldDayAccounts.entries[0].quota, accountWithDelta.quota);
   const budgetHistory = [claudeReading("two", 4000, 10, "claude_budget"), claudeReading("two", 6000, 20, "claude_budget")];
   assert.deepEqual(calculateAgentQuotaDeltas(budgetHistory, 1000, 7000), {});
   const modelOnly = claudeReading("two", 4400, 0, "opus_weekly");

@@ -101,6 +101,12 @@ import {
   nextLocalDayStartMs,
   todayStartMs,
 } from "./agentQuota";
+import {
+  acceptAccountQuotasForDay,
+  clearAccountTodayDeltas,
+  datedTodayDeltaPayload,
+  parseDatedTodayDelta,
+} from "./todayDeltaCache";
 import { foldByModelStats, foldCursorModelRows } from "./modelName";
 
 /**
@@ -791,6 +797,12 @@ function schedulePersist(key: string, value: unknown): void {
   }, PERSIST_DEBOUNCE_MS);
 }
 
+/** 取消某 key 尚未落盘的 pending 写入，并删除已有的本地缓存。 */
+function discardPersisted(key: string): void {
+  persistPending.delete(key);
+  removeCache(key);
+}
+
 // ===== 大缓存拆 key 持久化（内存压降专项） =====
 // 原方案：每个来源整键全量 stringify（如 zbar-zai-cache = 全部 range 条目
 // 一次 JSON.stringify），30s 刷新轮每拍都有数个 range 条目更新，整键反复
@@ -906,29 +918,11 @@ function useSplitCachePersist<T>(
   }, [cache, baseKey, syncWrite]);
 }
 
-/** 今日增量持久化载荷：带本地日期戳（dateStr），跨天冷启动据此丢弃昨日值 */
-interface DatedTodayDelta {
-  date: string;
-  delta: [number, number];
-}
-
 /** 今日增量回落切段上限（与后端 quota_history::MAX_DROP_SEGMENTS 同值）：
  *  回落次数超过它即判定该账号今日序列数据源异常，整体回退"峰值 − 首条"。
  *  真实重置（自然周重置 + 少量重置券/补差价）一天至多 1-3 次，5 已宽裕；
  *  前后端两个常量必须同值，两侧勿单独改动。 */
 const MAX_DROP_SEGMENTS = 5;
-
-/** 冷启动恢复今日增量缓存：日期非本地"今天"（含旧版无日期的裸数组格式）一律
- *  返回 null——昨日增量被当成今日展示会一直停在旧值，直到 60s 一轮的
- *  多端合并计算返回；丢弃最多让今日徽标晚一轮出现（期间按 null 不显示）。 */
-function loadTodayDeltaCache(): [number, number] | null {
-  const cached = loadCache<Partial<DatedTodayDelta>>("zbar-today-delta");
-  if (!cached || cached.date !== dateStr(Date.now())) return null;
-  const d = cached.delta;
-  return Array.isArray(d) && typeof d[0] === "number" && typeof d[1] === "number"
-    ? [d[0], d[1]]
-    : null;
-}
 
 const Ctx = createContext<DataCacheValue | null>(null);
 
@@ -1111,11 +1105,12 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     () => loadCache<QuotaResult>("zbar-quota")
   );
   // 今日增量（本机 30s 路径的全局值；多端合并值在下方派生层优先覆盖）。
-  // 恢复走 loadTodayDeltaCache：带日期校验，旧版无日期的裸数组与昨日值
-  // 一律丢弃，避免跨天冷启动把昨天的增量当作今天展示
-  const [todayDelta, setTodayDelta] = useState<[number, number] | null>(
-    loadTodayDeltaCache
+  // state 连数据归属日一起保存：恢复只接受本地当天缓存，落盘日期也取它，
+  // 避免旧版无日期裸数组/昨日值被当成今天展示，或被延迟写盘重贴今天日期。
+  const [todayDeltaState, setTodayDeltaState] = useState(() =>
+    parseDatedTodayDelta(loadCache<unknown>("zbar-today-delta"))
   );
+  const todayDelta = todayDeltaState?.delta ?? null;
   const [agentQuotaDeltas, setAgentQuotaDeltas] = useState<AgentQuotaDeltaMap>({});
   const [quotaError, setQuotaError] = useState<string | null>(null);
   // 多账号额度（低频 60s 一轮 + 账号操作后手动刷，持久化供冷启动秒显）。
@@ -1374,6 +1369,10 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
   const minimaxcodeInflight = useRef<Set<string>>(new Set());
   const quotaReqId = useRef(0);
   const accountQuotasReqId = useRef(0);
+  const accountTodayDeltasReqId = useRef(0);
+  const accountQuotasDayStartRef = useRef<number | null>(null);
+  const accountTodayDeltasDayStartRef = useRef<number | null>(null);
+  const accountTodayScopeRef = useRef("");
   // 两路额度数据各自的最近成功时刻：切换账号后 refreshQuota（live，读 ~/.zcode
   // 实时凭证）与 refreshAccountQuotas（读快照 + 实时指纹）并行、到达顺序不定，
   // 合并时只允许较新一路覆盖当前账号条目，避免把旧账号额度贴到新账号名下
@@ -2047,51 +2046,101 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     [refreshLocalCollectRange]
   );
 
+  // Z.ai 今日增量有三处展示/回退：loadQuota 的 todayDelta、account_quotas
+  // 条目里的 today_delta、loadAccountTodayDeltas 的合并值。各自记录数据归属日，
+  // 跨日只清增量，不清账号信息、可用套餐与剩余额度，也不碰自动切换。
+  const expireStaleZaiTodayDeltas = useCallback(() => {
+    const nowDay = todayStartMs();
+    setTodayDeltaState(prev => (
+      prev && prev.dayStart !== nowDay ? null : prev
+    ));
+    if (
+      accountQuotasDayStartRef.current !== null
+      && accountQuotasDayStartRef.current !== nowDay
+    ) {
+      accountQuotasDayStartRef.current = null;
+      setAccountQuotas(prev => clearAccountTodayDeltas(prev));
+    }
+    if (
+      accountTodayDeltasDayStartRef.current !== null
+      && accountTodayDeltasDayStartRef.current !== nowDay
+    ) {
+      accountTodayDeltasDayStartRef.current = null;
+      setAccountTodayDeltas(prev => (Object.keys(prev).length ? {} : prev));
+    }
+  }, []);
+
   // Quota 数据加载（与范围无关，每次调用会采样写入 quota_history）。
   const loadQuota = useCallback(() => {
     const reqId = ++quotaReqId.current;
+    expireStaleZaiTodayDeltas();
     fetchQuota()
       .then((r) => {
+        expireStaleZaiTodayDeltas();
         if (reqId !== quotaReqId.current) return;
         quotaTsRef.current = Date.now();
         setQuota(r);
         setQuotaError(null);
         // 额度刷新成功后顺带读今日增量（快照由 fetch_quota 采样写入）
+        // 归属日取实际发起 getTodayDelta 的时刻，而不是 fetchQuota 发起时刻。
+        const deltaDayStart = todayStartMs();
         getTodayDelta().then((delta) => {
-          if (reqId === quotaReqId.current) setTodayDelta(delta);
-        }).catch(() => {});
+          expireStaleZaiTodayDeltas();
+          if (
+            reqId !== quotaReqId.current
+            || !isAgentQuotaDayCurrent(deltaDayStart)
+          ) return;
+          setTodayDeltaState({ delta, dayStart: deltaDayStart });
+        }).catch(() => { expireStaleZaiTodayDeltas(); });
         // 额度用满自动切换只挂在成功路径：自动切换执行期间（约 8-15s）live
         // 查询可能超时失败，失败路径不检查，天然不会误触发
         maybeAutoSwitchRef.current(r);
       })
       .catch((e) => {
+        expireStaleZaiTodayDeltas();
         if (reqId !== quotaReqId.current) return;
         setQuotaError(String(e));
       });
-  }, []);
+  }, [expireStaleZaiTodayDeltas]);
 
   // 多账号额度加载（读各账号快照里的凭证并行查询，查询成功会写带指纹的
   // 历史采样——各账号"今日增量"的数据源，读路径按指纹过滤互不污染）。
   // 失败静默保留旧值：账号级失败原因在各条目 error 字段里，不设全局 error。
   const loadAccountQuotas = useCallback(() => {
     const reqId = ++accountQuotasReqId.current;
+    const dayStart = todayStartMs();
+    expireStaleZaiTodayDeltas();
     fetchAccountQuotas()
       .then((r) => {
+        expireStaleZaiTodayDeltas();
         if (reqId !== accountQuotasReqId.current) return;
-        accountQuotasTsRef.current = Date.now();
-        setAccountQuotas(r);
+        const accepted = acceptAccountQuotasForDay(r, dayStart);
+        if (accepted.current) {
+          accountQuotasTsRef.current = Date.now();
+          accountQuotasDayStartRef.current = dayStart;
+        } else {
+          accountQuotasDayStartRef.current = null;
+        }
+        setAccountQuotas(accepted.entries);
       })
-      .catch(() => {});
-  }, []);
+      .catch(() => { expireStaleZaiTodayDeltas(); });
+  }, [expireStaleZaiTodayDeltas]);
 
   useEffect(() => {
     const subscription = listen("zbar://account-changed", () => {
       ++quotaReqId.current;
       ++accountQuotasReqId.current;
+      ++accountTodayDeltasReqId.current;
       quotaTsRef.current = 0;
+      accountQuotasDayStartRef.current = null;
+      accountTodayDeltasDayStartRef.current = null;
       setQuota(null);
-      setTodayDelta(null);
+      // 切号后今天的全局增量归新账号；清掉旧账号的待写盘值和已有缓存，
+      // 否则 B 刷新失败/隐藏/重启时 A 的 zbar-today-delta 会复活。
+      discardPersisted("zbar-today-delta");
+      setTodayDeltaState(null);
       setAccountQuotas([]);
+      setAccountTodayDeltas({});
       loadQuota();
       loadAccountQuotas();
     });
@@ -2250,9 +2299,12 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
    *  回落上限）；差异：后端只读本机 quota_history、没有远端合并，前端在
    *  异常路径多了"换回本机源"这一步，两端算法本身勿单独改动。
    *  失败静默保留旧值（后端 account_quotas 的本机 today_delta 仍在兜底）。 */
+  const accountTodayScope = `${syncEnabled ? "1" : "0"}|${syncConfig?.device_id ?? ""}`;
+  accountTodayScopeRef.current = accountTodayScope;
   const loadAccountTodayDeltas = useCallback(() => {
-    const from = todayStartMs();
-    const to = Date.now() + 1;
+    const reqId = ++accountTodayDeltasReqId.current;
+    const { from, to } = agentQuotaRequestBounds();
+    expireStaleZaiTodayDeltas();
     const localPromise = getQuotaHistory(true, from);
     const wantRemote = syncEnabled && !!syncConfig;
     const remotePromise = wantRemote
@@ -2262,7 +2314,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
       : Promise.resolve([]);
     // 锚点候选：每个本地日只取一次"今日 0 点前 ANCHOR_MAX_AGE_MS 窗口"的采样，
     // dayStart 变化（跨天运行）或同步身份变化（scope）时重新获取
-    const scope = `${syncEnabled ? "1" : "0"}|${syncConfig?.device_id ?? ""}`;
+    const scope = accountTodayScope;
     const cachedAnchors = accountAnchorsRef.current;
     let anchorsPromise: Promise<{
       anchors: Map<string, QuotaSnapshot & { account: string }>;
@@ -2326,6 +2378,12 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     }
     Promise.all([localPromise, remotePromise, anchorsPromise])
       .then(([local, remote, { anchors, localAnchors }]) => {
+        expireStaleZaiTodayDeltas();
+        if (
+          reqId !== accountTodayDeltasReqId.current
+          || scope !== accountTodayScopeRef.current
+          || !isAgentQuotaDayCurrent(from)
+        ) return;
         // 只取今日 + 带账号指纹的采样（无指纹的旧版快照归属不明，不参与）
         const isTodayOfAccount = (
           s: QuotaSnapshot
@@ -2443,10 +2501,18 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
           // （≤100，宁可少算不显示爆炸值）
           out[acc] = [Math.max(0, ms.peak - ms.first), ext.length];
         }
+        accountTodayDeltasDayStartRef.current = from;
         setAccountTodayDeltas(out);
       })
-      .catch(() => {});
-  }, [syncEnabled, syncConfig]);
+      .catch(() => { expireStaleZaiTodayDeltas(); });
+  }, [syncEnabled, syncConfig, accountTodayScope, expireStaleZaiTodayDeltas]);
+
+  // 同步身份变化后，旧请求不能再写合并值；清的是增量 map，不是账户/额度。
+  useEffect(() => {
+    accountTodayDeltasReqId.current += 1;
+    accountTodayDeltasDayStartRef.current = null;
+    setAccountTodayDeltas({});
+  }, [syncEnabled, syncConfig?.device_id]);
 
   // Remote snapshots lack a verifiable login marker. Keep the midnight
   // baseline local and reload it when the active subscription changes.
@@ -2539,15 +2605,18 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
       timer = window.setTimeout(() => {
         timer = null;
         expireStaleAgentQuotaDeltas();
+        expireStaleZaiTodayDeltas();
         arm();
       }, Math.max(1, nextLocalDayStartMs(now) - now));
     };
     const onResume = () => {
       if (document.visibilityState !== "visible") return;
       expireStaleAgentQuotaDeltas();
+      expireStaleZaiTodayDeltas();
       arm();
     };
     expireStaleAgentQuotaDeltas();
+    expireStaleZaiTodayDeltas();
     arm();
     document.addEventListener("visibilitychange", onResume);
     window.addEventListener("focus", onResume);
@@ -2556,7 +2625,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
       document.removeEventListener("visibilitychange", onResume);
       window.removeEventListener("focus", onResume);
     };
-  }, [expireStaleAgentQuotaDeltas]);
+  }, [expireStaleAgentQuotaDeltas, expireStaleZaiTodayDeltas]);
 
   // 初次加载：同步配置 + 设备列表（仅一次）
   useEffect(() => {
@@ -2776,14 +2845,12 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     if (quota) saveCache("zbar-quota", quota);
   }, [quota]);
   useEffect(() => {
-    // 带日期戳持久化：冷启动由 loadTodayDeltaCache 校验日期，跨天残留不恢复
-    if (todayDelta) {
-      schedulePersist("zbar-today-delta", {
-        date: dateStr(Date.now()),
-        delta: todayDelta,
-      } satisfies DatedTodayDelta);
+    // 带日期戳持久化：日期取数据归属日（不是落盘时刻），延迟刷盘也不会把
+    // 昨日数据重贴成今天；冷启动由 parseDatedTodayDelta 校验。
+    if (todayDeltaState) {
+      schedulePersist("zbar-today-delta", datedTodayDeltaPayload(todayDeltaState));
     }
-  }, [todayDelta]);
+  }, [todayDeltaState]);
   useEffect(() => {
     schedulePersist("zbar-account-quotas", accountQuotas);
   }, [accountQuotas]);
