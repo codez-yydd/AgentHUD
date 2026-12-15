@@ -1,7 +1,11 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { CREDENTIALS_CHANGED_EVENT } from "../../agentVisibility";
-import { opencodeGoCredentialSource, preferredPlanEntry } from "../../agentQuota";
+import {
+  MINIMAX_WEEKLY_UNLIMITED_KEY,
+  opencodeGoCredentialSource,
+  preferredPlanEntry,
+} from "../../agentQuota";
 import { fetchProviderQuota, getQuotaHistory, hasProviderCredentials } from "../../api";
 import type { ProviderQuotaEntry, QuotaSnapshot } from "../../types";
 import { addLocalDays, QUOTA_LOOKBACK_DAYS, startOfLocalDay } from "./model";
@@ -49,18 +53,35 @@ export function providerQuotaFrom(
   if (provider === "opencodego" && !opencodeOrigin) return null;
   const allowance = (key: string) => {
     const w = entry.windows.find(w => w.key === key);
-    return w ? { remainingPct: 100 - w.usedPercent, resetAt: w.resetsAt ?? null } : null;
+    return w && w.usedPercent != null
+      ? { remainingPct: 100 - w.usedPercent, resetAt: w.resetsAt ?? null }
+      : null;
   };
   const weekly = allowance("weekly");
   const monthly = allowance("monthly");
   const hour5 = allowance(provider === "minimax" ? "interval" : "hour5");
+  const weeklyUnlimited = provider === "minimax" &&
+    entry.windows.some((window) => window.key === MINIMAX_WEEKLY_UNLIMITED_KEY);
   const main = weekly ?? monthly ?? hour5;
-  if (!main) return null;
+  if (!main && !weeklyUnlimited) return null;
+  if (!main) {
+    return {
+      remainingPct: null,
+      resetAt: null,
+      window: "weekly",
+      localEstimate: false,
+      opencodeOrigin: null,
+      weeklyUnlimited: true,
+      hour5: null,
+      monthly: null,
+    };
+  }
   return {
     ...main,
     window: weekly ? "weekly" : monthly ? "monthly" : "hour5",
     localEstimate: opencodeOrigin === "local",
     opencodeOrigin,
+    weeklyUnlimited,
     hour5,
     monthly: weekly ? monthly : null,
   };

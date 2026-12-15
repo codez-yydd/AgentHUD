@@ -35,7 +35,11 @@ import {
   listAccounts,
 } from "../../api";
 import { CREDENTIALS_CHANGED_EVENT, PROVIDER_HISTORY_UPDATED } from "../../agentVisibility";
-import { isExpiredProviderQuotaWindow } from "../../agentQuota";
+import {
+  isExpiredProviderQuotaWindow,
+  MINIMAX_UNAVAILABLE_KEY,
+  MINIMAX_WEEKLY_UNLIMITED_KEY,
+} from "../../agentQuota";
 import { useLoginChange } from "../useLoginChange";
 import { type TFn, useI18n } from "../../i18n";
 import {
@@ -97,7 +101,10 @@ export function providerRefreshFailed(
       const grokAmount = source === "grok" && key === "monthly" && unit === "$" &&
         pct == null && total == null &&
         used != null && Number.isFinite(used) && used >= 0;
-      return (source !== "longcat" || key === "quota") && current && (pctReading || grokAmount);
+      const minimaxSynthetic = source === "minimax" &&
+        (key === MINIMAX_WEEKLY_UNLIMITED_KEY || key === MINIMAX_UNAVAILABLE_KEY);
+      return (source !== "longcat" || key === "quota") && current &&
+        (pctReading || grokAmount || minimaxSynthetic);
     });
   });
 }

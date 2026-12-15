@@ -228,8 +228,8 @@ export type MonthlyInfo = Hour5Info;
 
 /** 单条额度结论（周额度剩余，Cursor 为账单周期） */
 export interface QuotaInfo {
-  /** 剩余百分比 0-100（= 100 - 已用） */
-  remainingPct: number;
+  /** 剩余百分比 0-100（= 100 - 已用）；仅“周额度不限量”说明时为 null */
+  remainingPct: number | null;
   /** 下次重置时间（毫秒，可能为 null） */
   resetAt: number | null;
   /** 窗口语义：weekly = 周额度；billing = 账单周期（Cursor） */
@@ -237,6 +237,8 @@ export interface QuotaInfo {
   localEstimate?: boolean;
   /** OpenCode Go selected live credential source; null for every other source. */
   opencodeOrigin?: OpencodeGoOrigin | null;
+  /** MiniMax weekly placeholder is unlimited, not a percentage. */
+  weeklyUnlimited?: boolean;
   codexSample?: Pick<CodexRateLimits, "origin" | "observed_at">;
   /** 5 小时窗口剩余（快照 / provider quota 有该窗口时给出，否则 null） */
   hour5?: Hour5Info | null;

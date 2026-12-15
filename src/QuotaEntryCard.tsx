@@ -9,6 +9,8 @@
 import {
   claudeSpending,
   isExpiredProviderQuotaWindow,
+  MINIMAX_UNAVAILABLE_KEY,
+  MINIMAX_WEEKLY_UNLIMITED_KEY,
   opencodeGoCredentialSource,
   opencodeGoQuotaBadge,
   providerWindowLabel,
@@ -189,12 +191,24 @@ function QuotaEntryCardContent({
       : entry.windows.filter(
           (w) => !isExpiredProviderQuotaWindow(provider, w.resetsAt, nowMs)
         );
-  const rows: QuotaCardRow[] = windows.map((w) => {
+  const minimaxSynthetic = (key: string) =>
+    provider === "minimax" &&
+    (key === MINIMAX_WEEKLY_UNLIMITED_KEY || key === MINIMAX_UNAVAILABLE_KEY);
+  const minimaxUnlimited =
+    provider === "minimax" &&
+    entry.status === "ok" &&
+    windows.some((w) => w.key === MINIMAX_WEEKLY_UNLIMITED_KEY);
+  const minimaxUnavailable =
+    provider === "minimax" &&
+    entry.status === "ok" &&
+    windows.some((w) => w.key === MINIMAX_UNAVAILABLE_KEY);
+  const detailWindows = windows.filter((w) => !minimaxSynthetic(w.key));
+  const rows: QuotaCardRow[] = detailWindows.map((w) => {
     const titleKey = WINDOW_TITLE_KEYS[w.key];
     const label = providerWindowLabel(t, provider, w.key) ?? (titleKey ? t(titleKey) : w.title);
     if (w.key === "extra_usage") {
       const spending = claudeSpending({ extra_used: w.used, extra_limit: w.total, extra_pct: w.usedPercent }, t);
-      const only = windows.length === 1;
+      const only = detailWindows.length === 1;
       return {
         key: w.key,
         label: only ? t("stats.claudeMonthlySpend") : label,
@@ -275,6 +289,9 @@ function QuotaEntryCardContent({
       entry.message ? t("credentials.longcat.mainUnavailable") : null,
       expiry ? t("credentials.longcat.expiry", { time: formatResetStamp(expiry) }) : null,
     ].filter(Boolean).join(" · ");
+  }
+  if (minimaxUnavailable) {
+    noticeText = t("credentials.minimax.unavailable");
   }
   if (
     (provider === "grok" || provider === "opencodego" || provider === "minimax") &&
@@ -362,6 +379,11 @@ function QuotaEntryCardContent({
               title={opencodeBadge.title ?? undefined}
             >
               {opencodeBadge.label}
+            </span>
+          )}
+          {minimaxUnlimited && (
+            <span className="p-tag" data-minimax-weekly-unlimited>
+              {t("summary.minimaxWeeklyUnlimited")}
             </span>
           )}
           {provider === "grok" && (

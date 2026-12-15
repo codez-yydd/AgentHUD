@@ -36,6 +36,10 @@
 //! 主窗口，其余忽略；primary key="interval"（title「当前窗口」，5h/24h 由
 //! end-start 可推断但 title 固定），secondary key="weekly"（title「本周」；
 //! title 为硬编码中文，前端 QuotaEntryCard 按 window.key 做 i18n 映射）。
+//! status=3 + remaining=100 + 两个计数为 0/缺省是未开通占位：普通占位不显示
+//! 百分比；仅 general / Text Generation 的 weekly 记为无值周不限量，全部
+//! 占位无其它有效读数时用无值中性说明，绝不伪造 0/100%。同一组合里出现
+//! 非法计数则视为矛盾窗口跳过，不挡其它模型的有效读数。
 //! status_code==1004 或 status_msg 含 "cookie"/"login" 或 HTTP 401/403 →
 //! expired（默认区域文案附加国际站切换提示，见 expired_message）；
 //! 其他非 0 → error（带 status_msg）。
@@ -78,6 +82,10 @@ use std::path::{Path, PathBuf};
 const PRIMARY_PATH: &str = "/v1/token_plan/remains";
 /// 旧版开放平台端点路径（新版 404/501 时回退）。
 const FALLBACK_PATH: &str = "/v1/api/openplatform/coding_plan/remains";
+/// 无限周额度的无数值窗口 key（前端/历史映射共同识别）。
+const WEEKLY_UNLIMITED_KEY: &str = "minimax_weekly_unlimited";
+/// 只有未开通占位、无任何有效读数时的中性说明窗口 key。
+const UNAVAILABLE_KEY: &str = "minimax_unavailable";
 
 /// region → API 主机域名（纯函数，便于单测）：国际站（凭证的 "global"，以及
 /// MiniMax Code 本地登录目录用的 "en"/"io"，见 region_hint）走 api.minimax.io；
@@ -267,24 +275,163 @@ fn model_window(model: &serde_json::Value, key: &str, title: &str) -> Option<Pro
     })
 }
 
+fn synthetic_window(key: &str, title: &str) -> ProviderQuotaWindow {
+    ProviderQuotaWindow {
+        key: key.to_string(),
+        title: title.to_string(),
+        used_percent: None,
+        used: None,
+        total: None,
+        unit: None,
+        resets_at: None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CountState {
+    ZeroOrAbsent,
+    Valid,
+    Invalid,
+}
+
+fn count_state(model: &serde_json::Value, key: &str) -> CountState {
+    match model.get(key) {
+        None | Some(serde_json::Value::Null) => CountState::ZeroOrAbsent,
+        Some(value) => match parse_flexible_f64(value) {
+            Some(n) if n.is_finite() && n == 0.0 => CountState::ZeroOrAbsent,
+            Some(n) if n.is_finite() && n > 0.0 => CountState::Valid,
+            _ => CountState::Invalid,
+        },
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowState {
+    Numeric,
+    Placeholder,
+    Ambiguous,
+}
+
+/// status=3 + remaining=100 时再细分：双计数 0/缺省是未开通占位；出现
+/// 非法计数（坏字符串、负数、非有限、布尔）是矛盾窗口，直接跳过，既不算
+/// 数字也不授予不限量；合法正/混合计数仍走原有数值路径。
+fn window_state(model: &serde_json::Value, key: &str) -> WindowState {
+    let status = model
+        .get(format!("current_{key}_status"))
+        .and_then(parse_flexible_f64);
+    let pct = model
+        .get(format!("current_{key}_remaining_percent"))
+        .and_then(parse_flexible_f64);
+    if status != Some(3.0) || pct != Some(100.0) {
+        return WindowState::Numeric;
+    }
+    let total = count_state(model, &format!("current_{key}_total_count"));
+    let usage = count_state(model, &format!("current_{key}_usage_count"));
+    if total == CountState::Invalid || usage == CountState::Invalid {
+        WindowState::Ambiguous
+    } else if total == CountState::ZeroOrAbsent && usage == CountState::ZeroOrAbsent {
+        WindowState::Placeholder
+    } else {
+        WindowState::Numeric
+    }
+}
+
+/// 仅 general / Text Generation（只忽略大小写与前后/中间空白；下划线、
+/// 连字符等标点属于不同名称）可把 weekly 占位视为“周额度不限量”；
+/// 不扩展到 interval、视频或未知模型。
+fn unlimited_model(model: &serde_json::Value) -> bool {
+    let name = model
+        .get("model_name")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    let normalized = name
+        .trim()
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    normalized == "general" || normalized == "text generation"
+}
+
+struct ModelReading<'a> {
+    model: &'a serde_json::Value,
+    interval: Option<ProviderQuotaWindow>,
+    weekly: Option<ProviderQuotaWindow>,
+    weekly_unlimited: bool,
+    saw_placeholder: bool,
+    used: Option<f64>,
+}
+
+fn read_model(model: &serde_json::Value) -> ModelReading<'_> {
+    let interval_state = window_state(model, "interval");
+    let weekly_state = window_state(model, "weekly");
+    let interval = match interval_state {
+        WindowState::Numeric => model_window(model, "interval", "当前窗口"),
+        WindowState::Placeholder | WindowState::Ambiguous => None,
+    };
+    let weekly = match weekly_state {
+        WindowState::Numeric => model_window(model, "weekly", "本周"),
+        WindowState::Placeholder | WindowState::Ambiguous => None,
+    };
+    ModelReading {
+        model,
+        used: interval
+            .as_ref()
+            .or(weekly.as_ref())
+            .and_then(|window| window.used_percent),
+        weekly_unlimited: weekly_state == WindowState::Placeholder && unlimited_model(model),
+        saw_placeholder: interval_state == WindowState::Placeholder ||
+            weekly_state == WindowState::Placeholder,
+        interval,
+        weekly,
+    }
+}
+
+fn numeric_reading_better(a: &ModelReading<'_>, b: &ModelReading<'_>) -> bool {
+    match (a.interval.is_some(), b.interval.is_some()) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => a.used.unwrap_or(0.0) > b.used.unwrap_or(0.0),
+    }
+}
+
 /// 优先选当前窗口剩余最少的模型。只有周额度时按周额度选择，始终保留同一模型的窗口。
 fn primary_windows(models: &[serde_json::Value], now_ms: i64) -> Vec<ProviderQuotaWindow> {
-    let selected = models
-        .iter()
-        .filter_map(|model| {
-            let interval = model_window(model, "interval", "当前窗口");
-            let weekly = model_window(model, "weekly", "本周");
-            let used = interval.as_ref().or(weekly.as_ref())?.used_percent?;
-            Some((model, interval, weekly, used))
-        })
-        .min_by(|a, b| {
-            b.1.is_some()
-                .cmp(&a.1.is_some())
-                .then_with(|| b.3.total_cmp(&a.3))
-        });
-    let Some((model, mut interval, mut weekly, _)) = selected else {
-        return vec![];
+    let mut selected: Option<ModelReading<'_>> = None;
+    let mut unlimited_only = false;
+    let mut saw_placeholder = false;
+    for model in models {
+        let reading = read_model(model);
+        saw_placeholder |= reading.saw_placeholder;
+        if reading.used.is_some() {
+            if selected
+                .as_ref()
+                .map_or(true, |current| numeric_reading_better(&reading, current))
+            {
+                selected = Some(reading);
+            }
+        } else if reading.weekly_unlimited {
+            unlimited_only = true;
+        }
+    }
+    let Some(reading) = selected else {
+        if unlimited_only {
+            return vec![synthetic_window(WEEKLY_UNLIMITED_KEY, "本周")];
+        }
+        return if saw_placeholder {
+            vec![synthetic_window(UNAVAILABLE_KEY, "MiniMax")]
+        } else {
+            vec![]
+        };
     };
+    let ModelReading {
+        model,
+        mut interval,
+        mut weekly,
+        weekly_unlimited,
+        ..
+    } = reading;
     let number = |key: &str| model.get(key).and_then(parse_flexible_f64);
     if let Some(win) = &mut interval {
         let start_scale = start_epoch_scale(number("start_time"));
@@ -318,13 +465,20 @@ fn primary_windows(models: &[serde_json::Value], now_ms: i64) -> Vec<ProviderQuo
                 start_scale,
             ));
     }
-    interval.into_iter().chain(weekly).collect()
+    let mut windows = Vec::new();
+    windows.extend(interval);
+    windows.extend(weekly);
+    if weekly_unlimited {
+        windows.push(synthetic_window(WEEKLY_UNLIMITED_KEY, "本周"));
+    }
+    windows
 }
 
 /// 解析单凭证查询结果 → 展示条目（纯函数，网络无关，单测直接构造输入）。
 /// 分支优先级：网络失败(error) > 401/403(expired) > 非 200(error) >
 /// body 解析失败(error) > base_resp.status_code != 0（1004/含 cookie|login
-/// → expired，其余 → error）> 缺有效读数(error) > 成功(ok + 一个或两个窗口)。
+/// → expired，其余 → error）> 缺有效读数(error；确认是未开通占位时为 ok +
+/// 无值说明) > 成功(ok + 数值窗口/周不限量/中性占位)。
 fn entry_from_raw(
     cred_id: &str,
     label: &str,
@@ -710,6 +864,36 @@ mod tests {
             .into_iter()
             .find(|window| window.key == key)
             .and_then(|window| window.resets_at)
+    }
+
+    fn window_keys(models: &[serde_json::Value]) -> Vec<String> {
+        primary_windows(models, 1_800_000_000_000)
+            .into_iter()
+            .map(|window| window.key)
+            .collect()
+    }
+
+    fn placeholder_model(name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "model_name": name,
+            "current_interval_status": 3,
+            "current_interval_total_count": 0,
+            "current_interval_usage_count": 0,
+            "current_interval_remaining_percent": 100,
+            "current_weekly_status": 3,
+            "current_weekly_total_count": 0,
+            "current_weekly_usage_count": 0,
+            "current_weekly_remaining_percent": 100
+        })
+    }
+
+    fn numeric_interval_model(name: &str, used_percent: f64) -> serde_json::Value {
+        serde_json::json!({
+            "model_name": name,
+            "current_interval_total_count": 100,
+            "current_interval_usage_count": 100.0 - used_percent,
+            "current_interval_remaining_percent": 100.0 - used_percent
+        })
     }
 
     /// 任务给定的样例响应（成功路径：双窗口 + 百分比反推 + 秒级时间戳）。
@@ -1181,6 +1365,257 @@ mod tests {
         assert_eq!(entry.windows[0].used_percent, Some(90.0));
         assert_eq!(entry.windows[0].used, Some(90.0));
         assert_eq!(entry.windows[0].total, Some(100.0));
+    }
+
+    /// 未开通的视频/未知模型不再显示 100%：只有占位、无有效数值时用中性说明。
+    #[test]
+    fn unprovisioned_placeholders_become_neutral() {
+        let windows = primary_windows(&[placeholder_model("video")], 1_800_000_000_000);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].key, UNAVAILABLE_KEY);
+        assert!(windows[0].used_percent.is_none());
+        assert!(windows[0].resets_at.is_none());
+
+        let unknown = primary_windows(&[placeholder_model("unknown-model")], 1_800_000_000_000);
+        assert_eq!(unknown[0].key, UNAVAILABLE_KEY);
+        let interval_only = primary_windows(
+            &[serde_json::json!({
+                "model_name": "general",
+                "current_interval_status": 3,
+                "current_interval_total_count": 0,
+                "current_interval_usage_count": 0,
+                "current_interval_remaining_percent": 100
+            })],
+            1_800_000_000_000,
+        );
+        assert_eq!(interval_only[0].key, UNAVAILABLE_KEY);
+    }
+
+    /// 仅 general / Text Generation 的 weekly 占位是无值“周不限量”。
+    #[test]
+    fn general_weekly_placeholder_is_unlimited() {
+        for name in ["general", " General ", "Text Generation", "text  generation", "TEXT GENERATION"] {
+            let windows = primary_windows(&[placeholder_model(name)], 1_800_000_000_000);
+            assert_eq!(windows.len(), 1, "model_name={name}");
+            assert_eq!(windows[0].key, WEEKLY_UNLIMITED_KEY, "model_name={name}");
+            assert!(windows[0].used_percent.is_none());
+            assert!(windows[0].resets_at.is_none());
+        }
+        for name in [
+            "__GENERAL--",
+            "text-generation",
+            "text_generation",
+            "general-video",
+            "video",
+            "Text Generation Pro",
+        ] {
+            let windows = primary_windows(&[placeholder_model(name)], 1_800_000_000_000);
+            assert_eq!(windows[0].key, UNAVAILABLE_KEY, "model_name={name}");
+        }
+    }
+
+    /// 真实数值优先于占位/不限量；同一模型的 interval 可与周不限量共存。
+    #[test]
+    fn numeric_readings_outrank_placeholders() {
+        let mixed = primary_windows(
+            &[
+                placeholder_model("video"),
+                numeric_interval_model("MiniMax-M2", 80.0),
+            ],
+            1_800_000_000_000,
+        );
+        assert_eq!(
+            mixed.iter().map(|window| window.key.as_str()).collect::<Vec<_>>(),
+            vec!["interval"]
+        );
+        assert_eq!(window_keys(&[
+            placeholder_model("general"),
+            numeric_interval_model("MiniMax-M2", 80.0),
+        ]), vec!["interval"]);
+
+        let both = serde_json::json!({
+            "model_name": "general",
+            "current_interval_total_count": 100,
+            "current_interval_usage_count": 30,
+            "current_interval_remaining_percent": 70,
+            "current_weekly_status": 3,
+            "current_weekly_total_count": 0,
+            "current_weekly_usage_count": 0,
+            "current_weekly_remaining_percent": 100
+        });
+        assert_eq!(
+            window_keys(&[both]),
+            vec!["interval", WEEKLY_UNLIMITED_KEY]
+        );
+
+        let weekly_numeric = serde_json::json!({
+            "model_name": "MiniMax-M2",
+            "current_interval_status": 3,
+            "current_interval_total_count": 0,
+            "current_interval_usage_count": 0,
+            "current_interval_remaining_percent": 100,
+            "current_weekly_total_count": 100,
+            "current_weekly_usage_count": 20,
+            "current_weekly_remaining_percent": 80
+        });
+        assert_eq!(window_keys(&[weekly_numeric]), vec!["weekly"]);
+    }
+
+    /// 非占位的 100%、耗尽 0%、0/0 有效 83% 与旧计数兜底保持数值语义。
+    #[test]
+    fn normal_readings_keep_numeric_semantics() {
+        let percentage_only = serde_json::json!({
+            "model_name": "M",
+            "current_interval_status": 0,
+            "current_interval_remaining_percent": 100
+        });
+        let window = &primary_windows(&[percentage_only], 1_800_000_000_000)[0];
+        assert_eq!(window.used_percent, Some(0.0));
+
+        let nonzero_counts = serde_json::json!({
+            "model_name": "M",
+            "current_interval_status": 3,
+            "current_interval_total_count": 100,
+            "current_interval_usage_count": 100,
+            "current_interval_remaining_percent": 100
+        });
+        let window = &primary_windows(&[nonzero_counts], 1_800_000_000_000)[0];
+        assert_eq!(window.used_percent, Some(0.0));
+
+        let exhausted = serde_json::json!({
+            "model_name": "M",
+            "current_interval_status": 2,
+            "current_interval_total_count": 0,
+            "current_interval_usage_count": 0,
+            "current_interval_remaining_percent": 0
+        });
+        let window = &primary_windows(&[exhausted], 1_800_000_000_000)[0];
+        assert_eq!(window.used_percent, Some(100.0));
+
+        let zero_counts_83 = serde_json::json!({
+            "model_name": "M",
+            "current_interval_total_count": 0,
+            "current_interval_usage_count": 0,
+            "current_interval_remaining_percent": 83
+        });
+        let window = &primary_windows(&[zero_counts_83], 1_800_000_000_000)[0];
+        assert_eq!(window.used_percent, Some(17.0));
+
+        let old_counts = serde_json::json!({
+            "model_name": "M",
+            "current_interval_total_count": 1000,
+            "current_interval_usage_count": 300
+        });
+        let window = &primary_windows(&[old_counts], 1_800_000_000_000)[0];
+        assert_eq!(window.used_percent, Some(70.0));
+    }
+
+    /// 数字字符串可识别占位；显式坏计数不能升级成不限量。
+    #[test]
+    fn placeholder_strings_and_bad_counts() {
+        let strings = serde_json::json!({
+            "model_name": "GENERAL",
+            "current_interval_status": "3",
+            "current_interval_total_count": "0",
+            "current_interval_usage_count": "0",
+            "current_interval_remaining_percent": "100",
+            "current_weekly_status": "3",
+            "current_weekly_total_count": "0",
+            "current_weekly_usage_count": "0",
+            "current_weekly_remaining_percent": "100"
+        });
+        assert_eq!(window_keys(&[strings]), vec![WEEKLY_UNLIMITED_KEY]);
+
+        for bad_count in [
+            serde_json::json!("oops"),
+            serde_json::json!(-1),
+            serde_json::json!("Infinity"),
+            serde_json::json!("NaN"),
+            serde_json::json!(true),
+        ] {
+            let bad = serde_json::json!({
+                "model_name": "general",
+                "current_interval_status": 3,
+                "current_interval_total_count": bad_count.clone(),
+                "current_interval_usage_count": bad_count.clone(),
+                "current_interval_remaining_percent": 100,
+                "current_weekly_status": 3,
+                "current_weekly_total_count": bad_count.clone(),
+                "current_weekly_usage_count": bad_count.clone(),
+                "current_weekly_remaining_percent": 100
+            });
+            let windows = primary_windows(&[bad], 1_800_000_000_000);
+            assert!(!windows.iter().any(|window| window.key == WEEKLY_UNLIMITED_KEY));
+            assert!(windows.is_empty(), "ambiguous counts must not become 100%");
+        }
+    }
+
+    /// 矛盾坏计数窗口直接跳过，不能靠 interval 优先级挤掉真实 weekly 剩余。
+    #[test]
+    fn bad_counts_do_not_outrank_valid_readings() {
+        let bad_video_interval = serde_json::json!({
+            "model_name": "video",
+            "current_interval_status": 3,
+            "current_interval_total_count": "bad",
+            "current_interval_usage_count": 0,
+            "current_interval_remaining_percent": 100
+        });
+        let valid_weekly = serde_json::json!({
+            "model_name": "MiniMax-M2",
+            "current_weekly_total_count": 100,
+            "current_weekly_usage_count": 53,
+            "current_weekly_remaining_percent": 47
+        });
+        let windows = primary_windows(
+            &[bad_video_interval, valid_weekly],
+            1_800_000_000_000,
+        );
+        assert_eq!(
+            windows.iter().map(|window| window.key.as_str()).collect::<Vec<_>>(),
+            vec!["weekly"]
+        );
+        assert_eq!(windows[0].used_percent, Some(53.0));
+    }
+
+    /// 本地登录与手动 Key 共用同一占位语义；2062/缺失模型保持原行为。
+    #[test]
+    fn local_and_manual_share_placeholder_semantics() {
+        let local = entry_from_local_raw(
+            &ok_raw(
+                r#"{"base_resp":{"status_code":0},"model_remains":[
+                    {"model_name":"general",
+                     "current_weekly_status":3,
+                     "current_weekly_total_count":0,
+                     "current_weekly_usage_count":0,
+                     "current_weekly_remaining_percent":100}]}"#,
+            ),
+            Some("cn"),
+        )
+        .expect("local placeholder should be a neutral ok entry");
+        assert_eq!(local.status, "ok");
+        assert_eq!(local.windows[0].key, WEEKLY_UNLIMITED_KEY);
+        assert!(local.windows[0].used_percent.is_none());
+
+        let manual = entry_from_raw(
+            CRED_ID,
+            LABEL,
+            None,
+            &ok_raw(
+                r#"{"base_resp":{"status_code":0},"data":{"model_remains":[
+                    {"model_name":"video",
+                     "current_interval_status":3,
+                     "current_interval_total_count":0,
+                     "current_interval_usage_count":0,
+                     "current_interval_remaining_percent":100,
+                     "current_weekly_status":3,
+                     "current_weekly_total_count":0,
+                     "current_weekly_usage_count":0,
+                     "current_weekly_remaining_percent":100}]}}"#,
+            ),
+        );
+        assert_eq!(manual.status, "ok");
+        assert_eq!(manual.windows[0].key, UNAVAILABLE_KEY);
+        assert!(manual.message.is_none());
     }
 
     #[test]

@@ -28,9 +28,12 @@ try {
   const {
     cursorTotalOnly, claudeModelWindows, claudeSpending, isExpiredProviderQuotaWindow,
     preferredPlanEntry, opencodeGoCredentialSource, opencodeGoQuotaBadge,
-    hasValidPercentageQuota,
+    hasValidPercentageQuota, MINIMAX_WEEKLY_UNLIMITED_KEY, MINIMAX_UNAVAILABLE_KEY,
   } = await server.ssrLoadModule("/src/agentQuota.ts");
   const { mergeAgentQuotaSnapshots, calculateAgentQuotaDeltas, currentLoginDeltas } = await server.ssrLoadModule("/src/agentQuota.ts");
+  const {
+    percentageQuotaWindows, summaryQuotaHasContent, summaryQuotaShowsEmpty,
+  } = await server.ssrLoadModule("/src/dashboard/summaryQuota.ts");
   const [
     { agentQuotasFrom, overviewLedger, codexQuotaFromRate, overviewQuotaSources, loadOverview },
     { providerQuotaFrom, zaiQuotaFrom, nextProviderQuotaResetAt }, { changedLoginSources }, { buildAgentRows, scopeView },
@@ -570,6 +573,101 @@ try {
       quotaWindow("weekly", 12, quotaNow + 1),
     ]),
   ], quotaNow), quotaNow + 1);
+  const unlimitedWindow = {
+    key: MINIMAX_WEEKLY_UNLIMITED_KEY, title: "本周",
+  };
+  const unavailableWindow = {
+    key: MINIMAX_UNAVAILABLE_KEY, title: "MiniMax",
+  };
+  const miniUnlimitedManual = quotaEntry("manual-mini", [unlimitedWindow]);
+  const miniUnavailableManual = quotaEntry("manual-placeholder", [unavailableWindow]);
+  const miniNumericLocal = quotaEntry("local", [
+    quotaWindow("interval", 30, quotaNow + 5),
+  ]);
+  const miniNumericWithUnlimited = quotaEntry("local", [
+    quotaWindow("interval", 30, quotaNow + 5),
+    unlimitedWindow,
+  ]);
+  assert.equal(preferredPlanEntry(
+    "minimax", [miniUnlimitedManual, miniNumericLocal], quotaNow
+  ).credentialId, "local");
+  assert.equal(preferredPlanEntry(
+    "minimax", [
+      quotaEntry("manual-numeric", [quotaWindow("weekly", 20, quotaNow + 5)]),
+      quotaEntry("local", [unlimitedWindow]),
+    ], quotaNow
+  ).credentialId, "manual-numeric");
+  assert.equal(preferredPlanEntry(
+    "minimax", [miniUnavailableManual, quotaEntry("local", [unlimitedWindow])], quotaNow
+  ).credentialId, "local");
+  assert.equal(preferredPlanEntry(
+    "minimax", [miniUnlimitedManual, quotaEntry("local", [unlimitedWindow])], quotaNow
+  ).credentialId, "manual-mini");
+  assert.deepEqual(
+    preferredPlanEntry("minimax", [miniNumericWithUnlimited], quotaNow).windows.map(w => w.key),
+    ["interval", MINIMAX_WEEKLY_UNLIMITED_KEY]
+  );
+  assert.equal(preferredPlanEntry(
+    "minimax", [miniUnavailableManual], quotaNow
+  ), undefined);
+
+  const unlimitedOnly = providerQuotaFrom("minimax", [miniUnlimitedManual], quotaNow);
+  assert.equal(unlimitedOnly.remainingPct, null);
+  assert.equal(unlimitedOnly.window, "weekly");
+  assert.equal(unlimitedOnly.weeklyUnlimited, true);
+  assert.equal(unlimitedOnly.hour5, null);
+  const numericAndUnlimited = providerQuotaFrom("minimax", [miniNumericWithUnlimited], quotaNow);
+  assert.equal(numericAndUnlimited.remainingPct, 70);
+  assert.equal(numericAndUnlimited.window, "hour5");
+  assert.equal(numericAndUnlimited.weeklyUnlimited, true);
+  assert.equal(numericAndUnlimited.hour5.remainingPct, 70);
+  assert.equal(providerQuotaFrom("minimax", [miniUnavailableManual], quotaNow), null);
+  assert.equal(nextProviderQuotaResetAt(
+    "minimax", [miniNumericWithUnlimited], quotaNow
+  ), quotaNow + 5);
+  assert.equal(nextProviderQuotaResetAt("minimax", [miniUnlimitedManual], quotaNow), null);
+
+  // Synthetic non-numeric results are current successful readings, not query
+  // failures, and do not let expired numeric windows skip startup dedupe.
+  assert.equal(hasValidPercentageQuota("minimax", [miniUnlimitedManual], quotaNow), true);
+  assert.equal(hasValidPercentageQuota("minimax", [miniUnavailableManual], quotaNow), true);
+  assert.equal(hasValidPercentageQuota("minimax", [miniNumericWithUnlimited], quotaNow), true);
+  assert.equal(hasValidPercentageQuota("minimax", [
+    quotaEntry("local", [
+      quotaWindow("interval", 30, quotaNow - 1),
+      unlimitedWindow,
+    ]),
+  ], quotaNow), false);
+  assert(!providerRefreshFailed(
+    [miniUnlimitedManual], true, "minimax", quotaNow
+  ));
+  assert(!providerRefreshFailed(
+    [miniUnavailableManual], true, "minimax", quotaNow
+  ));
+  assert(!providerRefreshFailed(
+    [miniNumericWithUnlimited], true, "minimax", quotaNow
+  ));
+  assert(providerRefreshFailed(
+    [quotaEntry("local", [quotaWindow("interval", 30, quotaNow - 1)])],
+    true, "minimax", quotaNow
+  ));
+  assert.equal(summaryQuotaHasContent({
+    metrics: [], empty: "暂无额度数据", weeklyUnlimited: true,
+  }), true);
+  assert.equal(summaryQuotaShowsEmpty({
+    metrics: [], empty: "暂无额度数据", weeklyUnlimited: true,
+  }), false);
+  assert.equal(summaryQuotaShowsEmpty({
+    metrics: [], empty: "暂无额度数据",
+  }), true);
+  const metricWindows = percentageQuotaWindows(quotaEntry("local", [
+    quotaWindow("interval", 30, quotaNow + 5),
+    { key: MINIMAX_WEEKLY_UNLIMITED_KEY, title: "本周", usedPercent: 0 },
+    { key: MINIMAX_UNAVAILABLE_KEY, title: "MiniMax", usedPercent: 100 },
+    quotaWindow("weekly", 20, quotaNow + 5),
+  ]));
+  assert.deepEqual(metricWindows.map(w => w.key), ["interval", "weekly"]);
+  assert.deepEqual(metricWindows.map(w => w.usedPercent), [30, 20]);
 
   assert.equal(nextProviderQuotaResetAt("opencodego", [
     quotaEntry("manual-a", [
@@ -2411,6 +2509,72 @@ try {
     }
   }
 
+  const minimaxUnlimitedCard = (credentialId, windows) =>
+    minimaxExpiredEntry(credentialId, windows);
+  for (const lang of [zh, en]) {
+    assert.ok(lang["summary.minimaxWeeklyUnlimited"] &&
+      lang["credentials.minimax.unavailable"],
+    "Missing bilingual MiniMax unlimited/unavailable copy");
+  }
+  for (const [locale, lang] of [["zh", zh], ["en", en]]) {
+    for (const credentialId of ["local", "manual"]) {
+      const unlimitedOnly = renderWithLocale(QuotaEntryCard, {
+        provider: "minimax", accent: "#fe5f1e",
+        entry: minimaxUnlimitedCard(credentialId, [
+          { key: MINIMAX_WEEKLY_UNLIMITED_KEY, title: "本周" },
+        ]),
+      }, locale);
+      assert.ok(unlimitedOnly.includes(lang["summary.minimaxWeeklyUnlimited"]) &&
+        !unlimitedOnly.includes(lang["credentials.minimax.unavailable"]) &&
+        !unlimitedOnly.includes("p-qcard__ringnum") &&
+        !unlimitedOnly.includes("p-qcard__rows") &&
+        !unlimitedOnly.includes("0%") && !unlimitedOnly.includes("100%") &&
+        !unlimitedOnly.includes(lang["credentials.grokQuotaResetHint"]) &&
+        !unlimitedOnly.includes(lang["credentials.entryError"]),
+      `${locale} MiniMax unlimited-only card invented a reading`);
+    }
+    const withInterval = renderWithLocale(QuotaEntryCard, {
+      provider: "minimax", accent: "#fe5f1e",
+      entry: minimaxUnlimitedCard("local", [
+        { key: "interval", title: "当前窗口", usedPercent: 30 },
+        { key: MINIMAX_WEEKLY_UNLIMITED_KEY, title: "本周" },
+      ]),
+    }, locale);
+    assert.ok(withInterval.includes("70%") &&
+      withInterval.includes(lang["summary.minimaxWeeklyUnlimited"]) &&
+      !withInterval.includes("p-qcard__rows") &&
+      !withInterval.includes(lang["credentials.grokQuotaResetHint"]),
+    `${locale} MiniMax unlimited weekly did not coexist with interval`);
+
+    const unavailable = renderWithLocale(QuotaEntryCard, {
+      provider: "minimax", accent: "#fe5f1e",
+      entry: minimaxUnlimitedCard("local", [
+        { key: MINIMAX_UNAVAILABLE_KEY, title: "MiniMax" },
+      ]),
+    }, locale);
+    assert.ok(unavailable.includes(lang["credentials.minimax.unavailable"]) &&
+      !unavailable.includes("p-qcard__ringnum") &&
+      !unavailable.includes("p-qcard__rows") &&
+      !unavailable.includes("0%") && !unavailable.includes("100%") &&
+      !unavailable.includes(lang["credentials.grokQuotaResetHint"]) &&
+      !unavailable.includes(lang["credentials.entryError"]) &&
+      !unavailable.includes(lang["credentials.entryPending"]),
+    `${locale} MiniMax placeholder was shown as error or fake reading`);
+    for (const status of ["error", "pending", "expired"]) {
+      const failed = renderWithLocale(QuotaEntryCard, {
+        provider: "minimax", accent: "#fe5f1e",
+        entry: minimaxExpiredEntry(
+          "local",
+          [{ key: MINIMAX_WEEKLY_UNLIMITED_KEY, title: "本周" }],
+          status,
+          status === "ok" ? null : "old synthetic window",
+        ),
+      }, locale);
+      assert.ok(!failed.includes(lang["summary.minimaxWeeklyUnlimited"]),
+        `${locale} MiniMax ${status} entry leaked the unlimited badge`);
+    }
+  }
+
   const opencodeRows = (origin, period, ts) => ({
     source: "opencodego", ts, label: "本地估算", login_period: period,
     windows: [{ key: "hour5", used_pct: 20, reset_at: null }],
@@ -2580,8 +2744,28 @@ try {
   assert.deepEqual(minimaxExpiredSummary.resets, []);
   assert.equal(model.remainingPointsOf(minimaxExpiredClock[0], "weekly").length, 1);
 
+  const minimaxPlaceholderHistory = providerSeries([
+    {
+      source: "minimax", ts: 1, label: "MiniMax",
+      login_period: "minimax-placeholder-history",
+      windows: [{ key: "weekly", used_pct: 90, reset_at: cockpitNow + 50 }],
+    },
+    {
+      source: "minimax", ts: 2, label: "MiniMax",
+      login_period: "minimax-placeholder-history", windows: [],
+      message: "本次未取得额度百分比",
+    },
+  ]);
+  assert.equal(minimaxPlaceholderHistory.length, 0,
+    "MiniMax placeholder history revived an old percentage");
+
   const agentTableRow = (quota) => ({
     id: "opencodego", label: "OpenCode", color: "#f97316",
+    todayTokens: 0, rangeTokens: 0, rangeRequests: 0,
+    rangeCostUsd: 0, rangeCostCny: 0, remoteRangeTokens: 0, quota,
+  });
+  const minimaxAgentTableRow = (quota) => ({
+    id: "minimax", label: "MiniMax Code", color: "#00b96b",
     todayTokens: 0, rangeTokens: 0, rangeRequests: 0,
     rangeCostUsd: 0, rangeCostCny: 0, remoteRangeTokens: 0, quota,
   });
@@ -2629,6 +2813,32 @@ try {
         expectedKey === "summary.opencodeEstimated",
         `${locale} AgentTable local badge lost or leaked the cross-account hint`);
     }
+  }
+  const unlimitedOnlyQuota = {
+    remainingPct: null, resetAt: null, window: "weekly",
+    weeklyUnlimited: true, hour5: null, monthly: null,
+  };
+  const unlimitedWithIntervalQuota = {
+    remainingPct: 70, resetAt: null, window: "hour5",
+    weeklyUnlimited: true,
+    hour5: { remainingPct: 70, resetAt: null }, monthly: null,
+  };
+  for (const [locale, lang] of [["zh", zh], ["en", en]]) {
+    const unlimitedOnly = renderWithLocale(AgentTable, {
+      rows: [minimaxAgentTableRow(unlimitedOnlyQuota)], currency: "cny",
+    }, locale);
+    const label = lang["summary.minimaxWeeklyUnlimited"];
+    assert.equal(unlimitedOnly.split(label).length - 1, 1,
+      `${locale} AgentTable omitted unlimited weekly quota`);
+    assert.ok(!unlimitedOnly.includes("db-quota__pct"),
+      `${locale} AgentTable faked a percentage for unlimited quota`);
+    const withInterval = renderWithLocale(AgentTable, {
+      rows: [minimaxAgentTableRow(unlimitedWithIntervalQuota)], currency: "cny",
+    }, locale);
+    assert.equal(withInterval.split(label).length - 1, 1,
+      `${locale} AgentTable omitted unlimited weekly with interval`);
+    assert.ok(withInterval.includes("70%"),
+      `${locale} AgentTable lost the valid interval beside unlimited weekly`);
   }
 
   for (const lang of [zh, en]) {

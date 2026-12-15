@@ -22,6 +22,7 @@ export const summary = {
   "summary.opencodeOfficial": "官方",
   "summary.opencodeEstimated": "本地估算",
   "summary.opencodeLocalRisk": "本机 OpenCode Go 会话的估算可能包含其他账号的用量",
+  "summary.minimaxWeeklyUnlimited": "周额度不限量",
   // DSH 无订阅额度上限，汇总页额度区改展示「今日实际用量」摘要
   // （DSH has no subscription cap; the summary quota row shows today's actual usage）
   "summary.dshTodayUsage": "今日 {tokens} Token · {cost}",

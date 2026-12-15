@@ -407,6 +407,7 @@ export const en: typeof zh = {
     "summary.opencodeEstimated": "Local estimate",
     "summary.opencodeLocalRisk":
       "Estimates from OpenCode Go sessions on this device may include usage from other accounts.",
+    "summary.minimaxWeeklyUnlimited": "Unlimited weekly quota",
     // DSH has no subscription cap, so its summary quota row shows today's usage
     "summary.dshTodayUsage": "Today {tokens} tokens · {cost}",
     // Fallback when there is no usage today but a local platform balance exists;
@@ -1334,6 +1335,8 @@ export const en: typeof zh = {
     "credentials.localEmptyHintDualGrok":
       "Install the Grok CLI and run grok login to read the local account automatically; add a Token here to query other accounts.",
     "credentials.opencodego.localPending": "No OpenCode Go subscription sign-in detected.",
+    "credentials.minimax.unavailable":
+      "No model quota is currently available for this plan.",
 
     // ===== Per-provider guides (placeholders until each service is wired up) =====
     // guideBrief.<provider> is the first sentence shown in the empty state

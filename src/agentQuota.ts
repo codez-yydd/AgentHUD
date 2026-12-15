@@ -83,6 +83,11 @@ export function codexSampleInfo(
 
 export type OpencodeGoOrigin = "local" | "official";
 
+/** MiniMax synthetic no-number windows. They are not percentages and must not
+ * become timestamps, history samples or fake 0/100 readings. */
+export const MINIMAX_WEEKLY_UNLIMITED_KEY = "minimax_weekly_unlimited";
+export const MINIMAX_UNAVAILABLE_KEY = "minimax_unavailable";
+
 /** OpenCode Go live credential provenance. IDs are never inferred from labels,
  * messages or their shape; edge whitespace and missing IDs are untrusted. */
 export function opencodeGoCredentialSource(credentialId: unknown): OpencodeGoOrigin | null {
@@ -119,10 +124,17 @@ export function hasValidPercentageQuota(
       return false;
     }
     return entry.status === "ok" && entry.windows.length > 0 &&
-      entry.windows.every((window) =>
-        window.usedPercent != null && isValidUsedPct(window.usedPercent) &&
-        !isExpiredProviderQuotaWindow(provider, window.resetsAt, nowMs)
-      );
+      entry.windows.every((window) => {
+        if (
+          provider === "minimax" &&
+          (window.key === MINIMAX_WEEKLY_UNLIMITED_KEY ||
+            window.key === MINIMAX_UNAVAILABLE_KEY)
+        ) {
+          return true;
+        }
+        return window.usedPercent != null && isValidUsedPct(window.usedPercent) &&
+          !isExpiredProviderQuotaWindow(provider, window.resetsAt, nowMs);
+      });
   });
 }
 
@@ -135,23 +147,39 @@ export function preferredPlanEntry(
 ) {
   const keys = provider === "opencodego" ? ["hour5", "weekly", "monthly"] : ["interval", "weekly"];
   let local;
+  let unlimitedManual;
+  let unlimitedLocal;
   for (const entry of entries) {
     if (entry.status !== "ok") continue;
     const windows = entry.windows.filter((w): w is ProviderQuotaWindow & { usedPercent: number } =>
       keys.includes(w.key) && w.usedPercent != null && isValidUsedPct(w.usedPercent) &&
       !isExpiredProviderQuotaWindow(provider, w.resetsAt, nowMs));
-    if (!windows.length) continue;
     if (provider === "opencodego") {
+      if (!windows.length) continue;
       const origin = opencodeGoCredentialSource(entry.credentialId);
       if (!origin) continue;
       if (origin === "official") return { ...entry, windows };
       local ??= { ...entry, windows };
       continue;
     }
-    if (entry.credentialId !== "local") return { ...entry, windows };
-    local ??= { ...entry, windows };
+    const unlimited = entry.windows.find(
+      (window) => window.key === MINIMAX_WEEKLY_UNLIMITED_KEY
+    );
+    if (!windows.length && !unlimited) continue;
+    const candidate = {
+      ...entry,
+      windows: unlimited ? [...windows, unlimited] : windows,
+    };
+    if (windows.length) {
+      if (entry.credentialId !== "local") return candidate;
+      local ??= candidate;
+    } else if (entry.credentialId !== "local") {
+      unlimitedManual ??= candidate;
+    } else {
+      unlimitedLocal ??= candidate;
+    }
   }
-  return local;
+  return local ?? unlimitedManual ?? unlimitedLocal;
 }
 
 /** Return the verified unified weekly pool while it is still current. */

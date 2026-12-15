@@ -4,6 +4,7 @@ import {
   claudeSpending,
   codexSampleInfo,
   cursorTotalOnly,
+  MINIMAX_WEEKLY_UNLIMITED_KEY,
   opencodeGoCredentialSource,
   opencodeGoQuotaBadge,
   preferredPlanEntry,
@@ -47,6 +48,11 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useI18n, type TFn } from "./i18n";
 import { useNow } from "./nowClock";
 import { ModelUsageExportModal } from "./ModelUsageExport";
+import {
+  percentageQuotaWindows,
+  summaryQuotaHasContent,
+  summaryQuotaShowsEmpty,
+} from "./dashboard/summaryQuota";
 import type { AgentId, AgentVisibility } from "./agentVisibility";
 import { AGENT_COLOR } from "./agentVisibility";
 import { useResetDisplay } from "./resetDisplay";
@@ -144,6 +150,8 @@ interface AgentSummary {
   tokens: number;
   /** 数据源已有结论（快照到达或确认报错）为 true，加载中为 false；用于隐藏零消耗卡片 */
   loaded: boolean;
+  /** MiniMax 周额度不限量：没有百分比也要保留额度区这一行，且不显示无数据占位 */
+  weeklyUnlimited?: boolean;
   /** 最近使用的模型（额度区标题行展示） */
   currentModel?: CurrentModel | null;
   /** 平均输出速度 tok/s（数据源带耗时的 Agent 才有：ZCode/Claude/Kimi） */
@@ -1115,15 +1123,18 @@ export function SummaryTab({
     : null;
   const opencodeBadge = opencodeGoQuotaBadge(opencodeOrigin, t);
   const planMetrics = (entry: ReturnType<typeof preferredPlanEntry>): AgentSummary["metrics"] =>
-    entry?.windows.map(w => ({
+    percentageQuotaWindows(entry).map(w => ({
       label: w.key === "hour5" ? t("common.hour5")
         : w.key === "weekly" ? t("common.weekly")
         : w.key === "monthly" ? t("dashboard.quota.win.monthly")
         : t("credentials.windowTitle.interval"),
       usedPct: w.usedPercent,
       resetAt: w.resetsAt ?? null,
-    })) ?? [];
+    }));
   const minimaxMetrics = planMetrics(minimaxQuotaEntry);
+  const minimaxWeeklyUnlimited = minimaxQuotaEntry?.windows.some(
+    w => w.key === MINIMAX_WEEKLY_UNLIMITED_KEY
+  ) ?? false;
   const opencodeMetrics = planMetrics(opencodeQuotaEntry);
 
   // 按 agent 组装。新增来源时在此追加，总览占比条 / 花费表 / 额度列表会一起跟上。
@@ -1344,6 +1355,8 @@ export function SummaryTab({
       color: AGENT_COLOR.minimax,
       tintBg: "rgba(0, 185, 107, 0.07)",
       nameClass: "text-emerald-700",
+      badge: minimaxWeeklyUnlimited ? t("summary.minimaxWeeklyUnlimited") : null,
+      weeklyUnlimited: minimaxWeeklyUnlimited,
       badgeClass: "bg-emerald-500/12 text-emerald-700",
       cost: minimaxcodeCostRaw,
       tokens: minimaxcodeTokens,
@@ -1793,7 +1806,7 @@ export function SummaryTab({
           </div>
         )}
 
-      {agents.some((a) => a.metrics.length > 0 || a.empty) && (
+      {agents.some(summaryQuotaHasContent) && (
         <SectionCard
           title={t("customize.card.quota")}
           card={{ window: "panel", page: "summary", id: "summary.quota" }}
@@ -1927,9 +1940,9 @@ export function SummaryTab({
                       />
                     ))}
                   </div>
-                ) : (
+                ) : summaryQuotaShowsEmpty(a) ? (
                   <div className="p-qs__empty">{a.empty}</div>
-                )}
+                ) : null}
               </div>
             ))}
           </div>

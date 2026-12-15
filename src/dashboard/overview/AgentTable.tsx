@@ -257,10 +257,25 @@ function costCellText(
 
 function QuotaCell({ row }: { row: AgentRow }) {
   const { t } = useI18n();
-  if (!row.quota || row.quota.window === "hour5") {
+  if (!row.quota) {
+    return <span className="db-table__dash num">--</span>;
+  }
+  if (row.quota.weeklyUnlimited) {
+    return (
+      <div className="db-quota">
+        <div className="db-quota__label">
+          {t("summary.minimaxWeeklyUnlimited")}
+        </div>
+      </div>
+    );
+  }
+  if (row.quota.window === "hour5") {
     return <span className="db-table__dash num">--</span>;
   }
   const { remainingPct, resetAt, window, fixed30 } = row.quota;
+  if (remainingPct == null) {
+    return <span className="db-table__dash num">--</span>;
+  }
   const sample = codexSampleInfo(row.quota.codexSample, t);
   const monthly = fixed30 ?? row.quota.monthly;
   const showReset = resetAt != null && resetAt > Date.now();
