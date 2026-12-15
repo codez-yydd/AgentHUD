@@ -48,6 +48,15 @@ try {
   const {
     islandOpencodeGoBadge,
   } = await server.ssrLoadModule("/src/island/opencodeGoBadge.ts");
+  const {
+    syncAgentUsageState,
+    acceptAgentUsageSnapshot,
+    advanceAgentUsageState,
+    agentUsageTimerDelay,
+  } = await server.ssrLoadModule("/src/dashboard/islandSettings/agentUsageSync.ts");
+  const {
+    mergeSavedDraft,
+  } = await server.ssrLoadModule("/src/dashboard/islandSettings/wset/saveMerge.ts");
   const [
     { agentQuotasFrom, overviewLedger, codexQuotaFromRate, overviewQuotaSources, loadOverview },
     { providerQuotaFrom, zaiQuotaFrom, nextProviderQuotaResetAt }, { changedLoginSources }, { buildAgentRows, scopeView },
@@ -543,6 +552,140 @@ try {
     quotas: [], balance: { amount: 10, currency: "USD" },
   }), originNow).sourceLabel, null,
   "balance-only OpenCode Go entry produced a source label");
+
+  // Order page state: prune and schedule with one now, never let a late first
+  // frame overwrite a push, and keep row identity after all windows expire.
+  const partialUsage = {
+    ts: 100,
+    agents: [originAgent({
+      id: "opencodego:local", plan: "Go",
+      quotas: [
+        originQuota(originNow + 100, 44),
+        originQuota(originNow - 1, 10),
+      ],
+    })],
+  };
+  const partialState = syncAgentUsageState(partialUsage, originNow);
+  assert.equal(partialState.delay, 100);
+  assert.equal(partialState.now, originNow);
+  assert.equal(partialState.usage.agents[0].quotas.length, 1,
+    "partial expiry did not keep the still-valid window");
+  assert.equal(partialState.usage.agents[0].plan, "Go");
+  assert.equal(partialState.usage.agents[0].account, "本地估算",
+    "partial expiry dropped the row account");
+  assert.equal(islandOpencodeGoBadge(partialState.usage.agents[0], partialState.now).sourceLabel,
+    "本地估算", "partial expiry dropped the still-current source");
+
+  const expiredOrderAgent = originAgent({
+    id: "opencodego:manual-a", account: "本地估算", plan: "Pro",
+    quotas: [originQuota(originNow - 1, 81)],
+  });
+  const allExpired = syncAgentUsageState({
+    ts: 101, agents: [expiredOrderAgent],
+  }, originNow);
+  assert.equal(allExpired.usage.agents.length, 1,
+    "all windows expired removed the order row");
+  assert.equal(allExpired.usage.agents[0].id, "opencodego:manual-a",
+    "expiry changed the stable order identity");
+  assert.equal(allExpired.usage.agents[0].plan, "Pro");
+  assert.deepEqual(allExpired.usage.agents[0].quotas, []);
+  assert.equal(allExpired.delay, null);
+  assert.equal(
+    islandOpencodeGoBadge(allExpired.usage.agents[0], allExpired.now).sourceLabel,
+    null,
+    "all-expired row kept a current source label"
+  );
+  assert.equal(
+    islandOpencodeGoBadge(allExpired.usage.agents[0], allExpired.now).accountText,
+    "备注「本地估算」",
+    "all-expired official same-name note was lost"
+  );
+  assert.equal(
+    orderHudAgents(allExpired.usage.agents, ["opencodego"])[0].id,
+    "opencodego:manual-a",
+    "legacy source order lost the expired row's stable id"
+  );
+
+  assert.equal(syncAgentUsageState({
+    ts: 102,
+    agents: [originAgent({
+      quotas: [originQuota(originNow + QUOTA_TIMER_MAX_MS + 1000)],
+    })],
+  }, originNow).delay, QUOTA_TIMER_MAX_MS,
+  "long expiry was not capped for the one-shot timer");
+  assert.equal(syncAgentUsageState({
+    ts: 103,
+    agents: [originAgent({ quotas: [originQuota(originNow)] })],
+  }, originNow).usage.agents[0].quotas.length, 0,
+  "same-now boundary window was not expired");
+  const beforeOrderBoundary = syncAgentUsageState({
+    ts: 104,
+    agents: [originAgent({ quotas: [originQuota(originNow + 100)] })],
+  }, originNow);
+  assert.equal(
+    advanceAgentUsageState(beforeOrderBoundary, originNow + 100).usage.agents[0].quotas.length,
+    0,
+    "timer/visibility advance missed the reset boundary"
+  );
+
+  const emptyOrderState = syncAgentUsageState(null, originNow);
+  const snapshotUsage = {
+    ts: 200, agents: [originAgent({ id: "opencodego:local" })],
+  };
+  const firstFrame = acceptAgentUsageSnapshot(emptyOrderState, snapshotUsage, originNow);
+  assert.equal(firstFrame.usage.agents[0].id, "opencodego:local");
+  const pushedUsage = {
+    ts: 201,
+    agents: [originAgent({ id: "opencodego:manual-a", account: "推送账号" })],
+  };
+  const pushedState = syncAgentUsageState(pushedUsage, originNow + 5);
+  const lateSnapshot = acceptAgentUsageSnapshot(pushedState, snapshotUsage, originNow + 10);
+  assert.equal(lateSnapshot.usage, pushedState.usage,
+    "late first frame overwrote an already-arrived push");
+  assert.equal(lateSnapshot.now, pushedState.now);
+  assert.equal(lateSnapshot.usage.agents[0].id, "opencodego:manual-a");
+  const fastForwardState = syncAgentUsageState({
+    ts: 202,
+    agents: [originAgent({
+      quotas: [originQuota(originNow + 18_000)],
+    })],
+  }, originNow);
+  assert.equal(
+    agentUsageTimerDelay(fastForwardState, originNow + 20_000),
+    0,
+    "effect scheduling did not rebase an already-expired timer deadline"
+  );
+  assert.equal(agentUsageTimerDelay(fastForwardState, originNow), 18_000);
+  assert.equal(agentUsageTimerDelay({
+    now: originNow, delay: QUOTA_TIMER_MAX_MS,
+  }, originNow - 1), QUOTA_TIMER_MAX_MS,
+  "rebase lost the long-delay cap");
+  assert.equal(agentUsageTimerDelay({ now: originNow, delay: null }, originNow), null);
+
+  // Save receipt merge: edits made after send win, including a reversion to
+  // the pre-send value; untouched fields accept backend normalization.
+  assert.deepEqual(mergeSavedDraft(
+    { order: ["B", "A"], theme: "normalized", serverOnly: 1 },
+    { order: ["B", "MM", "A"], theme: "sent-old", draftOnly: "x" },
+    new Set(["order"])
+  ), {
+    order: ["B", "MM", "A"],
+    theme: "normalized",
+    serverOnly: 1,
+    draftOnly: "x",
+  }, "save receipt merge lost an after-send edit or blocked backend normalization");
+  assert.deepEqual(mergeSavedDraft(
+    { order: ["B", "A"] },
+    { order: ["A", "B"] },
+    new Set(["order"])
+  ).order, ["A", "B"],
+  "after-send reversion was overwritten by the save receipt");
+  assert.deepEqual(mergeSavedDraft(
+    { a: "server-a", b: "server-b" },
+    { a: "sent-a", b: "latest-b" },
+    new Set(["b"])
+  ), { a: "server-a", b: "latest-b" },
+  "different-key merge mixed sent and latest values");
 
   // Local 25% must beat a 79% entry whose manual credential ID is missing/invalid.
   const invalidManual = {

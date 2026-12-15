@@ -1646,7 +1646,44 @@ html.island-settings * {
   line-height: 1.35;
 }
 
-.wset-agent__text span {
+.wset-agent__title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.wset-agent__title b {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wset-agent__source {
+  flex: none;
+  padding: 1px 5px;
+  border-radius: 999px;
+  color: var(--w-text2);
+  background: var(--w-tag-soft);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.wset-agent__source[data-origin="local"] {
+  color: var(--w-text);
+  background: var(--w-hover);
+}
+
+.wset-agent__source[data-origin="official"] {
+  color: var(--w-accent);
+  background: var(--w-tag-soft);
+}
+
+.wset-agent__sub {
   overflow: hidden;
   color: var(--w-text3);
   font-size: 11px;

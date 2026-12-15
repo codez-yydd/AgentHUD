@@ -10,6 +10,7 @@ import {
   type SettingsSaveResult,
 } from "./settingsApi";
 import { validateDraft, type ValidationError } from "./schema";
+import { mergeSavedDraft } from "./saveMerge";
 
 /** 控件改动到自动写盘的防抖时长（毫秒）：连续拖动滑动条只在停手后提交一次 */
 const AUTO_SAVE_DELAY_MS = 400;
@@ -145,6 +146,16 @@ export function useSettingsDraft(): SettingsDraft {
   const autoSaveTimerRef = useRef<number | null>(null);
   /** 保存函数的最新引用：防抖回调到点时才读取，避免闭包拿到旧 save */
   const saveRef = useRef<() => Promise<boolean>>(() => Promise.resolve(false));
+  /** 单飞保存 + 由防抖/冲刷触发的下一轮请求 */
+  const savingRef = useRef(false);
+  const saveQueuedRef = useRef(false);
+  /** 写代际：在途保存开始后，早先发起的外部读取结果作废 */
+  const writeEpochRef = useRef(0);
+  /** 外部读取序号：只接受最新一次读取 */
+  const externalRequestRef = useRef(0);
+  /** 每个草稿键的编辑版本；保存回执据此识别发出后的再次编辑 */
+  const editVersionRef = useRef<Record<string, number>>({});
+  const editSeqRef = useRef(0);
 
   useEffect(() => {
     aliveRef.current = true;
@@ -167,9 +178,18 @@ export function useSettingsDraft(): SettingsDraft {
     }
   }, []);
 
+  /** 记录用户实际编辑过的键；值改回原值也保留新版本。 */
+  const markEdited = useCallback((keys: string[]) => {
+    for (const key of keys) {
+      editVersionRef.current[key] = ++editSeqRef.current;
+    }
+  }, []);
+
   /** 控件改动后安排一次防抖自动保存：连续拖动只在停手 400ms 后提交一次 */
   const scheduleAutoSave = useCallback(() => {
     clearAutoSaveTimer();
+    // 新的一次编辑会重新建立防抖；旧的“保存完成后续发”排队已被它取代。
+    saveQueuedRef.current = false;
     autoSaveTimerRef.current = window.setTimeout(() => {
       autoSaveTimerRef.current = null;
       void saveRef.current();
@@ -240,10 +260,19 @@ export function useSettingsDraft(): SettingsDraft {
   /** 首帧 / 重试：读 island_settings_doc */
   const load = useCallback(async () => {
     const seq = ++requestRef.current;
+    const writeEpoch = writeEpochRef.current;
+    const editSeq = editSeqRef.current;
     setLoading(true);
     try {
       const payload = await getSettingsDoc();
       if (!aliveRef.current || seq !== requestRef.current) return;
+      if (
+        savingRef.current ||
+        writeEpochRef.current !== writeEpoch ||
+        editSeqRef.current !== editSeq
+      ) {
+        return;
+      }
       applyPayload(payload, "load");
       setLoadError(null);
     } catch (error) {
@@ -261,12 +290,17 @@ export function useSettingsDraft(): SettingsDraft {
   /** 岛端配置 / 外观变化：静默刷新（有未提交改动时跳过，避免冲掉正在编辑的草稿） */
   useEffect(() => {
     const handleExternal = () => {
-      if (!aliveRef.current) return;
+      if (!aliveRef.current || savingRef.current) return;
       // 有未提交改动时不覆盖草稿；自动保存完成后快照会更新，下一轮事件自然同步
       if (countDirty(draftRef.current, snapshotRef.current) > 0) return;
+      const seq = ++externalRequestRef.current;
+      const writeEpoch = writeEpochRef.current;
+      const editSeq = editSeqRef.current;
       getSettingsDoc()
         .then((payload) => {
-          if (!aliveRef.current) return;
+          if (!aliveRef.current || seq !== externalRequestRef.current) return;
+          if (savingRef.current || writeEpochRef.current !== writeEpoch) return;
+          if (editSeqRef.current !== editSeq) return;
           // 请求期间用户可能已经动手改了：再判一次，避免把草稿冲掉
           if (countDirty(draftRef.current, snapshotRef.current) > 0) return;
           applyPayload(payload, "external");
@@ -297,6 +331,7 @@ export function useSettingsDraft(): SettingsDraft {
   const setValue = useCallback(
     (key: string, next: unknown) => {
       const merged = { ...draftRef.current, [key]: next };
+      markEdited([key]);
       commitDraft(merged);
       setErrors((prev) => {
         if (!(key in prev)) return prev;
@@ -307,12 +342,13 @@ export function useSettingsDraft(): SettingsDraft {
       refreshDirty(merged, true);
       scheduleAutoSave();
     },
-    [commitDraft, refreshDirty, scheduleAutoSave]
+    [commitDraft, markEdited, refreshDirty, scheduleAutoSave]
   );
 
   const setMany = useCallback(
     (entries: Record<string, unknown>) => {
       const merged = { ...draftRef.current, ...entries };
+      markEdited(Object.keys(entries));
       commitDraft(merged);
       setErrors((prev) => {
         let changed = false;
@@ -328,7 +364,7 @@ export function useSettingsDraft(): SettingsDraft {
       refreshDirty(merged, true);
       scheduleAutoSave();
     },
-    [commitDraft, refreshDirty, scheduleAutoSave]
+    [commitDraft, markEdited, refreshDirty, scheduleAutoSave]
   );
 
   /** 恢复本页默认值：只改草稿，随后由防抖自动写盘 */
@@ -338,6 +374,7 @@ export function useSettingsDraft(): SettingsDraft {
       for (const key of keys) {
         if (key in defaultsRef.current) next[key] = clone(defaultsRef.current[key]);
       }
+      markEdited(keys);
       commitDraft(next);
       setErrors((prev) => {
         const copy = { ...prev };
@@ -347,7 +384,7 @@ export function useSettingsDraft(): SettingsDraft {
       refreshDirty(next, true);
       scheduleAutoSave();
     },
-    [commitDraft, refreshDirty, scheduleAutoSave]
+    [commitDraft, markEdited, refreshDirty, scheduleAutoSave]
   );
 
   /** 全量校验：写入 errors（行内红字），返回按页面顺序排列的错误列表 */
@@ -361,8 +398,8 @@ export function useSettingsDraft(): SettingsDraft {
     return found;
   }, []);
 
-  /** 内部提交：校验 → 无脏值 → island_settings_save(patch)。由自动保存 / 冲刷触发 */
-  const save = useCallback(async (): Promise<boolean> => {
+  /** 内部提交：校验 → 无脏值 → island_settings_save(patch)。 */
+  const performSave = useCallback(async (): Promise<boolean> => {
     const found = validate();
     if (found.length) {
       const more = found.length > 1 ? `，另外还有 ${found.length - 1} 项` : "";
@@ -374,19 +411,33 @@ export function useSettingsDraft(): SettingsDraft {
       // 防抖到期时改动可能已被改回原值：静默返回，不写无谓的提示
       return true;
     }
+    const sentSeq = editSeqRef.current;
     try {
       const result: SettingsSaveResult = await saveSettings(nextPatch);
       const nextSnapshot = flatten(result.data ?? {});
-      // 后端没回写的键（未接入 / 被忽略）保留草稿里的值，脏值提示如实反映
-      const nextDraft: Flat = { ...nextSnapshot };
-      for (const [key, item] of Object.entries(draftRef.current)) {
-        if (!(key in nextSnapshot)) nextDraft[key] = item;
+      // 后端没回写的键保留草稿值；发出后又编辑过的键也保留最新值，即使
+      // 用户改回了发出前的值，也不能被后端规范化或旧回执覆盖。
+      const editedAfterSend = new Set<string>();
+      for (const key of Object.keys(draftRef.current)) {
+        if ((editVersionRef.current[key] ?? 0) > sentSeq) {
+          editedAfterSend.add(key);
+        }
       }
+      const nextDraft = mergeSavedDraft(
+        nextSnapshot,
+        draftRef.current,
+        editedAfterSend
+      );
+      const remainingDirty = countDirty(nextDraft, nextSnapshot);
       commitSnapshot(nextSnapshot);
       commitDraft(nextDraft);
       setUnsupported(Array.isArray(result.unsupported) ? result.unsupported : []);
       setErrors({});
-      setStatus(`已自动保存 · ${nowHms()}`, "ok", true);
+      if (remainingDirty > 0) {
+        setStatus(`${remainingDirty} 项修改未保存`, "accent", true);
+      } else {
+        setStatus(`已自动保存 · ${nowHms()}`, "ok", true);
+      }
       setSaveTick((tick) => tick + 1);
       return true;
     } catch (error) {
@@ -395,6 +446,26 @@ export function useSettingsDraft(): SettingsDraft {
       return false;
     }
   }, [commitDraft, commitSnapshot, setStatus, validate]);
+
+  /** 单飞：同一时刻只允许一个保存请求；期间的防抖/冲刷只排队一次。 */
+  const save = useCallback(async (): Promise<boolean> => {
+    if (savingRef.current) {
+      saveQueuedRef.current = true;
+      return false;
+    }
+    savingRef.current = true;
+    writeEpochRef.current += 1;
+    try {
+      return await performSave();
+    } finally {
+      savingRef.current = false;
+      if (saveQueuedRef.current) {
+        saveQueuedRef.current = false;
+        // 若已有更新的防抖在等待，交给它保存；否则接续当前最新差异。
+        if (autoSaveTimerRef.current == null) void saveRef.current();
+      }
+    }
+  }, [performSave]);
 
   // 防抖回调到点时才读最新 save（save 定义依赖 validate / commit，引用稳定但避免闭包隐患）
   saveRef.current = save;
