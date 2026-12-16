@@ -37,6 +37,7 @@ import {
 } from "./layout";
 import { useI18n } from "./i18n";
 import { mergeAgentQuotaSnapshots } from "./agentQuota";
+import { resolveRemoteHourBuckets } from "./merge";
 import { loadCache, saveCache } from "./cache";
 import { DropdownMenu } from "./DropdownMenu";
 
@@ -164,13 +165,13 @@ const LOCAL_COMPARE_SOURCE: Record<CompareAgent, CompareTokenSource> = {
   minimax: "minimaxcode",
 };
 
-const DAY_MS = 86_400_000;
 /** 横轴展示的自然周数量（含本周） */
 const WEEK_COUNT = 12;
 /** 系列过多（多账号）时柱会过细，周数降档到 8 保证可读性 */
 const DENSE_WEEK_COUNT = 8;
 
-const COMPARE_CACHE_KEY = "zbar-compare-cache-v2";
+// v2 的周槽少了本周（最近 12 周错位一周），换键避免旧结构缓存短暂复现。
+const COMPARE_CACHE_KEY = "zbar-compare-cache-v3";
 
 /** 一个自然周槽位（本地时区，周一 00:00 起，[startMs, endMs)） */
 interface WeekSlot {
@@ -255,26 +256,32 @@ function weekStartOf(ms: number): number {
   return d.getTime();
 }
 
-/** 最近 WEEK_COUNT 个自然周（含本周），升序。
- *  周边界不能用毫秒减法生成（DST 时区一周不一定 7*24h，会偏 1 小时）：
- *  先按日期运算逐周回退再经 weekStartOf 归一到周一 0 点，相邻两两成槽。 */
-function buildWeekSlots(nowMs: number): WeekSlot[] {
-  const mondays: number[] = [];
-  // 多生成一个周一作为最后一周的结束锚点
-  for (let i = WEEK_COUNT; i >= 0; i--) {
-    const d = new Date(nowMs);
-    d.setDate(d.getDate() - i * 7);
-    mondays.push(weekStartOf(d.getTime()));
-  }
-  return slotsFromMondays(
-    mondays.slice(0, WEEK_COUNT),
-    weekStartOf(nowMs)
-  );
+/** 按本地日历加减自然日并归一到 0 点（跨 DST 不能固定加减 24h 毫秒）。 */
+function shiftLocalDays(ms: number, days: number): number {
+  const d = new Date(ms);
+  d.setDate(d.getDate() + days);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
 }
 
-/** 由升序周一 0 点列表两两成槽；末槽结束点用归一化的"下周一"收口，
- *  保证 endMs 永远是真实的周一 0 点（DST 下毫秒加减会偏 1 小时）。 */
-function slotsFromMondays(starts: number[], currentMonday: number): WeekSlot[] {
+/** 最近 WEEK_COUNT 个自然周（含本周），升序。
+ *  周边界不能用毫秒减法生成（DST 时区一周不一定 7*24h，会偏 1 小时）：
+ *  从本周周一 0 点按本地日历回退，最后一周结束于真实的本地“下周一 0 点”。 */
+export function buildWeekSlots(nowMs: number): WeekSlot[] {
+  const currentMonday = weekStartOf(nowMs);
+  const mondays: number[] = [];
+  for (let i = WEEK_COUNT - 1; i >= 0; i--) {
+    mondays.push(shiftLocalDays(currentMonday, -7 * i));
+  }
+  return slotsFromMondays(mondays, currentMonday);
+}
+
+/** 由升序周一 0 点列表两两成槽；末槽结束点按本地日历推进 7 天，
+ *  保证 endMs 永远是真实的周一 0 点（DST 下不能用毫秒加减）。 */
+export function slotsFromMondays(
+  starts: number[],
+  currentMonday: number
+): WeekSlot[] {
   const slots: WeekSlot[] = [];
   for (let i = 0; i < starts.length; i++) {
     slots.push({
@@ -282,7 +289,7 @@ function slotsFromMondays(starts: number[], currentMonday: number): WeekSlot[] {
       endMs:
         i + 1 < starts.length
           ? starts[i + 1]
-          : weekStartOf(starts[i] + 7 * DAY_MS),
+          : shiftLocalDays(starts[i], 7),
       isCurrent: starts[i] === currentMonday,
     });
   }
@@ -423,9 +430,9 @@ export function CompareContent({ agentVisibility }: Props) {
 
       // 横轴固定为最近 12 个自然周；查询起点再往前推一周（并归一到周一 0 点，
       // 规避 DST 偏差），容纳快照时间戳与周边界之间的时区/写入延迟误差。
-      const weekSlots = buildWeekSlots(Date.now());
-      const fromMs = weekStartOf(weekSlots[0].startMs - 7 * DAY_MS);
       const nowMs = Date.now();
+      const weekSlots = buildWeekSlots(nowMs);
+      const fromMs = shiftLocalDays(weekSlots[0].startMs, -7);
 
       let localHistory: QuotaSnapshot[] = [];
       let remoteHistory: RemoteSnapshot[] = [];
@@ -1180,7 +1187,7 @@ function emptyTokenBuckets(slots: WeekSlot[]): WeeklyTokenBucket[] {
   }));
 }
 
-/** 把远端指定来源的小时桶按真实时间戳分配到自然周槽。 */
+/** 把远端指定来源的小时桶按还原后的桶起点分配到自然周槽。 */
 function aggregateRemoteTokens(
   slots: WeekSlot[],
   remote: RemoteUsage
@@ -1191,29 +1198,15 @@ function aggregateRemoteTokens(
     total_tokens: 0,
     requests: 0,
   }));
-  for (const point of remote.trend) {
-    const timestamp = parseTrendTimestamp(point.label);
-    if (timestamp === null) continue;
+  for (const { bucket, startMs } of resolveRemoteHourBuckets(remote)) {
     const index = slots.findIndex(
-      (slot) => timestamp >= slot.startMs && timestamp < slot.endMs
+      (slot) => startMs >= slot.startMs && startMs < slot.endMs
     );
     if (index < 0) continue;
-    buckets[index].total_tokens += point.total_tokens;
-    buckets[index].requests += point.requests;
+    buckets[index].total_tokens += bucket.total_tokens;
+    buckets[index].requests += bucket.requests;
   }
   return buckets;
-}
-
-/** 兼容远端服务返回的 ISO 时间、毫秒时间戳和秒时间戳。
- *  ISO 解析依赖服务端 label 携带 UTC 时区标记（"Z" 或 +00:00），
- *  与 src/merge.ts 的 msToLocalLabel 是同一契约。 */
-function parseTrendTimestamp(label: string): number | null {
-  const numeric = Number(label);
-  if (Number.isFinite(numeric) && numeric > 0) {
-    return numeric < 1_000_000_000_000 ? numeric * 1000 : numeric;
-  }
-  const parsed = Date.parse(label);
-  return Number.isFinite(parsed) ? parsed : null;
 }
 
 /** 毫秒 → "MM-DD" label */

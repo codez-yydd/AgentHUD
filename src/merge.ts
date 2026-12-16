@@ -9,6 +9,7 @@ import type {
   OverallStat,
   PricingConfig,
   RemoteUsage,
+  RemoteTrendBucket,
   Stats,
   TrendBucket,
   TrendPoint,
@@ -257,6 +258,8 @@ interface ResolvedRemoteLabel {
   label: string;
   /** 远端完整时间对应的本地自然日；旧版短标签没有日期时为 null。 */
   dayKey: string | null;
+  /** 完整时间/时间戳的绝对毫秒；旧版无日期短标签为 null。 */
+  ms: number | null;
 }
 
 const LEGACY_HOUR_LABEL = /^(?:[01]\d|2[0-3]):00$/;
@@ -282,6 +285,7 @@ function resolvedFromDate(date: Date, bucket: TrendBucket): ResolvedRemoteLabel 
   return {
     label: bucket === "hour" ? `${pad2(date.getHours())}:00` : `${mm}-${dd}`,
     dayKey: `${date.getFullYear()}-${mm}-${dd}`,
+    ms: date.getTime(),
   };
 }
 
@@ -292,13 +296,13 @@ function resolveRemoteLabel(
   bucket: TrendBucket
 ): ResolvedRemoteLabel | null {
   if (bucket === "hour" && LEGACY_HOUR_LABEL.test(msStr)) {
-    return { label: msStr, dayKey: null };
+    return { label: msStr, dayKey: null, ms: null };
   }
   if (bucket === "day" && LEGACY_DAY_LABEL.test(msStr)) {
     const [month, day] = msStr.split("-").map(Number);
     // 02-29 合法；年份未知时用闰年校验月日的最大可能范围。
     if (day <= localDaysInMonth(2024, month)) {
-      return { label: msStr, dayKey: null };
+      return { label: msStr, dayKey: null, ms: null };
     }
     return null;
   }
@@ -361,6 +365,160 @@ function resolveRemoteLabel(
  * 与正秒/毫秒时间戳按本地时区格式化。无效或错粒度返回 null。 */
 export function msToLocalLabel(msStr: string, bucket: TrendBucket): string | null {
   return resolveRemoteLabel(msStr, bucket)?.label ?? null;
+}
+
+const HOUR_MS = 3_600_000;
+/** 服务端 /usage 最大查询窗口 400 天；旧版无日期小时标签仅在该原始范围内还原。 */
+const MAX_REMOTE_HOUR_WINDOW_MS = 400 * 86_400_000;
+/** UTC 起点向下对齐后，满 400 天且起点非整点的窗口最多产生 1 个额外小时桶。 */
+const MAX_REMOTE_HOUR_CANDIDATES = 400 * 24 + 1;
+
+interface ParsedRemoteHour {
+  bucket: RemoteTrendBucket;
+  startMs: number | null;
+  label: string;
+}
+
+/** 旧版 HH:00 只有本地小时、没有日期；稀疏缺锚点时以下匹配是按顺序的推断，
+ * 不保证唯一。按有序 trend 在该段候选小时里匹配：
+ * - 无前锚点（无锚或仅有后锚点）：从后向前取最晚匹配（旧“当天”口径）；
+ * - 仅有前锚点：从已知时刻向前取紧随其后的最早匹配，避免推到窗口末端；
+ * - 两个锚点之间：沿用后向贪心，保持严格有序的稳定策略。
+ * 每个标签最多还原一次；缺少匹配或超过候选上限的标签直接跳过。 */
+function resolveLegacyHourRun(
+  items: ReadonlyArray<{ bucket: RemoteTrendBucket; label: string }>,
+  alignedFrom: number,
+  toMs: number,
+  prevAnchor: number | null,
+  nextAnchor: number | null
+): Array<{ bucket: RemoteTrendBucket; startMs: number }> {
+  const lower =
+    prevAnchor === null ? alignedFrom : Math.max(alignedFrom, prevAnchor + 1);
+  const first = Math.ceil(lower / HOUR_MS) * HOUR_MS;
+  const upper = nextAnchor === null ? toMs : Math.min(toMs, nextAnchor);
+  if (!Number.isFinite(first) || !Number.isFinite(upper) || upper <= first) {
+    return [];
+  }
+  const count = Math.ceil((upper - first) / HOUR_MS);
+  if (!Number.isFinite(count) || count <= 0 || count > MAX_REMOTE_HOUR_CANDIDATES) {
+    return [];
+  }
+  const startsByHour: number[][] = Array.from({ length: 24 }, () => []);
+  for (let i = 0; i < count; i++) {
+    const start = first + i * HOUR_MS;
+    const date = new Date(start);
+    if (Number.isNaN(date.getTime())) continue;
+    startsByHour[date.getHours()].push(start);
+  }
+  if (prevAnchor !== null && nextAnchor === null) {
+    const resolved: Array<{ bucket: RemoteTrendBucket; startMs: number }> = [];
+    let cursor = first;
+    for (const item of items) {
+      const hour = Number(item.label.slice(0, 2));
+      if (!Number.isInteger(hour) || hour < 0 || hour > 23) continue;
+      const starts = startsByHour[hour];
+      let low = 0;
+      let high = starts.length;
+      while (low < high) {
+        const mid = (low + high) >> 1;
+        if (starts[mid] < cursor) low = mid + 1;
+        else high = mid;
+      }
+      if (low >= starts.length) continue;
+      const startMs = starts[low];
+      resolved.push({ bucket: item.bucket, startMs });
+      cursor = startMs + HOUR_MS;
+    }
+    return resolved;
+  }
+  const resolved: Array<{ bucket: RemoteTrendBucket; startMs: number } | null> =
+    new Array(items.length).fill(null);
+  let cursor = upper;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    const hour = Number(item.label.slice(0, 2));
+    if (!Number.isInteger(hour) || hour < 0 || hour > 23) continue;
+    const starts = startsByHour[hour];
+    let low = 0;
+    let high = starts.length;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if (starts[mid] < cursor) low = mid + 1;
+      else high = mid;
+    }
+    if (low === 0) continue;
+    const startMs = starts[low - 1];
+    resolved[i] = { bucket: item.bucket, startMs };
+    cursor = startMs;
+  }
+  return resolved.filter(
+    (item): item is { bucket: RemoteTrendBucket; startMs: number } =>
+      item !== null
+  );
+}
+
+/** 还原远端 hour 趋势桶的 UTC 桶起点，供总览 / 对比 / 窄窗共用。
+ * - 新版 epoch 秒/毫秒与带时区 ISO：严格解析后直接使用绝对时间戳；
+ * - 旧版 `HH:00` 只有本地小时、缺日期：按 remote.from_ms/to_ms 计算服务端
+ *   同款 UTC 整点序列，依有序 trend 与绝对时间锚点分段匹配（兼容跨午夜、
+ *   年界、回拨重复和非整点时区）：无前锚点/仅后锚点时后向取最晚，仅前锚点
+ *   时前向取最早，两锚点之间后向稳定匹配；每个点至多还原一次并保持严格
+ *   递增；稀疏且缺少足够锚点时只是按顺序推断，不保证唯一；
+ * - 无效/错粒度标签跳过；旧标签原始范围超过 400 天、片段超候选上限或缺少
+ *   稳定窗口时跳过旧标签（混入的绝对时间标签仍保留）。
+ * 不按 UI 子窗口预筛合法时间戳，窗口收口留给各自调用方。 */
+export function resolveRemoteHourBuckets(
+  remote: RemoteUsage
+): Array<{ bucket: RemoteTrendBucket; startMs: number }> {
+  const parsed: ParsedRemoteHour[] = [];
+  for (const bucket of remote.trend) {
+    const resolved = resolveRemoteLabel(bucket.label, "hour");
+    if (!resolved) continue;
+    parsed.push({ bucket, startMs: resolved.ms, label: resolved.label });
+  }
+  const fromMs = remote.from_ms;
+  const toMs = remote.to_ms;
+  const windowValid =
+    Number.isFinite(fromMs) &&
+    Number.isFinite(toMs) &&
+    fromMs >= 0 &&
+    toMs > fromMs;
+  const alignedFrom = windowValid
+    ? Math.floor(fromMs / HOUR_MS) * HOUR_MS
+    : NaN;
+  const legacyWindowValid =
+    windowValid &&
+    toMs - fromMs <= MAX_REMOTE_HOUR_WINDOW_MS &&
+    Number.isFinite(alignedFrom) &&
+    alignedFrom >= 0 &&
+    !Number.isNaN(new Date(alignedFrom).getTime());
+  const out: Array<{ bucket: RemoteTrendBucket; startMs: number }> = [];
+  let prevAnchor: number | null = null;
+  let index = 0;
+  while (index < parsed.length) {
+    const item = parsed[index];
+    if (item.startMs !== null) {
+      out.push({ bucket: item.bucket, startMs: item.startMs });
+      prevAnchor = item.startMs;
+      index++;
+      continue;
+    }
+    const runStart = index;
+    while (index < parsed.length && parsed[index].startMs === null) index++;
+    const nextAnchor =
+      index < parsed.length ? parsed[index].startMs : null;
+    if (!legacyWindowValid) continue;
+    out.push(
+      ...resolveLegacyHourRun(
+        parsed.slice(runStart, index),
+        alignedFrom,
+        toMs,
+        prevAnchor,
+        nextAnchor
+      )
+    );
+  }
+  return out;
 }
 
 interface ResolvedRemotePoint {

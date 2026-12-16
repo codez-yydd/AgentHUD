@@ -26,6 +26,7 @@ import type { AgentId } from "../../agentVisibility";
 import { AGENT_COLOR, AGENT_COLOR_SCALE } from "../../agentVisibility";
 import type { BrandIconName } from "../../BrandIcon";
 import type { CompareTokenSource } from "../../api";
+import { resolveRemoteHourBuckets } from "../../merge";
 
 /** 对比页参与的 Agent（与窄窗版 COMPARE_AGENTS 同集同序）。
  *  额度系列按 AGENT_WINDOW_KEY 选择当前可用的窗口。 */
@@ -535,38 +536,36 @@ export function bucketTotalsByWindow(
 /** 远端逐小时桶宽度（远端取数固定用 hour 桶）：切片求和时判定区间重叠 */
 const REMOTE_BUCKET_MS = 3_600_000;
 
-/** 远端桶 label → 桶起始毫秒。服务端下发的是桶起始 ms 字符串
- *  （server/db.py 里 label = str(start)），ISO 串作为兜底格式解析。 */
-function bucketStartOf(label: string): number | null {
-  const numeric = Number(label);
-  if (label.trim() !== "" && Number.isFinite(numeric)) return numeric;
-  const parsed = Date.parse(label);
-  return Number.isFinite(parsed) ? parsed : null;
-}
-
 /**
- * 远端用量里落在 [fromMs, toMs] 的桶求和（范围切换的视图切片）。
+ * 远端用量里与 UI 窗口 [fromMs, toMs) 相交的桶求和（范围切换的视图切片）。
  *
  * 判定用「桶区间与范围重叠」而不是「桶起点落在范围内」：服务端把起点按桶宽
  * 向下对齐（_align_bucket_start_utc），首个桶可能跨越范围起点、末个桶可能
- * 跨越当前时刻——重叠判定与原来「直接按范围请求」的取数结果一致。
- * 无法解析的时间标签按「计入」处理（宁可多算不可静默丢数据；当前服务端
- * 与兜底格式都能解析，正常不会走到）。
+ * 跨越范围终点——相交的首末非整点桶仍保留；终点是半开区间，起点等于
+ * toMs 的桶属于下一窗口，必须排除。空、反向或非有限的 UI 区间直接返回零。
+ * 时间戳/旧版 HH:00 统一走 resolveRemoteHourBuckets（使用远端自身窗口与
+ * 有序 trend 还原）；无效或无法定位的标签安全跳过，不再误计入每个窗口。
  */
 export function sumRemoteUsageIn(
   remote: RemoteUsage,
   fromMs: number,
   toMs: number
 ): { tokens: number; requests: number } {
+  if (
+    !Number.isFinite(fromMs) ||
+    !Number.isFinite(toMs) ||
+    toMs <= fromMs
+  ) {
+    return { tokens: 0, requests: 0 };
+  }
   let tokens = 0;
   let requests = 0;
-  for (const point of remote.trend) {
-    const start = bucketStartOf(point.label);
-    if (start != null && (start + REMOTE_BUCKET_MS <= fromMs || start > toMs)) {
+  for (const { bucket, startMs } of resolveRemoteHourBuckets(remote)) {
+    if (startMs + REMOTE_BUCKET_MS <= fromMs || startMs >= toMs) {
       continue;
     }
-    tokens += point.total_tokens;
-    requests += point.requests;
+    tokens += bucket.total_tokens;
+    requests += bucket.requests;
   }
   return { tokens, requests };
 }

@@ -21,7 +21,7 @@ import type {
   RemoteUsage,
   TrendPoint,
 } from "../../types";
-import { modelCost } from "../../merge";
+import { modelCost, resolveRemoteHourBuckets } from "../../merge";
 import { CODEX_MODES } from "../../codexUsage";
 import { AGENT_VISIBILITY_OPTIONS } from "../../agentVisibility";
 
@@ -369,20 +369,6 @@ export function saveOverviewAgentFilter(agent: OverviewAgentFilter): void {
 // 远端（其他设备）用量：hour 桶 → 本地自然日
 // ============================================================
 
-/** 远端桶 label → 桶起始毫秒。服务端下发「桶起始 ms」字符串
- *  （server/db.py 里 label = str(start)），ISO 串作为兜底格式解析。
- *  与对比页 compare/model.ts 的 bucketStartOf 同款口径，此处独立小实现，
- *  避免总览页为一个 5 行解析函数依赖整个对比页模型。 */
-function remoteBucketStart(label: string): number | null {
-  const numeric = Number(label);
-  if (label.trim() !== "" && Number.isFinite(numeric)) {
-    // 兼容旧服务端的秒级时间戳（当前下发毫秒）
-    return numeric < 1_000_000_000_000 ? numeric * 1000 : numeric;
-  }
-  const parsed = Date.parse(label);
-  return Number.isFinite(parsed) ? parsed : null;
-}
-
 /**
  * 远端趋势（hour 桶）→ 按本地自然日聚合，写入 into（「全部设备」合并用）。
  *
@@ -396,6 +382,9 @@ function remoteBucketStart(label: string): number | null {
  * 标题 / 面板汇总页同款口径）；价格表读不到时远端成本按 0，token 照常统计。
  * 落在窗口日键之外的桶（非整点时区窗口起点之前的一桶）直接跳过，避免窗口
  * 外的用量把 Agent 误标成「有用量」。
+ * 小时桶起点统一由 merge.resolveRemoteHourBuckets 还原：新版秒/毫秒/ISO
+ * 与旧版本地 HH:00 都能跨午夜/回拨正确归属，无效标签安全跳过；这里仍只按
+ * 本地日键与 windowKeys 收口，不对远端桶做额外的 UI 窗口过滤。
  *
  * by_model 存在时逐模型并入 byModel（模型用量表的数据源，成本同样在派生层
  * 用本机价格表折算，与这里的按日成本同源），缺失时整桶计入 unsplit。
@@ -407,10 +396,8 @@ export function addRemoteTrendDays(
   windowKeys: Set<string>,
   into: Map<string, DayAgg>
 ): void {
-  for (const bucket of remote.trend) {
-    const start = remoteBucketStart(bucket.label);
-    if (start == null) continue;
-    const key = dayKeyOf(start);
+  for (const { bucket, startMs } of resolveRemoteHourBuckets(remote)) {
+    const key = dayKeyOf(startMs);
     if (!windowKeys.has(key)) continue;
     const day = into.get(key) ?? emptyDay();
     let output = 0;

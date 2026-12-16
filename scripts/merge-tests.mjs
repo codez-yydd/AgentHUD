@@ -10,10 +10,10 @@ const script = fileURLToPath(import.meta.url);
 const root = join(dirname(script), "..");
 const require = createRequire(import.meta.url);
 
-function loadMerge() {
+function loadModule(entry) {
   const { outputFiles } = buildSync({
     absWorkingDir: root,
-    entryPoints: ["src/merge.ts"],
+    entryPoints: [entry],
     bundle: true,
     write: false,
     format: "cjs",
@@ -29,6 +29,9 @@ function loadMerge() {
   return module.exports;
 }
 
+const compareModel = loadModule("src/dashboard/compare/model.ts");
+const overviewModel = loadModule("src/dashboard/overview/model.ts");
+const comparePanel = loadModule("src/ComparePanel.tsx");
 const {
   mergeByModel,
   mergeStats,
@@ -36,7 +39,8 @@ const {
   mergeTrendSources,
   msToLocalLabel,
   remoteTrendToLocal,
-} = loadMerge();
+  resolveRemoteHourBuckets,
+} = loadModule("src/merge.ts");
 
 const FX = 7;
 const PRICING = {
@@ -241,6 +245,361 @@ function testSummaryAndStats() {
   assert.equal(mergedStats.overall.avg_tps, 6);
 }
 
+function testRemoteHours(zone) {
+  const expectedUtcStart = {
+    "Asia/Shanghai": [8, 0],
+    "Asia/Kolkata": [5, 30],
+    "Europe/Paris": [1, 0],
+    "America/New_York": [19, 0],
+  }[zone];
+  assert.ok(expectedUtcStart, zone);
+  const utcStart = new Date(Date.UTC(2026, 11, 16, 0, 0, 0, 0));
+  assert.deepEqual([utcStart.getHours(), utcStart.getMinutes()], expectedUtcStart);
+  const HOUR = 3_600_000;
+  const at = (month, day, hour = 0) =>
+    new Date(2026, month, day, hour, 0, 0, 0).getTime();
+  const windowFor = (trend, from_ms, to_ms) => ({
+    ...usage(trend),
+    from_ms,
+    to_ms,
+  });
+  const assertDenseRoundTrip = (from_ms, to_ms) => {
+    const starts = [];
+    for (
+      let start = Math.floor(from_ms / HOUR) * HOUR;
+      start < to_ms;
+      start += HOUR
+    ) {
+      starts.push(start);
+    }
+    const remote = windowFor(
+      starts.map((start, index) =>
+        trendBucket(
+          `${String(new Date(start).getHours()).padStart(2, "0")}:00`,
+          index + 1
+        )
+      ),
+      from_ms,
+      to_ms
+    );
+    assert.deepEqual(
+      resolveRemoteHourBuckets(remote).map(({ startMs }) => startMs),
+      starts
+    );
+  };
+  const localStamp = (ms) => {
+    const d = new Date(ms);
+    return [d.getMonth(), d.getDate(), d.getHours()];
+  };
+  const dayStart = at(11, 16);
+  const dayEnd = at(11, 17);
+  const sparse = windowFor(
+    [trendBucket("08:00", 10), trendBucket("11:00", 20)],
+    at(11, 14),
+    dayEnd
+  );
+  const resolvedSparse = resolveRemoteHourBuckets(sparse);
+  assert.deepEqual(
+    resolvedSparse.map(({ startMs }) => localStamp(startMs)),
+    [
+      [11, 16, 8],
+      [11, 16, 11],
+    ]
+  );
+  const queryFrom = at(11, 16, 11);
+  const queryTo = at(11, 16, 12);
+  assert.deepEqual(compareModel.sumRemoteUsageIn(sparse, queryFrom, queryTo), {
+    tokens: 20,
+    requests: 1,
+  });
+  const overviewDays = new Map();
+  overviewModel.addRemoteTrendDays(
+    sparse,
+    null,
+    1,
+    new Set([overviewModel.dayKeyOf(at(11, 16))]),
+    overviewDays
+  );
+  assert.deepEqual(
+    [overviewDays.get("12-16")?.total, overviewDays.get("12-16")?.requests],
+    [30, 2]
+  );
+  const starts = resolvedSparse.map(({ startMs }) => startMs);
+  const numeric = windowFor(
+    sparse.trend.map((bucket, index) => ({
+      ...bucket,
+      label: String(starts[index] / 1000),
+    })),
+    at(11, 14),
+    dayEnd
+  );
+  assert.deepEqual(
+    resolveRemoteHourBuckets(numeric).map(({ startMs }) => startMs),
+    starts
+  );
+  assert.deepEqual(
+    compareModel.sumRemoteUsageIn(numeric, queryFrom, queryTo),
+    { tokens: 20, requests: 1 }
+  );
+  const single = windowFor(
+    [trendBucket(new Date(starts[1]).toISOString(), 42)],
+    at(11, 14),
+    dayEnd
+  );
+  const elevenMs = starts[1];
+  const zero = { tokens: 0, requests: 0 };
+  assert.deepEqual(
+    compareModel.sumRemoteUsageIn(single, at(11, 16, 10), elevenMs),
+    zero
+  );
+  assert.deepEqual(
+    compareModel.sumRemoteUsageIn(single, elevenMs, at(11, 16, 12)),
+    { tokens: 42, requests: 1 }
+  );
+  assert.deepEqual(
+    compareModel.sumRemoteUsageIn(single, elevenMs, elevenMs),
+    zero
+  );
+  assert.deepEqual(
+    compareModel.sumRemoteUsageIn(single, at(11, 16, 12), elevenMs),
+    zero
+  );
+  assert.deepEqual(
+    compareModel.sumRemoteUsageIn(single, Number.NaN, elevenMs),
+    zero
+  );
+  const iso = windowFor(
+    sparse.trend.map((bucket, index) => ({
+      ...bucket,
+      label: new Date(starts[index]).toISOString(),
+    })),
+    at(11, 14),
+    dayEnd
+  );
+  assert.deepEqual(
+    resolveRemoteHourBuckets(iso).map(({ startMs }) => startMs),
+    starts
+  );
+
+  const invalid = windowFor(
+    [
+      trendBucket("", 100),
+      trendBucket("bad", 100),
+      trendBucket("12-16", 100),
+      trendBucket("11:00", 20),
+    ],
+    dayStart,
+    dayEnd
+  );
+  assert.deepEqual(
+    resolveRemoteHourBuckets(invalid).map(({ bucket }) => bucket.total_tokens),
+    [20]
+  );
+  assert.deepEqual(compareModel.sumRemoteUsageIn(invalid, queryFrom, queryTo), {
+    tokens: 20,
+    requests: 1,
+  });
+
+  assertDenseRoundTrip(
+    new Date(2026, 11, 31, 22, 0, 0, 0).getTime(),
+    new Date(2027, 0, 1, 3, 0, 0, 0).getTime()
+  );
+  // 满 400 天且本地起点非整点：UTC 向下对齐会产生 9601 个合法小时桶。
+  const fullRangeFrom = new Date(2026, 0, 1, 0, 5, 0, 0).getTime();
+  assertDenseRoundTrip(fullRangeFrom, fullRangeFrom + 400 * 86_400_000);
+
+  const headTail = windowFor(
+    [trendBucket("11:00", 10), trendBucket("11:00", 20)],
+    at(11, 16, 11),
+    at(11, 17, 12)
+  );
+  const headTailResolved = resolveRemoteHourBuckets(headTail);
+  assert.deepEqual(
+    headTailResolved.map(({ startMs }) => localStamp(startMs)),
+    [
+      [11, 16, 11],
+      [11, 17, 11],
+    ]
+  );
+
+  const anchorStart =
+    Math.ceil(new Date(2026, 11, 17, 9, 0, 0, 0).getTime() / HOUR) * HOUR;
+  const anchored = windowFor(
+    [
+      trendBucket("08:00", 1),
+      trendBucket(new Date(anchorStart).toISOString(), 2),
+      trendBucket("11:00", 3),
+    ],
+    at(11, 15),
+    at(11, 18)
+  );
+  const anchoredResolved = resolveRemoteHourBuckets(anchored);
+  assert.deepEqual(
+    anchoredResolved.map(({ bucket, startMs }) => [
+      bucket.total_tokens,
+      startMs === anchorStart ? "anchor" : localStamp(startMs),
+    ]),
+    [
+      [1, [11, 17, 8]],
+      [2, "anchor"],
+      [3, [11, 17, 11]],
+    ]
+  );
+  const forwardAnchor =
+    Math.ceil(new Date(2026, 11, 17, 3, 0, 0, 0).getTime() / HOUR) * HOUR;
+  const forward = windowFor(
+    [
+      trendBucket(new Date(forwardAnchor).toISOString(), 1),
+      trendBucket("05:00", 2),
+      trendBucket("06:00", 3),
+    ],
+    at(11, 16),
+    at(11, 19)
+  );
+  assert.deepEqual(
+    resolveRemoteHourBuckets(forward).map(({ startMs }) => localStamp(startMs)),
+    [
+      [11, 17, 3],
+      [11, 17, 5],
+      [11, 17, 6],
+    ]
+  );
+  const backwardAnchor =
+    Math.ceil(new Date(2026, 11, 17, 6, 0, 0, 0).getTime() / HOUR) * HOUR;
+  const backward = windowFor(
+    [
+      trendBucket("04:00", 1),
+      trendBucket("05:00", 2),
+      trendBucket(new Date(backwardAnchor).toISOString(), 3),
+    ],
+    at(11, 16),
+    at(11, 19)
+  );
+  assert.deepEqual(
+    resolveRemoteHourBuckets(backward).map(({ startMs }) => localStamp(startMs)),
+    [
+      [11, 17, 4],
+      [11, 17, 5],
+      [11, 17, 6],
+    ]
+  );
+
+  if (zone === "America/New_York") {
+    assertDenseRoundTrip(at(10, 1), at(10, 2));
+    const fallback = windowFor(
+      [trendBucket("01:00", 10), trendBucket("01:00", 20)],
+      at(10, 1),
+      at(10, 2)
+    );
+    const resolvedFallback = resolveRemoteHourBuckets(fallback);
+    assert.deepEqual(
+      resolvedFallback.map(({ startMs }) => localStamp(startMs)),
+      [
+        [10, 1, 1],
+        [10, 1, 1],
+      ]
+    );
+    assert.deepEqual(
+      resolvedFallback.map(({ startMs }) => new Date(startMs).getUTCHours()),
+      [5, 6]
+    );
+  }
+  if (zone === "Europe/Paris") {
+    assertDenseRoundTrip(at(9, 25), at(9, 26));
+  }
+
+  const dayNumber = (ms) => {
+    const d = new Date(ms);
+    return Math.round(
+      Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86_400_000
+    );
+  };
+  const isLocalMondayMidnight = (ms) => {
+    const d = new Date(ms);
+    return (
+      d.getDay() === 1 &&
+      d.getHours() === 0 &&
+      d.getMinutes() === 0 &&
+      d.getSeconds() === 0 &&
+      d.getMilliseconds() === 0
+    );
+  };
+  for (const nowMs of [
+    new Date(2026, 2, 9, 12, 0, 0, 0).getTime(),
+    new Date(2026, 9, 26, 12, 0, 0, 0).getTime(),
+    new Date(2026, 10, 2, 9, 15, 0, 0).getTime(),
+    new Date(2026, 11, 16, 14, 30, 0, 0).getTime(),
+  ]) {
+    const slots = comparePanel.buildWeekSlots(nowMs);
+    assert.equal(slots.length, 12);
+    for (let i = 0; i < slots.length; i++) {
+      assert.ok(isLocalMondayMidnight(slots[i].startMs));
+      assert.ok(isLocalMondayMidnight(slots[i].endMs));
+      assert.equal(
+        dayNumber(slots[i].endMs) - dayNumber(slots[i].startMs),
+        7
+      );
+      assert.equal(slots[i].isCurrent, i === slots.length - 1);
+      if (i > 0) {
+        assert.equal(
+          dayNumber(slots[i].startMs) - dayNumber(slots[i - 1].startMs),
+          7
+        );
+        assert.equal(slots[i - 1].endMs, slots[i].startMs);
+      }
+    }
+    assert.ok(nowMs >= slots[11].startMs && nowMs < slots[11].endMs);
+    assert.ok(slots[11].endMs > nowMs);
+    const dense = slots.slice(-8);
+    assert.equal(dense.length, 8);
+    assert.ok(dense[7].isCurrent);
+    assert.equal(dense[7].endMs, slots[11].endMs);
+  }
+  const oldSlots = comparePanel.buildWeekSlots(at(11, 9, 12));
+  const currentSlots = comparePanel.buildWeekSlots(at(11, 16, 12));
+  const currentMonday = currentSlots[11].startMs;
+  const rebuilt = comparePanel.slotsFromMondays(
+    oldSlots.map((slot) => slot.startMs),
+    currentMonday
+  );
+  assert.equal(rebuilt.length, 12);
+  assert.ok(rebuilt.every((slot) => slot.endMs > slot.startMs));
+  assert.ok(rebuilt.every((slot) => !slot.isCurrent));
+  assert.equal(rebuilt[11].endMs, currentMonday);
+
+  const huge = windowFor(
+    [
+      trendBucket("11:00", 10),
+      trendBucket("2026-12-16T03:00:00Z", 20),
+    ],
+    1,
+    Date.UTC(2050, 0, 1)
+  );
+  const hugeResolved = resolveRemoteHourBuckets(huge);
+  assert.deepEqual(
+    hugeResolved.map(({ bucket, startMs }) => [bucket.total_tokens, startMs]),
+    [[20, Date.UTC(2026, 11, 16, 3)]]
+  );
+  // 超过 400 天即使有近距锚点也只跳过旧标签，绝对时间仍保留。
+  const overFrom = at(11, 16);
+  const overAnchor = overFrom + 48 * HOUR;
+  const over = windowFor(
+    [
+      trendBucket("11:00", 10),
+      trendBucket(new Date(overAnchor).toISOString(), 20),
+    ],
+    overFrom,
+    overFrom + 400 * 86_400_000 + 1
+  );
+  assert.deepEqual(
+    resolveRemoteHourBuckets(over).map(({ bucket, startMs }) => [
+      bucket.total_tokens,
+      startMs,
+    ]),
+    [[20, overAnchor]]
+  );
+}
+
 const ZONE_FIXTURES = {
   "America/New_York": {
     localHour: 1, baseMs: Date.UTC(2026, 10, 1, 5),
@@ -303,7 +662,12 @@ function runZone(zone) {
   }
 }
 
-if (process.argv.includes("--zone")) {
+if (process.argv.includes("--remote-hours")) {
+  const zone = process.env.TZ;
+  if (!zone) throw new Error("TZ is required");
+  testRemoteHours(zone);
+  console.log(`merge-tests: ${zone} remote-hours passed`);
+} else if (process.argv.includes("--zone")) {
   const zone = process.env.TZ;
   if (!zone) throw new Error("TZ is required");
   runZone(zone);
@@ -320,6 +684,20 @@ if (process.argv.includes("--zone")) {
       encoding: "utf8",
     });
     if (result.status !== 0) throw new Error(`${tz} failed: ${result.error?.message ?? result.stderr ?? result.stdout}`);
+    process.stdout.write(result.stdout);
+  }
+  for (const tz of [
+    "Asia/Shanghai",
+    "Europe/Paris",
+    "America/New_York",
+    "Asia/Kolkata",
+  ]) {
+    const result = spawnSync(process.execPath, [script, "--remote-hours"], {
+      cwd: root,
+      env: { ...process.env, TZ: tz },
+      encoding: "utf8",
+    });
+    if (result.status !== 0) throw new Error(`${tz} remote-hours failed: ${result.error?.message ?? result.stderr ?? result.stdout}`);
     process.stdout.write(result.stdout);
   }
   console.log("merge-tests: common passed");
