@@ -1,0 +1,89 @@
+{
+  "currency": "USD",
+  "records": 4,
+  "total_tokens": 3420,
+  "priced_records": 3,
+  "unpriced_records": 1,
+  "total": 0.004464,
+  "parts": {
+    "non_cache_input": 0.0013,
+    "cache_read": 0.00024400000000000002,
+    "cache_write": 0.00048,
+    "output": 0.0024400000000000003
+  },
+  "fx_rate": 7.2,
+  "cny": {
+    "currency": "CNY",
+    "total": 0.0321408,
+    "parts": {
+      "non_cache_input": 0.00936,
+      "cache_read": 0.0017568000000000002,
+      "cache_write": 0.0034560000000000003,
+      "output": 0.017568
+    }
+  },
+  "sources": [
+    {
+      "source": "claude",
+      "records": 2,
+      "total_tokens": 1470,
+      "priced_records": 2,
+      "unpriced_records": 0,
+      "total": 0.0036,
+      "parts": {
+        "non_cache_input": 0.001,
+        "cache_read": 0.0002,
+        "cache_write": 0.0004,
+        "output": 0.002
+      },
+      "cny": {
+        "currency": "CNY",
+        "total": 0.02592,
+        "parts": {
+          "non_cache_input": 0.007200000000000001,
+          "cache_read": 0.00144,
+          "cache_write": 0.00288,
+          "output": 0.014400000000000001
+        }
+      }
+    },
+    {
+      "source": "codex",
+      "records": 1,
+      "total_tokens": 650,
+      "priced_records": 0,
+      "unpriced_records": 1,
+      "total": null,
+      "parts": null,
+      "cny": {
+        "currency": "CNY",
+        "total": null,
+        "parts": null
+      }
+    },
+    {
+      "source": "zcode",
+      "records": 1,
+      "total_tokens": 1300,
+      "priced_records": 1,
+      "unpriced_records": 0,
+      "total": 0.000864,
+      "parts": {
+        "non_cache_input": 0.0003,
+        "cache_read": 0.000044,
+        "cache_write": 0.00008,
+        "output": 0.00044000000000000007
+      },
+      "cny": {
+        "currency": "CNY",
+        "total": 0.0062208,
+        "parts": {
+          "non_cache_input": 0.00216,
+          "cache_read": 0.0003168,
+          "cache_write": 0.000576,
+          "output": 0.0031680000000000007
+        }
+      }
+    }
+  ]
+}

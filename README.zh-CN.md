@@ -204,7 +204,7 @@ python3 app.py
 
 ## 只读费用 CLI（开放核心预览）
 
-独立的 [`crates/agenthud-core`](crates/agenthud-core/) crate 提供共享计费计算和首个可运行的只读命令 `agenthud-cli`。它从 stdin 或文件读取单个用量 JSON 对象，使用你手动提供的 **USD/百万 Token** 单价，输出估算费用的 JSON。它不使用 Tauri、凭据、网络、账号文件或桌面数据库；不会自动获取、猜测或保存价格。结果是估算，不是服务商账单。
+独立的 [`crates/agenthud-core`](crates/agenthud-core/) crate 提供共享计费计算和只读命令 `agenthud-cli`。它从 stdin 或文件读取单个用量 JSON 对象或 JSONL 批量记录，使用你手动提供（内联或显式指定的只读价格表）的 **USD/百万 Token** 单价，输出估算费用的 JSON。它不使用 Tauri、凭据、网络、账号文件、设置或桌面数据库；不会自动获取、猜测或保存价格，CLI 不写文件。结果是估算，不是服务商账单。
 
 首次检出时，先拉取独立 CLI 的锁定依赖一次（此命令需要访问软件源；依赖已缓存时可跳过）：
 
@@ -216,20 +216,25 @@ cargo fetch --locked --manifest-path crates/agenthud-core/Cargo.toml
 
 ```sh
 cargo run --manifest-path crates/agenthud-core/Cargo.toml --offline --bin agenthud-cli -- cost --file crates/agenthud-core/fixtures/sample.json --fx 7.2
+cargo run --manifest-path crates/agenthud-core/Cargo.toml --offline --bin agenthud-cli -- cost --jsonl --file crates/agenthud-core/fixtures/batch.jsonl --pricing crates/agenthud-core/fixtures/pricing.json --fx 7.2
 cargo run --manifest-path crates/agenthud-core/Cargo.toml --offline --bin agenthud-cli -- cost < crates/agenthud-core/fixtures/sample.json
+cargo run --manifest-path crates/agenthud-core/Cargo.toml --offline --bin agenthud-cli -- cost --jsonl --pricing crates/agenthud-core/fixtures/pricing.json < crates/agenthud-core/fixtures/batch.jsonl
 cargo build --manifest-path crates/agenthud-core/Cargo.toml --offline --bin agenthud-cli
 cargo test --manifest-path crates/agenthud-core/Cargo.toml --offline
 ```
 
-[样本输入](crates/agenthud-core/fixtures/sample.json)和[预期输出](crates/agenthud-core/fixtures/sample.expected.json)由 CLI 集成测试与桌面计费测试共同使用。`--fx RATE` 可选（USD→CNY）：顶层 `total` 和 `parts` 始终为美元，`--fx` 另外添加 `fx_rate`，以及带换算后总额和分项的 `cny` 对象。
+[单条样本输入](crates/agenthud-core/fixtures/sample.json)和[预期输出](crates/agenthud-core/fixtures/sample.expected.json)由 CLI 集成测试与桌面计费测试共同使用。合成的[价格表](crates/agenthud-core/fixtures/pricing.json)、[批量输入](crates/agenthud-core/fixtures/batch.jsonl)和[批量预期输出](crates/agenthud-core/fixtures/batch.expected.json)覆盖 provider 前缀查价、内联价优先、未知模型和真实零价。`--fx RATE` 可选（USD→CNY）：美元字段始终为美元，`--fx` 另外添加 `fx_rate`，以及含换算后数值的 `cny` 对象。
 
 输入与单位：
 
-- 输入为一个 JSON **对象**：`source`、`input_tokens`、`output_tokens`、`cache_read_tokens`、`cache_write_tokens`、`total_tokens` 和 `price` 对象。Token 数为非负整数，单位为服务商 Token；单价单位为 USD/1,000,000 Token。
+- 每条记录为一个 JSON **对象**：`source`、`input_tokens`、`output_tokens`、`cache_read_tokens`、`cache_write_tokens`、`total_tokens`、可选 `model_id`；内联定价时提供 `price` 对象。Token 数为非负整数，单位为服务商 Token；单价单位为 USD/1,000,000 Token。
 - `source` 可取 `zcode`、`codex`、`claude`、`kimi`、`dsh`、`opencode`、`minimaxcode`、`copilot`、`gemini`。Claude/Kimi 使用 **separate** 口径：`input_tokens` 是非缓存输入，缓存写 Token 为 `max(cache_write_tokens, total_tokens - input_tokens - output_tokens - cache_read_tokens, 0)`。其余来源使用 **included** 口径：`input_tokens` 已包含缓存读写，非缓存输入为 `max(input_tokens - cache_read_tokens - cache_write_tokens, 0)`。
-- `price.input`、`price.output` 和 `price.cache_read` 必填；省略 `price.cache_write`（或设为 `null`）时回退到 `price.input`；显式零价有效。顶层和 `price` 都必须是 JSON 对象。
-- 输出 JSON 包含 `currency: "USD"`、`total`，以及 `parts` 下的 `non_cache_input`、`cache_read`、`cache_write`、`output`。输出不做舍入，使用与 AgentHUD 桌面端相同的共享函数计算，属于估算值。
-- JSON 格式错误、未知/拼错/重复字段、位置数组、未知来源、负数或非有限值、不支持的 Token 数及计算溢出都会以非零状态退出，并在 stderr 给出简短消息，不回显输入值。完整字段说明见 `agenthud-cli cost --help`；在 `--` 之后，`--help` 这类名字按文件名处理。
+- `price.input`、`price.output` 和 `price.cache_read` 必填；省略 `price.cache_write`（或设为 `null`）时回退到 `price.input`；显式零价有效。提供 `price` 时，顶层和 `price` 都必须是 JSON 对象。
+- `--pricing PATH` 读取只读对象 `{"usd": {"<model_id>": {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75}}}`。CLI 按 `model_id` 使用与单条 cost、桌面端相同的规则查价（原始 id，再试剥离 provider 前缀；先精确匹配，再做大小写不敏感与 `.`/`-` 归一）。**内联 `price` 始终优先。** 内置默认表或老表的 `version`、`note`、`hidden` 和旧 `cny` 元数据可读但忽略，绝不会被当成价格；其他未知顶层字段会被拒绝。重复的 `usd` 模型键（包括 JSON 转义后等价的键）会被拒绝。
+- 不使用 `--pricing` 时每条记录都需要内联 `price`。使用 `--pricing` 时可以省略 `price` 并用 `model_id` 查价；此时缺失或空的 `model_id` 是错误，而**未知模型**在批量模式下保留为未计价记录。单条 cost 遇到无法查价的模型会非零退出，不会报成零。
+- `--jsonl` 把输入按 JSON Lines 处理：每行一个用量对象。空行（空或仅空白）会跳过，但仍计入物理的从 1 开始的行号。空文件、空 stdin 或仅有空行的输入是合法的**零记录**批次，输出计数为零、总额为 null 的汇总并以 0 退出。
+- 单条 `cost` 输出保持兼容：包含 `currency: "USD"`、`total`，以及 `parts` 下的 `non_cache_input`、`cache_read`、`cache_write`、`output`。`--jsonl` 在所有行成功后只打印一个汇总对象：`records`、`total_tokens`（每条记录 `total_tokens` 之和）、`priced_records`、`unpriced_records`、已知费用 `total` 与 `parts`，以及按来源名排序的 `sources` 数组；每个分组含同样字段和 `source`。只有已计价记录计入费用。某个范围没有任何已计价记录时，其 `total` 和 `parts` 为 `null` 而非零（带 `--fx` 时 `cny.total`/`cny.parts` 也为 `null`）；真实零价记录属于已计价，输出数值 `0`。所有数值均不做舍入，使用与桌面端相同的共享函数计算，属于估算值。
+- JSON 格式错误、未知/拼错/重复字段、位置数组、未知来源、负数或非有限值、不支持的 Token 数、已计价费用溢出、total_tokens 溢出及价格表问题都会非零退出。批量错误会带物理输入行号，任一行失败时 **stdout 不输出任何内容**（不会输出半份汇总）。错误消息不回显输入 JSON 或输入值。完整字段说明见 `agenthud-cli cost --help`；在 `--` 之后，`--help` 这类名字按文件名处理。
 
 ## 从源码构建
 

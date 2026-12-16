@@ -1,0 +1,28 @@
+{
+  "version": "batch-116-synthetic",
+  "note": "Synthetic USD per 1,000,000 tokens fixture; not real vendor prices.",
+  "usd": {
+    "GLM-5.3-Flash": {
+      "input": 0.6,
+      "output": 2.2,
+      "cache_read": 0.11,
+      "cache_write": 0.8
+    },
+    "stealth/ox-alpha": {
+      "input": 1.0,
+      "output": 2.0,
+      "cache_read": 0.1
+    },
+    "ox-alpha": {
+      "input": 9.0,
+      "output": 9.0,
+      "cache_read": 9.0
+    },
+    "free-synthetic": {
+      "input": 0.0,
+      "output": 0.0,
+      "cache_read": 0.0,
+      "cache_write": 0.0
+    }
+  }
+}

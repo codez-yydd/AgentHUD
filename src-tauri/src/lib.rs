@@ -185,32 +185,16 @@ pub(crate) fn priced_cost_parts_for_source<B: Billable>(
     map: &BTreeMap<String, ModelPrice>,
     source: &str,
 ) -> Option<(f64, pricing::PriceCostParts)> {
-    let separate = pricing::source_is_separate(source);
-    // 计费公式本体与分项都来自 pricing::price_cost_and_parts（同一组权重）。
-    let lookup = |p: &ModelPrice| {
-        pricing::price_cost_and_parts(
-            separate,
-            p,
-            s.input_tokens(),
-            s.output_tokens(),
-            s.cache_read_tokens(),
-            s.cache_write_tokens(),
-            s.total_tokens(),
-        )
-    };
-    for cand in pricing::model_id_candidates(s.model_id()) {
-        if let Some(p) = map.get(cand) {
-            return Some(lookup(p));
-        }
-        let target = pricing::normalize_dots(&cand.to_lowercase());
-        if let Some((_, p)) = map
-            .iter()
-            .find(|(k, _)| pricing::normalize_dots(&k.to_lowercase()) == target)
-        {
-            return Some(lookup(p));
-        }
-    }
-    None
+    pricing::priced_cost_parts_for_model(
+        map,
+        s.model_id(),
+        source,
+        s.input_tokens(),
+        s.output_tokens(),
+        s.cache_read_tokens(),
+        s.cache_write_tokens(),
+        s.total_tokens(),
+    )
 }
 
 /// 当前 USD→CNY 汇率（与 Cursor 配置共用同一来源，每日自动更新；非法值回退 7.2）。

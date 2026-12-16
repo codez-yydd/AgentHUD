@@ -7,7 +7,8 @@ use std::sync::OnceLock;
 // 计费纯计算（含 ModelPrice 序列化契约）由独立 agenthud-core 提供，桌面
 // 继续从这里取同一份 API；请勿在本文件另写公式。
 pub use agenthud_core::pricing::{
-    price_cost, price_cost_and_parts, source_is_separate, ModelPrice, PriceCostParts,
+    lookup_model_price, model_id_candidates, normalize_dots, price_cost, price_cost_and_parts,
+    priced_cost_parts_for_model, source_is_separate, ModelPrice, PriceCostParts,
 };
 
 /// 完整价格配置：只存美元价（人民币按汇率自动折算，不再手工维护两套价格）。
@@ -512,37 +513,6 @@ pub fn diff_pricing(
 ///   视为变体名（-sol/-terra/-air/-max/日期后缀等）匹配基础模型参考价，
 ///   返回命中 id 供条目标注"参考自 xxx"，由用户知情勾选；
 /// - 均未命中 → missing（未配价警示）。
-/// 点号/连字符归一（"claude-sonnet-4.5" ↔ "claude-sonnet-4-5" 视为同一写法）。
-/// pub(crate)：lib.rs 的 cost_for 计费查找同样需要归一兜底。
-pub(crate) fn normalize_dots(s: &str) -> String {
-    s.replace('.', "-")
-}
-
-/// 价格与隐藏名单查找的 model_id 候选形态（有序，**永不改写原始 id**）：
-/// 1. 原始 id 恒为首选——模型名自身可以带 "/"（本机数据里就有
-///    `stealth/ox-alpha` 这种把斜杠写在名字里的 id），必须先按自己的名字匹配；
-/// 2. 仅当原始形态未命中时，才追加「去掉首个 "/" 之前那一段」的形态：第三方 CLI
-///    会把「provider 配置名 + 模型名」拼成一个 id 落盘（实测 Kimi Code 的
-///    usage.record.model = "zhipuai-coding-plan/glm-5.3-flash"，其中
-///    zhipuai-coding-plan 是它的 provider 配置名、glm-5.3-flash 才是模型名），
-///    而价格表里用户按裸模型名配价（GLM-5.3-Flash），需要这一层回退才对得上。
-///
-/// 两个刻意的选择：
-/// - 按**首个** "/" 切分，不用 rsplit 取最后一段——模型名自身可能含 "/"，
-///   例如 `a/b/c` 的模型部分是 `b/c`，取最后一段会把模型名截断成 `c`；
-/// - 只「追加候选」而不改写 id：入库、展示、同步、隐藏名单始终保留原始 id，
-///   截断形态只用于查找，永远不会成为模型的身份。
-pub(crate) fn model_id_candidates(id: &str) -> Vec<&str> {
-    let mut out = vec![id];
-    if let Some((head, rest)) = id.split_once('/') {
-        if !head.is_empty() && !rest.is_empty() {
-            out.push(rest);
-        }
-    }
-    out
-}
-
-
 /// 从差异检查的遍历主体中剔除隐藏名单里的模型（价格设置页「删除」过的模型，
 /// 即使数据库仍出现过也不再进入 new/changed/missing 任何提醒）。
 /// 匹配口径与 diff 一致：小写 + 点号归一（"GPT-4.1" 与 hidden 里的 "gpt-4-1"

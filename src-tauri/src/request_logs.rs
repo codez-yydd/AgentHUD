@@ -1621,26 +1621,13 @@ pub struct ModelUsageOverview {
     pub heat: Option<ModelUsageHeat>,
 }
 
-/// 与 `cost_for_source` 同口径的价格查找：按 `pricing::model_id_candidates`
-/// 候选顺序先精确匹配，再按「小写 + 点号归一」兜底。返回 `Option` 以便区分
-/// 「有价格但为 0」与「未定价」。
+/// 与 `cost_for_source` 同口径的价格查找；实现统一在 agenthud-core 中，避免
+/// 请求日志与桌面计费各自维护候选/归一规则。
 fn lookup_model_price<'a>(
     model_id: &str,
     map: &'a BTreeMap<String, crate::pricing::ModelPrice>,
 ) -> Option<&'a crate::pricing::ModelPrice> {
-    for cand in crate::pricing::model_id_candidates(model_id) {
-        if let Some(p) = map.get(cand) {
-            return Some(p);
-        }
-        let target = crate::pricing::normalize_dots(&cand.to_lowercase());
-        if let Some((_, p)) = map
-            .iter()
-            .find(|(k, _)| crate::pricing::normalize_dots(&k.to_lowercase()) == target)
-        {
-            return Some(p);
-        }
-    }
-    None
+    crate::pricing::lookup_model_price(map, model_id)
 }
 
 /// model_usage 表 token 各列的取值表达式（列缺失按 0，与既有聚合同口径）。

@@ -91,6 +91,8 @@ fn help_is_available_for_root_and_cost() {
     for phrase in [
         "--file",
         "--fx",
+        "--jsonl",
+        "--pricing",
         "stdin",
         "1,000,000",
         "cache_write",
@@ -265,4 +267,196 @@ fn dash_dash_stops_option_parsing_so_dash_help_is_a_filename() {
     let json = stdout_json(&output);
     assert_eq!(json["total"], 7.32);
     std::fs::remove_dir_all(&dir).expect("remove temp dir");
+}
+
+#[test]
+fn jsonl_file_and_stdin_match_shared_batch_expected_and_group_order() {
+    let pricing = fixture("pricing.json");
+    let batch_path = fixture("batch.jsonl");
+    let batch_text = std::fs::read_to_string(&batch_path).expect("batch input");
+    let expected: Value = serde_json::from_str(
+        &std::fs::read_to_string(fixture("batch.expected.json")).expect("batch expected"),
+    )
+    .expect("batch expected JSON");
+
+    let file_output = run(
+        &[
+            "cost",
+            "--jsonl",
+            "--file",
+            &batch_path,
+            "--pricing",
+            &pricing,
+            "--fx",
+            "7.2",
+        ],
+        None,
+    );
+    let file_json = stdout_json(&file_output);
+    assert_eq!(file_json, expected);
+    let names: Vec<&str> = file_json["sources"]
+        .as_array()
+        .expect("sources array")
+        .iter()
+        .map(|group| group["source"].as_str().expect("source name"))
+        .collect();
+    assert_eq!(names, ["claude", "codex", "zcode"]);
+    assert_eq!(file_json["unpriced_records"], 1);
+    assert_eq!(file_json["sources"][1]["total"], Value::Null);
+    assert_eq!(file_json["sources"][1]["unpriced_records"], 1);
+    assert_eq!(file_json["sources"][0]["total_tokens"], 1470);
+    assert_eq!(file_json["sources"][0]["total"], 0.0036);
+
+    let stdin_output = run(
+        &["cost", "--jsonl", "--pricing", &pricing, "--fx=7.2"],
+        Some(&batch_text),
+    );
+    assert_eq!(stdout_json(&stdin_output), file_json);
+}
+
+#[test]
+fn jsonl_unknown_is_null_while_a_real_zero_price_stays_numeric_zero() {
+    let pricing = fixture("pricing.json");
+    let unknown = r#"{"source":"codex","model_id":"never-known","input_tokens":10,"output_tokens":2,"cache_read_tokens":3,"cache_write_tokens":0,"total_tokens":15}"#;
+    let output = stdout_json(&run(
+        &["cost", "--jsonl", "--pricing", &pricing, "--fx", "7.2"],
+        Some(unknown),
+    ));
+    assert_eq!(output["records"], 1);
+    assert_eq!(output["priced_records"], 0);
+    assert_eq!(output["unpriced_records"], 1);
+    assert_eq!(output["total_tokens"], 15);
+    assert!(output["total"].is_null());
+    assert!(output["parts"].is_null());
+    assert!(output["cny"]["total"].is_null());
+    assert!(output["cny"]["parts"].is_null());
+
+    let free = r#"{"source":"claude","model_id":"free-synthetic","input_tokens":100,"output_tokens":20,"cache_read_tokens":40,"cache_write_tokens":10,"total_tokens":170}"#;
+    let output = stdout_json(&run(
+        &["cost", "--jsonl", "--pricing", &pricing, "--fx", "7.2"],
+        Some(free),
+    ));
+    assert_eq!(output["records"], 1);
+    assert_eq!(output["priced_records"], 1);
+    assert_eq!(output["unpriced_records"], 0);
+    assert_eq!(output["total"], 0.0);
+    assert_eq!(output["parts"]["non_cache_input"], 0.0);
+    assert_eq!(output["parts"]["cache_read"], 0.0);
+    assert_eq!(output["parts"]["cache_write"], 0.0);
+    assert_eq!(output["parts"]["output"], 0.0);
+    assert_eq!(output["cny"]["total"], 0.0);
+}
+
+#[test]
+fn jsonl_empty_and_blank_inputs_have_documented_zero_record_summary() {
+    let pricing = fixture("pricing.json");
+    let empty = stdout_json(&run(&["cost", "--jsonl", "--pricing", &pricing], Some("")));
+    assert_eq!(empty["currency"], "USD");
+    assert_eq!(empty["records"], 0);
+    assert_eq!(empty["total_tokens"], 0);
+    assert_eq!(empty["priced_records"], 0);
+    assert_eq!(empty["unpriced_records"], 0);
+    assert!(empty["total"].is_null());
+    assert!(empty["parts"].is_null());
+    assert_eq!(empty["sources"].as_array().unwrap().len(), 0);
+    assert!(empty.get("fx_rate").is_none());
+
+    let blank = stdout_json(&run(
+        &["cost", "--jsonl", "--fx", "7.2"],
+        Some(" \n\t\r\n\n"),
+    ));
+    assert_eq!(blank["records"], 0);
+    assert_eq!(blank["fx_rate"], 7.2);
+    assert!(blank["total"].is_null());
+    assert!(blank["cny"]["total"].is_null());
+    assert!(blank["cny"]["parts"].is_null());
+
+    let dir = std::env::temp_dir().join(format!("agenthud-cli-empty-batch-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join("empty.jsonl");
+    std::fs::write(&path, "").expect("write empty batch");
+    let file_output = run(
+        &["cost", "--jsonl", "--file", &path.to_string_lossy()],
+        None,
+    );
+    let file_json = stdout_json(&file_output);
+    assert_eq!(file_json["records"], 0);
+    assert!(file_json["total"].is_null());
+    std::fs::remove_dir_all(&dir).expect("remove temp dir");
+}
+
+#[test]
+fn jsonl_errors_include_physical_line_numbers_and_emit_no_partial_summary() {
+    let valid = r#"{"source":"codex","input_tokens":1,"output_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"total_tokens":1,"price":{"input":1.0,"output":1.0,"cache_read":1.0}}"#;
+    let invalid = format!("{valid}\n\n   \n{{\"source\":\"codex\",\"note\":\"SECRET_BATCH_LINE\"");
+    let output = run(&["cost", "--jsonl"], Some(&invalid));
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("line 4"));
+    assert!(!stderr.contains("SECRET_BATCH_LINE"));
+    assert!(!stderr.contains("panicked"));
+
+    let duplicate_price = r#"{"source":"codex","input_tokens":1,"output_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"total_tokens":1,"price":{"input":1.0,"output":1.0,"cache_read":1.0,"input":2.0}}"#;
+    let input = format!("{valid}\n\n{duplicate_price}\n");
+    let output = run(&["cost", "--jsonl"], Some(&input));
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("line 3"));
+    assert!(stderr.contains("duplicate"));
+    assert!(!stderr.contains("2.0"));
+
+    // Four maximum supported token totals fit; the fifth overflows on that line.
+    let huge = r#"{"source":"codex","input_tokens":2305843009213693951,"output_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"total_tokens":2305843009213693951,"price":{"input":0.0,"output":0.0,"cache_read":0.0}}"#;
+    let input = format!("{huge}\n{huge}\n{huge}\n{huge}\n{huge}\n");
+    let output = run(&["cost", "--jsonl"], Some(&input));
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("line 5"));
+    assert!(stderr.contains("overflow"));
+    assert!(!stderr.contains("2305843009213693951"));
+    assert!(!stderr.contains("panicked"));
+}
+
+#[test]
+fn single_pricing_lookup_prefers_inline_price_and_distinguishes_missing() {
+    let pricing = fixture("pricing.json");
+    let lookup = r#"{"source":"codex","model_id":"zhipuai-coding-plan/glm-5.3-flash","input_tokens":1000,"output_tokens":200,"cache_read_tokens":400,"cache_write_tokens":100,"total_tokens":1300}"#;
+    let output = stdout_json(&run(&["cost", "--pricing", &pricing], Some(lookup)));
+    assert_close(output["total"].as_f64().unwrap(), 0.000864);
+    assert_eq!(output["currency"], "USD");
+    assert!(output.get("fx_rate").is_none());
+
+    let inline = r#"{"source":"claude","model_id":"GLM-5.3-Flash","input_tokens":500,"output_tokens":200,"cache_read_tokens":400,"cache_write_tokens":100,"total_tokens":1300,"price":{"input":2.0,"output":10.0,"cache_read":0.5}}"#;
+    let output = stdout_json(&run(&["cost", "--pricing", &pricing], Some(inline)));
+    assert_eq!(output["total"], 0.0036);
+
+    let unknown = r#"{"source":"codex","model_id":"SECRET_UNKNOWN_MODEL_VALUE","input_tokens":1,"output_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"total_tokens":1}"#;
+    let output = run(&["cost", "--pricing", &pricing], Some(unknown));
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("no price found"));
+    assert!(!stderr.contains("SECRET_UNKNOWN_MODEL_VALUE"));
+
+    let no_price_or_table = r#"{"source":"codex","input_tokens":1,"output_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"total_tokens":1}"#;
+    let output = run(&["cost"], Some(no_price_or_table));
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn pricing_accepts_repository_defaults_metadata_and_legacy_cny_is_ignored() {
+    let public_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../public/pricing-defaults.json");
+    let input = r#"{"source":"codex","model_id":"claude-fable-5","input_tokens":1000000,"output_tokens":1000000,"cache_read_tokens":0,"cache_write_tokens":0,"total_tokens":2000000}"#;
+    let output = stdout_json(&run(
+        &["cost", "--pricing", &public_path.to_string_lossy()],
+        Some(input),
+    ));
+    assert_close(output["total"].as_f64().unwrap(), 60.0);
+    assert_close(output["parts"]["non_cache_input"].as_f64().unwrap(), 10.0);
+    assert_close(output["parts"]["output"].as_f64().unwrap(), 50.0);
 }
