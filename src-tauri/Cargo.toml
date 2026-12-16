@@ -20,6 +20,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 yaml_serde = "0.10"
+agenthud-core = { path = "../crates/agenthud-core" }
 tauri = { version = "2", features = ["macos-private-api", "tray-icon", "image-png", "protocol-asset"] }
 tauri-plugin-opener = "2"
 # 单实例：第二次启动只唤醒已有窗口，避免两份进程抢全局快捷键

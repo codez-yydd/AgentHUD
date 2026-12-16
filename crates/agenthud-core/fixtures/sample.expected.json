@@ -1,0 +1,21 @@
+{
+  "currency": "USD",
+  "total": 7.32,
+  "parts": {
+    "non_cache_input": 3.0,
+    "cache_read": 0.12,
+    "cache_write": 0.45,
+    "output": 3.75
+  },
+  "fx_rate": 7.2,
+  "cny": {
+    "currency": "CNY",
+    "total": 52.704,
+    "parts": {
+      "non_cache_input": 21.6,
+      "cache_read": 0.864,
+      "cache_write": 3.24,
+      "output": 27.0
+    }
+  }
+}

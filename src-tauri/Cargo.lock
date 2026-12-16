@@ -56,6 +56,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "agenthud-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7181,6 +7189,7 @@ name = "zai-floating-monitor"
 version = "2.2.0"
 dependencies = [
  "aes-gcm",
+ "agenthud-core",
  "arboard",
  "async-imap",
  "base64 0.22.1",

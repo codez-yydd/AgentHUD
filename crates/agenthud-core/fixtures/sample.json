@@ -1,0 +1,13 @@
+{
+  "source": "claude",
+  "input_tokens": 1000000,
+  "output_tokens": 250000,
+  "cache_read_tokens": 400000,
+  "cache_write_tokens": 0,
+  "total_tokens": 1800000,
+  "price": {
+    "input": 3.0,
+    "output": 15.0,
+    "cache_read": 0.3
+  }
+}

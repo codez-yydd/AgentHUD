@@ -4,29 +4,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// 单个模型的三项单价（USD/百万 token）。
-/// 注：input_tokens 已包含 cache_read_tokens，计费时缓存读部分单独按缓存价计算，
-/// 因此非缓存输入 = input_tokens - cache_read_tokens。
-/// 人民币不再单独存价：展示/计费时按「美元价 × 当前汇率」实时折算。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ModelPrice {
-    pub input: f64,
-    pub output: f64,
-    pub cache_read: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_write: Option<f64>,
-}
-
-impl Default for ModelPrice {
-    fn default() -> Self {
-        Self {
-            input: 0.0,
-            output: 0.0,
-            cache_read: 0.0,
-            cache_write: None,
-        }
-    }
-}
+// 计费纯计算（含 ModelPrice 序列化契约）由独立 agenthud-core 提供，桌面
+// 继续从这里取同一份 API；请勿在本文件另写公式。
+pub use agenthud_core::pricing::{
+    price_cost, price_cost_and_parts, source_is_separate, ModelPrice, PriceCostParts,
+};
 
 /// 完整价格配置：只存美元价（人民币按汇率自动折算，不再手工维护两套价格）。
 /// 兼容旧版 pricing.json：其中已废弃的 cny 字段会被 serde 忽略，不影响解析。
@@ -278,116 +260,6 @@ fn load_defaults() -> PricingDefaults {
         version: String::new(),
         usd: BTreeMap::new(),
     })
-}
-
-/// 按单价折算一次请求的花费（USD；单价是「每百万 token」）。
-///
-/// `separate` 指该来源的 `input_tokens` 是否**不含**缓存读写（claude / kimi）：
-/// - included 源（zcode / codex / dsh / opencode / minimaxcode）：input 已含
-///   缓存读，非缓存输入 = input − cache_read − cache_write；
-/// - separate 源：input 本身就是非缓存输入，缓存写取「总量差」与显式列的大者。
-///
-/// 抽成自由函数是为了让计费公式只有一处定义：`cost_for_source` 折算本地价格表
-/// 用它、`equivalent_costs` 折算内置参考价也用它，两边不会算歪。
-struct PriceCostWeights {
-    non_cache_input: f64,
-    cache_read: f64,
-    cache_write: f64,
-    output: f64,
-}
-
-/// 与 `price_cost` 同一口径的四项估算费用（USD，已按每百万 token 折算）。
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub(crate) struct PriceCostParts {
-    pub non_cache_input: f64,
-    pub cache_read: f64,
-    pub cache_write: f64,
-    pub output: f64,
-}
-
-fn price_cost_weights(
-    separate: bool,
-    price: &ModelPrice,
-    input_tokens: i64,
-    output_tokens: i64,
-    cache_read_tokens: i64,
-    cache_write_tokens: i64,
-    total_tokens: i64,
-) -> PriceCostWeights {
-    let cache_write = if separate {
-        (total_tokens - input_tokens - output_tokens - cache_read_tokens)
-            .max(cache_write_tokens)
-            .max(0)
-    } else {
-        cache_write_tokens.max(0)
-    };
-    let non_cache_input = if separate {
-        input_tokens.max(0)
-    } else {
-        (input_tokens - cache_read_tokens - cache_write).max(0)
-    } as f64;
-    PriceCostWeights {
-        non_cache_input: non_cache_input * price.input,
-        cache_read: cache_read_tokens as f64 * price.cache_read,
-        cache_write: cache_write as f64 * price.cache_write.unwrap_or(price.input),
-        output: output_tokens as f64 * price.output,
-    }
-}
-
-/// 返回同一次请求的总额与四项估算费用。两项都从同一组权重派生，保证
-/// 「分项合计」与聚合后的总估算使用完全相同的计费口径。
-pub(crate) fn price_cost_and_parts(
-    separate: bool,
-    price: &ModelPrice,
-    input_tokens: i64,
-    output_tokens: i64,
-    cache_read_tokens: i64,
-    cache_write_tokens: i64,
-    total_tokens: i64,
-) -> (f64, PriceCostParts) {
-    let weights = price_cost_weights(
-        separate,
-        price,
-        input_tokens,
-        output_tokens,
-        cache_read_tokens,
-        cache_write_tokens,
-        total_tokens,
-    );
-    // Keep the original addition order and single division for the total.
-    let total = (weights.non_cache_input
-        + weights.output
-        + weights.cache_read
-        + weights.cache_write)
-        / 1_000_000.0;
-    let parts = PriceCostParts {
-        non_cache_input: weights.non_cache_input / 1_000_000.0,
-        cache_read: weights.cache_read / 1_000_000.0,
-        cache_write: weights.cache_write / 1_000_000.0,
-        output: weights.output / 1_000_000.0,
-    };
-    (total, parts)
-}
-
-pub(crate) fn price_cost(
-    separate: bool,
-    price: &ModelPrice,
-    input_tokens: i64,
-    output_tokens: i64,
-    cache_read_tokens: i64,
-    cache_write_tokens: i64,
-    total_tokens: i64,
-) -> f64 {
-    price_cost_and_parts(
-        separate,
-        price,
-        input_tokens,
-        output_tokens,
-        cache_read_tokens,
-        cache_write_tokens,
-        total_tokens,
-    )
-    .0
 }
 
 /// 等价花费：同一组 token 在**调用方指定**的参考模型上的折算价。
@@ -2085,5 +1957,101 @@ mod cost_parts_tests {
         assert!(tiny_parts.output > 0.0);
         close(parts_total(&tiny_parts), tiny_total);
         close(price_cost(false, &tiny, 2, 1, 1, 0, 3), 3.5e-12);
+    }
+
+    #[derive(serde::Deserialize)]
+    struct SharedCliFixture {
+        source: String,
+        input_tokens: i64,
+        output_tokens: i64,
+        cache_read_tokens: i64,
+        cache_write_tokens: i64,
+        total_tokens: i64,
+        price: ModelPrice,
+    }
+
+    struct SharedCliUsage {
+        model_id: String,
+        input_tokens: i64,
+        output_tokens: i64,
+        cache_read_tokens: i64,
+        cache_write_tokens: i64,
+        total_tokens: i64,
+    }
+
+    impl crate::Billable for SharedCliUsage {
+        fn model_id(&self) -> &str {
+            &self.model_id
+        }
+        fn input_tokens(&self) -> i64 {
+            self.input_tokens
+        }
+        fn output_tokens(&self) -> i64 {
+            self.output_tokens
+        }
+        fn cache_read_tokens(&self) -> i64 {
+            self.cache_read_tokens
+        }
+        fn cache_write_tokens(&self) -> i64 {
+            self.cache_write_tokens
+        }
+        fn total_tokens(&self) -> i64 {
+            self.total_tokens
+        }
+    }
+
+    #[test]
+    fn shared_cli_fixture_matches_desktop_cost_parts_and_expected_json() {
+        // The independent CLI integration test and this real desktop API test
+        // consume the same input and expected result files.
+        let fixture: SharedCliFixture = serde_json::from_str(include_str!(
+            "../../crates/agenthud-core/fixtures/sample.json"
+        ))
+        .expect("shared CLI fixture parses");
+        let expected: serde_json::Value = serde_json::from_str(include_str!(
+            "../../crates/agenthud-core/fixtures/sample.expected.json"
+        ))
+        .expect("shared expected JSON parses");
+        assert_eq!(fixture.source, "claude");
+        assert!(fixture.price.cache_write.is_none());
+        assert_eq!(fixture.cache_write_tokens, 0);
+
+        let mut prices = BTreeMap::new();
+        prices.insert("synthetic-fixture".to_string(), fixture.price.clone());
+        let usage = SharedCliUsage {
+            model_id: "synthetic-fixture".to_string(),
+            input_tokens: fixture.input_tokens,
+            output_tokens: fixture.output_tokens,
+            cache_read_tokens: fixture.cache_read_tokens,
+            cache_write_tokens: fixture.cache_write_tokens,
+            total_tokens: fixture.total_tokens,
+        };
+        let (total, parts) =
+            crate::priced_cost_parts_for_source(&usage, &prices, &fixture.source)
+                .expect("fixture price is explicitly provided");
+        close(total, expected["total"].as_f64().expect("expected total"));
+        for (name, part) in [
+            ("non_cache_input", parts.non_cache_input),
+            ("cache_read", parts.cache_read),
+            ("cache_write", parts.cache_write),
+            ("output", parts.output),
+        ] {
+            close(part, expected["parts"][name].as_f64().expect("expected part"));
+        }
+        close(parts.cache_write, 0.45); // omitted cache-write price -> input price
+
+        let separate = crate::pricing::source_is_separate(&fixture.source);
+        let (direct_total, direct_parts) = price_cost_and_parts(
+            separate,
+            &fixture.price,
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cache_read_tokens,
+            usage.cache_write_tokens,
+            usage.total_tokens,
+        );
+        close(direct_total, total);
+        assert_eq!(direct_parts, parts);
+        close(price_cost(separate, &fixture.price, usage.input_tokens, usage.output_tokens, usage.cache_read_tokens, usage.cache_write_tokens, usage.total_tokens), total);
     }
 }

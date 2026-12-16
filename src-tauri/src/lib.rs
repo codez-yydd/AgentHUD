@@ -185,7 +185,7 @@ pub(crate) fn priced_cost_parts_for_source<B: Billable>(
     map: &BTreeMap<String, ModelPrice>,
     source: &str,
 ) -> Option<(f64, pricing::PriceCostParts)> {
-    let separate = matches!(source, "claude" | "kimi");
+    let separate = pricing::source_is_separate(source);
     // 计费公式本体与分项都来自 pricing::price_cost_and_parts（同一组权重）。
     let lookup = |p: &ModelPrice| {
         pricing::price_cost_and_parts(
@@ -3676,7 +3676,7 @@ fn get_equivalent_costs(
     cache_write_tokens: i64,
     total_tokens: i64,
 ) -> Vec<pricing::EquivalentCost> {
-    let separate = matches!(source.as_str(), "claude" | "kimi");
+    let separate = pricing::source_is_separate(&source);
     pricing::equivalent_costs(
         &model_ids,
         separate,

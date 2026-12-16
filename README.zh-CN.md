@@ -202,6 +202,35 @@ python3 app.py
 
 </details>
 
+## 只读费用 CLI（开放核心预览）
+
+独立的 [`crates/agenthud-core`](crates/agenthud-core/) crate 提供共享计费计算和首个可运行的只读命令 `agenthud-cli`。它从 stdin 或文件读取单个用量 JSON 对象，使用你手动提供的 **USD/百万 Token** 单价，输出估算费用的 JSON。它不使用 Tauri、凭据、网络、账号文件或桌面数据库；不会自动获取、猜测或保存价格。结果是估算，不是服务商账单。
+
+首次检出时，先拉取独立 CLI 的锁定依赖一次（此命令需要访问软件源；依赖已缓存时可跳过）：
+
+```sh
+cargo fetch --locked --manifest-path crates/agenthud-core/Cargo.toml
+```
+
+随后在仓库根目录执行以下只读示例和检查；样本为合成数据：
+
+```sh
+cargo run --manifest-path crates/agenthud-core/Cargo.toml --offline --bin agenthud-cli -- cost --file crates/agenthud-core/fixtures/sample.json --fx 7.2
+cargo run --manifest-path crates/agenthud-core/Cargo.toml --offline --bin agenthud-cli -- cost < crates/agenthud-core/fixtures/sample.json
+cargo build --manifest-path crates/agenthud-core/Cargo.toml --offline --bin agenthud-cli
+cargo test --manifest-path crates/agenthud-core/Cargo.toml --offline
+```
+
+[样本输入](crates/agenthud-core/fixtures/sample.json)和[预期输出](crates/agenthud-core/fixtures/sample.expected.json)由 CLI 集成测试与桌面计费测试共同使用。`--fx RATE` 可选（USD→CNY）：顶层 `total` 和 `parts` 始终为美元，`--fx` 另外添加 `fx_rate`，以及带换算后总额和分项的 `cny` 对象。
+
+输入与单位：
+
+- 输入为一个 JSON **对象**：`source`、`input_tokens`、`output_tokens`、`cache_read_tokens`、`cache_write_tokens`、`total_tokens` 和 `price` 对象。Token 数为非负整数，单位为服务商 Token；单价单位为 USD/1,000,000 Token。
+- `source` 可取 `zcode`、`codex`、`claude`、`kimi`、`dsh`、`opencode`、`minimaxcode`、`copilot`、`gemini`。Claude/Kimi 使用 **separate** 口径：`input_tokens` 是非缓存输入，缓存写 Token 为 `max(cache_write_tokens, total_tokens - input_tokens - output_tokens - cache_read_tokens, 0)`。其余来源使用 **included** 口径：`input_tokens` 已包含缓存读写，非缓存输入为 `max(input_tokens - cache_read_tokens - cache_write_tokens, 0)`。
+- `price.input`、`price.output` 和 `price.cache_read` 必填；省略 `price.cache_write`（或设为 `null`）时回退到 `price.input`；显式零价有效。顶层和 `price` 都必须是 JSON 对象。
+- 输出 JSON 包含 `currency: "USD"`、`total`，以及 `parts` 下的 `non_cache_input`、`cache_read`、`cache_write`、`output`。输出不做舍入，使用与 AgentHUD 桌面端相同的共享函数计算，属于估算值。
+- JSON 格式错误、未知/拼错/重复字段、位置数组、未知来源、负数或非有限值、不支持的 Token 数及计算溢出都会以非零状态退出，并在 stderr 给出简短消息，不回显输入值。完整字段说明见 `agenthud-cli cost --help`；在 `--` 之后，`--help` 这类名字按文件名处理。
+
 ## 从源码构建
 
 桌面端使用 Tauri 2、Rust、React 19、TypeScript、Vite 7、Tailwind CSS 4 和 SQLite。准备 Node.js 20.19+（20.x）或 22.12+、npm、Rust stable 以及 [Tauri 系统依赖](https://v2.tauri.app/start/prerequisites/)。在仓库根目录执行以下命令。

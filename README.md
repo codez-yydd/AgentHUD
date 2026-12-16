@@ -202,6 +202,35 @@ Open **Skin center → ZCode** for the independent session overlay, desktop pet,
 
 </details>
 
+## Read-only cost CLI (open-core preview)
+
+The independent [`crates/agenthud-core`](crates/agenthud-core/) crate contains the shared pricing calculation and the first runnable `agenthud-cli` read-only command. It takes one usage JSON object from stdin or a file, uses prices you supply as **USD per 1,000,000 tokens**, and prints estimated JSON cost. It does not use Tauri, credentials, the network, account files or the desktop database. Prices are supplied by hand: nothing is fetched, guessed or saved. This is an estimate, not a provider invoice.
+
+On the first checkout, fetch the independent CLI's locked dependencies once (this command needs registry access; skip it if they are already cached):
+
+```sh
+cargo fetch --locked --manifest-path crates/agenthud-core/Cargo.toml
+```
+
+Then run these read-only examples and checks from the repository root; the sample is synthetic:
+
+```sh
+cargo run --manifest-path crates/agenthud-core/Cargo.toml --offline --bin agenthud-cli -- cost --file crates/agenthud-core/fixtures/sample.json --fx 7.2
+cargo run --manifest-path crates/agenthud-core/Cargo.toml --offline --bin agenthud-cli -- cost < crates/agenthud-core/fixtures/sample.json
+cargo build --manifest-path crates/agenthud-core/Cargo.toml --offline --bin agenthud-cli
+cargo test --manifest-path crates/agenthud-core/Cargo.toml --offline
+```
+
+The [sample input](crates/agenthud-core/fixtures/sample.json) and [expected output](crates/agenthud-core/fixtures/sample.expected.json) are shared by the CLI integration test and a desktop pricing test. `--fx RATE` is optional (USD→CNY): the top-level `total` and `parts` always stay in USD, and `--fx` adds `fx_rate` plus a `cny` object containing the converted total and parts.
+
+Input and units:
+
+- The input is one JSON **object**: `source`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `total_tokens`, and a `price` object. Token counts are non-negative integers in provider token units. Prices are USD per 1,000,000 tokens.
+- `source` is one of `zcode`, `codex`, `claude`, `kimi`, `dsh`, `opencode`, `minimaxcode`, `copilot`, `gemini`. Claude/Kimi use **separate** input: `input_tokens` is non-cache input, and cache-write tokens are `max(cache_write_tokens, total_tokens - input_tokens - output_tokens - cache_read_tokens, 0)`. Other sources use **included** input: `input_tokens` includes cache read/write, so non-cache input is `max(input_tokens - cache_read_tokens - cache_write_tokens, 0)`.
+- `price.input`, `price.output` and `price.cache_read` are required. Omitting `price.cache_write` (or setting it to `null`) uses `price.input`; explicitly zero prices are valid. Both the top level and `price` must be JSON objects.
+- Output JSON has `currency: "USD"`, `total`, and `parts` with `non_cache_input`, `cache_read`, `cache_write`, and `output`. Values are unrounded estimates computed by the same shared function used by AgentHUD's desktop app.
+- Malformed JSON, unknown/misspelled/duplicate fields, positional arrays, unknown sources, negative or non-finite values, unsupported token counts and computation overflow exit non-zero with a short stderr message that does not echo input values. Run `agenthud-cli cost --help` for the complete field help; after `--`, a name such as `--help` is treated as a file name.
+
 ## Build from source
 
 The desktop app uses Tauri 2, Rust, React 19, TypeScript, Vite 7, Tailwind CSS 4 and SQLite. Install Node.js 20.19+ on the 20.x line or 22.12+, npm, stable Rust and the [Tauri system dependencies](https://v2.tauri.app/start/prerequisites/). From the repository root, run the following commands.
