@@ -239,121 +239,11 @@ pub(crate) fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// 在指定本地日期内按分钟找第一个可表示的本地时刻。
-/// DST 可能让 00:00 不存在或重复；最多找 24 小时，找不到返回 None。
-fn first_valid_day_start<F>(date: chrono::NaiveDate, mut resolve: F) -> Option<i64>
-where
-    F: FnMut(chrono::NaiveDateTime) -> Option<i64>,
-{
-    for minute in 0..(24_u32 * 60) {
-        let Some(time) = chrono::NaiveTime::from_hms_opt(minute / 60, minute % 60, 0) else {
-            continue;
-        };
-        if let Some(ms) = resolve(date.and_time(time)) {
-            return Some(ms);
-        }
-    }
-    None
-}
-
-/// 候选时间戳逐一转回本地并严格匹配请求的 naive 时间，再取最小有效值。
-/// 时区库可能为夏令时切换返回伪候选（转回后日期/分钟不同），必须过滤。
-fn earliest_matching_candidate<I, F>(
-    naive: chrono::NaiveDateTime,
-    candidates: I,
-    local_naive_at: F,
-) -> Option<i64>
-where
-    I: IntoIterator<Item = i64>,
-    F: Fn(i64) -> Option<chrono::NaiveDateTime>,
-{
-    candidates
-        .into_iter()
-        .filter(|ms| local_naive_at(*ms) == Some(naive))
-        .min()
-}
-
-/// 把本地 naive 时间解析成毫秒：重复时间取最早有效时间戳；缺失或只有
-/// 伪候选时返回 None。
-pub(crate) fn local_datetime_ms(naive: chrono::NaiveDateTime) -> Option<i64> {
-    use chrono::TimeZone as _;
-    let local_naive_at = |ms| {
-        chrono::Local
-            .timestamp_millis_opt(ms)
-            .single()
-            .map(|dt| dt.naive_local())
-    };
-    match chrono::Local.from_local_datetime(&naive) {
-        chrono::LocalResult::Single(dt) => {
-            earliest_matching_candidate(naive, [dt.timestamp_millis()], local_naive_at)
-        }
-        chrono::LocalResult::Ambiguous(a, b) => earliest_matching_candidate(
-            naive,
-            [a.timestamp_millis(), b.timestamp_millis()],
-            local_naive_at,
-        ),
-        chrono::LocalResult::None => None,
-    }
-}
-
-/// 整天被本地日历跳过时，最多向后寻找的可表示日数（避免异常时区数据导致
-/// 无界扫描）。
-const DAY_START_LOOKAHEAD_DAYS: usize = 7;
-
-/// 从指定日期起找最早的可表示日界；若整天被跳过，则按后续可表示日的开始
-/// 作为分界，最多向后看 DAY_START_LOOKAHEAD_DAYS 天。
-fn local_day_start_on_or_after<F>(
-    mut date: chrono::NaiveDate,
-    mut resolve: F,
-) -> Option<i64>
-where
-    F: FnMut(chrono::NaiveDateTime) -> Option<i64>,
-{
-    for _ in 0..=DAY_START_LOOKAHEAD_DAYS {
-        if let Some(ms) = first_valid_day_start(date, &mut resolve) {
-            return Some(ms);
-        }
-        date = date.succ_opt()?;
-    }
-    None
-}
-
-/// 指定本地日期最早可表示的日界；整天被跳过时返回 None。
-pub(crate) fn local_day_start_on_date(date: chrono::NaiveDate) -> Option<i64> {
-    first_valid_day_start(date, local_datetime_ms)
-}
-
-/// 从指定本地日期起第一个可表示的日界；整天被跳过时向后有界查找。
-pub(crate) fn local_day_start_on_or_after_date(date: chrono::NaiveDate) -> Option<i64> {
-    local_day_start_on_or_after(date, local_datetime_ms)
-}
-
-/// 本地自然日 0 点（毫秒）。DST 让 00:00 不存在时用当天第一个可表示时刻
-/// （而非把区间退化成最近 24h）；找不到才回退 `now_ms`，不会无限循环。
-pub(crate) fn local_day_start(now_ms: i64) -> i64 {
-    use chrono::TimeZone as _;
-    let Some(now) = chrono::Local.timestamp_millis_opt(now_ms).single() else {
-        return now_ms;
-    };
-    local_day_start_on_date(now.date_naive()).unwrap_or(now_ms)
-}
-
-/// 本地自然日 days_ago 天前的开始（毫秒）。先按本地日期 `checked_sub_days`
-/// 做日历回退（不能按固定 24 小时毫秒回退），再找当天最早可表示时刻；整天
-/// 被跳过时向后取下一可表示日的开始。日期越界/找不到可表示日时回退 `now_ms`。
-pub(crate) fn local_day_start_days_ago(now_ms: i64, days_ago: u32) -> i64 {
-    use chrono::TimeZone as _;
-    let Some(now) = chrono::Local.timestamp_millis_opt(now_ms).single() else {
-        return now_ms;
-    };
-    let Some(date) = now
-        .date_naive()
-        .checked_sub_days(chrono::Days::new(u64::from(days_ago)))
-    else {
-        return now_ms;
-    };
-    local_day_start_on_or_after_date(date).unwrap_or(now_ms)
-}
+/// 本地自然日/本地 naive 解析统一由 `local_day` 提供；保留本模块既有接口。
+pub(crate) use crate::local_day::{
+    local_datetime_ms, local_day_start, local_day_start_days_ago,
+    local_day_start_on_date, local_day_start_on_or_after_date,
+};
 
 /// 生产端：托盘标题线程每次算完覆盖写一份（`now` 由本函数取，保证
 /// 新鲜度判定与写入时刻一致）。
@@ -477,9 +367,30 @@ pub(crate) fn sync_source(name: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::local_day::earliest_roundtrip_candidate as earliest_matching_candidate;
     use std::sync::Mutex as TestMutex;
 
     static TEST_STATE_LOCK: TestMutex<()> = TestMutex::new(());
+
+    fn first_valid_day_start<F>(
+        date: chrono::NaiveDate,
+        mut resolve: F,
+    ) -> Option<i64>
+    where
+        F: FnMut(chrono::NaiveDateTime) -> Option<i64>,
+    {
+        crate::local_day::first_valid_day_start_with(date, &mut resolve)
+    }
+
+    fn local_day_start_on_or_after<F>(
+        date: chrono::NaiveDate,
+        mut resolve: F,
+    ) -> Option<i64>
+    where
+        F: FnMut(chrono::NaiveDateTime) -> Option<i64>,
+    {
+        crate::local_day::day_start_on_or_after_with(date, &mut resolve)
+    }
 
     fn lock_test_state() -> std::sync::MutexGuard<'static, ()> {
         TEST_STATE_LOCK
@@ -670,6 +581,21 @@ mod tests {
         assert_eq!(local_day_start_days_ago(now, 0), local_day_start(now));
         assert_eq!(local_day_start_days_ago(i64::MIN, 1), i64::MIN);
         assert_eq!(local_day_start_days_ago(now, u32::MAX), now);
+    }
+
+    #[test]
+    fn local_day_start_extremes_do_not_panic() {
+        use chrono::{DateTime, Utc};
+        let max_ms = DateTime::<Utc>::MAX_UTC
+            .timestamp_millis()
+            .saturating_sub(1);
+        let min_ms = DateTime::<Utc>::MIN_UTC
+            .timestamp_millis()
+            .saturating_add(1);
+        let _ = local_day_start(max_ms);
+        let _ = local_day_start(min_ms);
+        let _ = local_day_start_days_ago(max_ms, 6);
+        let _ = local_day_start_days_ago(min_ms, 6);
     }
 
     /// 伪候选必须转回本地严格匹配请求的 naive datetime；真重复候选取较早。

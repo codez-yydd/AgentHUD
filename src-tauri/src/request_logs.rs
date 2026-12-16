@@ -29,7 +29,7 @@
 //! step; a query pinned to one remote device (device filter) skips the local
 //! lane entirely and triggers no import.
 
-use chrono::{Datelike, TimeZone};
+use chrono::Datelike;
 use rusqlite::{params, Connection, OpenFlags};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -821,7 +821,7 @@ fn remote_bucket_key(
     // 的兼容分支。
     if let Ok(ms) = label.parse::<i64>() {
         if ms > 0 {
-            let dt = chrono::Local.timestamp_millis_opt(ms).single()?;
+            let dt = crate::local_day::local_naive_at(ms)?;
             return Some(if bucket == "hour" {
                 dt.format("%Y-%m-%dT%H").to_string()
             } else {
@@ -832,13 +832,11 @@ fn remote_bucket_key(
     if to_ms <= from_ms {
         return None;
     }
-    let from_dt = chrono::Local.timestamp_millis_opt(from_ms).single()?;
-    let last_dt = chrono::Local
-        .timestamp_millis_opt(to_ms.checked_sub(1)?)
-        .single()?;
+    let from_dt = crate::local_day::local_naive_at(from_ms)?;
+    let last_dt = crate::local_day::local_naive_at(to_ms.checked_sub(1)?)?;
     if bucket == "hour" {
         let hour = parse_legacy_hour(label)?;
-        let date = last_dt.date_naive();
+        let date = last_dt.date();
         let start = earliest_local_hour_start(date, hour)?;
         if start >= to_ms {
             return None;
@@ -848,15 +846,12 @@ fn remote_bucket_key(
             return Some(key);
         }
         return hour_occurs_in_window(date, hour, from_ms, to_ms, |ms| {
-            chrono::Local
-                .timestamp_millis_opt(ms)
-                .single()
-                .map(|dt| (dt.date_naive(), dt.hour()))
+            crate::local_day::local_naive_at(ms).map(|dt| (dt.date(), dt.hour()))
         })
         .then_some(key);
     }
     let (month, day) = parse_legacy_month_day(label)?;
-    let last_date = last_dt.date_naive();
+    let last_date = last_dt.date();
     let mut year = last_date.year();
     if (month, day) > (last_date.month(), last_date.day()) {
         year = year.checked_sub(1)?;
@@ -886,6 +881,43 @@ fn remote_bucket_key(
     None
 }
 
+/// 远端单次查询上限与「全部」档最大分片数。
+const REMOTE_USAGE_MAX_WINDOW_MS: i64 = 399 * 86_400_000;
+const REMOTE_USAGE_MAX_CHUNKS: usize = 5;
+
+/// 远端用量查询分片：from > 0 时从 from 向后推，否则从 to 向 0 回退。
+/// 分片边界使用饱和运算，避免极值时间溢出；只生成有效的半开窗口。
+fn remote_usage_windows(from_ms: i64, to_ms: i64) -> Vec<(i64, i64)> {
+    let mut windows = Vec::new();
+    if from_ms > 0 {
+        let mut start = from_ms;
+        while start < to_ms && windows.len() < REMOTE_USAGE_MAX_CHUNKS {
+            let end = start
+                .saturating_add(REMOTE_USAGE_MAX_WINDOW_MS)
+                .min(to_ms);
+            if end <= start {
+                break;
+            }
+            windows.push((start, end));
+            start = end;
+        }
+    } else if to_ms > 0 {
+        let mut end = to_ms;
+        for _ in 0..REMOTE_USAGE_MAX_CHUNKS {
+            let start = end.saturating_sub(REMOTE_USAGE_MAX_WINDOW_MS).max(0);
+            if start >= end {
+                break;
+            }
+            windows.push((start, end));
+            if start == 0 {
+                break;
+            }
+            end = start;
+        }
+    }
+    windows
+}
+
 /// 合并同步服务上其他设备的用量：summary 累加 overall；成本按 by_model
 /// 逐模型乘价；命中率分子分母按来源口径累计。服务端单次查询有 400 天
 /// 上限，「全部」档按 399 天从近到远分片；趋势标签兼容新版 epoch 毫秒
@@ -912,27 +944,7 @@ fn merge_remote_usage(
     // 服务端单次查询有 400 天上限（历史数据可能更早）：「全部」档按
     // 399 天一段从近到远分片，遇到空窗口即停；7d/30d/当天仍是单次。
     // 分片是半开区间，边界不重叠、不会双计。
-    const MAX_WINDOW_MS: i64 = 399 * 86_400_000;
-    const MAX_CHUNKS: usize = 5;
-    let mut windows: Vec<(i64, i64)> = Vec::new();
-    if from_ms > 0 {
-        let mut start = from_ms;
-        while start < to_ms && windows.len() < MAX_CHUNKS {
-            let end = (start + MAX_WINDOW_MS).min(to_ms);
-            windows.push((start, end));
-            start = end;
-        }
-    } else {
-        let mut end = to_ms;
-        for _ in 0..MAX_CHUNKS {
-            let start = (end - MAX_WINDOW_MS).max(0);
-            windows.push((start, end));
-            if start == 0 {
-                break;
-            }
-            end = start;
-        }
-    }
+    let windows = remote_usage_windows(from_ms, to_ms);
 
     for (from, to) in windows {
         let request = crate::sync::RemoteUsageRequest {
@@ -1871,12 +1883,12 @@ fn earliest_local_hour_start(date: chrono::NaiveDate, hour: u32) -> Option<i64> 
 /// 自然日；all → 最近 24 个月（含当月）。所有边界都取真实日历起点，
 /// 不用固定小时 / 24 小时 / 30 天毫秒数兜底；极值无法解析时返回空列表。
 fn expected_usage_buckets(bucket: &str, from_ms: i64, to_ms: i64) -> Vec<(String, i64, i64)> {
-    let Some(from_dt) = chrono::Local.timestamp_millis_opt(from_ms).single() else {
+    let Some(from_dt) = crate::local_day::local_naive_at(from_ms) else {
         return Vec::new();
     };
     match bucket {
         "hour" => {
-            let date = from_dt.date_naive();
+            let date = from_dt.date();
             let Some(next_day) = date
                 .succ_opt()
                 .and_then(crate::today_usage::local_day_start_on_or_after_date)
@@ -1901,12 +1913,12 @@ fn expected_usage_buckets(bucket: &str, from_ms: i64, to_ms: i64) -> Vec<(String
             out
         }
         "day" => {
-            let Some(to_dt) = chrono::Local.timestamp_millis_opt(to_ms).single() else {
+            let Some(to_dt) = crate::local_day::local_naive_at(to_ms) else {
                 return Vec::new();
             };
             let mut out = Vec::new();
-            let mut date = from_dt.date_naive();
-            let last = to_dt.date_naive();
+            let mut date = from_dt.date();
+            let last = to_dt.date();
             while date <= last && out.len() < 400 {
                 if let Some(start) = crate::today_usage::local_day_start_on_date(date) {
                     let end = date
@@ -1922,7 +1934,7 @@ fn expected_usage_buckets(bucket: &str, from_ms: i64, to_ms: i64) -> Vec<(String
             out
         }
         "month" => {
-            let Some(to_dt) = chrono::Local.timestamp_millis_opt(to_ms).single() else {
+            let Some(to_dt) = crate::local_day::local_naive_at(to_ms) else {
                 return Vec::new();
             };
             // 从 to 所在月倒推共 24 个月（含当月）；更早的月份不占位，
@@ -2368,25 +2380,40 @@ fn finalize_group_rows(
     ModelUsageGroupList { rows, truncated }
 }
 
+/// 热力图 / 速度展示的窗口跨度上限。
+const HEAT_MAX_SPAN_MS: i64 = 8 * 86_400_000;
+const SPEED_MAX_SPAN_MS: i64 = 31 * 86_400_000;
+
+fn window_within(from_ms: i64, to_ms: i64, max_span_ms: i64) -> bool {
+    to_ms >= from_ms
+        && to_ms
+            .checked_sub(from_ms)
+            .is_some_and(|span| span <= max_span_ms)
+}
+
 /// 窗口跨度不超过 8 天时才提供时段热力图（「今日」1 行、「近 7 天」7 行；
 /// 「近 30 天」与「全部」返回 false → heat 为 None）。
 fn should_include_heat(from_ms: i64, to_ms: i64) -> bool {
-    to_ms >= from_ms && (to_ms - from_ms) <= 8 * 86_400_000
+    window_within(from_ms, to_ms, HEAT_MAX_SPAN_MS)
+}
+
+fn should_include_speed(from_ms: i64, to_ms: i64) -> bool {
+    window_within(from_ms, to_ms, SPEED_MAX_SPAN_MS)
 }
 
 /// 窗口覆盖的本地自然日列表 "YYYY-MM-DD"（旧→新）。
 /// 半开区间 [from_ms, to_ms) 用 to_ms - 1 落定末日，避免次日 00:00 多算一天。
 fn heat_days_for_window(from_ms: i64, to_ms: i64) -> Vec<String> {
-    let Some(from_dt) = chrono::Local.timestamp_millis_opt(from_ms).single() else {
+    let Some(from_dt) = crate::local_day::local_naive_at(from_ms) else {
         return Vec::new();
     };
     let end_ms = if to_ms > from_ms { to_ms - 1 } else { from_ms };
-    let Some(to_dt) = chrono::Local.timestamp_millis_opt(end_ms).single() else {
+    let Some(to_dt) = crate::local_day::local_naive_at(end_ms) else {
         return Vec::new();
     };
     let mut days = Vec::new();
-    let mut date = from_dt.date_naive();
-    let last = to_dt.date_naive();
+    let mut date = from_dt.date();
+    let last = to_dt.date();
     while date <= last && days.len() < 10 {
         days.push(date.format("%Y-%m-%d").to_string());
         match date.succ_opt() {
@@ -2622,7 +2649,7 @@ pub fn collect_model_usage(
         };
     };
     let include_heat = should_include_heat(from_ms, to_ms);
-    let include_speed = to_ms - from_ms <= 31 * 86_400_000;
+    let include_speed = should_include_speed(from_ms, to_ms);
     let mut models: Vec<ModelUsageRow> = Vec::new();
     let mut failed_sources: Vec<String> = Vec::new();
     let mut prev_summary = prev_window.map(|_| ModelUsagePrevSummary::default());
@@ -2813,12 +2840,12 @@ pub fn collect_model_usage(
     let today = chrono::Local::now().date_naive();
     summary.streak_days = compute_streak_days(&streak_dates, today);
     if remote.is_some() && remote_from > 0 && summary.streak_days > 0 {
-        let from_day = chrono::Local.timestamp_millis_opt(remote_from).single();
+        let from_day = crate::local_day::local_naive_at(remote_from).map(|from| from.date());
         let checked_days = summary.streak_days as u64
             + u64::from(!streak_dates.contains(&today.format("%Y-%m-%d").to_string()));
         summary.streak_lower_bound = today.checked_sub_days(chrono::Days::new(checked_days))
             .zip(from_day)
-            .is_some_and(|(gap, from)| gap < from.date_naive());
+            .is_some_and(|(gap, from)| gap < from);
     }
     summary.models_count = models.len();
 
@@ -5420,6 +5447,25 @@ mod tests {
         assert!(expected_usage_buckets("month", 0, i64::MAX).is_empty());
     }
 
+    #[test]
+    fn request_log_extreme_local_times_do_not_panic() {
+        use chrono::{DateTime, Utc};
+        let max_ms = DateTime::<Utc>::MAX_UTC
+            .timestamp_millis()
+            .saturating_sub(1);
+        let min_ms = DateTime::<Utc>::MIN_UTC
+            .timestamp_millis()
+            .saturating_add(1);
+        let _ = remote_bucket_key(&max_ms.to_string(), "hour", 0, max_ms);
+        let _ = remote_bucket_key("11:00", "hour", min_ms, max_ms);
+        let _ = remote_bucket_key("12-31", "day", min_ms, max_ms);
+        for bucket in ["hour", "day", "month"] {
+            let _ = expected_usage_buckets(bucket, min_ms, max_ms);
+        }
+        let _ = heat_days_for_window(min_ms, max_ms);
+        let _ = heat_days_for_window(max_ms, max_ms);
+    }
+
     /// 失败 / 中断计数与活跃日期键：按 status 精确统计（不过滤空模型名）；
     /// 日期键返回去重列表，同一天多条记录只产生 1 个键、跨两天产生 2 个键；
     /// status 列缺失的旧库按 0 / 空列表降级、不报错。
@@ -5781,5 +5827,71 @@ mod tests {
         broken.insert(key(2));
         broken.insert(key(3));
         assert_eq!(compute_streak_days(&broken, today), 0);
+    }
+
+    #[test]
+    fn window_span_limits_handle_overflow_negative_and_equality() {
+        assert!(window_within(100, 100 + HEAT_MAX_SPAN_MS, HEAT_MAX_SPAN_MS));
+        assert!(!window_within(
+            100,
+            101 + HEAT_MAX_SPAN_MS,
+            HEAT_MAX_SPAN_MS
+        ));
+        assert!(window_within(100, 100, HEAT_MAX_SPAN_MS));
+        assert!(!window_within(101, 100, HEAT_MAX_SPAN_MS));
+        assert!(!window_within(i64::MIN, i64::MAX, HEAT_MAX_SPAN_MS));
+        assert!(should_include_heat(0, HEAT_MAX_SPAN_MS));
+        assert!(!should_include_heat(0, HEAT_MAX_SPAN_MS + 1));
+        assert!(!should_include_heat(1, 0));
+        assert!(!should_include_heat(i64::MIN, i64::MAX));
+        assert!(should_include_speed(100, 100));
+        assert!(should_include_speed(0, SPEED_MAX_SPAN_MS));
+        assert!(!should_include_speed(0, SPEED_MAX_SPAN_MS + 1));
+        assert!(!should_include_speed(1, 0));
+        assert!(!should_include_speed(i64::MIN, i64::MAX));
+    }
+
+    #[test]
+    fn remote_usage_windows_preserve_direction_and_chunk_bounds() {
+        const W: i64 = REMOTE_USAGE_MAX_WINDOW_MS;
+        assert_eq!(remote_usage_windows(0, 0), Vec::new());
+        assert_eq!(remote_usage_windows(0, -1), Vec::new());
+        assert_eq!(remote_usage_windows(10, 10), Vec::new());
+        assert_eq!(remote_usage_windows(0, W), vec![(0, W)]);
+        assert_eq!(remote_usage_windows(0, W + 1), vec![(1, W + 1), (0, 1)]);
+        assert_eq!(remote_usage_windows(100, 100 + W), vec![(100, 100 + W)]);
+        assert_eq!(
+            remote_usage_windows(100, 100 + W + 1),
+            vec![(100, 100 + W), (100 + W, 101 + W)]
+        );
+
+        // from > 0 向前推进，最多 5 片。
+        let forward = remote_usage_windows(100, 100 + 6 * W);
+        assert_eq!(forward.len(), REMOTE_USAGE_MAX_CHUNKS);
+        assert_eq!(forward[0], (100, 100 + W));
+        assert_eq!(forward[4], (100 + 4 * W, 100 + 5 * W));
+
+        // from <= 0 从 to 向 0 回退，方向与边界不变。
+        assert_eq!(
+            remote_usage_windows(0, 2 * W + 5),
+            vec![(W + 5, 2 * W + 5), (5, W + 5), (0, 5)]
+        );
+
+        // 极值：不溢出、不生成无效窗口，仍受分片上限约束。
+        let near_max = i64::MAX - 100;
+        assert_eq!(
+            remote_usage_windows(near_max, i64::MAX),
+            vec![(near_max, i64::MAX)]
+        );
+        assert_eq!(remote_usage_windows(i64::MAX, i64::MAX), Vec::new());
+        for windows in [
+            remote_usage_windows(0, i64::MAX),
+            remote_usage_windows(i64::MIN, i64::MAX),
+        ] {
+            assert_eq!(windows.len(), REMOTE_USAGE_MAX_CHUNKS);
+            assert!(windows
+                .iter()
+                .all(|(start, end)| *start >= 0 && start < end));
+        }
     }
 }

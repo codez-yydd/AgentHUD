@@ -878,105 +878,8 @@ pub(crate) fn align_bucket_start(ms: i64, bucket: &str) -> i64 {
     }
 }
 
-/// 把本地 naive 时间解析成毫秒：重复时间取较早的有效候选；时区库返回的
-/// 伪候选必须能转回同一个 naive 时间。缺失或全为伪候选时返回 None。
-fn earliest_roundtrip_candidate<I, F>(
-    naive: chrono::NaiveDateTime,
-    candidates: I,
-    local_naive: F,
-) -> Option<i64>
-where
-    I: IntoIterator<Item = i64>,
-    F: Fn(i64) -> Option<chrono::NaiveDateTime>,
-{
-    candidates
-        .into_iter()
-        .filter(|ms| local_naive(*ms) == Some(naive))
-        .min()
-}
-
-/// 把 UTC 毫秒转成可表示的本地 naive 时间；本地日期越过 NaiveDateTime
-/// 可表示范围时返回 None（不能直接调用会 panic 的 naive_local）。
-fn local_naive_at(ms: i64) -> Option<chrono::NaiveDateTime> {
-    let dt = chrono::Local.timestamp_millis_opt(ms).single()?;
-    dt.naive_utc().checked_add_offset(*dt.offset())
-}
-
-fn local_naive_ms(naive: chrono::NaiveDateTime) -> Option<i64> {
-    let local_naive = local_naive_at;
-    match chrono::Local.from_local_datetime(&naive) {
-        chrono::LocalResult::Single(dt) => earliest_roundtrip_candidate(
-            naive,
-            [dt.timestamp_millis()],
-            local_naive,
-        ),
-        chrono::LocalResult::Ambiguous(a, b) => earliest_roundtrip_candidate(
-            naive,
-            [a, b]
-            .into_iter()
-            .map(|dt| dt.timestamp_millis()),
-            local_naive,
-        ),
-        chrono::LocalResult::None => None,
-    }
-}
-
-/// 指定本地日期内第一个可表示的分钟整点；午夜缺失时从 00:00 向后找。
-fn first_valid_day_start_with<F>(
-    date: chrono::NaiveDate,
-    resolve: &mut F,
-) -> Option<i64>
-where
-    F: FnMut(chrono::NaiveDateTime) -> Option<i64>,
-{
-    for minute in 0..(24_u32 * 60) {
-        let time = chrono::NaiveTime::from_hms_opt(minute / 60, minute % 60, 0)?;
-        if let Some(ms) = resolve(date.and_time(time)) {
-            return Some(ms);
-        }
-    }
-    None
-}
-
-fn first_valid_day_start(date: chrono::NaiveDate) -> Option<i64> {
-    first_valid_day_start_with(date, &mut local_naive_ms)
-}
-
-const DAY_START_LOOKAHEAD_DAYS: usize = 7;
-
-/// 从 date 起找第一个可表示的本地日界；整天被跳过时向后有界查找。
-fn day_start_on_or_after_with<F>(
-    mut date: chrono::NaiveDate,
-    resolve: &mut F,
-) -> Option<i64>
-where
-    F: FnMut(chrono::NaiveDateTime) -> Option<i64>,
-{
-    for _ in 0..=DAY_START_LOOKAHEAD_DAYS {
-        if let Some(ms) = first_valid_day_start_with(date, resolve) {
-            return Some(ms);
-        }
-        date = date.succ_opt()?;
-    }
-    None
-}
-
-fn day_start_on_or_after(date: chrono::NaiveDate) -> Option<i64> {
-    day_start_on_or_after_with(date, &mut local_naive_ms)
-}
-
-/// 本地自然日的日界毫秒：重复午夜取较早，午夜不存在取当天首个有效时刻。
-pub(crate) fn day_bucket_start(ms: i64) -> Option<i64> {
-    let local = local_naive_at(ms)?;
-    first_valid_day_start(local.date())
-}
-
-/// 严格晚于 start_ms 的下一个可表示本地日界；跳过的日期会向后合并。
-pub(crate) fn next_day_bucket_start(start_ms: i64) -> Option<i64> {
-    let local = local_naive_at(start_ms)?;
-    let next = day_start_on_or_after(local.date().succ_opt()?)?;
-    (next > start_ms).then_some(next)
-}
+/// 本地自然日界统一由 `local_day` 提供；保留本模块既有接口。
+pub(crate) use crate::local_day::{day_bucket_start, next_day_bucket_start};
 
 /// 一个本地自然日桶的起点及严格裁剪到 [from, to) 后的 SQL 查询区间。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1283,6 +1186,9 @@ pub fn query_period_buckets(periods: &[(i64, i64)]) -> Result<Vec<PeriodBucket>,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::local_day::{
+        day_start_on_or_after_with, earliest_roundtrip_candidate, first_valid_day_start_with,
+    };
 
     #[test]
     fn session_inspect_backfills_writes_once() {

@@ -31,6 +31,7 @@ mod kimi;
 mod login_cache;
 mod kimi_oauth;
 mod local_agents;
+mod local_day;
 mod longcat;
 mod main_window;
 mod minimax;
