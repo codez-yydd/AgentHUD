@@ -6,6 +6,7 @@ import type {
   TaskCostBreakdown,
   TaskModel,
   TaskRequest,
+  TaskRetryStats,
   TaskReminder,
 } from "../../types";
 
@@ -387,4 +388,52 @@ export function resolveTaskSession(
     ? task.members.find(member => member.session.session_id === selection.id)?.session
     : undefined;
   return matched ?? selected ?? task.root;
+}
+
+function emptyRetryStats(): TaskRetryStats {
+  return { requests: 0, retries: 0, cost_usd: 0, cost_cny: 0, unpriced_requests: 0 };
+}
+
+function validRetryStats(value: unknown): value is TaskRetryStats {
+  if (!value || typeof value !== "object") return false;
+  const stats = value as Partial<Record<keyof TaskRetryStats, unknown>>;
+  return (["requests", "retries", "unpriced_requests"] as const).every(key =>
+    typeof stats[key] === "number" && Number.isFinite(stats[key]) && stats[key] >= 0
+  ) && (["cost_usd", "cost_cny"] as const).every(key =>
+    typeof stats[key] === "number" && Number.isFinite(stats[key]) && stats[key] >= 0
+  );
+}
+
+function addRetryStats(target: TaskRetryStats, source: TaskRetryStats) {
+  target.requests += source.requests;
+  target.retries += source.retries;
+  target.cost_usd += source.cost_usd;
+  target.cost_cny += source.cost_cny;
+  target.unpriced_requests += source.unpriced_requests;
+}
+
+export interface TaskRetryBuckets {
+  main: TaskRetryStats;
+  agents: TaskRetryStats;
+  total: TaskRetryStats;
+  supported: boolean;
+}
+
+/** Merge modern per-session retry stats. Missing/old stats disable the rich
+ * view so callers can keep the legacy retry-total note instead of showing
+ * incomplete zeros. */
+export function taskRetryStats(members: TaskGroup["members"]): TaskRetryBuckets {
+  const main = emptyRetryStats();
+  const agents = emptyRetryStats();
+  const total = emptyRetryStats();
+  let supported = true;
+  for (const { session, depth } of members) {
+    if (!validRetryStats(session.retry_stats)) {
+      supported = false;
+      continue;
+    }
+    addRetryStats(depth === 0 ? main : agents, session.retry_stats);
+    addRetryStats(total, session.retry_stats);
+  }
+  return { main, agents, total, supported };
 }

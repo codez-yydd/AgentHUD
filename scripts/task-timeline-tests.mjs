@@ -10,7 +10,7 @@ try {
   const {
     groupTasks, trackPosition, targetName, toolTracks, locateReminder, reminderWindow,
     isTaskReminder, taskCosts, estimatedCost, taskRequestCost, taskRequestCount,
-    taskTopRequests, requestBreakdown, resolveTaskSession, stamp,
+    taskTopRequests, requestBreakdown, taskRetryStats, resolveTaskSession, stamp,
   } = await server.ssrLoadModule(
     "/src/dashboard/sessions/taskTimeline.ts"
   );
@@ -654,6 +654,186 @@ try {
   assert.ok(reminderTopMarkup.includes("sub-model"));
   nested.task_key = undefined;
 
+  const retryStat = (requests, retries, cost_usd, cost_cny, unpriced_requests = 0) => ({
+    requests, retries, cost_usd, cost_cny, unpriced_requests,
+  });
+  const mergedRetries = taskRetryStats([
+    { session: { source: "codex", session_id: "main", retry_stats: retryStat(1, 2, 0.2, 1.4) }, depth: 0 },
+    { session: { source: "codex", session_id: "sub", retry_stats: retryStat(1, 1, 0.05, 0.35) }, depth: 1 },
+    { session: { source: "codex", session_id: "nested", retry_stats: retryStat(1, 3, 0.000001, 0.000007, 1) }, depth: 2 },
+    { session: { source: "codex", session_id: "idle", retry_stats: retryStat(0, 0, 0, 0) }, depth: 1 },
+  ]);
+  assert.equal(mergedRetries.supported, true);
+  assert.deepEqual(
+    [mergedRetries.total.requests, mergedRetries.total.retries, mergedRetries.total.unpriced_requests],
+    [3, 6, 1],
+  );
+  near(mergedRetries.total.cost_usd, 0.250001);
+  near(mergedRetries.total.cost_cny, 1.750007);
+  assert.deepEqual(
+    [mergedRetries.main.requests, mergedRetries.main.retries, mergedRetries.agents.requests, mergedRetries.agents.retries],
+    [1, 2, 2, 4],
+  );
+  near(mergedRetries.agents.cost_usd, 0.050001);
+  assert.equal(taskRetryStats([
+    { session: { source: "codex", session_id: "old" }, depth: 0 },
+  ]).supported, false);
+  assert.equal(taskRetryStats([
+    {
+      session: {
+        source: "codex",
+        session_id: "bad",
+        retry_stats: retryStat(1, 1, -0.1, 0.7),
+      },
+      depth: 0,
+    },
+  ]).supported, false);
+
+  const savedModels = [root, first, parallel, nested].map(session => session.task_models);
+  const savedRetryStats = [root, first, parallel, nested].map(session => session.retry_stats);
+  root.task_models = [{ ...model("main-model", 2, 0.2), retries: 2 }];
+  first.task_models = [{ ...model("first-model", 2, 0.2), retries: 1 }];
+  parallel.task_models = [{ ...model("parallel-model", 2, 0.2), retries: 0 }];
+  nested.task_models = [{ ...model("sub-model", 2, 0.2), retries: 3 }];
+  root.retry_stats = retryStat(1, 2, 0.2, 1.4);
+  first.retry_stats = retryStat(1, 1, 0.05, 0.35);
+  parallel.retry_stats = retryStat(0, 0, 0, 0);
+  nested.retry_stats = retryStat(1, 3, 0.000001, 0.000007, 1);
+  const retryBlock = markup => {
+    const start = markup.indexOf('class="db-task-cost__retries"');
+    if (start < 0) return "";
+    const rest = markup.slice(start);
+    const end = rest.indexOf('class="db-task-cost__top"');
+    return end < 0 ? rest : rest.slice(0, end);
+  };
+  const retryRows = markup =>
+    [...retryBlock(markup).matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/g)]
+      .map(match => match[1])
+      .filter(row => !row.includes("<th"));
+  const retryCosts = taskCosts(codex);
+  near(retryCosts.total.cost_usd, 0.8);
+  assert.equal(retryCosts.total.retries, 6);
+
+  const retryMarkup = renderTop("usd", "zh");
+  assert.match(retryMarkup, /有重试的请求/);
+  assert.match(retryMarkup, /每条请求的完整估算费用已计入任务总额/);
+  assert.match(retryMarkup, /日志无法单独确定重试增加的费用/);
+  assert.ok(!retryMarkup.includes("不按重试次数另行收费"));
+  assert.match(retryMarkup, /有 1 条有重试的请求缺少模型单价，费用只包含已知部分/);
+  assert.ok(!retryMarkup.includes("日志记录了 6 次重试"));
+  assert.equal(topItems(retryMarkup).length, 3);
+  const zhRetries = retryRows(retryMarkup);
+  assert.equal(zhRetries.length, 3);
+  const totalRetryRow = zhRetries.find(row => row.includes(">任务合计<"));
+  assert.ok(totalRetryRow?.includes(">3<"));
+  assert.ok(totalRetryRow?.includes(">6<"));
+  assert.ok(totalRetryRow?.includes("$0.25*"));
+  const mainRetryRow = zhRetries.find(row => row.includes(">主会话<"));
+  assert.ok(mainRetryRow?.includes(">1<"));
+  assert.ok(mainRetryRow?.includes(">2<"));
+  assert.ok(mainRetryRow?.includes("$0.20"));
+  const agentRetryRow = zhRetries.find(row => row.includes(">子代理<"));
+  assert.ok(agentRetryRow?.includes(">2<"));
+  assert.ok(agentRetryRow?.includes(">4<"));
+  assert.ok(agentRetryRow?.includes("$0.05*"));
+
+  const retryCnyMarkup = renderTop("cny", "en");
+  assert.ok(retryCnyMarkup.includes("Requests with retries"));
+  assert.ok(retryCnyMarkup.includes("Full request estimate"));
+  assert.ok(retryCnyMarkup.includes("full estimated cost is already included in the task total"));
+  assert.ok(retryCnyMarkup.includes("Logs cannot separately determine any extra cost caused by retries."));
+  assert.ok(!retryCnyMarkup.includes("not an extra charge per retry"));
+  const enRetryTotal = retryRows(retryCnyMarkup).find(row => row.includes(">Task total<"));
+  assert.ok(enRetryTotal?.includes(">3<"));
+  assert.ok(enRetryTotal?.includes(">6<"));
+  assert.ok(enRetryTotal?.includes("¥1.75*"));
+  assert.ok(!retryCnyMarkup.includes("$0.25*"));
+
+  // Modern task stats can be present with zero retries; the whole block and
+  // the legacy count-only note must then stay hidden.
+  for (const session of [root, first, parallel, nested]) {
+    session.retry_stats = retryStat(0, 0, 0, 0);
+    session.task_models = session.task_models.map(model => ({ ...model, retries: 0 }));
+  }
+  const noRetryMarkup = renderTop("usd", "zh");
+  assert.ok(!noRetryMarkup.includes('class="db-task-cost__retries"'));
+  assert.ok(!noRetryMarkup.includes("日志记录了"));
+
+  // Old IPC has only task_models.retries: keep the original prompt and list,
+  // but do not synthesize request/cost stats.
+  for (const session of [root, first, parallel, nested]) {
+    delete session.retry_stats;
+    session.task_models = session.task_models.map((model, index) => ({
+      ...model,
+      retries: session === root ? 2 : session === first ? 1 : session === nested ? 3 : 0,
+      ...(index === 0 ? {} : {}),
+    }));
+  }
+  const legacyRetryMarkup = renderTop("usd", "zh");
+  assert.ok(!legacyRetryMarkup.includes('class="db-task-cost__retries"'));
+  assert.ok(legacyRetryMarkup.includes("日志记录了 6 次重试，未单独估算重试费用。"));
+  assert.equal(topItems(legacyRetryMarkup).length, 3);
+
+  // Partial/complete missing prices, known zero and tiny retry costs still use
+  // the shared amount formatter and never turn into a fake value.
+  for (const session of [root, first, parallel, nested]) session.retry_stats = retryStat(0, 0, 0, 0);
+  root.retry_stats = retryStat(1, 2, 0, 0, 1);
+  const allMissingRetryMarkup = renderTop("usd", "zh");
+  assert.ok(retryRows(allMissingRetryMarkup).find(row => row.includes(">任务合计<"))?.includes("—"));
+  assert.ok(allMissingRetryMarkup.includes("有 1 条有重试的请求缺少模型单价"));
+
+  root.retry_stats = retryStat(1, 2, 0, 0, 0);
+  const zeroRetryCostMarkup = renderTop("usd", "zh");
+  assert.ok(retryRows(zeroRetryCostMarkup).find(row => row.includes(">任务合计<"))?.includes("$0.00"));
+  assert.ok(!retryRows(zeroRetryCostMarkup).find(row => row.includes(">任务合计<"))?.includes("—"));
+
+  root.retry_stats = retryStat(2, 2, 0, 0, 1);
+  const partialZeroMarkup = renderTop("usd", "zh");
+  const partialZeroTotal = retryRows(partialZeroMarkup).find(row => row.includes(">任务合计<"));
+  assert.ok(partialZeroTotal?.includes("$0.00*"));
+  assert.ok(!partialZeroTotal?.includes("—"));
+  const partialZeroCny = renderTop("cny", "zh");
+  assert.ok(retryRows(partialZeroCny).find(row => row.includes(">任务合计<"))?.includes("¥0.00*"));
+
+  root.retry_stats = retryStat(1, 1, 0.000001, 0.000007, 0);
+  const tinyRetryCostMarkup = renderTop("usd", "zh");
+  assert.ok(retryBlock(tinyRetryCostMarkup).includes("&lt;$0.0001"));
+  assert.ok(!retryBlock(tinyRetryCostMarkup).includes("$0.0000"));
+
+  root.retry_stats = retryStat(1, 2, 0.2, 1.4);
+  first.retry_stats = retryStat(1, 1, 0.05, 0.35);
+  nested.retry_stats = retryStat(1, 3, 0.000001, 0.000007, 1);
+  const unlinkedMarkup = renderWithLocale("zh", createElement(TaskCosts, {
+    costs: taskCosts(codex),
+    currency: "usd",
+    missing: true,
+    taskMembers: codex.members,
+  }));
+  assert.ok(unlinkedMarkup.includes("有重试的请求"));
+  assert.ok(retryRows(unlinkedMarkup).some(row => row.includes(">会话<")));
+  assert.equal(topItems(unlinkedMarkup).length, 3);
+
+  const singleMembers = [{ session: root, depth: 0 }];
+  const singleCosts = taskCosts({ ...codex, members: singleMembers, requests: root.requests });
+  assert.ok(singleCosts);
+  const singleMarkup = renderWithLocale("zh", createElement(TaskCosts, {
+    costs: singleCosts,
+    currency: "usd",
+    missing: false,
+    taskMembers: singleMembers,
+  }));
+  const singleRetryRows = retryRows(singleMarkup);
+  assert.equal(singleRetryRows.length, 1);
+  assert.ok(singleRetryRows[0].includes(">会话<"));
+  assert.ok(!singleRetryRows[0].includes("任务合计"));
+  assert.ok(singleRetryRows[0].includes("$0.20"));
+
+  for (const [index, session] of [root, first, parallel, nested].entries()) {
+    session.task_models = savedModels[index];
+    if (savedRetryStats[index] === undefined) delete session.retry_stats;
+    else session.retry_stats = savedRetryStats[index];
+  }
+
   const [settings, brands, pulse] = await Promise.all([
     server.ssrLoadModule("/src/dashboard/islandSettings/wset/schema.ts"),
     server.ssrLoadModule("/src/island/notifyBrand.tsx"),
@@ -669,7 +849,7 @@ try {
     assert.match(brands.NOTIFY_BRAND_ICONS[source], /^data:image\/svg/);
     assert.notEqual(pulse.notifyPulseColor(source, {}, "fallback"), "fallback");
   }
-  console.log("Task grouping, costs, top/recent requests, tool intervals, quota changes and reminder navigation passed.");
+  console.log("Task grouping, costs, top/recent requests, retries, tool intervals, quota changes and reminder navigation passed.");
 } finally {
   await server.close();
 }

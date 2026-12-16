@@ -1769,6 +1769,15 @@ export interface TaskRequest {
   status: "completed" | "error" | "cancelled" | null;
 }
 
+/** Full-window requests with retry_count > 0; their full cost is counted once. */
+export interface TaskRetryStats {
+  requests: number;
+  retries: number;
+  cost_usd: number;
+  cost_cny: number;
+  unpriced_requests: number;
+}
+
 /** 一个会话的账本行：同来源同 session_id 的全部请求聚合（窗口内）。
  *  单个会话的累计值覆盖整个查询窗口，不是只算"活跃那几分钟"。 */
 export interface LiveSession {
@@ -1781,6 +1790,8 @@ export interface LiveSession {
   /** Up to three highest known positive request costs across the full window;
    * absent on older IPC payloads. */
   top_requests?: TaskRequest[];
+  /** Absent on older IPC payloads; always present on modern sessions. */
+  retry_stats?: TaskRetryStats;
   title: string | null;
   points: ContextPoint[];
   source: RequestLogSource;

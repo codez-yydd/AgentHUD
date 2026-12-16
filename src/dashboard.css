@@ -9506,6 +9506,15 @@ body.card-resizing * {
   max-width: 240px;
 }
 
+/* 报告内共享模型表：独立包装吸收 CardFrame 的页内 order，窄窗不撑破
+   卡片宽度；表格自身仍走总览同款横向滚动。 */
+.db-report-embed .report-model-wrap {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  width: 100%;
+}
+
 /* 工具行 / 告警条 / 导出栏的 slate 分隔线统一到结构线令牌（亮暗自动翻转） */
 .db-report-embed .border-slate-900\/8 {
   border-color: var(--db-row-border);
@@ -10599,12 +10608,22 @@ body.card-resizing * {
   color: var(--db-quota-warn);
 }
 
-.db-task-cost__top {
+.db-task-cost__top,
+.db-task-cost__retries {
   margin: 0 0 8px;
   padding: 6px 8px;
   border: 1px solid var(--db-border);
   border-radius: 7px;
   line-height: 1.45;
+}
+
+.db-task-cost__retries-scroll { overflow-x: auto; }
+
+.db-task-cost__retries .db-table {
+  width: max-content;
+  min-width: 100%;
+  font-size: 11px;
+  white-space: nowrap;
 }
 
 .db-task-cost__top-title {

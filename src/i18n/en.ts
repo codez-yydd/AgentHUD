@@ -611,7 +611,7 @@ export const en: typeof zh = {
 
     // Token activity heatmap
     "report.tokenActivity": "Token activity",
-    "report.heat.window": "Last 12 months",
+    "report.heat.window": "Selected range",
     "report.heat.daily": "Daily",
     "report.heat.weekly": "Weekly",
     "report.heat.cum": "Cumulative",
@@ -1544,10 +1544,10 @@ export const en: typeof zh = {
     // quota (= 100 − used)
     "dashboard.quota.desc":
       "Per-account/credential quota panorama: current remaining, 90-day history and reset windows. Percentages and gauges show remaining quota (= 100 − used).",
-    // Usage report page: same scope as the panel report page (last 89 days,
-    // KPIs / heatmap / trend / model table)
+    // Usage report page: defaults to the last 90 days, with presets and a
+    // custom range within the last 365 days
     "dashboard.report.desc":
-      "Full last-89-days usage summary: token & cost KPIs, activity, activity heatmap, usage trend and model ranking; filter by device and agent, export or share a card.",
+      "Usage summary for the selected range: token and cost KPIs, activity, activity heatmap, usage trend and model usage table. Defaults to the last 90 days; choose today, 7, 30 or 90 days, or a custom range within the last 365 days, and filter by device or agent. Supports Markdown export and share cards.",
     "dashboard.sync.desc":
       "This machine's sync status, server-side device management and data cleanup.",
     "dashboard.accounts.desc":

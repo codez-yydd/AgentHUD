@@ -67,6 +67,8 @@ export function ReportPage({
           pricing={pricing}
           currency={currency}
           agentVisibility={agentVisibility}
+          showRangePicker
+          showModelTable
         />
       </div>
     </div>

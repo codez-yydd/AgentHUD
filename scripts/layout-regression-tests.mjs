@@ -146,6 +146,31 @@ await withDesktopModule("/src/uiLayout.ts", ({
     assert.deepEqual(persisted.pages[panelPageKey].order, migrated.order);
     assert.equal(readCardState("panel", "summary", "summary.quota").height, 260);
 
+    // Report embeds the shared overview ModelTable under its own card id/page:
+    // collapse/expand state is isolated from the Overview model table.
+    const reportDefs = cardDefinitions("dashboard", "report");
+    assert.deepEqual(reportDefs.map((def) => def.id), ["report.models"]);
+    assert.ok(cardDefinitions("dashboard", "overview").some((def) => def.id === "overview.models"));
+    writeCardState("dashboard", "overview", "overview.models", {
+      collapsed: false,
+      listExpanded: false,
+    });
+    writeCardState("dashboard", "report", "report.models", {
+      collapsed: true,
+      listExpanded: true,
+    });
+    const overviewCard = readCardState("dashboard", "overview", "overview.models");
+    assert.deepEqual(
+      [overviewCard.collapsed, overviewCard.listExpanded],
+      [false, false],
+      "report model-table preferences must not overwrite overview.models"
+    );
+    const reportCard = readCardState("dashboard", "report", "report.models");
+    assert.deepEqual(
+      [reportCard.collapsed, reportCard.listExpanded],
+      [true, true]
+    );
+
     // Height boundary table: only finite rounded integer px or null/auto survive.
     const heightCases = [
       [undefined, null],

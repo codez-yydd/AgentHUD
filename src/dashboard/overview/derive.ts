@@ -571,6 +571,18 @@ export function buildModelRows(
   custom: CustomRangeValue | null = null
 ): ModelRow[] {
   const keys = rangeKeys(raw, range, custom);
+  return buildModelRowsFromKeys(raw, keys);
+}
+
+/** 用调用方给定的日键聚合模型用量行（报告页按其已加载范围直接传日键，
+ *  复用总览的折叠、成本、占比与排序口径，不额外拉取）。 */
+export function buildModelRowsFromKeys(
+  raw: Pick<
+    OverviewView,
+    "perAgent" | "cursorByModelByDay" | "pricing" | "fxRate"
+  >,
+  keys: string[]
+): ModelRow[] {
   /** 一个模型折叠键（modelRowKey）的聚合组 */
   interface ModelGroup {
     costUsd: number;

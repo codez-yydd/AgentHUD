@@ -86,6 +86,24 @@ import {
   subscribeSyncConfigInvalidated,
 } from "./dashboard/syncConfig";
 import {
+  CustomRangeMenu,
+  formatRangeSummary,
+  type CustomRangeValue,
+} from "./dashboard/CustomRangeMenu";
+import {
+  RANGE_DAYS,
+  WINDOW_DAYS,
+  addLocalDays as addLocalCalendarDays,
+  emptyDay,
+  emptyModelAgg,
+  localDaysBetween,
+  type DayAgg,
+  type UsageAgentId,
+} from "./dashboard/overview/model";
+import { buildModelRowsFromKeys, type ModelRow } from "./dashboard/overview/derive";
+import { ModelTable } from "./dashboard/overview/ModelTable";
+import type { CardFrameRef } from "./cardFrame";
+import {
   compareRemotePlan,
   isRemoteSyncUsable,
   remoteDeviceListIdentity,
@@ -98,7 +116,27 @@ interface Props {
   pricing: PricingConfig | null;
   currency: Currency;
   agentVisibility: AgentVisibility;
+  /** 主窗口报告页启用时间范围菜单；其他宿主保持默认 90 天固定口径。 */
+  showRangePicker?: boolean;
+  /** 主窗口报告页才展示总览同款模型用量表，避免窄窗宿主多出卡片。 */
+  showModelTable?: boolean;
 }
+
+/** 报告时间范围预设（与用量总览同一组档位；自定义区间另由 CustomRangeValue 承载）。 */
+export type ReportRange = "today" | "7d" | "30d" | "90d";
+const DEFAULT_REPORT_RANGE: ReportRange = "90d";
+const REPORT_RANGE_LABEL_KEYS = {
+  today: "dashboard.overview.range.today",
+  "7d": "dashboard.overview.range.7d",
+  "30d": "dashboard.overview.range.30d",
+  "90d": "dashboard.overview.range.90d",
+} as const;
+const REPORT_RANGES: ReportRange[] = ["today", "7d", "30d", "90d"];
+const REPORT_MODEL_FRAME: CardFrameRef = {
+  window: "dashboard",
+  page: "report",
+  id: "report.models",
+};
 
 /** 分享卡片所需的报告页已聚合数据：分享卡不再自行拉取数据源
  *  （修复打开分享慢的问题），热力图/模型/Agent 区块直接复用本结构。
@@ -250,13 +288,6 @@ function localDateStr(ms: number): string {
   return y + "-" + m + "-" + day;
 }
 
-/** 本地日期偏移 n 天后格式化（用 Date 加减，避免毫秒减法的 DST 偏移）。 */
-function offsetLocalDateStr(ms: number, days: number): string {
-  const d = new Date(ms);
-  d.setDate(d.getDate() + days);
-  return localDateStr(d.getTime());
-}
-
 function startOfLocalDay(ms: number): number {
   const d = new Date(ms);
   d.setHours(0, 0, 0, 0);
@@ -278,16 +309,74 @@ function parseLocalDate(date: string): number {
   return new Date(y, (m ?? 1) - 1, d ?? 1).getTime();
 }
 
-/** 报告数据口径固定为全量：from = 89 天前 0 点（数据只保留 90 天，
- *  与原 boundedRange 下限同款）、to = 现在，恒按天分桶。
- *  时间范围选择已按需求移除——报告页即「近 90 天全量报告」。 */
-function fixedReportRange(): { fromMs: number; toMs: number; bucket: TrendBucket } {
-  const now = Date.now();
+/** 报告内部统一采用本地自然日半开区间 [fromMs, toMs)：
+ *  fromMs = 首日 0 点，toMs = 结束日次日 0 点（结束日整天都包含）。
+ *  展示结束日期时统一倒退 1ms 取自然日，不能直接把 toMs 当结束日。 */
+function reportEndDayStart(toMs: number): number {
+  return startOfLocalDay(toMs - 1);
+}
+
+/** 自定义日历可选范围：最近 365 个本地自然日（含今天）。 */
+export function reportRangeBounds(nowMs = Date.now()): {
+  minMs: number;
+  maxMs: number;
+} {
+  const today = startOfLocalDay(nowMs);
   return {
-    fromMs: startOfLocalDay(parseLocalDate(offsetLocalDateStr(now, -89))),
-    toMs: now,
+    minMs: startOfLocalDay(addLocalCalendarDays(today, -(WINDOW_DAYS - 1))),
+    maxMs: today,
+  };
+}
+
+/** 预设档对应的本地自然日区间：含今天在内的 N 天，转换为 [from, to)。 */
+export function reportRangeForPreset(
+  range: ReportRange,
+  nowMs = Date.now()
+): { fromMs: number; toMs: number; bucket: TrendBucket } {
+  const today = startOfLocalDay(nowMs);
+  return {
+    fromMs: addLocalCalendarDays(today, -(RANGE_DAYS[range] - 1)),
+    toMs: addLocalCalendarDays(today, 1),
     bucket: "day",
   };
+}
+
+/** 解析当前报告范围并夹取到最近 365 天内；自定义起止无效时回退预设档。
+ *  用 Date 的日历运算加减天数，跨年/闰日/夏令时均按本地自然日。 */
+export function resolveReportRange(
+  range: ReportRange,
+  custom: CustomRangeValue | null,
+  nowMs = Date.now()
+): { fromMs: number; toMs: number; bucket: TrendBucket } {
+  if (custom) {
+    const bounds = reportRangeBounds(nowMs);
+    const fromMs = Math.max(startOfLocalDay(custom.fromMs), bounds.minMs);
+    const toMs = Math.min(
+      startOfLocalDay(custom.toMs),
+      addLocalCalendarDays(bounds.maxMs, 1)
+    );
+    if (Number.isFinite(fromMs) && Number.isFinite(toMs) && toMs > fromMs) {
+      return { fromMs, toMs, bucket: "day" };
+    }
+  }
+  return reportRangeForPreset(range, nowMs);
+}
+
+/** 报告范围内本地自然日键（"MM-DD"，与后端日桶标签一致）。 */
+function reportDayKeys(fromMs: number, toMs: number): string[] {
+  const keys: string[] = [];
+  const cursor = new Date(startOfLocalDay(fromMs));
+  const end = reportEndDayStart(toMs);
+  while (cursor.getTime() <= end && keys.length < 400) {
+    keys.push(localDateStr(cursor.getTime()).slice(5));
+    cursor.setDate(cursor.getDate() + 1);
+  }
+  return keys;
+}
+
+/** 报告范围展示用的结束日（含首尾，toMs 为半开端点）。 */
+export function reportRangeText(fromMs: number, toMs: number): string {
+  return localDateStr(fromMs) + "~" + localDateStr(reportEndDayStart(toMs));
 }
 
 function shortError(error: unknown): string {
@@ -398,8 +487,8 @@ function makeCursorAgent(snapshot: CursorEventUsage, fxRate: number): ReportAgen
   };
 }
 
-/** 来源在报告范围内是否有用量：stats 为查询口径（趋势扩到 89 天时可能
- *  大于报告范围），必须对 trend 逐点做范围切片后判断。 */
+/** 来源在报告范围内是否有用量：stats 为查询口径，仍必须对 trend 逐点
+ *  做范围切片后判断。 */
 function hasUsageInRange(
   trend: TrendPoint[],
   fromMs: number,
@@ -408,7 +497,12 @@ function hasUsageInRange(
 ): boolean {
   for (const point of trend) {
     const day = labelToDayStart(point.label, fromMs, toMs, bucket);
-    if (day == null || !Number.isFinite(day) || day < startOfLocalDay(fromMs) || day > toMs) continue;
+    if (
+      day == null ||
+      !Number.isFinite(day) ||
+      day < startOfLocalDay(fromMs) ||
+      day > reportEndDayStart(toMs)
+    ) continue;
     if (point.total_tokens > 0 || point.requests > 0 || point.cost_cny > 0 || point.cost_usd > 0) return true;
   }
   return false;
@@ -453,7 +547,7 @@ function expectedTrendLabels(
     return order;
   }
   const cursor = new Date(startOfLocalDay(fromMs));
-  const end = startOfLocalDay(toMs);
+  const end = reportEndDayStart(toMs);
   while (cursor.getTime() <= end && order.size < 400) {
     const label =
       String(cursor.getMonth() + 1).padStart(2, "0") +
@@ -509,8 +603,6 @@ function selectedCost(
 
 // Cursor is always reloaded from the current session, never persisted with the report.
 export const REPORT_CACHE_KEY = "zbar-report-cache-v7";
-/** 缓存仅存本机阶段、固定全量口径的单条目，scope 恒为该常量。 */
-const REPORT_CACHE_SCOPE = "all";
 /** 最多保留的范围口径数（超出滚动淘汰最旧）。 */
 const REPORT_CACHE_LIMIT = 4;
 /** 单条缓存序列化体积上限：超出先裁剪趋势点的按模型明细（体积大头），
@@ -532,13 +624,29 @@ interface ReportCacheEntry {
 
 type ReportCacheStore = Record<string, ReportCacheEntry>;
 
+/** 每个自然日范围各自一条本机阶段缓存；范围切换时绝不读取其他范围快照。 */
+export function reportCacheScope(
+  fromMs: number,
+  toMs: number,
+  bucket: TrendBucket
+): string {
+  return `${bucket}:${fromMs}:${toMs}`;
+}
+
 function readReportCache(scope: string): ReportCacheEntry | null {
   removeCache("zbar-report-cache-v4");
   removeCache("zbar-report-cache-v5");
   removeCache("zbar-report-cache-v6");
   const store = loadCache<ReportCacheStore>(REPORT_CACHE_KEY);
   const entry = store?.[scope];
-  if (!entry || !Number.isFinite(entry.ts) || !Number.isFinite(entry.fxRate)) {
+  if (
+    !entry ||
+    !Number.isFinite(entry.ts) ||
+    !Number.isFinite(entry.fxRate) ||
+    !Number.isFinite(entry.from_ms) ||
+    !Number.isFinite(entry.to_ms) ||
+    entry.to_ms <= entry.from_ms
+  ) {
     return null;
   }
   if (!entry.sources || typeof entry.sources !== "object") {
@@ -802,8 +910,8 @@ export function assembleReport(args: {
 // 图表数据工具：日聚合（热力图 / KPI / 活跃度）与按模型日序列（趋势柱图）
 // ============================================================
 
-/** 单日聚合（本地时区自然日）。成本随日聚合，供 KPI 在趋势查询口径
- *  扩到 89 天后仍按报告范围切片展示。 */
+/** 单日聚合（本地时区自然日）。成本随日聚合，KPI / 活跃度按报告范围
+ *  切片展示。 */
 interface DayTotals {
   tokens: number;
   requests: number;
@@ -821,7 +929,7 @@ const emptyDayTotals = (): DayTotals => ({
 
 /** 趋势点标签 → 所在自然日 0 点（本地时区）。
  *  - hour 桶标签 "HH:00" 无日期，全部归属范围起始日（hour 桶仅单日跨度）；
- *  - 日桶本地标签 "MM-DD" 不带年份，在范围内顺序定位（≤89 天窗口内唯一）；
+ *  - 日桶本地标签 "MM-DD" 不带年份，在范围内顺序定位（最多 365 天窗口内唯一）；
  *  - Cursor 明细为 "YYYY-MM-DD"，直接解析。无法识别返回 null。 */
 function labelToDayStart(
   label: string,
@@ -830,10 +938,15 @@ function labelToDayStart(
   bucket: TrendBucket
 ): number | null {
   if (bucket === "hour") return startOfLocalDay(fromMs);
-  if (/^\d{4}-\d{2}-\d{2}$/.test(label)) return parseLocalDate(label);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(label)) {
+    const day = parseLocalDate(label);
+    return day >= startOfLocalDay(fromMs) && day <= reportEndDayStart(toMs)
+      ? day
+      : null;
+  }
   if (/^\d{2}-\d{2}$/.test(label)) {
     const cursor = new Date(startOfLocalDay(fromMs));
-    const end = startOfLocalDay(toMs);
+    const end = reportEndDayStart(toMs);
     while (cursor.getTime() <= end) {
       if (localDateStr(cursor.getTime()).slice(5) === label) {
         return cursor.getTime();
@@ -848,13 +961,13 @@ function labelToDayStart(
 /** 连续活跃天数：逐自然日检查 tokens>0。
  *  current 从范围末日（≤今天）往前数（GitHub 口径：末日无消耗从倒数第二
  *  天起算），遇到断档即止；longest 为范围内最长。 */
-function computeStreaks(
+export function computeStreaks(
   daily: Map<string, DayTotals>,
   fromMs: number,
   toMs: number
 ): { current: number; longest: number } {
   const startDay = startOfLocalDay(fromMs);
-  const endDay = startOfLocalDay(toMs);
+  const endDay = reportEndDayStart(toMs);
   const days: string[] = [];
   const cursor = new Date(startDay);
   while (cursor.getTime() <= endDay && days.length < 400) {
@@ -900,7 +1013,7 @@ interface HeatColumn {
 /** 生成范围覆盖的热力图列：从范围起始日所在周的周一到末日，逐周推进。 */
 function buildHeatColumns(fromMs: number, toMs: number): HeatColumn[] {
   const startDay = startOfLocalDay(fromMs);
-  const endDay = startOfLocalDay(toMs);
+  const endDay = reportEndDayStart(toMs);
   const columns: HeatColumn[] = [];
   const cursor = new Date(weekStartOf(startDay));
   while (cursor.getTime() <= endDay) {
@@ -989,9 +1102,12 @@ export function ReportContent({
   pricing: loadedPricing,
   currency,
   agentVisibility,
+  showRangePicker = false,
+  showModelTable,
 }: Props) {
   const pricing = loadedPricing ?? EMPTY_PRICING;
   const { locale, t } = useI18n();
+  const includeModelTable = showModelTable ?? showRangePicker;
   const [report, setReport] = useState<ReportData | null>(null);
   // 分项加载状态：本地命令 / 远端同步分别提示（慢在哪个环节可见）
   const [localLoading, setLocalLoading] = useState(true);
@@ -1005,6 +1121,9 @@ export function ReportContent({
 
   // Agent 筛选（"all" = 现有合并口径）；切换纯前端 useMemo 过滤，不发请求
   const [agentScope, setAgentScope] = useState<"all" | ReportAgentSourceId>("all");
+  const [reportRange, setReportRange] = useState<ReportRange>(DEFAULT_REPORT_RANGE);
+  const [customRange, setCustomRange] = useState<CustomRangeValue | null>(null);
+  const resolvedReportRange = resolveReportRange(reportRange, customRange);
   // 热力图粒度（每日 / 每周 / 累计）
   const [heatGranularity, setHeatGranularity] = useState<
     "day" | "week" | "cum"
@@ -1042,7 +1161,10 @@ export function ReportContent({
   // 口径固定为全量后缓存为单条目（scope 不再携带范围/设备/可见性指纹，
   // 重建时按当前 agentVisibility 过滤，可见性变化由刷新补齐）。
   useEffect(() => {
-    const entry = readReportCache(REPORT_CACHE_SCOPE);
+    const initial = resolveReportRange(DEFAULT_REPORT_RANGE, null);
+    const entry = readReportCache(
+      reportCacheScope(initial.fromMs, initial.toMs, initial.bucket)
+    );
     if (entry) {
       setReport(
         assembleReport({
@@ -1082,8 +1204,9 @@ export function ReportContent({
     setLocalLoading(true);
     setSyncing(requestedFilter !== "local");
     setError(null);
-    // 口径固定全量：from = 89 天收敛下限、to = 现在（热力图与报告共用同一次查询）
-    const { fromMs, toMs, bucket } = fixedReportRange();
+    // 当前范围直接查询 [fromMs, toMs)（本地自然日，结束日次 0 点），
+    // 不额外抓满 365 天；所有区块、导出、分享卡共享同一份结果。
+    const { fromMs, toMs, bucket } = resolvedReportRange;
     const wantLocal = requestedFilter === "all" || requestedFilter === "local";
     const safe = async <T,>(task: () => Promise<T>): Promise<T | null> => {
       try {
@@ -1279,7 +1402,7 @@ export function ReportContent({
       });
       // 缓存只存本机阶段数据；手选具体远端设备时不覆盖。
       if (reportCacheWritable(requestedFilter)) {
-        writeReportCache(REPORT_CACHE_SCOPE, {
+        writeReportCache(reportCacheScope(fromMs, toMs, bucket), {
           ...built.cache,
           from_ms: fromMs,
           to_ms: toMs,
@@ -1444,7 +1567,15 @@ export function ReportContent({
         setLocalLoading(false);
       }
     }
-  }, [agentVisibility, deviceFilter, pricing, t]);
+  }, [
+    agentVisibility,
+    deviceFilter,
+    pricing,
+    t,
+    resolvedReportRange.fromMs,
+    resolvedReportRange.toMs,
+    resolvedReportRange.bucket,
+  ]);
 
   useEffect(() => {
     // Pricing and sync settings arrive independently. Start one 90-day import
@@ -1518,11 +1649,12 @@ export function ReportContent({
   }, [agentVisibility, agentScope, report]);
 
   // ===== 按日聚合（所选 agent，全部=合并） =====
-  // dailyMap = 报告范围切片（KPI / 活跃度 / 趋势图共用）；
-  // dailyAll = 89 天热力图窗口（趋势查询扩到 89 天后独立于报告范围）。
+  // dailyMap = 报告范围切片（KPI / 活跃度 / 热力图 / 趋势图共用同一范围）。
   const dailyMap = useMemo(() => {
     const map = new Map<string, DayTotals>();
     if (!report) return map;
+    const startDay = startOfLocalDay(report.from_ms);
+    const endDay = reportEndDayStart(report.to_ms);
     for (const agent of filteredAgents) {
       for (const point of agent.trend) {
         const dayStart = labelToDayStart(
@@ -1531,35 +1663,7 @@ export function ReportContent({
           report.to_ms,
           report.bucket
         );
-        if (dayStart == null) continue;
-        const key = localDateStr(dayStart);
-        const previous = map.get(key) ?? emptyDayTotals();
-        previous.tokens += point.total_tokens;
-        previous.requests += point.requests;
-        previous.costCny += point.cost_cny;
-        previous.costUsd += point.cost_usd;
-        map.set(key, previous);
-      }
-    }
-    return map;
-  }, [report, filteredAgents]);
-
-  const dailyAll = useMemo(() => {
-    const map = new Map<string, DayTotals>();
-    if (!report) return map;
-    // 一年热力图窗口（与 heat memo 同款：52 周前的周一 → 今天）
-    const heatTo = startOfLocalDay(Date.now());
-    const anchor = new Date(heatTo);
-    anchor.setDate(anchor.getDate() - 52 * 7);
-    const heatFrom = weekStartOf(anchor.getTime());
-    for (const agent of filteredAgents) {
-      for (const point of agent.trend) {
-        // hour 桶标签无日期，归属报告起始日（该情形下热力图隐藏，防御兜底）
-        const dayStart =
-          report.bucket === "hour"
-            ? startOfLocalDay(report.from_ms)
-            : labelToDayStart(point.label, heatFrom, heatTo, report.bucket);
-        if (dayStart == null) continue;
+        if (dayStart == null || dayStart < startDay || dayStart > endDay) continue;
         const key = localDateStr(dayStart);
         const previous = map.get(key) ?? emptyDayTotals();
         previous.tokens += point.total_tokens;
@@ -1587,8 +1691,7 @@ export function ReportContent({
     });
   }
 
-  // ===== KPI 行（趋势查询扩到 89 天后，总量/花费一律从报告范围切片的
-  // 日聚合求和，与页面所选范围严格一致） =====
+  // ===== KPI 行（总量/花费一律从报告范围切片的日聚合求和） =====
   const kpi = useMemo(() => {
     let tokens = 0;
     let costCny = 0;
@@ -1607,8 +1710,6 @@ export function ReportContent({
 
   // ===== 活跃度汇总（日均请求 / 峰值 / 日均 Token / 连续天数） =====
   const activity = useMemo(() => {
-    const startDay = report ? startOfLocalDay(report.from_ms) : 0;
-    const endDay = report ? startOfLocalDay(report.to_ms) : 0;
     let total = 0;
     let requests = 0;
     let activeDays = 0;
@@ -1622,10 +1723,15 @@ export function ReportContent({
     // 日均请求的分母是范围日历天数（首尾都算，没有数据的日子也在内），
     // 总请求数与 KPI 同一份 dailyMap 求和（替代与 KPI 重复的累计 Token）
     const rangeDays =
-      startDay > 0 && endDay >= startDay
-        ? Math.round((endDay - startDay) / 86_400_000) + 1
+      report && report.to_ms > report.from_ms
+        ? localDaysBetween(
+            startOfLocalDay(report.from_ms),
+            reportEndDayStart(report.to_ms)
+          ) + 1
         : 0;
-    const streaks = computeStreaks(dailyMap, startDay, endDay);
+    const streaks = report
+      ? computeStreaks(dailyMap, report.from_ms, report.to_ms)
+      : { current: 0, longest: 0 };
     return {
       total,
       peak,
@@ -1636,20 +1742,15 @@ export function ReportContent({
     };
   }, [dailyMap, report]);
 
-  // ===== Token 活动热力图：固定一年全量视图（52 周前的周一 → 今天，
-  //       约 53 列），独立于报告范围；每日 / 每周 / 累计 三档粒度都在
-  //       一年窗口上计算，数据保留期外（>89 天）为 0 档空档格 =====
+  // ===== Token 活动热力图：列覆盖当前报告范围（从起始日所在周到结束日），
+  //       每日 / 每周 / 累计三档粒度都只使用该范围的数据与日期 =====
   const heat = useMemo(() => {
-    // 一年窗口：52 周前的同星期回退到周一，到今天恰好约 53 列
-    const heatTo = startOfLocalDay(Date.now());
-    const anchor = new Date(heatTo);
-    anchor.setDate(anchor.getDate() - 52 * 7);
-    const heatFrom = weekStartOf(anchor.getTime());
-    const columns = buildHeatColumns(heatFrom, heatTo);
+    if (!report) return null;
+    const columns = buildHeatColumns(report.from_ms, report.to_ms);
     for (const column of columns) {
       for (const cell of column.cells) {
         if (!cell) continue;
-        const totals = dailyAll.get(cell.key);
+        const totals = dailyMap.get(cell.key);
         cell.tokens = totals?.tokens ?? 0;
         cell.requests = totals?.requests ?? 0;
       }
@@ -1667,7 +1768,7 @@ export function ReportContent({
       }
       return { startMs: column.startMs, tokens, requests, firstDayMs };
     });
-    // 累计粒度：每格 = 89 天窗口起始到该日的累计总量（单调递增，呈现增长过程）
+    // 累计粒度：每格 = 所选范围起始到该日的累计总量（单调递增）
     const cum = new Map<string, { tokens: number; requests: number }>();
     let accTokens = 0;
     let accRequests = 0;
@@ -1701,10 +1802,10 @@ export function ReportContent({
           ? Math.max(0, ...cumValues)
           : Math.max(0, ...dayValues);
     return { columns, weekly, cum, max, hasData: dayValues.length > 0 };
-  }, [dailyAll, heatGranularity]);
+  }, [dailyMap, heatGranularity, report]);
   const heatHasData = !!heat?.hasData;
 
-  // 月份轴标签（一年约 12 个）：月首列间隔不足 2 列时跳过防文字重叠
+  // 月份轴标签：月首列间隔不足 2 列时跳过防文字重叠
   // （列宽 14px < 标签宽），自然月距 4-5 周时首尾标签不受影响
   const monthLabels: (string | null)[] = (() => {
     const shown: (string | null)[] = heat
@@ -1753,6 +1854,8 @@ export function ReportContent({
       { modelId: string; providerId: string; agentId: ReportAgentSourceId }
     >();
     if (!report) return { perDay, names };
+    const startDay = startOfLocalDay(report.from_ms);
+    const endDay = reportEndDayStart(report.to_ms);
     for (const agent of filteredAgents) {
       for (const point of agent.trend) {
         if (!point.by_model || point.by_model.length === 0) continue;
@@ -1762,7 +1865,7 @@ export function ReportContent({
           report.to_ms,
           report.bucket
         );
-        if (dayStart == null) continue;
+        if (dayStart == null || dayStart < startDay || dayStart > endDay) continue;
         const dayKey = localDateStr(dayStart);
         let dayMap = perDay.get(dayKey);
         if (!dayMap) {
@@ -1785,19 +1888,27 @@ export function ReportContent({
     return { perDay, names };
   }, [report, filteredAgents]);
 
+  const reportDayCount = report
+    ? localDaysBetween(startOfLocalDay(report.from_ms), reportEndDayStart(report.to_ms)) + 1
+    : 0;
+  // 范围不足 30 天时趋势图直接显示完整所选范围，不拿「近 7/30 天」
+  // 固定窗口误标；更长范围才在 7 / 30 天末尾切片间切换。
+  const trendWindowForRange =
+    report && reportDayCount <= 30 ? Math.max(1, reportDayCount) : trendWindow;
+
   // 趋势图窗口：报告范围内最后 N 天（切换只影响本图表）
   const trendDays = useMemo(() => {
     if (!report) return [];
     const start = startOfLocalDay(report.from_ms);
-    const end = startOfLocalDay(report.to_ms);
+    const end = reportEndDayStart(report.to_ms);
     const days: number[] = [];
     const cursor = new Date(start);
     while (cursor.getTime() <= end && days.length < 400) {
       days.push(cursor.getTime());
       cursor.setDate(cursor.getDate() + 1);
     }
-    return days.slice(-trendWindow);
-  }, [report, trendWindow]);
+    return days.slice(-trendWindowForRange);
+  }, [report, trendWindowForRange]);
 
   // 系列：窗口内 token 总量 Top N + 「其他」（7 日 Top6 / 30 日 Top3，
   // 窄窗下 30 天 × 多系列会把柱压成不可读的细丝）
@@ -1811,7 +1922,7 @@ export function ReportContent({
         totals.set(key, (totals.get(key) ?? 0) + tokens);
       }
     }
-    const maxSeries = trendWindow <= 7 ? 6 : 3;
+    const maxSeries = trendWindowForRange <= 7 ? 6 : 3;
     const top = [...totals.entries()]
       .sort((a, b) => b[1] - a[1])
       .slice(0, maxSeries);
@@ -1860,7 +1971,7 @@ export function ReportContent({
       });
     }
     return series;
-  }, [report, trendDays, trendWindow, modelDaily, t]);
+  }, [report, trendDays, trendWindowForRange, modelDaily, t]);
   const topModelKeys = useMemo(
     () =>
       new Set(
@@ -1934,16 +2045,98 @@ export function ReportContent({
     });
   };
 
-  // 导出 Markdown（useMemo：不随无关渲染重复生成全文；全量口径）
-  const markdown = useMemo(
-    () => buildMarkdown(report, currency, pricing, t, locale),
-    [report, currency, pricing, t, locale]
+  const rangeBounds = reportRangeBounds();
+  const rangeLabel = customRange
+    ? formatRangeSummary(
+        resolvedReportRange.fromMs,
+        resolvedReportRange.toMs,
+        locale
+      )
+    : t(REPORT_RANGE_LABEL_KEYS[reportRange]);
+  const reportModels = useMemo(
+    () =>
+      includeModelTable ? reportModelRows(report, filteredAgents, pricing) : [],
+    [includeModelTable, report, filteredAgents, pricing]
   );
-  // 文件名拼入实际数据范围（以已加载 report 为准，未加载时退固定口径）
-  const fallbackRange = useMemo(() => fixedReportRange(), []);
-  const rangeFromMs = report?.from_ms ?? fallbackRange.fromMs;
-  const rangeToMs = report?.to_ms ?? fallbackRange.toMs;
-  const rangeText = localDateStr(rangeFromMs) + "~" + localDateStr(rangeToMs);
+  const selectedAgentName =
+    agentScope === "all" ? undefined : REPORT_SOURCE_REGISTRY[agentScope].label;
+  const scopedReport = useMemo(() => {
+    if (!report || agentScope === "all" || !agentVisibility[agentScope]) {
+      return report;
+    }
+    return {
+      ...report,
+      agents: filteredAgents,
+      trend: mergeReportTrends(
+        filteredAgents,
+        report.bucket,
+        report.from_ms,
+        report.to_ms
+      ),
+    };
+  }, [report, agentScope, agentVisibility, filteredAgents]);
+
+  /** 切换范围：同步使旧请求失效、清空旧范围数据并阻止旧分享/导出残留，
+   *  再按新范围读取本机阶段缓存（若存在）并交给 load effect 直接查询。 */
+  const changeRange = (
+    nextRange: ReportRange,
+    nextCustom: CustomRangeValue | null
+  ) => {
+    const next = resolveReportRange(nextRange, nextCustom);
+    if (
+      next.fromMs === resolvedReportRange.fromMs &&
+      next.toMs === resolvedReportRange.toMs &&
+      next.bucket === resolvedReportRange.bucket
+    ) {
+      // 同一日期区间（包括自定义恰好等于预设档）：只更新控制器的选中
+      // 状态，不使在途请求失效、不清数据、不重入加载态。
+      if (nextRange !== reportRange) setReportRange(nextRange);
+      if (nextCustom !== customRange) setCustomRange(nextCustom);
+      return;
+    }
+    loadReqId.current++;
+    setReportRange(nextRange);
+    setCustomRange(nextCustom);
+    setStale(false);
+    setRemoteDegraded(false);
+    setError(null);
+    setDoneFlash(null);
+    setShareOpen(false);
+    setHiddenSeries(new Set());
+    setTrendWindow(7);
+    setLocalLoading(true);
+    setSyncing(deviceFilter !== "local");
+    const entry = reportCacheWritable(deviceFilter)
+      ? readReportCache(reportCacheScope(next.fromMs, next.toMs, next.bucket))
+      : null;
+    if (entry) {
+      setReport(
+        assembleReport({
+          fromMs: entry.from_ms,
+          toMs: entry.to_ms,
+          bucket: entry.bucket,
+          agentVisibility,
+          pricing,
+          t,
+          local: localResultsFromEntry(entry),
+          remote: null,
+        }).data
+      );
+      setStale(true);
+    } else {
+      setReport(null);
+    }
+  };
+
+  // 导出 Markdown（useMemo：不随无关渲染重复生成全文；当前已加载范围）
+  const markdown = useMemo(
+    () => buildMarkdown(scopedReport, currency, pricing, t, locale),
+    [scopedReport, currency, pricing, t, locale]
+  );
+  // 文件名拼入实际数据范围（以已加载 report 为准；加载中退当前所选范围）
+  const rangeFromMs = report?.from_ms ?? resolvedReportRange.fromMs;
+  const rangeToMs = report?.to_ms ?? resolvedReportRange.toMs;
+  const rangeText = reportRangeText(rangeFromMs, rangeToMs);
   const filename = t("report.file.custom") + rangeText + ".md";
 
   const handleCopy = async () => {
@@ -1969,56 +2162,75 @@ export function ReportContent({
 
   return (
     <div className="report-scope flex-1 min-h-0 flex flex-col">
-      {/* 工具区：设备筛选 + 分享/刷新（时间范围选择已按需求移除，
-          报告口径固定为 89 天全量，趋势图自带近 7/30 天切换）。
+      {/* 工具区：时间范围（主窗口）+ 设备筛选 + 分享/刷新；其他宿主不传
+          showRangePicker 时保留默认 90 天口径。
           近实底面板色阻断滚动内容从半透明 header 后穿出（KPI 卡断片观感）；
           header 非 sticky，随面板固定仅因 flex 布局。 */}
       <div className="px-3 pt-2.5 pb-2 border-b border-slate-900/8 shrink-0 bg-[rgb(var(--panel-bg)/0.92)] backdrop-blur-sm">
-        <div className="flex items-center justify-between gap-2">
-          {syncEnabled ? (
-            /* 设备筛选：改用共用 DropdownMenu（原生弹层在 WebView2 暗色下
-                选中项灰底难读）；title 与选项文案与原 select 一致 */
-            <DropdownMenu
-              className="flex-1 min-w-0"
-              title={t("stats.deviceFilter")}
-              ariaLabel={t("stats.deviceFilter")}
-              options={[
-                { value: "all", label: t("report.allDevices") },
-                {
-                  value: "local",
-                  label: syncConfig?.device_name
-                    ? t("stats.deviceLocalName", { name: syncConfig.device_name })
-                    : t("stats.deviceLocal"),
-                },
-                // 过滤口径见 selectableRemoteDevices：排除本机 + 零记录设备
-                ...selectableRemoteDevices(
-                  remoteDevices,
-                  syncConfig?.device_id,
-                ).map((device) => ({
-                  value: device.device_id,
-                  label: t("common.deviceOption", {
-                    name: device.device_name,
-                    id: device.device_id.slice(0, 6),
-                  }),
-                })),
-              ]}
-              value={deviceFilter}
-              onChange={(next) => {
-                if (next !== deviceFilter) {
-                  // 立即移除上一范围的展示，等新范围加载完成再替换。
-                  setReport(null);
-                  setStale(false);
-                  setRemoteDegraded(false);
-                }
-                setDeviceFilter(next);
-              }}
-            />
-          ) : (
-            <span />
-          )}
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-1.5 flex-1 min-w-0 flex-wrap">
+            {syncEnabled ? (
+              /* 设备筛选：改用共用 DropdownMenu（原生弹层在 WebView2 暗色下
+                  选中项灰底难读）；title 与选项文案与原 select 一致 */
+              <DropdownMenu
+                className="flex-1 min-w-0"
+                title={t("stats.deviceFilter")}
+                ariaLabel={t("stats.deviceFilter")}
+                options={[
+                  { value: "all", label: t("report.allDevices") },
+                  {
+                    value: "local",
+                    label: syncConfig?.device_name
+                      ? t("stats.deviceLocalName", { name: syncConfig.device_name })
+                      : t("stats.deviceLocal"),
+                  },
+                  // 过滤口径见 selectableRemoteDevices：排除本机 + 零记录设备
+                  ...selectableRemoteDevices(
+                    remoteDevices,
+                    syncConfig?.device_id,
+                  ).map((device) => ({
+                    value: device.device_id,
+                    label: t("common.deviceOption", {
+                      name: device.device_name,
+                      id: device.device_id.slice(0, 6),
+                    }),
+                  })),
+                ]}
+                value={deviceFilter}
+                onChange={(next) => {
+                  if (next !== deviceFilter) {
+                    // 立即移除上一范围的展示，并使在途响应失效，等新口径完成再替换。
+                    loadReqId.current++;
+                    setReport(null);
+                    setStale(false);
+                    setRemoteDegraded(false);
+                  }
+                  setDeviceFilter(next);
+                }}
+              />
+            ) : (
+              <span />
+            )}
+            {showRangePicker && (
+              <CustomRangeMenu
+                value={customRange}
+                onChange={(next) => changeRange(reportRange, next)}
+                minMs={rangeBounds.minMs}
+                maxMs={rangeBounds.maxMs}
+                triggerLabel={rangeLabel}
+                ariaLabel={t("dashboard.overview.rangeLabel")}
+                presets={REPORT_RANGES.map((preset) => ({
+                  label: t(REPORT_RANGE_LABEL_KEYS[preset]),
+                  active: customRange == null && reportRange === preset,
+                  onClick: () => changeRange(preset, null),
+                }))}
+              />
+            )}
+          </div>
           <div className="flex items-center gap-0.5 shrink-0">
             <button
               onClick={() => setShareOpen(true)}
+              disabled={!report || localLoading}
               className="toolbar-btn"
               title={t("share.button")}
               aria-label={t("share.button")}
@@ -2262,16 +2474,16 @@ export function ReportContent({
               </div>
             </SectionCard>
 
-            {/* Token 活动热力图：固定一年全量视图（约 53 列，列=周、行=周一~周日），
-                窄窗横向滚动、默认停在最右端（今天）；每日/每周/累计三档粒度 */}
+            {/* Token 活动热力图：列覆盖当前报告范围（列=周、行=周一~周日），
+                窄窗横向滚动、默认停在最右侧；每日/每周/累计三档粒度 */}
             <SectionCard
               className="report-card"
               title={t("report.tokenActivity")}
               action={
                 <div className="flex items-center gap-1.5">
-                  {/* 热力图固定一年视图，与报告范围无关——明示消除误读 */}
+                  {/* 热力图列与数据只覆盖当前所选范围——明示范围口径 */}
                   <span className="text-[10px] report-dim whitespace-nowrap">
-                    {t("report.heat.window")}
+                    {t("report.heat.window")} · {rangeLabel}
                   </span>
                   <Segmented<"day" | "week" | "cum">
                     options={[
@@ -2394,14 +2606,20 @@ export function ReportContent({
               className="report-card"
               title={t("common.usageTrend")}
               action={
-                <Segmented<number>
-                  options={[
-                    { key: 7, label: t("report.trend.days7") },
-                    { key: 30, label: t("report.trend.days30") },
-                  ]}
-                  value={trendWindow}
-                  onChange={setTrendWindow}
-                />
+                report && reportDayCount <= 30 ? (
+                  <span className="text-[10px] report-dim whitespace-nowrap">
+                    {rangeLabel}
+                  </span>
+                ) : (
+                  <Segmented<number>
+                    options={[
+                      { key: 7, label: t("report.trend.days7") },
+                      { key: 30, label: t("report.trend.days30") },
+                    ]}
+                    value={trendWindow}
+                    onChange={setTrendWindow}
+                  />
+                )
               }
             >
               {trendSeries.length === 0 ? (
@@ -2454,6 +2672,21 @@ export function ReportContent({
               )}
             </SectionCard>
 
+            {/* 模型用量表：复用总览 ModelTable / buildModelRows 的聚合与
+                展示口径；frame 使用独立报告的 report.models 状态，折叠
+                与展开全部不会改总览页 overview.models 的布局偏好。 */}
+            {includeModelTable && (
+              <div className="report-model-wrap">
+                <ModelTable
+                  rows={reportModels}
+                  currency={currency}
+                  rangeLabel={rangeLabel}
+                  agentName={selectedAgentName}
+                  frame={REPORT_MODEL_FRAME}
+                />
+              </div>
+            )}
+
             {report.notes.map((note) => (
               <div
                 key={note}
@@ -2478,7 +2711,7 @@ export function ReportContent({
       </PageBody>
 
       {/* 生成分享卡片弹层：复用报告页已加载数据（不再自行拉取数据源） */}
-      {shareOpen && report && (
+      {shareOpen && report && scopedReport && (
         <ShareCardModal
           onClose={() => setShareOpen(false)}
           pricing={pricing}
@@ -2489,7 +2722,7 @@ export function ReportContent({
             bucket: report.bucket,
             fxRate: report.fxRate,
             currency,
-            agents: report.agents,
+            agents: scopedReport.agents,
             daily: dailySeries,
           }}
         />
@@ -2869,8 +3102,119 @@ export function rangeAgentRows(data: ShareReportData): RangeAgentRow[] {
     }));
 }
 
+/** 报告正文模型用量表：仅使用本次已加载的报告趋势（已经过设备/Agent/范围
+ *  切片），适配成总览的日聚合结构后复用 buildModelRowsFromKeys 的折叠、
+ *  成本、占比与排序逻辑，不调用任何新接口或套餐接口。 */
+export function reportModelRows(
+  report: ReportData | null,
+  agents: ReportAgent[],
+  pricing: PricingConfig
+): ModelRow[] {
+  if (!report || agents.length === 0) return [];
+  const startDay = startOfLocalDay(report.from_ms);
+  const endDay = reportEndDayStart(report.to_ms);
+  const inRange = (day: number | null): day is number =>
+    day != null && Number.isFinite(day) && day >= startDay && day <= endDay;
+  const perAgent: {
+    id: UsageAgentId;
+    days: Map<string, DayAgg>;
+    remoteDays: null;
+  }[] = [];
+  const cursorByModelByDay = new Map<
+    string,
+    Map<
+      string,
+      {
+        requests: number;
+        input: number;
+        output: number;
+        cacheRead: number;
+        total: number;
+        costUsd: number;
+      }
+    >
+  >();
+
+  for (const agent of agents) {
+    const days = new Map<string, DayAgg>();
+    for (const point of agent.trend) {
+      const dayMs = labelToDayStart(
+        point.label,
+        report.from_ms,
+        report.to_ms,
+        report.bucket
+      );
+      if (!inRange(dayMs)) continue;
+      const dayKey = localDateStr(dayMs).slice(5);
+      const day = days.get(dayKey) ?? emptyDay();
+      day.total += point.total_tokens;
+      day.requests += point.requests;
+      day.costUsd += point.cost_usd;
+      day.costCny += point.cost_cny;
+      const models = point.by_model ?? [];
+      if (agent.id === "cursor") {
+        // Cursor 的 daily 没有输入/输出拆分：总 Token 计入 unsplit；
+        // 模型行由独立的 cursorByModelByDay 旁路提供，避免重复。
+        day.unsplit += point.total_tokens;
+        if (models.length > 0) {
+          let byModel = cursorByModelByDay.get(dayKey);
+          if (!byModel) {
+            byModel = new Map();
+            cursorByModelByDay.set(dayKey, byModel);
+          }
+          for (const model of models) {
+            const previous = byModel.get(model.model_id) ?? {
+              requests: 0,
+              input: 0,
+              output: 0,
+              cacheRead: 0,
+              total: 0,
+              costUsd: 0,
+            };
+            previous.requests += model.requests;
+            previous.input += model.input_tokens ?? 0;
+            previous.output += model.output_tokens ?? 0;
+            previous.cacheRead += model.cache_read_tokens ?? 0;
+            previous.total += model.total_tokens;
+            previous.costUsd += model.cost_usd ?? 0;
+            byModel.set(model.model_id, previous);
+          }
+        }
+      } else {
+        for (const model of models) {
+          const agg = day.byModel.get(model.model_id) ?? emptyModelAgg();
+          agg.requests += model.requests;
+          agg.input += model.input_tokens ?? 0;
+          agg.output += model.output_tokens ?? 0;
+          agg.cacheRead += model.cache_read_tokens ?? 0;
+          agg.cacheKnown &&= model.cache_read_tokens != null;
+          agg.outputKnown &&= model.output_tokens != null;
+          agg.total += model.total_tokens;
+          day.byModel.set(model.model_id, agg);
+        }
+        if (models.length === 0 && point.total_tokens > 0) {
+          day.unsplit += point.total_tokens;
+        }
+      }
+      days.set(dayKey, day);
+    }
+    perAgent.push({ id: agent.id as UsageAgentId, days, remoteDays: null });
+  }
+
+  const keys = reportDayKeys(report.from_ms, report.to_ms);
+  return buildModelRowsFromKeys(
+    {
+      perAgent,
+      cursorByModelByDay,
+      pricing,
+      fxRate: report.fxRate,
+    },
+    keys
+  );
+}
+
 /** 生成报告 Markdown 全文（模式 B：接收 t / locale，报告语言跟随 UI 语言；
- *  口径固定为 89 天全量，汇总全部基于该范围）。 */
+ *  汇总全部基于当前已加载范围）。 */
 function buildMarkdown(
   report: ReportData | null,
   currency: Currency,
@@ -2902,8 +3246,7 @@ function buildMarkdown(
     0
   );
 
-  const range =
-    localDateStr(report.from_ms) + " ~ " + localDateStr(report.to_ms);
+  const range = reportRangeText(report.from_ms, report.to_ms).replace("~", " ~ ");
   const models = rangeModelRows(
     {
       fromMs: report.from_ms,

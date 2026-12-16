@@ -28,6 +28,7 @@ import { displayModelName } from "../../modelName";
 import type { Currency } from "../../types";
 import { costOf, type ModelRow } from "./derive";
 import { Card } from "./primitives";
+import type { CardFrameRef } from "../../cardFrame";
 
 /** 折叠时默认展示的行数（按总 Token 降序取前 N 行） */
 const COLLAPSED_ROWS = 10;
@@ -65,6 +66,7 @@ export function ModelTable({
   rangeLabel,
   agentName,
   onExport,
+  frame = { window: "dashboard", page: "overview", id: "overview.models" },
 }: {
   rows: ModelRow[];
   currency: Currency;
@@ -77,6 +79,8 @@ export function ModelTable({
   agentName?: string;
   /** 「导出完整图片」入口（全部模型行，不受折叠/卡片高度限制） */
   onExport?: () => void;
+  /** 布局状态隔离：报告页传入自己的 frame，避免折叠/展开写进总览偏好 */
+  frame?: CardFrameRef;
 }) {
   const { locale, t } = useI18n();
   const intlLocale = dateLocale(locale);
@@ -85,7 +89,7 @@ export function ModelTable({
   return (
     <Card
       title={t("dashboard.overview.modelTitle")}
-      frame={{ window: "dashboard", page: "overview", id: "overview.models" }}
+      frame={frame}
       summary={t("customize.summaryModels", {
         count: rows.length,
         tokens: formatTokensLocale(totalTokens, locale),

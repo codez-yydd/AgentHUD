@@ -1017,6 +1017,13 @@ try {
   const {
     assembleReport,
     rangeModelRows,
+    reportModelRows,
+    resolveReportRange,
+    reportRangeForPreset,
+    reportRangeBounds,
+    reportCacheScope,
+    reportRangeText,
+    computeStreaks,
     REPORT_CACHE_KEY,
     reportCacheWritable,
     remoteDeviceOptionAvailable,
@@ -1170,6 +1177,221 @@ try {
       },
     });
     assert.deepEqual(remoteOnly.cache.sources, {});
+  }
+
+  // Report range is a local natural-day, half-open interval [from, to):
+  // presets include today; custom is clipped to the last 365 local days.
+  {
+    const day = (y, m, d, h = 0) => new Date(y, m, d, h).getTime();
+    const now = day(2026, 2, 15, 12);
+    const default90 = resolveReportRange("90d", null, now);
+    assert.equal(default90.fromMs, day(2025, 11, 16));
+    assert.equal(default90.toMs, day(2026, 2, 16));
+    assert.equal(default90.bucket, "day");
+    assert.equal(reportRangeText(default90.fromMs, default90.toMs), "2025-12-16~2026-03-15");
+    assert.deepEqual(resolveReportRange("today", null, now), {
+      fromMs: day(2026, 2, 15),
+      toMs: day(2026, 2, 16),
+      bucket: "day",
+    });
+    assert.deepEqual(resolveReportRange("7d", null, now), {
+      fromMs: day(2026, 2, 9),
+      toMs: day(2026, 2, 16),
+      bucket: "day",
+    });
+    assert.deepEqual(resolveReportRange("30d", null, now), {
+      fromMs: day(2026, 1, 14),
+      toMs: day(2026, 2, 16),
+      bucket: "day",
+    });
+
+    // Leap year: 7 local days ending Mar 1 includes Feb 29.
+    assert.deepEqual(reportRangeForPreset("7d", day(2024, 2, 1, 12)), {
+      fromMs: day(2024, 1, 24),
+      toMs: day(2024, 2, 2),
+      bucket: "day",
+    });
+    // Cross-year display: exclusive endpoint maps back to the inclusive end day.
+    assert.equal(reportRangeText(day(2025, 11, 31), day(2026, 0, 2)), "2025-12-31~2026-01-01");
+    assert.equal(reportRangeText(day(2024, 1, 28), day(2024, 2, 1)), "2024-02-28~2024-02-29");
+
+    const bounds = reportRangeBounds(now);
+    assert.equal(bounds.minMs, day(2025, 2, 16));
+    assert.equal(bounds.maxMs, day(2026, 2, 15));
+    const clamped = resolveReportRange(
+      "90d",
+      { fromMs: day(2024, 0, 1), toMs: day(2027, 0, 2) },
+      now
+    );
+    assert.equal(clamped.fromMs, bounds.minMs);
+    assert.equal(clamped.toMs, day(2026, 2, 16));
+    assert.deepEqual(
+      resolveReportRange(
+        "90d",
+        { fromMs: day(2026, 2, 10), toMs: day(2026, 2, 10) },
+        now
+      ),
+      default90
+    );
+    // Custom dates equal to a preset resolve to the exact same interval.
+    const preset30 = resolveReportRange("30d", null, now);
+    assert.deepEqual(
+      resolveReportRange("90d", { fromMs: preset30.fromMs, toMs: preset30.toMs }, now),
+      preset30
+    );
+    // Range-specific cache scopes do not alias different intervals.
+    assert.notEqual(
+      reportCacheScope(default90.fromMs, default90.toMs, default90.bucket),
+      reportCacheScope(preset30.fromMs, preset30.toMs, preset30.bucket)
+    );
+    assert.equal(
+      reportCacheScope(preset30.fromMs, preset30.toMs, preset30.bucket),
+      reportCacheScope(preset30.fromMs, preset30.toMs, "day")
+    );
+  }
+
+  // Half-open ranges must not subtract one day twice: today's only active day
+  // is both current and longest streak (and active days / range days agree).
+  {
+    const day = (y, m, d, h = 0) => new Date(y, m, d, h).getTime();
+    const keyOf = (ms) => {
+      const d = new Date(ms);
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    };
+    const totals = (tokens) => ({ tokens, requests: 1, costCny: 0, costUsd: 0 });
+    const daily = new Map([[keyOf(day(2026, 2, 15)), totals(100)]]);
+    assert.deepEqual(computeStreaks(daily, day(2026, 2, 15), day(2026, 2, 16)), {
+      current: 1,
+      longest: 1,
+    });
+    const daily2 = new Map([
+      [keyOf(day(2026, 2, 14)), totals(10)],
+      [keyOf(day(2026, 2, 15)), totals(100)],
+    ]);
+    assert.deepEqual(computeStreaks(daily2, day(2026, 2, 14), day(2026, 2, 16)), {
+      current: 2,
+      longest: 2,
+    });
+    assert.deepEqual(computeStreaks(daily2, day(2026, 2, 13), day(2026, 2, 17)), {
+      current: 2,
+      longest: 2,
+    });
+  }
+
+  // Report model table reuses the loaded report trend and overview aggregation,
+  // including folding, Cursor backend cost, unpriced rows and unsplit fallback.
+  {
+    const day = (y, m, d) => new Date(y, m, d).getTime();
+    const pricing = {
+      usd: {
+        "model-a": { input: 2_000_000, output: 4_000_000, cache_read: 1_000_000 },
+      },
+    };
+    const reportData = {
+      from_ms: day(2026, 2, 1),
+      to_ms: day(2026, 2, 3),
+      bucket: "day",
+      fxRate: 7,
+      warnings: [],
+      notes: [],
+      agents: [
+        {
+          id: "zai", label: "Z.ai", trend: [
+            {
+              label: "03-01", total_tokens: 100, requests: 1, cost_usd: 1, cost_cny: 7,
+              by_model: [{
+                provider_id: "zcode", model_id: "model-a", requests: 1,
+                input_tokens: 80, output_tokens: 20, cache_read_tokens: 40, total_tokens: 100,
+              }],
+            },
+            {
+              label: "03-02", total_tokens: 200, requests: 1, cost_usd: 2, cost_cny: 14,
+              by_model: [{
+                provider_id: "zcode", model_id: "model-a", requests: 1,
+                input_tokens: 150, output_tokens: 50, cache_read_tokens: 50, total_tokens: 200,
+              }],
+            },
+            // Outside [from, to): must not leak into the table.
+            {
+              label: "02-28", total_tokens: 999, requests: 9, cost_usd: 9, cost_cny: 63,
+              by_model: [{
+                provider_id: "zcode", model_id: "model-a", requests: 9,
+                input_tokens: 999, output_tokens: 0, cache_read_tokens: 0, total_tokens: 999,
+              }],
+            },
+          ],
+        },
+        {
+          id: "cursor", label: "Cursor", trend: [{
+            label: "2026-03-01", total_tokens: 42, requests: 1, cost_usd: 0.42, cost_cny: 2.94,
+            by_model: [{
+              provider_id: "cursor", model_id: "model-b", requests: 1,
+              input_tokens: 30, output_tokens: 12, cache_read_tokens: 0,
+              total_tokens: 42, cost_usd: 0.42,
+            }],
+          }],
+        },
+        {
+          id: "claude", label: "Claude", trend: [{
+            label: "03-02", total_tokens: 10, requests: 1, cost_usd: 0, cost_cny: 0,
+          }],
+        },
+      ],
+    };
+    const rows = reportModelRows(reportData, reportData.agents, pricing);
+    const rowA = rows.find((r) => r.modelId === "model-a");
+    const rowCursor = rows.find((r) => r.modelId === "model-b");
+    const rowUnsplit = rows.find((r) => r.unsplit);
+    assert.ok(rowA && rowCursor && rowUnsplit);
+    assert.equal(rowA.requests, 2);
+    assert.equal(rowA.total, 300);
+    assert.equal(rowA.input, 230);
+    assert.equal(rowA.output, 70);
+    assert.ok(Math.abs(rowA.cacheRate - 90 / 230) < 1e-12);
+    assert.ok(Math.abs(rowA.costUsd - 650) < 1e-9, `model-a cost ${rowA.costUsd}`);
+    assert.ok(Math.abs(rowA.costCny - 4550) < 1e-9, `model-a cny ${rowA.costCny}`);
+    assert.equal(rowCursor.total, 42);
+    assert.equal(rowCursor.costUsd, 0.42);
+    assert.equal(rowCursor.requests, 1);
+    assert.equal(rowUnsplit.total, 10);
+    assert.equal(rowUnsplit.requests, 1);
+    assert.ok(!rows.some((r) => r.total === 999));
+    const cursorOnly = reportModelRows(
+      reportData,
+      reportData.agents.filter((a) => a.id === "cursor"),
+      pricing
+    );
+    assert.deepEqual(cursorOnly.map((r) => r.modelId), ["model-b"]);
+
+    // Existing share/export model slicer uses the same exclusive endpoint.
+    const share = {
+      fromMs: day(2026, 0, 1),
+      toMs: day(2026, 0, 2),
+      bucket: "day",
+      fxRate: 7,
+      currency: "usd",
+      agents: [{
+        id: "cursor", trend: [{
+          label: "2026-01-01", total_tokens: 42, requests: 1, cost_usd: 0.42, cost_cny: 2.94,
+          by_model: [{
+            provider_id: "cursor", model_id: "model-b", requests: 1,
+            input_tokens: 30, output_tokens: 12, cache_read_tokens: 0,
+            total_tokens: 42, cost_usd: 0.42,
+          }],
+        }, {
+          label: "2026-01-02", total_tokens: 58, requests: 1, cost_usd: 0.58, cost_cny: 4.06,
+          by_model: [{
+            provider_id: "cursor", model_id: "model-b", requests: 1,
+            input_tokens: 40, output_tokens: 18, cache_read_tokens: 0,
+            total_tokens: 58, cost_usd: 0.58,
+          }],
+        }],
+      }],
+      daily: [],
+    };
+    const onlyJan1 = rangeModelRows(share, { usd: {} }, "usd", 5);
+    assert.equal(onlyJan1.length, 1);
+    assert.deepEqual([onlyJan1[0].tokens, onlyJan1[0].cost], [42, 0.42]);
   }
 
   // Exercise the real overview and IPC wrappers. Cursor events still require its online API.

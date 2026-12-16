@@ -240,6 +240,19 @@ export const CARD_REGISTRY: readonly CardDefinition[] = [
     minHeight: 200,
     caps: LIST_CAPS,
   },
+  {
+    // 主窗口用量报告内的共享模型表：独立页面/卡片 ID，折叠与展开全部
+    // 只写报告自己的偏好，不触碰总览页 overview.models。
+    id: "report.models",
+    window: "dashboard",
+    page: "report",
+    labelKey: "customize.card.models",
+    order: 10,
+    classic: true,
+    simple: false,
+    minHeight: 200,
+    caps: LIST_CAPS,
+  },
 ];
 
 /** 单卡状态（存储值） */

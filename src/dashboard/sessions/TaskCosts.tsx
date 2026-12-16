@@ -1,6 +1,6 @@
 import { formatTokensLocale } from "../../format";
 import { useI18n } from "../../i18n";
-import type { Currency, LiveSession, TaskCostBreakdown } from "../../types";
+import type { Currency, LiveSession, TaskCostBreakdown, TaskRetryStats } from "../../types";
 import { costOf } from "../overview/derive";
 import type { TaskGroup } from "./taskTimeline";
 import {
@@ -10,6 +10,7 @@ import {
   stamp,
   TINY_COST_DISPLAY_LIMIT,
   taskCosts,
+  taskRetryStats,
   taskTopRequests,
   targetName,
 } from "./taskTimeline";
@@ -55,7 +56,7 @@ export function TaskCosts({ costs, currency, missing, taskMembers, onPickSession
   const { t, locale } = useI18n();
   const { main, agents, total, models } = costs;
   const breakdown = total.cost_breakdown;
-  const amount = (row: Breakdown["total"]) => {
+  const amount = (row: Pick<Breakdown["total"], "cost_usd" | "cost_cny" | "unpriced_requests">) => {
     const cost = costOf(row.cost_usd, row.cost_cny, currency);
     if (cost > 0 && cost < TINY_COST_DISPLAY_LIMIT) {
       return formatTaskCost(cost, currency) + (row.unpriced_requests ? "*" : "");
@@ -67,6 +68,31 @@ export function TaskCosts({ costs, currency, missing, taskMembers, onPickSession
   const share = total.cost_usd > 0 && !total.unpriced_requests && agents.requests > 0
     ? agents.cost_usd / total.cost_usd : null;
   const top = taskMembers ? taskTopRequests(taskMembers) : null;
+  const retry = taskMembers ? taskRetryStats(taskMembers) : null;
+  const showRetryStats = !!retry?.supported && retry.total.requests > 0;
+  const showLegacyRetries = !showRetryStats && total.retries > 0;
+  const hasRetryRoles = (taskMembers?.length ?? 0) > 1;
+  const retryRows = showRetryStats && retry ? (
+    hasRetryRoles
+      ? [
+          { key: "total", label: t("dashboard.sessions.cost.retryTotal"), stats: retry.total },
+          { key: "main", label: mainLabel, stats: retry.main },
+          { key: "agents", label: t("dashboard.sessions.tasks.agent"), stats: retry.agents },
+        ]
+      : [{ key: "main", label: mainLabel, stats: retry.total }]
+  ) : [];
+  const retryAmount = (stats: TaskRetryStats) => {
+    const cost = costOf(stats.cost_usd, stats.cost_cny, currency);
+    if (cost === 0 && stats.unpriced_requests > 0) {
+      return stats.requests > stats.unpriced_requests
+        ? formatTaskCost(0, currency) + "*"
+        : "—";
+    }
+    if (cost > 0 && cost < TINY_COST_DISPLAY_LIMIT) {
+      return formatTaskCost(cost, currency) + (stats.unpriced_requests ? "*" : "");
+    }
+    return estimatedCost(cost, currency, stats.unpriced_requests);
+  };
   return (
     <details className="db-task-cost">
       <summary>
@@ -93,6 +119,43 @@ export function TaskCosts({ costs, currency, missing, taskMembers, onPickSession
             </span>
           )}
           <BreakdownParts breakdown={breakdown} currency={currency} />
+        </div>
+      )}
+      {showRetryStats && retry && (
+        <div
+          className="db-task-cost__retries"
+          role="group"
+          aria-label={t("dashboard.sessions.cost.retryTitle")}
+        >
+          <div className="db-task-cost__top-title">
+            {t("dashboard.sessions.cost.retryTitle")}
+          </div>
+          <div className="db-task-cost__retries-scroll">
+            <table className="db-table">
+              <thead><tr>
+                <th>{t("dashboard.sessions.cost.retryScope")}</th>
+                <th className="db-table__num">{t("dashboard.sessions.cost.retryRequests")}</th>
+                <th className="db-table__num">{t("dashboard.sessions.cost.retryAttempts")}</th>
+                <th className="db-table__num">{t("dashboard.sessions.cost.retryCost")}</th>
+              </tr></thead>
+              <tbody>{retryRows.map(row => (
+                <tr key={row.key}>
+                  <td>{row.label}</td>
+                  <td className="db-table__num num">{row.stats.requests.toLocaleString()}</td>
+                  <td className="db-table__num num">{row.stats.retries.toLocaleString()}</td>
+                  <td className="db-table__num num">{retryAmount(row.stats)}</td>
+                </tr>
+              ))}</tbody>
+            </table>
+          </div>
+          {retry.total.unpriced_requests > 0 && (
+            <p className="db-task-cost__top-note">
+              {t("dashboard.sessions.cost.retryPartial", { n: retry.total.unpriced_requests })}
+            </p>
+          )}
+          <p className="db-task-cost__top-note">
+            {t("dashboard.sessions.cost.retryNote")}
+          </p>
         </div>
       )}
       {top?.items.length ? (
@@ -187,7 +250,7 @@ export function TaskCosts({ costs, currency, missing, taskMembers, onPickSession
       </div>
       <p className="db-sessions__note">
         {t("dashboard.sessions.cost.note")}
-        {total.retries > 0 && " " + t("dashboard.sessions.cost.retries", { n: total.retries })}
+        {showLegacyRetries && " " + t("dashboard.sessions.cost.retries", { n: total.retries })}
       </p>
     </details>
   );

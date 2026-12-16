@@ -42,8 +42,8 @@ export const report = {
 
   // ===== Token 活动热力图 =====
   "report.tokenActivity": "Token 活动",
-  // 热力图固定一年视图，与报告范围无关（标题旁小字明示）
-  "report.heat.window": "近 1 年",
+  // 热力图列与数据覆盖当前报告范围（标题旁小字明示）
+  "report.heat.window": "所选范围",
   "report.heat.daily": "每日",
   "report.heat.weekly": "每周",
   "report.heat.cum": "累计",

@@ -65,6 +65,15 @@ function addDays(ms: number, days: number): number {
   return d.getTime();
 }
 
+/** 两个本地自然日 0 点相差的天数（UTC 归一后相减，避开夏令时的 23/25 小时）。 */
+function localDaysBetween(fromDay: number, toDay: number): number {
+  const utc = (ms: number) => {
+    const d = new Date(ms);
+    return Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
+  };
+  return Math.round((utc(toDay) - utc(fromDay)) / 86_400_000);
+}
+
 /** 本地日期 MM-DD（卡片日期范围展示用） */
 function mdLabel(ms: number): string {
   const d = new Date(ms);
@@ -159,20 +168,19 @@ function buildView(data: ShareReportData, pricing: PricingConfig): ShareView {
     cost: m.cost,
   }));
 
-  // 热力图：固定一年视图（52 周前的周一 → 今天，约 53 列），与页面一致；
-  // 数据保留期（89 天）之外的日期 token 为 0，绘制为空档色
+  // 热力图与页面一致，只覆盖当前报告范围（起始日所在周的周一 → 结束日）；
+  // 范围外日期为 null，不拿固定一年窗口误标或混入范围外数据。
   const dayTokens = new Map(daily.map((d) => [d.dayMs, d.tokens]));
-  const last = startOfLocalDay(Date.now());
-  const anchor = new Date(last);
-  anchor.setDate(anchor.getDate() - 52 * 7);
-  const first = weekStartOf(anchor.getTime());
+  const rangeStart = startOfLocalDay(data.fromMs);
+  const rangeEnd = startOfLocalDay(Math.max(data.fromMs, data.toMs - 1));
+  const first = weekStartOf(rangeStart);
   const weeks: { cells: ({ dayMs: number; tokens: number } | null)[] }[] = [];
   let cursor = first;
-  while (cursor <= last) {
+  while (cursor <= rangeEnd) {
     const cells: ({ dayMs: number; tokens: number } | null)[] = [];
     for (let i = 0; i < 7; i++) {
       const day = addDays(cursor, i);
-      if (day < first || day > last) {
+      if (day < rangeStart || day > rangeEnd) {
         cells.push(null);
       } else {
         cells.push({ dayMs: day, tokens: dayTokens.get(day) ?? 0 });
@@ -210,8 +218,9 @@ function buildView(data: ShareReportData, pricing: PricingConfig): ShareView {
   // 范围的自然日总数（连续活跃的展示分母；跨时区按本地日取整）
   const daysInRange = Math.max(
     1,
-    Math.round(
-      (startOfLocalDay(data.toMs) - startOfLocalDay(data.fromMs)) / 86_400_000
+    localDaysBetween(
+      startOfLocalDay(data.fromMs),
+      startOfLocalDay(Math.max(data.fromMs, data.toMs - 1))
     ) + 1
   );
 
@@ -484,7 +493,7 @@ function drawShareCard(
   setFont(ctx, 24, 400);
   ctx.fillStyle = TEXT_SECONDARY;
   ctx.fillText(
-    `${mdLabel(view.fromMs).replace("-", ".")} – ${mdLabel(view.toMs).replace("-", ".")}`,
+    `${mdLabel(view.fromMs).replace("-", ".")} – ${mdLabel(Math.max(view.fromMs, view.toMs - 1)).replace("-", ".")}`,
     CARD_PAD,
     headY + 152
   );

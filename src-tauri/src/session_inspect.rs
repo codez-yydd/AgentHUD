@@ -98,6 +98,18 @@ impl TaskCostBreakdown {
     }
 }
 
+/// Full-window statistics for requests whose recorded `retry_count` is
+/// positive. Each qualifying request is counted once; its whole estimate is
+/// added once, never multiplied by the retry attempts.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TaskRetryStats {
+    pub requests: i64,
+    pub retries: i64,
+    pub cost_usd: f64,
+    pub cost_cny: f64,
+    pub unpriced_requests: i64,
+}
+
 /// Full-window totals, calculated before the 100-row preview limit. Retry
 /// counts are metadata, not additional billable rows.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -132,6 +144,11 @@ pub struct LiveSession {
     /// Up to three highest known positive per-request costs across the full
     /// session window, ordered by unrounded USD cost (ties keep row order).
     pub top_requests: Vec<lineage::TaskRequest>,
+    /// Requests with retry_count > 0 in the full window; costs are counted once.
+    /// Present for task-capable Codex/Claude sessions (including an explicit
+    /// zero count); omitted for non-task lists and older IPC payloads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_stats: Option<TaskRetryStats>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub task_models: Vec<TaskModel>,
     pub title: Option<String>,
@@ -313,6 +330,7 @@ fn aggregate(
         Vec::new()
     };
     let mut top_requests = Vec::with_capacity(if task { lineage::TOP_LIMIT } else { 0 });
+    let mut retry_stats = TaskRetryStats::default();
     for (index, row) in rows.iter().enumerate() {
         let prompt = prompt_tokens(row);
         agg.requests += 1;
@@ -334,6 +352,12 @@ fn aggregate(
         };
         let unpriced = i64::from(tokens > 0 && cost.is_none());
         let cost_usd = cost.unwrap_or_default();
+        if task && row.retry_count > 0 {
+            retry_stats.requests += 1;
+            retry_stats.retries += row.retry_count.max(0);
+            retry_stats.cost_usd += cost_usd;
+            retry_stats.unpriced_requests += unpriced;
+        }
         if task && index >= recent_start {
             recent_requests.push(lineage::task_request(row, prompt, cost, fx, None));
         }
@@ -434,6 +458,12 @@ fn aggregate(
         }
     }
     recent_requests.reverse();
+    let retry_stats = if task {
+        retry_stats.cost_cny = retry_stats.cost_usd * fx;
+        Some(retry_stats)
+    } else {
+        None
+    };
     let top_requests = top_requests
         .into_iter()
         .map(|(_, _, request)| request)
@@ -448,6 +478,7 @@ fn aggregate(
         parent_missing: false,
         recent_requests,
         top_requests,
+        retry_stats,
         task_models: models.into_values().collect(),
         points: downsample(points, MAX_CONTEXT_POINTS),
         context_limit: None,
@@ -808,6 +839,8 @@ mod tests {
         assert_eq!(requests[99]["ts"], 3);
         let session_json = serde_json::to_value(&session).unwrap();
         assert_eq!(session_json["top_requests"], serde_json::json!([]));
+        assert_eq!(session_json["retry_stats"]["requests"], 0);
+        assert_eq!(session_json["retry_stats"]["retries"], 0);
     }
 
     #[test]
@@ -1066,6 +1099,88 @@ mod tests {
             row["cost_breakdown"]["output"]["usd"].as_f64() == Some(0.001)
                 && row["cost_breakdown"]["output"]["cny"].as_f64() == Some(0.007)
         }));
+    }
+
+    #[test]
+    fn retry_stats_cover_full_window_once_with_zero_missing_tiny_and_fx() {
+        let mut rows: Vec<_> = (1..=104)
+            .map(|ts| make_session_row("codex", ts, 1000, 800, 100, 200))
+            .collect();
+        rows[0].retry_count = 3;
+        rows[1].model_id = "unknown".into();
+        rows[1].retry_count = 1;
+        rows[2].model_id = "free".into();
+        rows[2].retry_count = 2;
+        rows[3].model_id = "tiny".into();
+        rows[3].retry_count = 1;
+        rows[3].input_tokens = 1;
+        rows[3].cache_read_tokens = 0;
+        rows[3].cache_write_tokens = 0;
+        rows[3].output_tokens = 0;
+        rows[3].total_tokens = 1;
+        rows[99].retry_count = 4;
+        rows[100].retry_count = 2;
+        rows[101].retry_count = -1;
+        let prices = BTreeMap::from([
+            (
+                "claude-sonnet".into(),
+                ModelPrice {
+                    input: 2.0,
+                    output: 10.0,
+                    cache_read: 0.5,
+                    cache_write: None,
+                },
+            ),
+            ("free".into(), ModelPrice::default()),
+            (
+                "tiny".into(),
+                ModelPrice {
+                    input: 1.0,
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let session = aggregate(
+            "codex",
+            "demo",
+            &rows,
+            &prices,
+            7.5,
+            10_000,
+            &Default::default(),
+            true,
+        );
+        assert_eq!(session.requests, 104);
+        assert_eq!(session.recent_requests.len(), 100);
+        assert_eq!(
+            serde_json::to_value(&session.recent_requests).unwrap()[99]["ts"],
+            5
+        );
+        let stats = session.retry_stats.as_ref().expect("task retry stats");
+        assert_eq!(stats.requests, 6);
+        assert_eq!(stats.retries, 13);
+        assert_eq!(stats.unpriced_requests, 1);
+        assert_eq!(session.unpriced_requests, 1);
+        close(stats.cost_usd, 3.0 * 0.0028 + 0.000001);
+        close(stats.cost_cny, (3.0 * 0.0028 + 0.000001) * 7.5);
+        close(session.cost_usd, 101.0 * 0.0028 + 0.000001);
+        let retry_json = serde_json::to_value(stats).unwrap();
+        assert_eq!(retry_json["requests"], 6);
+        assert_eq!(retry_json["retries"], 13);
+        assert_eq!(retry_json["unpriced_requests"], 1);
+        close(retry_json["cost_usd"].as_f64().unwrap(), 3.0 * 0.0028 + 0.000001);
+        let non_task = aggregate(
+            "codex",
+            "demo",
+            &rows,
+            &prices,
+            7.5,
+            10_000,
+            &Default::default(),
+            false,
+        );
+        assert!(non_task.retry_stats.is_none());
+        assert!(serde_json::to_value(&non_task).unwrap().get("retry_stats").is_none());
     }
 
     fn aggregate_rows(source: &str, rows: Vec<RequestLogRow>) -> LiveSession {
