@@ -7,7 +7,16 @@ import { sourceLabel } from "../logs/model";
 import { costOf } from "../overview/derive";
 import { ToolActivity } from "./ToolActivity";
 import { TaskCosts } from "./TaskCosts";
-import { estimatedCost, groupTasks, locateReminder, targetName, taskCosts, trackPosition } from "./taskTimeline";
+import {
+  estimatedCost,
+  groupTasks,
+  locateReminder,
+  targetName,
+  taskCosts,
+  taskRequestCost,
+  taskRequestCount,
+  trackPosition,
+} from "./taskTimeline";
 
 const stamp = (ts: number) => {
   const d = new Date(ts);
@@ -198,7 +207,10 @@ export function TaskTimeline({
                 <th>{t("dashboard.logs.colTime")}</th>
                 <th>{t("dashboard.sessions.colModel")}</th>
                 <th className="db-table__num">{t("dashboard.logs.colInput")}</th>
+                <th className="db-table__num">{t("dashboard.sessions.cost.cacheRead")}</th>
                 <th className="db-table__num">{t("dashboard.logs.colOutput")}</th>
+                <th className="db-table__num">{t("dashboard.sessions.cost.estimate")}</th>
+                <th className="db-table__num">{t("dashboard.logs.detailRetry")}</th>
                 <th>{t("dashboard.logs.colStatus")}</th>
               </tr></thead>
               <tbody>
@@ -206,8 +218,11 @@ export function TaskTimeline({
                   <tr key={row.row_key}>
                     <td className="num">{stamp(row.ts)}</td>
                     <td>{row.model_id || "—"}</td>
-                    <td className="db-table__num num">{row.input.toLocaleString()}</td>
-                    <td className="db-table__num num">{row.output.toLocaleString()}</td>
+                    <td className="db-table__num num">{taskRequestCount(row.input)}</td>
+                    <td className="db-table__num num">{taskRequestCount(row.cache_read)}</td>
+                    <td className="db-table__num num">{taskRequestCount(row.output)}</td>
+                    <td className="db-table__num num">{taskRequestCost(row, currency)}</td>
+                    <td className="db-table__num num">{taskRequestCount(row.retry_count)}</td>
                     <td>{row.status === "completed" ? t("dashboard.logs.statusOk") :
                       row.status === "error" ? t("dashboard.logs.statusFailed") :
                       row.status === "cancelled" ? t("dashboard.logs.statusCancelled") : "—"}</td>

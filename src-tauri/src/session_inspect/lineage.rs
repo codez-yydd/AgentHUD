@@ -14,22 +14,33 @@ pub struct TaskRequest {
     model_id: String,
     input: i64,
     output: i64,
+    cache_read: i64,
+    retry_count: i64,
+    cost_usd: Option<f64>,
+    cost_cny: Option<f64>,
     status: Option<String>,
 }
 
-pub(super) fn recent(rows: &[RequestLogRow]) -> Vec<TaskRequest> {
-    rows.iter()
-        .rev()
-        .take(100)
-        .map(|row| TaskRequest {
-            row_key: row.row_key.clone(),
-            ts: row.started_at,
-            model_id: row.model_id.clone(),
-            input: super::prompt_tokens(row),
-            output: row.output_tokens.max(0),
-            status: row.status.clone(),
-        })
-        .collect()
+pub(super) const RECENT_LIMIT: usize = 100;
+
+pub(super) fn task_request(
+    row: &RequestLogRow,
+    input: i64,
+    cost_usd: Option<f64>,
+    fx: f64,
+) -> TaskRequest {
+    TaskRequest {
+        row_key: row.row_key.clone(),
+        ts: row.started_at,
+        model_id: row.model_id.clone(),
+        input,
+        output: row.output_tokens.max(0),
+        cache_read: row.cache_read_tokens.max(0),
+        retry_count: row.retry_count.max(0),
+        cost_usd,
+        cost_cny: cost_usd.map(|usd| usd * fx),
+        status: row.status.clone(),
+    }
 }
 
 fn valid_id(id: &str) -> bool {

@@ -297,7 +297,13 @@ fn aggregate(
     };
     let mut points = Vec::new();
     let mut previous_prompt: Option<i64> = None;
-    for row in rows {
+    let recent_start = rows.len().saturating_sub(lineage::RECENT_LIMIT);
+    let mut recent_requests = if task {
+        Vec::with_capacity(rows.len().min(lineage::RECENT_LIMIT))
+    } else {
+        Vec::new()
+    };
+    for (index, row) in rows.iter().enumerate() {
         let prompt = prompt_tokens(row);
         agg.requests += 1;
         agg.input_tokens += prompt;
@@ -318,6 +324,9 @@ fn aggregate(
         };
         let unpriced = i64::from(tokens > 0 && cost.is_none());
         let cost_usd = cost.unwrap_or_default();
+        if task && index >= recent_start {
+            recent_requests.push(lineage::task_request(row, prompt, cost, fx));
+        }
         agg.unpriced_requests += unpriced;
         agg.cost_usd += cost_usd;
         if task {
@@ -391,6 +400,7 @@ fn aggregate(
             breakdown.apply_fx(fx);
         }
     }
+    recent_requests.reverse();
     LiveSession {
         source: source.to_string(),
         session_id: session_id.to_string(),
@@ -399,11 +409,7 @@ fn aggregate(
         task_key: None,
         parent_session_id: None,
         parent_missing: false,
-        recent_requests: if task {
-            lineage::recent(rows)
-        } else {
-            Vec::new()
-        },
+        recent_requests,
         task_models: models.into_values().collect(),
         points: downsample(points, MAX_CONTEXT_POINTS),
         context_limit: None,
@@ -747,11 +753,119 @@ mod tests {
             .map(|ts| make_session_row("claude", ts, 2, 3, 4, 5))
             .collect();
         rows.push(make_session_row("claude", 102, 0, 0, 0, 0));
-        let requests = serde_json::to_value(lineage::recent(&rows)).unwrap();
+        let session = aggregate(
+            "claude",
+            "demo",
+            &rows,
+            &BTreeMap::new(),
+            7.0,
+            1_000,
+            &Default::default(),
+            true,
+        );
+        let requests = serde_json::to_value(&session.recent_requests).unwrap();
         assert_eq!(requests.as_array().unwrap().len(), 100);
         assert_eq!(requests[0]["ts"], 102);
         assert_eq!(requests[1]["input"], 9);
         assert_eq!(requests[99]["ts"], 3);
+    }
+
+    #[test]
+    fn recent_task_requests_reuse_row_cost_cache_retry_and_invalid_rows() {
+        let mut rows: Vec<_> = (1..=102)
+            .map(|ts| make_session_row("codex", ts, 1000, 800, 100, 200))
+            .collect();
+        let prices = BTreeMap::from([
+            (
+                "claude-sonnet".into(),
+                ModelPrice {
+                    input: 2.0,
+                    output: 10.0,
+                    cache_read: 0.5,
+                    cache_write: None,
+                },
+            ),
+            ("free".into(), ModelPrice::default()),
+            (
+                "tiny".into(),
+                ModelPrice {
+                    input: 1.0,
+                    ..Default::default()
+                },
+            ),
+        ]);
+        rows[101].retry_count = 4;
+        rows[101].status = Some("completed".into());
+        rows[100].model_id = "free".into();
+        rows[100].status = Some("error".into());
+        rows[99].model_id = "unknown".into();
+        rows[99].retry_count = 2;
+        rows[99].status = Some("error".into());
+        rows[98].model_id = "missing-zero".into();
+        rows[98].input_tokens = 0;
+        rows[98].cache_read_tokens = 0;
+        rows[98].cache_write_tokens = 0;
+        rows[98].output_tokens = 0;
+        rows[98].total_tokens = 0;
+        rows[98].retry_count = 1;
+        rows[98].status = Some("error".into());
+        rows[97].model_id = "tiny".into();
+        rows[97].input_tokens = 1;
+        rows[97].cache_read_tokens = 0;
+        rows[97].cache_write_tokens = 0;
+        rows[97].output_tokens = 0;
+        rows[97].total_tokens = 1;
+        rows[2].status = Some("cancelled".into());
+        let session = aggregate(
+            "codex",
+            "demo",
+            &rows,
+            &prices,
+            7.5,
+            1_000,
+            &Default::default(),
+            true,
+        );
+        let requests = serde_json::to_value(&session.recent_requests).unwrap();
+        let requests = requests.as_array().expect("recent requests array");
+        assert_eq!(requests.len(), 100);
+        assert_eq!(requests[0]["ts"], 102);
+        assert_eq!(requests[0]["input"], 1100, "cache read is already in the input");
+        assert_eq!(requests[0]["output"], 200);
+        assert_eq!(requests[0]["cache_read"], 800);
+        assert_eq!(requests[0]["retry_count"], 4);
+        assert_eq!(requests[0]["status"], "completed");
+        close(requests[0]["cost_usd"].as_f64().unwrap(), 0.0028);
+        close(requests[0]["cost_cny"].as_f64().unwrap(), 0.0028 * 7.5);
+
+        assert_eq!(requests[1]["ts"], 101);
+        assert_eq!(requests[1]["cost_usd"].as_f64(), Some(0.0));
+        assert_eq!(requests[1]["cost_cny"].as_f64(), Some(0.0));
+        assert_eq!(requests[1]["retry_count"], 0);
+
+        assert_eq!(requests[2]["ts"], 100);
+        assert!(requests[2]["cost_usd"].is_null());
+        assert!(requests[2]["cost_cny"].is_null());
+        assert_eq!(requests[2]["cache_read"], 800);
+        assert_eq!(requests[2]["retry_count"], 2);
+
+        assert_eq!(requests[3]["ts"], 99);
+        assert_eq!(requests[3]["input"], 0);
+        assert_eq!(requests[3]["cache_read"], 0);
+        assert_eq!(requests[3]["retry_count"], 1);
+        assert!(requests[3]["cost_usd"].is_null());
+        assert_eq!(requests[3]["status"], "error");
+        assert_eq!(session.unpriced_requests, 1, "zero-token failures stay unpriced=0");
+
+        assert_eq!(requests[4]["ts"], 98);
+        close(requests[4]["cost_usd"].as_f64().unwrap(), 0.000001);
+        close(requests[4]["cost_cny"].as_f64().unwrap(), 0.0000075);
+        assert_eq!(requests[99]["ts"], 3);
+        assert_eq!(requests[99]["status"], "cancelled");
+
+        assert_eq!(session.requests, 102);
+        assert_eq!(session.recent_requests.len(), 100);
+        close(session.cost_usd, 98.0 * 0.0028 + 0.000001);
     }
 
     fn aggregate_rows(source: &str, rows: Vec<RequestLogRow>) -> LiveSession {

@@ -1752,6 +1752,21 @@ export interface TaskModel {
   cost_breakdown?: TaskCostBreakdown;
 }
 
+/** One of the latest 100 requests shown in the task timeline. New accounting
+ * fields are optional so payloads from an older IPC backend still render. */
+export interface TaskRequest {
+  row_key: string;
+  ts: number;
+  model_id: string;
+  input: number;
+  output: number;
+  cache_read?: number;
+  retry_count?: number;
+  cost_usd?: number | null;
+  cost_cny?: number | null;
+  status: "completed" | "error" | "cancelled" | null;
+}
+
 /** 一个会话的账本行：同来源同 session_id 的全部请求聚合（窗口内）。
  *  单个会话的累计值覆盖整个查询窗口，不是只算"活跃那几分钟"。 */
 export interface LiveSession {
@@ -1760,14 +1775,7 @@ export interface LiveSession {
   unpriced_requests: number;
   parent_session_id?: string;
   parent_missing: boolean;
-  recent_requests?: {
-    row_key: string;
-    ts: number;
-    model_id: string;
-    input: number;
-    output: number;
-    status: "completed" | "error" | "cancelled" | null;
-  }[];
+  recent_requests?: TaskRequest[];
   title: string | null;
   points: ContextPoint[];
   source: RequestLogSource;

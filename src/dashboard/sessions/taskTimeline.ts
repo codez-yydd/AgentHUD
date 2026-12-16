@@ -5,6 +5,7 @@ import type {
   SessionToolCall,
   TaskCostBreakdown,
   TaskModel,
+  TaskRequest,
   TaskReminder,
 } from "../../types";
 
@@ -256,4 +257,30 @@ export function taskCosts(task: TaskGroup) {
 export function estimatedCost(cost: number, currency: Currency, missing = 0) {
   if (!missing) return formatCost(cost, currency);
   return cost ? formatCost(cost, currency) + "*" : "—";
+}
+
+export const TINY_COST_DISPLAY_LIMIT = 0.00005;
+
+export function formatTaskCost(value: number, currency: Currency): string {
+  if (value > 0 && value < TINY_COST_DISPLAY_LIMIT) {
+    return `<${currency === "cny" ? "¥" : "$"}0.0001`;
+  }
+  return formatCost(value, currency);
+}
+
+/** A request-specific estimate uses the same tiny-amount threshold as the
+ * breakdown. Missing/null (old IPC or unpriced row) stays unknown, not zero. */
+export function taskRequestCost(
+  row: Pick<TaskRequest, "cost_usd" | "cost_cny">,
+  currency: Currency,
+): string {
+  const value = currency === "cny" ? row.cost_cny : row.cost_usd;
+  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+  return formatTaskCost(value, currency);
+}
+
+export function taskRequestCount(value: number | null | undefined): string {
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.max(0, Math.trunc(value)).toLocaleString()
+    : "—";
 }

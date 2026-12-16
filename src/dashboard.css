@@ -10515,6 +10515,8 @@ body.card-resizing * {
 }
 
 .db-task__requests .db-table {
+  width: max-content;
+  min-width: 100%;
   white-space: nowrap;
   font-size: 11px;
 }

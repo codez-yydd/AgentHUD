@@ -1,19 +1,15 @@
-import { formatCost, formatTokensLocale } from "../../format";
+import { formatTokensLocale } from "../../format";
 import { useI18n } from "../../i18n";
 import type { Currency } from "../../types";
 import { costOf } from "../overview/derive";
-import { estimatedCost, taskCosts } from "./taskTimeline";
+import {
+  estimatedCost,
+  formatTaskCost,
+  TINY_COST_DISPLAY_LIMIT,
+  taskCosts,
+} from "./taskTimeline";
 
 type Breakdown = NonNullable<ReturnType<typeof taskCosts>>;
-
-const TINY_COST_DISPLAY_LIMIT = 0.00005;
-
-function formatTaskCost(value: number, currency: Currency): string {
-  if (value > 0 && value < TINY_COST_DISPLAY_LIMIT) {
-    return `<${currency === "cny" ? "¥" : "$"}0.0001`;
-  }
-  return formatCost(value, currency);
-}
 
 const BREAKDOWN_PARTS = [
   { key: "non_cache_input", labelKey: "dashboard.sessions.cost.nonCacheInput" },

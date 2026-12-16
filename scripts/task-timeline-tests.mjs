@@ -7,7 +7,10 @@ import { desktopSsrServerConfig } from "./desktop-ssr-loader.mjs";
 
 const server = await createServer(desktopSsrServerConfig);
 try {
-  const { groupTasks, trackPosition, targetName, toolTracks, locateReminder, reminderWindow, isTaskReminder, taskCosts, estimatedCost } = await server.ssrLoadModule(
+  const {
+    groupTasks, trackPosition, targetName, toolTracks, locateReminder, reminderWindow,
+    isTaskReminder, taskCosts, estimatedCost, taskRequestCost, taskRequestCount,
+  } = await server.ssrLoadModule(
     "/src/dashboard/sessions/taskTimeline.ts"
   );
   const row = (id, parent, start, end, source = "codex") => ({
@@ -311,6 +314,98 @@ try {
   assert.ok((tinyMarkup.match(/&lt;\$0\.0001/g) ?? []).length >= 4);
   assert.ok(!tinyMarkup.includes("$0.0000"));
 
+  // Per-request table rows reuse the request cost, cache-read tokens and
+  // recorded retry count; old IPC payloads remain readable.
+  assert.equal(taskRequestCost({ cost_usd: 0, cost_cny: 0 }, "usd"), "$0.00");
+  assert.equal(taskRequestCost({ cost_usd: 0, cost_cny: 0 }, "cny"), "¥0.00");
+  assert.equal(taskRequestCost({}, "usd"), "—");
+  assert.equal(taskRequestCost({ cost_usd: null, cost_cny: null }, "cny"), "—");
+  assert.equal(taskRequestCost({ cost_usd: 0.0028, cost_cny: 0.021 }, "usd"), "$0.0028");
+  assert.equal(taskRequestCost({ cost_usd: 0.000001, cost_cny: 0.0000075 }, "usd"), "<$0.0001");
+  assert.equal(taskRequestCost({ cost_usd: 0.000001, cost_cny: 0.0000075 }, "cny"), "<¥0.0001");
+  assert.equal(taskRequestCost({ cost_usd: NaN, cost_cny: Infinity }, "usd"), "—");
+  assert.equal(taskRequestCount(0), "0");
+  assert.equal(taskRequestCount(undefined), "—");
+  assert.equal(taskRequestCount(null), "—");
+  assert.equal(taskRequestCount(1234), (1234).toLocaleString());
+  assert.equal(taskRequestCount(-3), "0");
+
+  root.recent_requests = [
+    { row_key: "r1", ts: 1000, model_id: "gpt-codex", input: 110, output: 20,
+      cache_read: 80, retry_count: 4, cost_usd: 0.0028, cost_cny: 0.021, status: "completed" },
+    { row_key: "r2", ts: 1001, model_id: "free", input: 10, output: 2,
+      cache_read: 0, retry_count: 0, cost_usd: 0, cost_cny: 0, status: "error" },
+    { row_key: "r3", ts: 1002, model_id: "unknown", input: 10, output: 2,
+      cache_read: 80, retry_count: 2, cost_usd: null, cost_cny: null, status: "error" },
+    { row_key: "r4", ts: 1003, model_id: "tiny", input: 1, output: 0,
+      cache_read: 0, retry_count: 0, cost_usd: 0.000001, cost_cny: 0.0000075, status: "completed" },
+    { row_key: "r5", ts: 1004, model_id: "legacy", input: 50, output: 10, status: "cancelled" },
+  ];
+  nested.recent_requests = [
+    { row_key: "sub1", ts: 1100, model_id: "sub-model", input: 321, output: 45,
+      cache_read: 123, retry_count: 6, cost_usd: 0.0042, cost_cny: 0.03, status: "error" },
+  ];
+  first.task_key = undefined;
+  nested.task_key = undefined;
+  const renderRequests = (currency, locale, reminder) => renderWithLocale(locale, createElement(TaskTimeline, {
+    sessions: [root, first, parallel, nested],
+    currency,
+    generatedAt: 2000,
+    windowHours: 6,
+    reminder,
+    onDismiss() {},
+    onOpen() {},
+  }));
+  const requestSection = markup =>
+    markup.slice(markup.lastIndexOf('class="db-task__requests"'));
+  const requestRows = markup =>
+    [...requestSection(markup).matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/g)]
+      .map(match => match[1])
+      .filter(row => !row.includes("<th"));
+  const rowByModel = (markup, model) =>
+    requestRows(markup).find(row => row.includes(`>${model}<`));
+
+  const usdRequests = renderRequests("usd", "zh");
+  const usdTable = requestSection(usdRequests);
+  for (const label of ["输入", "缓存读取", "输出", "估算费用", "重试", "状态"]) {
+    assert.ok(usdTable.includes(`>${label}</th>`), `missing request column ${label}`);
+  }
+  assert.equal(requestRows(usdRequests).length, 5);
+  const pricedRow = rowByModel(usdRequests, "gpt-codex");
+  assert.ok(pricedRow?.includes("$0.0028"));
+  assert.ok(pricedRow?.includes("80"));
+  assert.ok(pricedRow?.includes(">4<"));
+  const freeRow = rowByModel(usdRequests, "free");
+  assert.ok(freeRow?.includes("$0.00"));
+  const unknownRow = rowByModel(usdRequests, "unknown");
+  assert.ok(unknownRow?.includes(">—<"));
+  assert.ok(unknownRow?.includes("80"));
+  const tinyRow = rowByModel(usdRequests, "tiny");
+  assert.ok(tinyRow?.includes("&lt;$0.0001"));
+  assert.ok(!tinyRow?.includes("$0.0000"));
+  assert.ok(!usdRequests.includes("$0.0000"));
+  const legacyRow = rowByModel(usdRequests, "legacy");
+  assert.equal((legacyRow?.match(/—/g) ?? []).length, 3, "old IPC row lacks cost/cache/retry");
+
+  const cnyRequests = renderRequests("cny", "en");
+  const cnyTable = requestSection(cnyRequests);
+  for (const label of ["Cache read", "Est. cost", "Retries"]) {
+    assert.ok(cnyTable.includes(`>${label}</th>`), `missing English request column ${label}`);
+  }
+  assert.ok(rowByModel(cnyRequests, "gpt-codex")?.includes("¥0.02"));
+  assert.ok(rowByModel(cnyRequests, "free")?.includes("¥0.00"));
+  assert.ok(rowByModel(cnyRequests, "tiny")?.includes("&lt;¥0.0001"));
+  assert.ok(!cnyTable.includes("$0.0028"));
+
+  // A reminder selects the linked subagent; the request table follows the
+  // same selected-session switch as the context chart.
+  nested.task_key = notice.task_key;
+  const subagentRequests = renderRequests("usd", "zh", notice);
+  const subagentTable = requestSection(subagentRequests);
+  assert.ok(subagentTable.includes("sub-model"));
+  assert.ok(subagentTable.includes("$0.0042"));
+  assert.ok(!subagentTable.includes("gpt-codex"));
+
   const [settings, brands, pulse] = await Promise.all([
     server.ssrLoadModule("/src/dashboard/islandSettings/wset/schema.ts"),
     server.ssrLoadModule("/src/island/notifyBrand.tsx"),
@@ -326,7 +421,7 @@ try {
     assert.match(brands.NOTIFY_BRAND_ICONS[source], /^data:image\/svg/);
     assert.notEqual(pulse.notifyPulseColor(source, {}, "fallback"), "fallback");
   }
-  console.log("Task grouping, costs, tool intervals, quota changes and reminder navigation passed.");
+  console.log("Task grouping, costs, recent requests, tool intervals, quota changes and reminder navigation passed.");
 } finally {
   await server.close();
 }
