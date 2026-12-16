@@ -234,7 +234,7 @@ fn insert_usage_rows(conn: &Connection, rows: &[UsageFixtureRow]) {
 }
 
 const REAL_USAGE_SOURCES: [&str; 6] = ["codex", "claude", "dsh", "opencode", "kimi", "minimaxcode"];
-const ALL_USAGE_SOURCES: [&str; 8] = [
+const ALL_USAGE_SOURCES: [&str; 9] = [
     "codex",
     "claude",
     "dsh",
@@ -243,6 +243,7 @@ const ALL_USAGE_SOURCES: [&str; 8] = [
     "minimaxcode",
     "copilot",
     "gemini",
+    "zcode",
 ];
 const REAL_USAGE_INDEXES: [(&str, &[&str]); 6] = [
     (
@@ -443,6 +444,71 @@ fn create_events_usage_table_with_events_sql(conn: &Connection, source: &str, ev
         "{files_sql}\n{events_sql};\n{indexes_sql}\n{views_sql}"
     ))
     .unwrap_or_else(|err| panic!("create real {source} schema: {err}"));
+}
+
+fn create_real_zcode_usage_table(conn: &Connection) {
+    create_zcode_usage_table_with_columns(
+        conn,
+        "id TEXT PRIMARY KEY, session_id TEXT NOT NULL, turn_id TEXT,
+         started_at INTEGER NOT NULL, model_id TEXT, provider_id TEXT,
+         input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+         cache_read_input_tokens INTEGER NOT NULL DEFAULT 0,
+         cache_creation_input_tokens INTEGER NOT NULL DEFAULT 0,
+         reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+         computed_total_tokens INTEGER NOT NULL DEFAULT 0,
+         status TEXT, error_code TEXT, retry_count INTEGER NOT NULL DEFAULT 0,
+         duration_ms REAL, time_to_first_token_ms INTEGER,
+         first_token_at INTEGER, completed_at INTEGER, timing_estimated INTEGER",
+    );
+}
+
+fn create_zcode_usage_table_with_columns(conn: &Connection, columns: &str) {
+    conn.execute_batch(&format!(
+        "CREATE TABLE model_usage ({columns});
+         CREATE INDEX model_usage_session_turn_idx ON model_usage(session_id, turn_id);
+         CREATE INDEX model_usage_started_model_idx ON model_usage(started_at, model_id);"
+    ))
+    .expect("create ZCode main-like schema");
+}
+
+struct ZcodeRow<'a> {
+    id: &'a str,
+    session_id: &'a str,
+    turn_id: &'a str,
+    started_at: i64,
+    model_id: &'a str,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
+    reasoning_tokens: i64,
+    computed_total_tokens: i64,
+    retry_count: i64,
+}
+
+fn insert_zcode_row(conn: &Connection, row: &ZcodeRow<'_>) {
+    conn.execute(
+        "INSERT INTO model_usage (
+            id, session_id, turn_id, started_at, model_id, input_tokens, output_tokens,
+            cache_read_input_tokens, cache_creation_input_tokens, reasoning_tokens,
+            computed_total_tokens, status, retry_count
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'completed', ?12)",
+        rusqlite::params![
+            row.id,
+            row.session_id,
+            row.turn_id,
+            row.started_at,
+            row.model_id,
+            row.input_tokens,
+            row.output_tokens,
+            row.cache_read_tokens,
+            row.cache_write_tokens,
+            row.reasoning_tokens,
+            row.computed_total_tokens,
+            row.retry_count,
+        ],
+    )
+    .expect("insert synthetic ZCode main row");
 }
 
 #[derive(Clone, Copy)]
@@ -1173,7 +1239,7 @@ fn usage_help_documents_read_only_contract() {
     assert!(output.status.success());
     let text = String::from_utf8_lossy(&output.stdout);
     for phrase in [
-        "--source codex|claude|dsh|opencode|kimi|minimaxcode|copilot|gemini",
+        "--source codex|claude|dsh|opencode|kimi|minimaxcode|copilot|gemini|zcode",
         "--db PATH",
         "--from-ms",
         "--to-ms",
@@ -1201,6 +1267,9 @@ fn usage_help_documents_read_only_contract() {
         "gemini",
         ".jsonl",
         "gem_time",
+        "model_usage_started_model_idx",
+        "model_usage_session_turn_idx",
+        "full-file copy",
         "reported_cost_usd",
         "minimaxcode",
         "kimi",
@@ -1752,7 +1821,7 @@ fn usage_schema_evidence_rejects_mismatched_source_but_legacy_uses_explicit_sour
 }
 
 #[test]
-fn usage_eight_real_sources_are_exclusive_and_reject_conflicts_and_foreign_sources() {
+fn usage_nine_real_sources_are_exclusive_and_reject_conflicts_and_foreign_sources() {
     let usage_fixture = load_usage_fixture();
     let dir = temp_test_dir("usage-real-markers");
     let row = usage_fixture.cases[0].rows[0].clone();
@@ -1760,7 +1829,26 @@ fn usage_eight_real_sources_are_exclusive_and_reject_conflicts_and_foreign_sourc
     for source in ALL_USAGE_SOURCES {
         let db = dir.join(format!("real-{source}.sqlite"));
         let conn = Connection::open(&db).expect("create real-source SQLite");
-        if matches!(source, "copilot" | "gemini") {
+        if source == "zcode" {
+            create_real_zcode_usage_table(&conn);
+            insert_zcode_row(
+                &conn,
+                &ZcodeRow {
+                    id: "real-zcode-row",
+                    session_id: "real-zcode-session",
+                    turn_id: "real-zcode-turn",
+                    started_at: row.started_at,
+                    model_id: &row.model_id,
+                    input_tokens: row.input_tokens,
+                    output_tokens: row.output_tokens,
+                    cache_read_tokens: row.cache_read_tokens,
+                    cache_write_tokens: row.cache_write_tokens,
+                    reasoning_tokens: 0,
+                    computed_total_tokens: row.total_tokens,
+                    retry_count: 0,
+                },
+            );
+        } else if matches!(source, "copilot" | "gemini") {
             create_real_events_usage_table(&conn, source);
             insert_events_row(
                 &conn,
@@ -1868,7 +1956,9 @@ fn usage_empty_old_minimal_and_unmarked_source_limits() {
     for source in ALL_USAGE_SOURCES {
         let db = dir.join(format!("empty-{source}.sqlite"));
         let conn = Connection::open(&db).expect("create empty real-source SQLite");
-        if matches!(source, "copilot" | "gemini") {
+        if source == "zcode" {
+            create_real_zcode_usage_table(&conn);
+        } else if matches!(source, "copilot" | "gemini") {
             create_real_events_usage_table(&conn, source);
         } else {
             create_real_usage_table(&conn, source);
@@ -1986,6 +2076,8 @@ fn usage_empty_old_minimal_and_unmarked_source_limits() {
     assert_failed_clean(&output, &["copilot", "events"]);
     let output = run(&["usage", "--source", "gemini", "--db", &legacy_arg], None);
     assert_failed_clean(&output, &["gemini", "events"]);
+    let output = run(&["usage", "--source", "zcode", "--db", &legacy_arg], None);
+    assert_failed_clean(&output, &["zcode", "model_usage_started_model_idx"]);
 
     std::fs::remove_dir_all(&dir).expect("remove empty/old dir");
 }
@@ -3113,6 +3205,436 @@ fn usage_copilot_groups_bounds_pricing_parts_and_zero_price() {
     );
 
     std::fs::remove_dir_all(&dir).expect("remove Copilot grouped dir");
+}
+
+#[test]
+fn usage_zcode_requires_main_indexes_and_rejects_mirror_and_old_structures() {
+    let dir = temp_test_dir("usage-zcode-structure");
+    let check = |db: &Path, needles: &[&str]| {
+        let arg = db.to_string_lossy().into_owned();
+        let output = run(&["usage", "--source", "zcode", "--db", &arg], None);
+        assert_failed_clean(&output, needles);
+    };
+
+    let mirror = dir.join("db.sqlite");
+    let conn = Connection::open(&mirror).expect("create zcode_sessions-like mirror");
+    conn.execute_batch(
+        "CREATE TABLE model_usage (
+            session_id TEXT, seq INTEGER, started_at INTEGER, model_id TEXT,
+            input_tokens INTEGER, output_tokens INTEGER, cache_read_input_tokens INTEGER,
+            cache_creation_input_tokens INTEGER, reasoning_tokens INTEGER,
+            computed_total_tokens INTEGER,
+            PRIMARY KEY(session_id, seq)
+        );
+        CREATE INDEX idx_zs_mu_session ON model_usage(session_id);
+        CREATE INDEX idx_zs_mu_time ON model_usage(started_at);",
+    )
+    .expect("create mirror schema");
+    drop(conn);
+    check(&mirror, &["zcode", "zcode_sessions", "mirror"]);
+
+    let missing = dir.join("zcode-missing-table.sqlite");
+    Connection::open(&missing)
+        .expect("create missing-table SQLite")
+        .execute_batch("CREATE TABLE other (id INTEGER)")
+        .expect("create unrelated table");
+    check(&missing, &["zcode", "model_usage"]);
+
+    let view = dir.join("zcode-model-usage-view.sqlite");
+    Connection::open(&view)
+        .expect("create view SQLite")
+        .execute_batch(
+            "CREATE TABLE backing (id TEXT PRIMARY KEY, started_at INTEGER, model_id TEXT);
+             CREATE VIEW model_usage AS SELECT * FROM backing;",
+        )
+        .expect("create model_usage view");
+    check(&view, &["zcode", "model_usage"]);
+
+    let virtual_table = dir.join("zcode-model-usage-virtual.sqlite");
+    let conn = Connection::open(&virtual_table).expect("create virtual SQLite");
+    let virtual_ok = conn
+        .execute_batch(
+            "CREATE VIRTUAL TABLE model_usage USING fts5(
+                id, session_id, turn_id, started_at, model_id, input_tokens, output_tokens,
+                cache_read_input_tokens, cache_creation_input_tokens, computed_total_tokens
+             );",
+        )
+        .is_ok();
+    assert!(
+        virtual_ok,
+        "bundled SQLite should provide FTS5 for virtual-table rejection"
+    );
+    drop(conn);
+    check(&virtual_table, &["zcode", "model_usage", "ordinary"]);
+
+    let unmarked = dir.join("zcode-unmarked-table.sqlite");
+    let conn = Connection::open(&unmarked).expect("create unmarked SQLite");
+    conn.execute_batch(
+        "CREATE TABLE model_usage (
+            id TEXT PRIMARY KEY, session_id TEXT, turn_id TEXT,
+            started_at INTEGER, model_id TEXT, input_tokens INTEGER, output_tokens INTEGER,
+            cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER,
+            computed_total_tokens INTEGER
+        );",
+    )
+    .expect("create unmarked model_usage");
+    drop(conn);
+    check(
+        &unmarked,
+        &["zcode", "model_usage_started_model_idx", "mirror"],
+    );
+
+    let missing_index = dir.join("zcode-missing-turn-index.sqlite");
+    let conn = Connection::open(&missing_index).expect("create missing-index SQLite");
+    create_real_zcode_usage_table(&conn);
+    conn.execute_batch("DROP INDEX model_usage_session_turn_idx;")
+        .expect("drop turn index");
+    drop(conn);
+    check(
+        &missing_index,
+        &["zcode", "model_usage_session_turn_idx", "required"],
+    );
+
+    for (tag, index_name, columns) in [
+        (
+            "bad-started-order",
+            "model_usage_started_model_idx",
+            "model_id, started_at",
+        ),
+        (
+            "bad-turn-order",
+            "model_usage_session_turn_idx",
+            "turn_id, session_id",
+        ),
+    ] {
+        let db = dir.join(format!("zcode-{tag}.sqlite"));
+        let conn = Connection::open(&db).expect("create wrong-order SQLite");
+        create_real_zcode_usage_table(&conn);
+        conn.execute_batch(&format!(
+            "DROP INDEX {index_name};
+             CREATE INDEX {index_name} ON model_usage({columns});"
+        ))
+        .expect("recreate wrong-order index");
+        drop(conn);
+        check(&db, &[index_name, "prefix"]);
+    }
+
+    let prefixed = dir.join("zcode-prefix-extra-columns.sqlite");
+    let conn = Connection::open(&prefixed).expect("create prefix-compatible SQLite");
+    create_real_zcode_usage_table(&conn);
+    conn.execute_batch(
+        "DROP INDEX model_usage_started_model_idx;
+         DROP INDEX model_usage_session_turn_idx;
+         CREATE INDEX model_usage_started_model_idx
+            ON model_usage(started_at, model_id, session_id);
+         CREATE INDEX model_usage_session_turn_idx
+            ON model_usage(session_id, turn_id, started_at);",
+    )
+    .expect("recreate prefix-compatible indexes");
+    insert_zcode_row(
+        &conn,
+        &ZcodeRow {
+            id: "prefix-row",
+            session_id: "prefix-session",
+            turn_id: "prefix-turn",
+            started_at: 1710072000000,
+            model_id: "gpt-codex",
+            input_tokens: 10,
+            output_tokens: 5,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            computed_total_tokens: 15,
+            retry_count: 2,
+        },
+    );
+    drop(conn);
+    let prefixed_arg = prefixed.to_string_lossy().into_owned();
+    let prefixed_out = stdout_json(&run(
+        &["usage", "--source", "zcode", "--db", &prefixed_arg],
+        None,
+    ));
+    assert_eq!(prefixed_out["source"], "zcode");
+    assert_eq!(prefixed_out["records"], 1);
+    assert_eq!(prefixed_out["total_tokens"], 15);
+
+    for index_name in [
+        "model_usage_started_model_idx",
+        "model_usage_session_turn_idx",
+    ] {
+        let db = dir.join(format!("zcode-wrong-owner-{index_name}.sqlite"));
+        let conn = Connection::open(&db).expect("create wrong-owner SQLite");
+        create_real_zcode_usage_table(&conn);
+        conn.execute_batch(&format!(
+            "DROP INDEX {index_name};
+             CREATE TABLE other (id INTEGER);
+             CREATE INDEX {index_name} ON other(id);"
+        ))
+        .expect("move main index to another table");
+        drop(conn);
+        check(&db, &[index_name, "belong"]);
+
+        let db = dir.join(format!("zcode-partial-{index_name}.sqlite"));
+        let conn = Connection::open(&db).expect("create partial-index SQLite");
+        create_real_zcode_usage_table(&conn);
+        conn.execute_batch(&format!(
+            "DROP INDEX {index_name};
+             CREATE INDEX {index_name} ON model_usage(started_at, model_id)
+             WHERE started_at IS NOT NULL;"
+        ))
+        .expect("make main index partial");
+        drop(conn);
+        check(&db, &[index_name, "non-partial"]);
+    }
+
+    let conflict = dir.join("zcode-conflicting-index.sqlite");
+    let conn = Connection::open(&conflict).expect("create index-conflict SQLite");
+    create_real_zcode_usage_table(&conn);
+    conn.execute_batch("CREATE INDEX idx_codex_model_usage_started ON model_usage(started_at);")
+        .expect("add conflicting codex marker");
+    drop(conn);
+    check(
+        &conflict,
+        &["conflicting source index markers", "zcode", "codex"],
+    );
+
+    let column_conflict = dir.join("zcode-conflicting-column.sqlite");
+    let conn = Connection::open(&column_conflict).expect("create column-conflict SQLite");
+    create_real_zcode_usage_table(&conn);
+    conn.execute_batch("ALTER TABLE model_usage ADD COLUMN dedupe_key TEXT;")
+        .expect("add conflicting column marker");
+    drop(conn);
+    check(
+        &column_conflict,
+        &[
+            "zcode",
+            "conflicting imported-source column marker",
+            "dedupe_key",
+        ],
+    );
+
+    let old_missing = dir.join("zcode-old-missing-key.sqlite");
+    let conn = Connection::open(&old_missing).expect("create old-missing SQLite");
+    create_zcode_usage_table_with_columns(
+        &conn,
+        "session_id TEXT, turn_id TEXT, started_at INTEGER, model_id TEXT,
+         input_tokens INTEGER, output_tokens INTEGER, cache_read_input_tokens INTEGER,
+         computed_total_tokens INTEGER",
+    );
+    drop(conn);
+    check(
+        &old_missing,
+        &[
+            "zcode",
+            "missing required column",
+            "cache_creation_input_tokens",
+        ],
+    );
+
+    std::fs::remove_dir_all(&dir).expect("remove ZCode structure dir");
+}
+
+#[cfg(unix)]
+#[test]
+fn usage_zcode_old_columns_are_compatible_and_path_is_not_evidence() {
+    let pricing = fixture("pricing.json");
+    let dir = temp_test_dir("usage-zcode-old-columns");
+    let db = dir.join("zcode_sessions.sqlite");
+    let conn = Connection::open(&db).expect("create old-column ZCode SQLite");
+    create_zcode_usage_table_with_columns(
+        &conn,
+        "session_id TEXT, turn_id TEXT, started_at INTEGER, model_id TEXT,
+         input_tokens INTEGER, output_tokens INTEGER, cache_read_input_tokens INTEGER,
+         cache_creation_input_tokens INTEGER, computed_total_tokens INTEGER",
+    );
+    conn.execute(
+        "INSERT INTO model_usage VALUES
+            ('old-session', 'old-turn', 1710072000000, 'gpt-codex', 1000, 200, 300, 100, 1300)",
+        [],
+    )
+    .expect("insert old-column ZCode row");
+    drop(conn);
+    let db_arg = db.to_string_lossy().into_owned();
+    let json = stdout_json(&run(
+        &[
+            "usage",
+            "--source",
+            "zcode",
+            "--db",
+            &db_arg,
+            "--pricing",
+            &pricing,
+            "--fx",
+            "7.2",
+        ],
+        None,
+    ));
+    assert_eq!(json["source"], "zcode");
+    assert_eq!(json["records"], 1);
+    assert_eq!(json["total_tokens"], 1300);
+    assert_eq!(json["input_tokens"], 1100);
+    assert_eq!(json["output_tokens"], 200);
+    assert_eq!(json["cache_read_tokens"], 300);
+    assert_eq!(json["cache_write_tokens"], 100);
+    assert_close(json["total"].as_f64().unwrap(), 0.00355);
+    assert_close(json["parts"]["non_cache_input"].as_f64().unwrap(), 0.0012);
+    assert_close(json["parts"]["cache_read"].as_f64().unwrap(), 0.00015);
+    assert_close(json["parts"]["cache_write"].as_f64().unwrap(), 0.0002);
+    assert_close(json["parts"]["output"].as_f64().unwrap(), 0.002);
+    assert_close(json["cny"]["total"].as_f64().unwrap(), 0.02556);
+    assert!(json.get("models").is_none());
+    let raw = json.to_string();
+    assert!(!raw.contains("old-session"));
+    assert!(!raw.contains("old-turn"));
+    assert!(!raw.contains("gpt-codex"));
+    assert!(!raw.contains("zcode_sessions"));
+
+    std::fs::remove_dir_all(&dir).expect("remove ZCode old-column dir");
+}
+
+#[cfg(unix)]
+#[test]
+fn usage_zcode_groups_bounds_pricing_parts_and_cache_rules() {
+    let pricing = fixture("pricing.json");
+    let dir = temp_test_dir("usage-zcode-groups");
+    let db = dir.join("zcode-main.sqlite");
+    let conn = Connection::open(&db).expect("create grouped ZCode SQLite");
+    create_real_zcode_usage_table(&conn);
+    let day1 = 1710072000000;
+    let day2 = 1710158400000;
+    for row in [
+        ZcodeRow {
+            id: "row-1",
+            session_id: "session-1",
+            turn_id: "turn-1",
+            started_at: day1,
+            model_id: "gpt-codex",
+            input_tokens: 1000,
+            output_tokens: 200,
+            cache_read_tokens: 300,
+            cache_write_tokens: 100,
+            reasoning_tokens: 50,
+            computed_total_tokens: 1300,
+            retry_count: 4,
+        },
+        ZcodeRow {
+            id: "row-2",
+            session_id: "session-2",
+            turn_id: "turn-2",
+            started_at: day2,
+            model_id: "free-synthetic",
+            input_tokens: 40,
+            output_tokens: 5,
+            cache_read_tokens: 10,
+            cache_write_tokens: 5,
+            reasoning_tokens: 3,
+            computed_total_tokens: 45,
+            retry_count: 2,
+        },
+        ZcodeRow {
+            id: "row-3",
+            session_id: "session-3",
+            turn_id: "turn-3",
+            started_at: day2,
+            model_id: "unknown-model",
+            input_tokens: 20,
+            output_tokens: 10,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            computed_total_tokens: 30,
+            retry_count: 1,
+        },
+    ] {
+        insert_zcode_row(&conn, &row);
+    }
+    drop(conn);
+    let db_arg = db.to_string_lossy().into_owned();
+    let parts = [0.0012, 0.00015, 0.0002, 0.002];
+    let cny_parts = [0.00864, 0.00108, 0.00144, 0.0144];
+    let known = ScopeExpect {
+        records: 1,
+        priced: 1,
+        unpriced: 0,
+        total_tokens: 1300,
+        input: 1100,
+        output: 200,
+        read: 300,
+        write: 100,
+        total: Some(0.00355),
+        parts,
+        cny_total: Some(0.02556),
+        cny_parts,
+    };
+    let free = ScopeExpect {
+        records: 1,
+        priced: 1,
+        unpriced: 0,
+        total_tokens: 45,
+        input: 45,
+        output: 5,
+        read: 10,
+        write: 5,
+        total: Some(0.0),
+        parts: [0.0; 4],
+        cny_total: Some(0.0),
+        cny_parts: [0.0; 4],
+    };
+    let unknown = ScopeExpect {
+        records: 1,
+        priced: 0,
+        unpriced: 1,
+        total_tokens: 30,
+        input: 20,
+        output: 10,
+        read: 0,
+        write: 0,
+        total: None,
+        parts: [0.0; 4],
+        cny_total: None,
+        cny_parts: [0.0; 4],
+    };
+    let day2_scope = ScopeExpect {
+        records: 2,
+        priced: 1,
+        unpriced: 1,
+        total_tokens: 75,
+        input: 65,
+        output: 15,
+        read: 10,
+        write: 5,
+        total: Some(0.0),
+        parts: [0.0; 4],
+        cny_total: Some(0.0),
+        cny_parts: [0.0; 4],
+    };
+    assert_grouped_case(
+        "zcode",
+        &db_arg,
+        &pricing,
+        ScopeExpect {
+            records: 3,
+            priced: 2,
+            unpriced: 1,
+            total_tokens: 1375,
+            input: 1165,
+            output: 215,
+            read: 310,
+            write: 105,
+            total: Some(0.00355),
+            parts,
+            cny_total: Some(0.02556),
+            cny_parts,
+        },
+        &[
+            ("gpt-codex", known, Some(1.0)),
+            ("free-synthetic", free, Some(0.0)),
+            ("unknown-model", unknown, None),
+        ],
+        &[("2024-03-10", known), ("2024-03-11", day2_scope)],
+    );
+
+    std::fs::remove_dir_all(&dir).expect("remove ZCode grouped dir");
 }
 
 #[test]

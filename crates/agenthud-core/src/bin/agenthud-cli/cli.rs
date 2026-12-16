@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_TOKENS: i64 = i64::MAX / 4;
-const USAGE_SOURCES: [&str; 8] = [
+const USAGE_SOURCES: [&str; 9] = [
     "codex",
     "claude",
     "dsh",
@@ -28,15 +28,17 @@ const USAGE_SOURCES: [&str; 8] = [
     "minimaxcode",
     "copilot",
     "gemini",
+    "zcode",
 ];
-const USAGE_SOURCE_LIST: &str = "codex, claude, dsh, opencode, kimi, minimaxcode, copilot, gemini";
+const USAGE_SOURCE_LIST: &str =
+    "codex, claude, dsh, opencode, kimi, minimaxcode, copilot, gemini, zcode";
 
 const GENERAL_HELP: &str = "\
 agenthud-cli — read-only AgentHUD usage cost calculator
 
 USAGE:
   agenthud-cli cost [FILE] [--file FILE] [--jsonl] [--pricing FILE] [--fx RATE]
-  agenthud-cli usage --source codex|claude|dsh|opencode|kimi|minimaxcode|copilot|gemini --db PATH [--from-ms N] [--to-ms N] [--pricing FILE] [--fx RATE] [--by-model] [--by-day]
+  agenthud-cli usage --source codex|claude|dsh|opencode|kimi|minimaxcode|copilot|gemini|zcode --db PATH [--from-ms N] [--to-ms N] [--pricing FILE] [--fx RATE] [--by-model] [--by-day]
   agenthud-cli --help
   agenthud-cli cost --help
   agenthud-cli usage --help
@@ -44,9 +46,10 @@ USAGE:
 COMMANDS:
   cost    Read one usage JSON object (or JSONL records with --jsonl) from stdin or FILE
           and print estimated cost JSON.
-  usage   Read one explicitly supplied, already-imported AgentHUD SQLite database for
-          codex, claude, dsh, opencode, kimi, minimaxcode, copilot or gemini and print token totals
-          and known-price estimates.
+  usage   Read one explicitly supplied, already-imported AgentHUD SQLite database (or the
+          explicitly supplied ZCode main database for zcode) for codex, claude, dsh, opencode,
+          kimi, minimaxcode, copilot, gemini or zcode and print token totals and known-price
+          estimates.
 
 No network, credentials, account scan or desktop process is needed. Token prices
 are supplied manually inline or in a read-only --pricing file as USD per 1,000,000
@@ -133,15 +136,18 @@ const USAGE_HELP: &str = "\
 agenthud-cli usage — read-only token/cost summary from an explicitly supplied AgentHUD SQLite
 
 USAGE:
-  agenthud-cli usage --source codex|claude|dsh|opencode|kimi|minimaxcode|copilot|gemini --db PATH [--from-ms N] [--to-ms N] [--pricing FILE] [--fx RATE] [--by-model] [--by-day]
+  agenthud-cli usage --source codex|claude|dsh|opencode|kimi|minimaxcode|copilot|gemini|zcode --db PATH [--from-ms N] [--to-ms N] [--pricing FILE] [--fx RATE] [--by-model] [--by-day]
   agenthud-cli usage --help
 
 REQUIRED:
-  --source codex|claude|dsh|opencode|kimi|minimaxcode|copilot|gemini
+  --source codex|claude|dsh|opencode|kimi|minimaxcode|copilot|gemini|zcode
                           Which imported AgentHUD derived schema/row semantics to use.
   --db PATH               Existing AgentHUD-imported SQLite database (for example codex.sqlite
                           or claude.sqlite). PATH is used literally, including spaces or special
-                          characters. The file is never created, migrated or written.
+                          characters. For zcode, explicitly name the ZCode main database (normally
+                          ~/.zcode/cli/db/db.sqlite); it is never auto-discovered and the
+                          zcode_sessions derived mirror is rejected. The file is never created,
+                          migrated or written.
 
 OPTIONAL:
   --from-ms N             Inclusive lower bound for the selected source's started_at, in epoch milliseconds.
@@ -182,6 +188,11 @@ READ-ONLY SNAPSHOT / WAL:
   records have not been checkpointed is included. If a -shm sidecar exists without its -wal file,
   the command fails instead of guessing that the main file is complete. WAL data without -shm is
   recoverable in the snapshot. Populated/rollback journals are also copied to the snapshot.
+  This is a full-file copy for every source, including a large ZCode main database: elapsed time
+  and temporary disk space scale with the complete main file plus WAL/journal size, so ensure
+  the temporary directory has enough free space. There is no partial, incremental or row-limited
+  copy. Validation was exercised only with synthetic fixtures matching the repository's known
+  schema markers and key columns, not against real user databases or every historical version.
   A symlink --db is followed to its real file before locating sidecars. Source existence, length
   and mtime are compared before and after copying; any change fails and asks for a retry (this is
   not a promise of consistency with a concurrent writer). Invalid/unreadable SQLite, a missing
@@ -191,8 +202,8 @@ TOKEN SEMANTICS (desktop session_inspect semantics):
   Only deduplicated rows for the selected source in the requested started_at range are counted. Each
   row is one record regardless of requests or retry_count; those fields are never multiplied into
   tokens or cost.
-  input_tokens in the output is prompt-side: for codex, dsh, opencode and minimaxcode (included
-  sources) it is raw input + cache write (raw input already includes cache read); for claude and
+  input_tokens in the output is prompt-side: for zcode, codex, dsh, opencode and minimaxcode
+  (included sources) it is raw input + cache write (raw input already includes cache read); for claude and
   kimi (separate sources) it is non-cache input + cache read + cache write. For copilot and
   gemini it is simply stored input because both already include cache read; copilot input also
   includes cache write, while Gemini cache_write_tokens is always 0 (its schema has no cache-write
@@ -201,7 +212,8 @@ TOKEN SEMANTICS (desktop session_inspect semantics):
   and cache_write_tokens are the clamped column totals and are also reported separately; do not
   add them to input_tokens again. opencode and minimaxcode always recompute total_tokens as
   prompt + output because older totals omitted cache writes; for claude, codex, dsh, kimi,
-  copilot and gemini a positive computed_total_tokens wins, otherwise prompt + output is used.
+  zcode, claude, codex, dsh, kimi, copilot and gemini a positive
+  computed_total_tokens wins, otherwise prompt + output is used.
   Copilot/Gemini reasoning_tokens is already part of output_tokens and is never added again.
   OpenCode and MiniMaxCode reported_cost_usd columns are never read or mixed into cost: costs are
   only estimates from the supplied --pricing table. A 0-token failed row still counts as a record.
@@ -236,6 +248,16 @@ SOURCE IDENTIFICATION (never guessed from file path or row content):
   in .jsonl via SQLite LIKE, otherwise the lexicographically smallest file, then applies only the
   time window. Each deduplicated row counts once; requests/retry_count is metadata and is never
   multiplied. Copilot and Gemini schemas are mutually rejected when the other --source is used.
+  ZCode selects only its explicitly supplied ordinary real main-database model_usage table:
+  the fixed non-partial main indexes model_usage_started_model_idx and
+  model_usage_session_turn_idx must both be owned by model_usage and start with the known column
+  prefixes (started_at, model_id) and (session_id, turn_id) respectively; trailing extra index
+  columns are tolerated, while wrong order, wrong ownership and partial indexes are rejected.
+  Required token/time key columns must be present. Path/file names are not evidence; unmarked
+  tables, zcode_sessions mirror indexes (idx_zs_mu_*), other-source/conflicting markers and
+  unsupported old structures are rejected. Optional newer timing/status/retry columns may be absent for
+  older compatible ZCode tables. Every matching row counts once; retry_count
+  is metadata. The zcode_sessions derived database is never opened or joined.
   File name, path and business content are never evidence.
 
 OUTPUT:
@@ -268,12 +290,14 @@ FAILURES:
   output_tokens, cache_read_input_tokens, cache_creation_input_tokens, computed_total_tokens. Older
   imported tables without newer optional columns (session, timing, status, retry_count, project)
   are supported. Schema source markers are validated as described above: real Codex / Claude /
-  DSH / OpenCode / Kimi / MiniMaxCode tables reject a mismatched --source, conflicting or
+  DSH / OpenCode / Kimi / MiniMaxCode / ZCode tables reject a mismatched --source, conflicting or
   explicit other-source markers fail, legacy unmarked Codex/Claude follow explicit --source, and
   unmarked DSH/OpenCode/Kimi/MiniMaxCode are rejected. Copilot requires its known events table,
   owned cp_* indexes, canonical usage_total/model_usage views, and valid deduplicated event rows;
   Gemini requires its distinct known events table, owned gem_* indexes, and canonical
-  usage_total/model_usage views from gemini-usage-*.sqlite, with valid deduplicated event rows.";
+  usage_total/model_usage views from gemini-usage-*.sqlite, with valid deduplicated event rows.
+  ZCode requires the explicit ZCode main table and its owned non-partial main indexes; mirror or
+  unmarked/old structures are rejected.";
 
 #[derive(Debug)]
 struct CliError {
@@ -1439,6 +1463,7 @@ fn usage_source_from_index_name(name: &str) -> Option<&'static str> {
         | "idx_minimaxcode_mu_updated"
         | "idx_minimaxcode_mu_session" => Some("minimaxcode"),
         "idx_zs_mu_session" | "idx_zs_mu_time" => Some("zcode_sessions"),
+        "model_usage_started_model_idx" | "model_usage_session_turn_idx" => Some("zcode"),
         _ => None,
     }
 }
@@ -1548,6 +1573,121 @@ fn validate_usage_source_markers(
     Err(CliError::data(format!(
         "model_usage has no recognized source index marker; unmarked legacy databases are supported only with --source codex or --source claude, not --source {requested}"
     )))
+}
+
+const ZCODE_MAIN_INDEXES: [(&str, &[&str]); 2] = [
+    ("model_usage_started_model_idx", &["started_at", "model_id"]),
+    ("model_usage_session_turn_idx", &["session_id", "turn_id"]),
+];
+
+fn validate_zcode_main_usage_schema(
+    conn: &Connection,
+    columns: &BTreeSet<String>,
+    index_names: &[String],
+) -> Result<(), CliError> {
+    let Some((kind, _, table_sql)) = schema_object(conn, "model_usage", "zcode")? else {
+        return Err(CliError::data(
+            "zcode usage requires an explicit ZCode main-database model_usage table",
+        ));
+    };
+    if kind != "table" {
+        return Err(CliError::data(
+            "zcode main-database model_usage must be a real table, not a view",
+        ));
+    }
+    let table_sql: String = table_sql
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if !table_sql.starts_with("createtable") {
+        return Err(CliError::data(
+            "zcode main-database model_usage must be an ordinary table, not a virtual table",
+        ));
+    }
+
+    let marker_sources: BTreeSet<&str> = index_names
+        .iter()
+        .filter_map(|name| usage_source_from_index_name(name))
+        .collect();
+    if marker_sources.len() > 1 {
+        let markers: Vec<&str> = marker_sources.iter().copied().collect();
+        return Err(CliError::data(format!(
+            "zcode schema has conflicting source index markers ({}) on model_usage",
+            markers.join(", ")
+        )));
+    }
+    if let Some(marker) = marker_sources.iter().next().copied() {
+        if marker == "zcode_sessions" {
+            return Err(CliError::data(
+                "zcode usage requires the ZCode main database, not the zcode_sessions mirror; --source zcode never reads the mirror",
+            ));
+        }
+        if marker != "zcode" {
+            return Err(CliError::data(format!(
+                "model_usage has a {marker} source index marker, not a ZCode main-database schema; --source zcode cannot read it; use --source {marker}"
+            )));
+        }
+    }
+    for column in [
+        "event_seq",
+        "dedupe_key",
+        "reported_cost_usd",
+        "delegation_depth",
+    ] {
+        if columns.contains(column) {
+            return Err(CliError::data(format!(
+                "zcode main-database model_usage has a conflicting imported-source column marker: {column}"
+            )));
+        }
+    }
+
+    let mut index_list = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("PRAGMA index_list(model_usage)")
+            .map_err(|_| CliError::data("could not inspect zcode model_usage indexes"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(1)?, row.get::<_, i64>(4)?))
+            })
+            .map_err(|_| CliError::data("could not inspect zcode model_usage indexes"))?;
+        for row in rows {
+            index_list.push(
+                row.map_err(|_| CliError::data("could not inspect zcode model_usage indexes"))?,
+            );
+        }
+    }
+    for (name, expected) in ZCODE_MAIN_INDEXES {
+        let Some((actual_name, partial)) = index_list
+            .iter()
+            .find(|(index, _)| index.eq_ignore_ascii_case(name))
+        else {
+            if let Some((kind, table, _)) = schema_object(conn, name, "zcode")? {
+                if kind == "index" && table != "model_usage" {
+                    return Err(CliError::data(format!(
+                        "zcode index {name} must belong to the model_usage table"
+                    )));
+                }
+            }
+            return Err(CliError::data(format!(
+                "zcode main-database schema is missing required model_usage index {name}; zcode_sessions mirror and unmarked tables are rejected"
+            )));
+        };
+        if *partial != 0 {
+            return Err(CliError::data(format!(
+                "zcode index {name} must be a non-partial index on model_usage"
+            )));
+        }
+        let columns = index_columns(conn, actual_name, "zcode")?;
+        let actual: Vec<&str> = columns.iter().map(String::as_str).collect();
+        if actual.as_slice().get(..expected.len()) != Some(expected) {
+            return Err(CliError::data(format!(
+                "zcode index {name} does not start with the known main-database column prefix"
+            )));
+        }
+    }
+    Ok(())
 }
 
 const COPILOT_EVENT_COLUMNS: [(&str, &str); 16] = [
@@ -1676,7 +1816,7 @@ fn events_view_sql(sql: &str) -> String {
         .replacen("createviewifnotexists", "createview", 1)
 }
 
-fn events_schema_object(
+fn schema_object(
     conn: &Connection,
     name: &str,
     source: &str,
@@ -1690,25 +1830,19 @@ fn events_schema_object(
     .map_err(|_| CliError::data(format!("could not inspect {source} SQLite schema")))
 }
 
-fn events_index_columns(
-    conn: &Connection,
-    index: &str,
-    source: &str,
-) -> Result<Vec<String>, CliError> {
+fn index_columns(conn: &Connection, index: &str, source: &str) -> Result<Vec<String>, CliError> {
     let mut stmt = conn
         .prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")
-        .map_err(|_| CliError::data(format!("could not inspect {source} events indexes")))?;
+        .map_err(|_| CliError::data(format!("could not inspect {source} indexes")))?;
     let rows = stmt
         .query_map(rusqlite::params![index], |row| {
             Ok(row.get::<_, Option<String>>(0)?.unwrap_or_default())
         })
-        .map_err(|_| CliError::data(format!("could not inspect {source} events indexes")))?;
+        .map_err(|_| CliError::data(format!("could not inspect {source} indexes")))?;
     let mut columns = Vec::new();
     for column in rows {
         columns.push(
-            column.map_err(|_| {
-                CliError::data(format!("could not inspect {source} events indexes"))
-            })?,
+            column.map_err(|_| CliError::data(format!("could not inspect {source} indexes")))?,
         );
     }
     Ok(columns)
@@ -1716,7 +1850,7 @@ fn events_index_columns(
 
 fn validate_events_usage_schema(conn: &Connection, spec: &EventsUsageSpec) -> Result<(), CliError> {
     let source = spec.source;
-    let Some((kind, _, table_sql)) = events_schema_object(conn, "events", source)? else {
+    let Some((kind, _, table_sql)) = schema_object(conn, "events", source)? else {
         return Err(CliError::data(format!(
             "{source} schema is missing the required real events table"
         )));
@@ -1777,7 +1911,7 @@ fn validate_events_usage_schema(conn: &Connection, spec: &EventsUsageSpec) -> Re
     {
         let mut stmt = conn
             .prepare("PRAGMA index_list(events)")
-            .map_err(|_| CliError::data(format!("could not inspect {source} events indexes")))?;
+            .map_err(|_| CliError::data(format!("could not inspect {source} indexes")))?;
         let rows = stmt
             .query_map([], |row| {
                 Ok((
@@ -1786,17 +1920,17 @@ fn validate_events_usage_schema(conn: &Connection, spec: &EventsUsageSpec) -> Re
                     row.get::<_, i64>(4)?,
                 ))
             })
-            .map_err(|_| CliError::data(format!("could not inspect {source} events indexes")))?;
+            .map_err(|_| CliError::data(format!("could not inspect {source} indexes")))?;
         for row in rows {
-            index_list.push(row.map_err(|_| {
-                CliError::data(format!("could not inspect {source} events indexes"))
-            })?);
+            index_list.push(
+                row.map_err(|_| CliError::data(format!("could not inspect {source} indexes")))?,
+            );
         }
     }
     let mut unique_identity = false;
     for (name, unique, partial) in &index_list {
         if *unique != 0 && *partial == 0 {
-            let columns = events_index_columns(conn, name, source)?;
+            let columns = index_columns(conn, name, source)?;
             if columns == ["file", "event_key"] {
                 unique_identity = true;
             }
@@ -1809,7 +1943,7 @@ fn validate_events_usage_schema(conn: &Connection, spec: &EventsUsageSpec) -> Re
     }
 
     for (name, expected) in spec.indexes {
-        let Some((kind, table, _)) = events_schema_object(conn, name, source)? else {
+        let Some((kind, table, _)) = schema_object(conn, name, source)? else {
             return Err(CliError::data(format!(
                 "{source} schema is missing required events index {name}"
             )));
@@ -1829,7 +1963,7 @@ fn validate_events_usage_schema(conn: &Connection, spec: &EventsUsageSpec) -> Re
                 "{source} index {name} must be a non-partial index on events"
             )));
         }
-        let columns = events_index_columns(conn, name, source)?;
+        let columns = index_columns(conn, name, source)?;
         let actual: Vec<&str> = columns.iter().map(String::as_str).collect();
         if actual.as_slice() != *expected {
             return Err(CliError::data(format!(
@@ -1839,7 +1973,7 @@ fn validate_events_usage_schema(conn: &Connection, spec: &EventsUsageSpec) -> Re
     }
 
     for (name, expected_sql) in spec.views {
-        let Some((kind, _, sql)) = events_schema_object(conn, name, source)? else {
+        let Some((kind, _, sql)) = schema_object(conn, name, source)? else {
             return Err(CliError::data(format!(
                 "{source} schema is missing required view {name}"
             )));
@@ -1953,7 +2087,11 @@ fn query_usage(
                 );
             }
         }
-        validate_usage_source_markers(&columns, &index_names, source)?;
+        if source == "zcode" {
+            validate_zcode_main_usage_schema(&conn, &columns, &index_names)?;
+        } else {
+            validate_usage_source_markers(&columns, &index_names, source)?;
+        }
         let required = [
             "started_at",
             "model_id",
@@ -1969,8 +2107,13 @@ fn query_usage(
             .copied()
             .collect();
         if !missing.is_empty() {
+            let table = if source == "zcode" {
+                "zcode main-database model_usage"
+            } else {
+                "SQLite model_usage table"
+            };
             return Err(CliError::data(format!(
-                "SQLite model_usage table is missing required column(s): {}",
+                "{table} is missing required column(s): {}",
                 missing.join(", ")
             )));
         }
@@ -2081,7 +2224,7 @@ fn run_usage(args: &[String]) -> Result<UsageRun, CliError> {
                 index += 1;
                 let value = args.get(index).ok_or_else(|| {
                     CliError::usage(
-                        "missing codex|claude|dsh|opencode|kimi|minimaxcode|copilot|gemini after --source",
+                        "missing codex|claude|dsh|opencode|kimi|minimaxcode|copilot|gemini|zcode after --source",
                     )
                 })?;
                 source = Some(value.clone());
@@ -2216,7 +2359,7 @@ fn run_usage(args: &[String]) -> Result<UsageRun, CliError> {
 
     let source = source.ok_or_else(|| {
         CliError::usage(
-            "missing --source codex|claude|dsh|opencode|kimi|minimaxcode|copilot|gemini",
+            "missing --source codex|claude|dsh|opencode|kimi|minimaxcode|copilot|gemini|zcode",
         )
     })?;
     if !USAGE_SOURCES.contains(&source.as_str()) {
