@@ -236,6 +236,23 @@ cargo test --manifest-path crates/agenthud-core/Cargo.toml --offline
 - 单条 `cost` 输出保持兼容：包含 `currency: "USD"`、`total`，以及 `parts` 下的 `non_cache_input`、`cache_read`、`cache_write`、`output`。`--jsonl` 在所有行成功后只打印一个汇总对象：`records`、`total_tokens`（每条记录 `total_tokens` 之和）、`priced_records`、`unpriced_records`、已知费用 `total` 与 `parts`，以及按来源名排序的 `sources` 数组；每个分组含同样字段和 `source`。只有已计价记录计入费用。某个范围没有任何已计价记录时，其 `total` 和 `parts` 为 `null` 而非零（带 `--fx` 时 `cny.total`/`cny.parts` 也为 `null`）；真实零价记录属于已计价，输出数值 `0`。所有数值均不做舍入，使用与桌面端相同的共享函数计算，属于估算值。
 - JSON 格式错误、未知/拼错/重复字段、位置数组、未知来源、负数或非有限值、不支持的 Token 数、已计价费用溢出、total_tokens 溢出及价格表问题都会非零退出。批量错误会带物理输入行号，任一行失败时 **stdout 不输出任何内容**（不会输出半份汇总）。错误消息不回显输入 JSON 或输入值。完整字段说明见 `agenthud-cli cost --help`；在 `--` 之后，`--help` 这类名字按文件名处理。
 
+### 只读本地用量汇总（`usage`）
+
+`agenthud-cli usage` 读取一份**显式指定、已由 AgentHUD 导入**的 `codex` 或 `claude` SQLite 数据库。它不会发现账号、读取真实凭据或设置、导入、迁移或写入源库。`--db` 若是符号链接会先解析到真实路径，再寻找旁文件。命令把主文件及已有的 `-wal` 或回滚日志复制到私有临时目录（Unix 创建时权限为 `0700`，其他平台直接使用系统临时目录），只在快照上打开 SQLite，结束后删除快照；源文件只按字节读取。`-shm` 只检查旁文件一致性元数据、不复制，由快照重建自己的。复制前后会比较源文件的存在性、长度和 mtime，若发生变化则失败并提示重试，不承诺与并发写入者强一致。尚未 checkpoint 的已提交 WAL 记录会被包含；缺少 `-shm` 的 WAL 可在私有快照中恢复。只有 `-shm` 而没有 `-wal` 时报错，不去猜主文件是否完整。正常 checkpoint 后无旁文件的 WAL 数据库仍可读取。
+
+```sh
+cargo run --manifest-path crates/agenthud-core/Cargo.toml --offline --bin agenthud-cli -- usage --source codex --db /path/to/codex.sqlite --pricing crates/agenthud-core/fixtures/pricing.json --fx 7.2
+cargo run --manifest-path crates/agenthud-core/Cargo.toml --offline --bin agenthud-cli -- usage --source claude --db "/path with spaces/claude.sqlite" --from-ms 1700000000000 --to-ms 1700086400000 --pricing crates/agenthud-core/fixtures/pricing.json
+cargo test --manifest-path crates/agenthud-core/Cargo.toml --offline
+```
+
+- 必填 `--source codex|claude` 与 `--db PATH`。可选 `--from-ms N` 为闭下界、`--to-ms N` 为开上界，按 `model_usage.started_at` 毫秒过滤（`started_at >= from AND started_at < to`）。两个时间都不给即全部；可只给一侧。两值相等是合法空范围；`from > to` 报错。任何一侧有界时 NULL `started_at` 都被排除。
+- 会检查真实规范 schema 的标识：含 `event_seq` 的 `codex` 表与含 `dedupe_key` 的 `claude` 表拒绝相反 `--source`（两列同时存在视为歧义）；没有标识的旧表按显式 `--source` 处理，绝不按文件名猜测。查询要求存在 `model_usage` 及列 `started_at`、`model_id`、`input_tokens`、`output_tokens`、`cache_read_input_tokens`、`cache_creation_input_tokens`、`computed_total_tokens`；旧表缺少较新的会话/计时/状态/重试/项目可选列仍支持。数据库不存在、不是 SQLite、缺少表或缺少必需列都会非零退出，不会静默报零。
+- 每条匹配的 `model_usage` 行只计一次记录；`retry_count` 只是元数据，绝不乘进记录数、Token 或费用。全 0 Token 的失败行仍计入记录数。Token 沿用桌面 `session_inspect` 口径：输出的 `input_tokens` 是 prompt 侧——`codex` 为原始 input + cache write（原始 input 已含缓存读），`claude` 为非缓存 input + cache read + cache write。`output_tokens`、`cache_read_tokens`、`cache_write_tokens` 是各自夹取后的列汇总，不要再把它们加进 `input_tokens`。`total_tokens` 每行优先取正的 `computed_total_tokens`，否则取 prompt + output。库中负计数值在进入 Token 汇总**和**计费前都会先归零，因此不会产生负费用；超过与 `cost` 相同安全上限的正计数会按不支持的数据拒绝，不送入计算。
+- `--pricing FILE` 与单条 `cost` 使用同一只读 USD/百万 Token 价格表（`version`/`note`/`hidden`/旧 `cny` 元数据忽略；重复模型键拒绝）。不提供时仍汇总 Token，但所有记录都未计价。已知模型（含显式零价模型）计入 `priced_records`；未知/缺价模型保留为 `unpriced_records`（不报错，也不当零费用）。
+- 输出 JSON：`source`、`currency: "USD"`、`records`、`priced_records`、`unpriced_records`、`total_tokens`、`input_tokens`、`output_tokens`、`cache_read_tokens`、`cache_write_tokens`、已知费用 `total` 与 `parts`（`non_cache_input`、`cache_read`、`cache_write`、`output`）。费用只含已计价记录；与 `cost` 一样，没有任何已计价记录时该费用为 null 而非零；真实零价记录已计价并输出数值 `0`。`--fx RATE` 添加 `fx_rate` 与 `cny`（无已计价记录时总额/分项为 null）。输出绝不包含原始行、模型 ID、会话 ID 或数据库路径；失败时不打印半份 JSON。
+- `agenthud-core` 默认的 `cli` feature 启用 CLI 的可选 bundled-`rusqlite` 依赖。仅用库的调用方（包括桌面端 path 依赖）会关闭默认 features；价格与共享 Token 纯函数仍不依赖 SQLite。
+
 ## 从源码构建
 
 桌面端使用 Tauri 2、Rust、React 19、TypeScript、Vite 7、Tailwind CSS 4 和 SQLite。准备 Node.js 20.19+（20.x）或 22.12+、npm、Rust stable 以及 [Tauri 系统依赖](https://v2.tauri.app/start/prerequisites/)。在仓库根目录执行以下命令。

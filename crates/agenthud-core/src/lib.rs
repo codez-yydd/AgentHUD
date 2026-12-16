@@ -4,3 +4,4 @@
 //! point and its file/stdin handling live in the private binary module, not here.
 
 pub mod pricing;
+pub mod usage;

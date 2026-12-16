@@ -5,6 +5,10 @@ edition = "2021"
 description = "Read-only usage pricing core and CLI for AgentHUD"
 license = "MIT"
 
+[features]
+default = ["cli"]
+cli = ["dep:rusqlite"]
+
 [lib]
 name = "agenthud_core"
 path = "src/lib.rs"
@@ -12,7 +16,14 @@ path = "src/lib.rs"
 [[bin]]
 name = "agenthud-cli"
 path = "src/bin/agenthud-cli/main.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "cli"
+path = "tests/cli.rs"
+required-features = ["cli"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"], optional = true }

@@ -1,0 +1,145 @@
+{
+  "fx_rate": 7.2,
+  "cases": [
+    {
+      "source": "codex",
+      "rows": [
+        {
+          "started_at": 1000,
+          "model_id": "gpt-codex",
+          "input_tokens": 1000,
+          "output_tokens": 200,
+          "cache_read_tokens": 800,
+          "cache_write_tokens": 100,
+          "total_tokens": 1300,
+          "retry_count": 4
+        },
+        {
+          "started_at": 2000,
+          "model_id": "free-model",
+          "input_tokens": 500,
+          "output_tokens": 0,
+          "cache_read_tokens": 0,
+          "cache_write_tokens": 0,
+          "total_tokens": 500,
+          "retry_count": 0
+        },
+        {
+          "started_at": 3000,
+          "model_id": "unknown-model",
+          "input_tokens": 300,
+          "output_tokens": 100,
+          "cache_read_tokens": 50,
+          "cache_write_tokens": 20,
+          "total_tokens": 470,
+          "retry_count": 0
+        }
+      ],
+      "expected": {
+        "source": "codex",
+        "currency": "USD",
+        "records": 3,
+        "priced_records": 2,
+        "unpriced_records": 1,
+        "total_tokens": 2270,
+        "input_tokens": 1920,
+        "output_tokens": 300,
+        "cache_read_tokens": 850,
+        "cache_write_tokens": 120,
+        "total": 0.0028,
+        "parts": {
+          "non_cache_input": 0.0002,
+          "cache_read": 0.0004,
+          "cache_write": 0.0002,
+          "output": 0.002
+        },
+        "fx_rate": 7.2,
+        "cny": {
+          "currency": "CNY",
+          "total": 0.02016,
+          "parts": {
+            "non_cache_input": 0.00144,
+            "cache_read": 0.00288,
+            "cache_write": 0.00144,
+            "output": 0.0144
+          }
+        }
+      }
+    },
+    {
+      "source": "claude",
+      "rows": [
+        {
+          "started_at": 1000,
+          "model_id": "claude-sonnet",
+          "input_tokens": 1000,
+          "output_tokens": 200,
+          "cache_read_tokens": 100,
+          "cache_write_tokens": 50,
+          "total_tokens": 1350,
+          "retry_count": 3
+        },
+        {
+          "started_at": 2000,
+          "model_id": "claude-sonnet",
+          "input_tokens": 100,
+          "output_tokens": 50,
+          "cache_read_tokens": 20,
+          "cache_write_tokens": 30,
+          "total_tokens": 0,
+          "retry_count": 0
+        },
+        {
+          "started_at": 3000,
+          "model_id": "free-model",
+          "input_tokens": 50,
+          "output_tokens": 10,
+          "cache_read_tokens": 0,
+          "cache_write_tokens": 0,
+          "total_tokens": 60,
+          "retry_count": 0
+        },
+        {
+          "started_at": 4000,
+          "model_id": "unknown-model",
+          "input_tokens": 200,
+          "output_tokens": 50,
+          "cache_read_tokens": 30,
+          "cache_write_tokens": 20,
+          "total_tokens": 300,
+          "retry_count": 0
+        }
+      ],
+      "expected": {
+        "source": "claude",
+        "currency": "USD",
+        "records": 4,
+        "priced_records": 3,
+        "unpriced_records": 1,
+        "total_tokens": 1910,
+        "input_tokens": 1600,
+        "output_tokens": 310,
+        "cache_read_tokens": 150,
+        "cache_write_tokens": 100,
+        "total": 0.00506,
+        "parts": {
+          "non_cache_input": 0.0022,
+          "cache_read": 0.00006,
+          "cache_write": 0.0003,
+          "output": 0.0025
+        },
+        "fx_rate": 7.2,
+        "cny": {
+          "currency": "CNY",
+          "total": 0.036432,
+          "parts": {
+            "non_cache_input": 0.01584,
+            "cache_read": 0.000432,
+            "cache_write": 0.00216,
+            "output": 0.018
+          }
+        }
+      }
+    }
+  ]
+}

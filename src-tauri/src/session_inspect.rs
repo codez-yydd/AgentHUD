@@ -228,33 +228,22 @@ fn clamp_window(hours: Option<i64>) -> i64 {
         .clamp(MIN_WINDOW_HOURS, MAX_WINDOW_HOURS)
 }
 
-/// 该来源的 input_tokens 是否不含缓存读写（separate 源）
-fn is_separate(source: &str) -> bool {
-    matches!(source, "claude" | "kimi")
-}
-
 /// prompt 侧 token 的口径本体（included / separate 两种来源分开处理）。
 ///
-/// 抽成自由函数是为了让「水位公式」只有一处定义：`prompt_tokens` 用它、
-/// 单测直接打它，避免以后改一处漏一处。
+/// 共用实现在 agenthud-core，桌面与只读 CLI 共用同一份口径；`prompt_tokens`
+/// 和单测直接调用它。
 pub(crate) fn prompt_tokens_of(
     source: &str,
     input_tokens: i64,
     cache_read_tokens: i64,
     cache_write_tokens: i64,
 ) -> i64 {
-    // Copilot CLI input includes both cache reads and writes.
-    if source == "copilot" {
-        return input_tokens.max(0);
-    }
-    let base = input_tokens
-        .max(0)
-        .saturating_add(cache_write_tokens.max(0));
-    if is_separate(source) {
-        base.saturating_add(cache_read_tokens.max(0))
-    } else {
-        base
-    }
+    agenthud_core::usage::prompt_tokens_of(
+        source,
+        input_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+    )
 }
 
 /// 一次请求的 prompt 侧 token（≈ 本轮上下文占用）
@@ -339,11 +328,12 @@ fn aggregate(
         agg.cache_read_tokens += row.cache_read_tokens.max(0);
         agg.cache_write_tokens += row.cache_write_tokens.max(0);
         // Legacy OpenCode and MiniMax import rows omit cache writes from total.
-        let tokens = if row.total_tokens > 0 && !matches!(source, "opencode" | "minimaxcode") {
-            row.total_tokens
-        } else {
-            prompt.saturating_add(row.output_tokens.max(0))
-        };
+        let tokens = agenthud_core::usage::total_tokens_of(
+            source,
+            prompt,
+            row.output_tokens,
+            row.total_tokens,
+        );
         agg.total_tokens += tokens;
         let priced = crate::priced_cost_parts_for_source(row, pricing, &row.source);
         let (cost, parts) = match priced {
@@ -1573,5 +1563,145 @@ mod tests {
         assert!(points.iter().all(|point| point.prompt_tokens > 0));
         assert_eq!(points[0].ts, 1000);
         assert_eq!(points[1].ts, 3000);
+    }
+
+    #[derive(serde::Deserialize)]
+    struct UsageFixture {
+        fx_rate: f64,
+        cases: Vec<UsageFixtureCase>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct UsageFixtureCase {
+        source: String,
+        rows: Vec<UsageFixtureRow>,
+        expected: serde_json::Value,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct UsageFixtureRow {
+        started_at: i64,
+        model_id: String,
+        input_tokens: i64,
+        output_tokens: i64,
+        cache_read_tokens: i64,
+        cache_write_tokens: i64,
+        total_tokens: i64,
+        retry_count: i64,
+    }
+
+    #[test]
+    fn cli_usage_fixture_matches_desktop_session_inspect_aggregate() {
+        let fixture: UsageFixture = serde_json::from_str(include_str!(
+            "../../crates/agenthud-core/fixtures/usage.json"
+        ))
+        .expect("usage fixture parses");
+        let pricing: crate::pricing::PricingConfig = serde_json::from_str(include_str!(
+            "../../crates/agenthud-core/fixtures/pricing.json"
+        ))
+        .expect("shared pricing fixture parses");
+        for case in fixture.cases {
+            let mut rows: Vec<RequestLogRow> = case
+                .rows
+                .iter()
+                .map(|row| RequestLogRow {
+                    source: case.source.clone(),
+                    started_at: row.started_at,
+                    model_id: row.model_id.clone(),
+                    provider_id: "fixture".to_string(),
+                    input_tokens: row.input_tokens,
+                    output_tokens: row.output_tokens,
+                    cache_read_tokens: row.cache_read_tokens,
+                    cache_write_tokens: row.cache_write_tokens,
+                    reasoning_tokens: 0,
+                    total_tokens: row.total_tokens,
+                    cost_usd: 0.0,
+                    cost_cny: 0.0,
+                    session_id: Some("fixture".to_string()),
+                    project: None,
+                    duration_ms: None,
+                    ttft_ms: None,
+                    speed_tps: None,
+                    speed_quality: None,
+                    first_token_estimated_tps: None,
+                    device: None,
+                    row_key: format!("{}|{}", case.source, row.started_at),
+                    status: None,
+                    error_code: None,
+                    retry_count: row.retry_count,
+                    timing_estimated: false,
+                    service_tier: None,
+                })
+                .collect();
+            rows.sort_by_key(|row| row.started_at);
+            let session = aggregate(
+                &case.source,
+                "fixture",
+                &rows,
+                &pricing.usd,
+                fixture.fx_rate,
+                0,
+                &Default::default(),
+                true,
+            );
+            let expected = &case.expected;
+            assert_eq!(session.source, case.source);
+            assert_eq!(session.requests, expected["records"].as_i64().unwrap());
+            assert_eq!(
+                session.requests - session.unpriced_requests,
+                expected["priced_records"].as_i64().unwrap()
+            );
+            assert_eq!(
+                session.unpriced_requests,
+                expected["unpriced_records"].as_i64().unwrap()
+            );
+            assert_eq!(
+                session.total_tokens,
+                expected["total_tokens"].as_i64().unwrap()
+            );
+            assert_eq!(
+                session.input_tokens,
+                expected["input_tokens"].as_i64().unwrap()
+            );
+            assert_eq!(
+                session.output_tokens,
+                expected["output_tokens"].as_i64().unwrap()
+            );
+            assert_eq!(
+                session.cache_read_tokens,
+                expected["cache_read_tokens"].as_i64().unwrap()
+            );
+            assert_eq!(
+                session.cache_write_tokens,
+                expected["cache_write_tokens"].as_i64().unwrap()
+            );
+            close(session.cost_usd, expected["total"].as_f64().unwrap());
+            close(session.cost_cny, expected["cny"]["total"].as_f64().unwrap());
+            let mut parts = TaskCostBreakdown::default();
+            for model in &session.task_models {
+                if let Some(breakdown) = model.cost_breakdown {
+                    parts.non_cache_input.usd += breakdown.non_cache_input.usd;
+                    parts.cache_read.usd += breakdown.cache_read.usd;
+                    parts.cache_write.usd += breakdown.cache_write.usd;
+                    parts.output.usd += breakdown.output.usd;
+                }
+            }
+            close(
+                parts.non_cache_input.usd,
+                expected["parts"]["non_cache_input"].as_f64().unwrap(),
+            );
+            close(
+                parts.cache_read.usd,
+                expected["parts"]["cache_read"].as_f64().unwrap(),
+            );
+            close(
+                parts.cache_write.usd,
+                expected["parts"]["cache_write"].as_f64().unwrap(),
+            );
+            close(
+                parts.output.usd,
+                expected["parts"]["output"].as_f64().unwrap(),
+            );
+        }
     }
 }

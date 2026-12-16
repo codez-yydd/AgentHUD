@@ -5,14 +5,17 @@
 //! raw input document or values.
 
 use agenthud_core::pricing::{
-    is_known_source, lookup_model_price, price_cost_and_parts, source_is_separate, ModelPrice,
-    PriceCostParts, KNOWN_SOURCES,
+    is_known_source, lookup_model_price, price_cost_and_parts, priced_cost_parts_for_model,
+    source_is_separate, ModelPrice, PriceCostParts, KNOWN_SOURCES,
 };
+use agenthud_core::usage::{prompt_tokens_of, total_tokens_of};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_TOKENS: i64 = i64::MAX / 4;
 
@@ -21,17 +24,21 @@ agenthud-cli — read-only AgentHUD usage cost calculator
 
 USAGE:
   agenthud-cli cost [FILE] [--file FILE] [--jsonl] [--pricing FILE] [--fx RATE]
+  agenthud-cli usage --source codex|claude --db PATH [--from-ms N] [--to-ms N] [--pricing FILE] [--fx RATE]
   agenthud-cli --help
   agenthud-cli cost --help
+  agenthud-cli usage --help
 
 COMMANDS:
   cost    Read one usage JSON object (or JSONL records with --jsonl) from stdin or FILE
           and print estimated cost JSON.
+  usage   Read one explicitly supplied, already-imported AgentHUD SQLite database for
+          codex or claude and print token totals and known-price estimates.
 
 No network, credentials, account scan or desktop process is needed. Token prices
 are supplied manually inline or in a read-only --pricing file as USD per 1,000,000
 tokens; the calculator never changes or saves them. See `agenthud-cli cost --help`
-for the JSON fields and units.";
+or `agenthud-cli usage --help` for fields and units.";
 
 const COST_HELP: &str = "\
 agenthud-cli cost — estimate one request or a JSONL batch from caller-supplied usage and prices
@@ -108,6 +115,76 @@ FAILURES:
   overflow or a pricing-table problem produce a non-zero exit code and a short stderr message
   without echoing the input JSON or its values. Batch errors include the physical line number.
   Use '--' to stop option parsing; a following '--help' is then a file name.";
+
+const USAGE_HELP: &str = "\
+agenthud-cli usage — read-only token/cost summary from an explicitly supplied AgentHUD SQLite
+
+USAGE:
+  agenthud-cli usage --source codex|claude --db PATH [--from-ms N] [--to-ms N] [--pricing FILE] [--fx RATE]
+  agenthud-cli usage --help
+
+REQUIRED:
+  --source codex|claude   Which imported AgentHUD database schema/row semantics to use.
+  --db PATH               Existing AgentHUD-imported SQLite database (for example codex.sqlite
+                          or claude.sqlite). PATH is used literally, including spaces or special
+                          characters. The file is never created, migrated or written.
+
+OPTIONAL:
+  --from-ms N             Inclusive lower bound for model_usage.started_at, in epoch milliseconds.
+  --to-ms N               Exclusive upper bound for model_usage.started_at, in epoch milliseconds.
+                          With neither bound, all rows are included; only supplying --from-ms or
+                          --to-ms applies that side. Equal bounds are a valid empty range; from > to
+                          is rejected. A started_at NULL row is not in a bounded range.
+  --pricing FILE          Same read-only price table as `cost --pricing` (usd + optional metadata
+                          version/note/hidden/cny). If omitted, tokens are still summarized but no
+                          record is priced. An unknown model_id is unpriced, not an error; a real zero
+                          price is a known zero. Pricing is looked up by model_id using the shared
+                          desktop rules (case, provider prefix, '.'/'-' normalization).
+  --fx RATE               Optional finite positive USD→CNY rate; adds fx_rate and cny totals/parts.
+  -h, --help              Show this help.
+
+READ-ONLY SNAPSHOT / WAL:
+  The source file is read as bytes only. The command makes a private temporary snapshot of the
+  main file plus an existing rollback journal or -wal sidecar, opens SQLite only on that snapshot,
+  and removes it afterward. It never opens the source path through SQLite, creates no source
+  database or -wal/-shm/journal sidecar, and performs no import or migration. A WAL whose committed
+  records have not been checkpointed is included. If a -shm sidecar exists without its -wal file,
+  the command fails instead of guessing that the main file is complete. WAL data without -shm is
+  recoverable in the snapshot. Populated/rollback journals are also copied to the snapshot.
+  A symlink --db is followed to its real file before locating sidecars. Source existence, length
+  and mtime are compared before and after copying; any change fails and asks for a retry (this is
+  not a promise of consistency with a concurrent writer). Invalid/unreadable SQLite, a missing
+  model_usage table, or missing required token columns fail non-zero instead of silently counting zero.
+
+TOKEN SEMANTICS (desktop session_inspect semantics):
+  Only model_usage rows for the selected source in the requested started_at range are counted. Each
+  row is one record regardless of retry_count; retry_count is never multiplied into tokens or cost.
+  input_tokens in the output is prompt-side: for codex (included source) it is raw input + cache
+  write (raw input already includes cache read); for claude (separate source) it is non-cache input
+  + cache read + cache write. output_tokens, cache_read_tokens and cache_write_tokens are the
+  clamped column totals and are also reported separately; do not add them to input_tokens again.
+  total_tokens uses the row's positive computed_total_tokens, otherwise prompt + output. A 0-token
+  failed row still counts as a record. Negative stored counters are normalized to zero before both
+  token totals and pricing (never producing negative cost). A positive count above the cost safety
+  limit is rejected as unsupported data, not passed into pricing arithmetic.
+
+OUTPUT:
+  JSON: source, currency (USD), records, priced_records, unpriced_records, total_tokens,
+  input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, known-cost total and parts
+  (non_cache_input, cache_read, cache_write, output). Known costs cover priced records only. If no
+  record is priced (including no --pricing), total and parts are null, never zero; a real zero-price
+  record is priced and yields numeric 0. --fx adds fx_rate and cny (whose total/parts are null when
+  no record is priced). The output never includes raw rows, model ids, session ids or database paths.
+
+FAILURES:
+  Bad/missing arguments, unknown sources, from > to, non-integer milliseconds, unreadable or invalid
+  SQLite, unsupported schema, missing required columns, cost overflow and unreadable pricing tables
+  exit non-zero; no partial JSON or input values are printed. Use '--' to stop option parsing; no
+  positional arguments are accepted by usage. Required columns: started_at, model_id, input_tokens,
+  output_tokens, cache_read_input_tokens, cache_creation_input_tokens, computed_total_tokens. Older
+  imported tables without newer optional columns (session, timing, status, retry_count, project)
+  are supported. Real codex event_seq / claude dedupe_key schema markers reject a mismatched
+  --source; unmarked legacy tables follow the explicit --source and are never guessed from filename.";
 
 #[derive(Debug)]
 struct CliError {
@@ -279,6 +356,26 @@ struct BatchOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     cny: Option<BatchCnyOutput>,
     sources: Vec<BatchSourceOutput>,
+}
+
+#[derive(Debug, Serialize)]
+struct UsageOutput {
+    source: String,
+    currency: &'static str,
+    records: u64,
+    priced_records: u64,
+    unpriced_records: u64,
+    total_tokens: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
+    total: Option<f64>,
+    parts: Option<PriceCostParts>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fx_rate: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cny: Option<BatchCnyOutput>,
 }
 
 #[derive(Debug, Serialize)]
@@ -742,6 +839,659 @@ fn load_pricing(path: &PathBuf) -> Result<PriceTable, CliError> {
     parse_pricing_text(&text)
 }
 
+struct DatabaseSnapshot {
+    dir: PathBuf,
+    main: PathBuf,
+}
+
+impl Drop for DatabaseSnapshot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct SourceFileState {
+    exists: bool,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct SnapshotStates {
+    main: SourceFileState,
+    wal: SourceFileState,
+    shm: SourceFileState,
+    journal: SourceFileState,
+}
+
+fn source_file_state(path: &Path, label: &str) -> Result<SourceFileState, CliError> {
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(SourceFileState {
+            exists: true,
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        }),
+        Ok(_) => Err(CliError::data(format!(
+            "SQLite {label} is not a regular file"
+        ))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(SourceFileState {
+            exists: false,
+            len: 0,
+            modified: None,
+        }),
+        Err(error) => Err(CliError::data(format!(
+            "could not access SQLite {label}: {}",
+            error.kind()
+        ))),
+    }
+}
+
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(path)
+    }
+}
+
+fn create_snapshot_dir() -> Result<PathBuf, CliError> {
+    let base = std::env::temp_dir();
+    for attempt in 0..16u32 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = base.join(format!(
+            "agenthud-usage-{}-{nanos}-{attempt}",
+            std::process::id()
+        ));
+        match create_private_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(CliError::data(format!(
+                    "could not create private database snapshot: {}",
+                    error.kind()
+                )))
+            }
+        }
+    }
+    Err(CliError::data("could not create private database snapshot"))
+}
+
+fn copy_snapshot_file(from: &Path, to: &Path) -> Result<(), CliError> {
+    let mut input = File::open(from).map_err(|error| {
+        CliError::data(format!(
+            "could not read SQLite snapshot source: {}",
+            error.kind()
+        ))
+    })?;
+    let mut output = File::create(to).map_err(|error| {
+        CliError::data(format!(
+            "could not create private SQLite snapshot: {}",
+            error.kind()
+        ))
+    })?;
+    io::copy(&mut input, &mut output).map_err(|error| {
+        CliError::data(format!("could not copy SQLite snapshot: {}", error.kind()))
+    })?;
+    Ok(())
+}
+
+fn snapshot_database(path: &Path) -> Result<DatabaseSnapshot, CliError> {
+    // SQLite names sidecars after the real database file, so follow a symlink
+    // before looking for -wal/-shm/-journal (the path itself is never printed).
+    let real_path = fs::canonicalize(path).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            CliError::data("database file does not exist")
+        } else {
+            CliError::data(format!("could not resolve database path: {}", error.kind()))
+        }
+    })?;
+    let wal = sidecar_path(&real_path, "-wal");
+    let shm = sidecar_path(&real_path, "-shm");
+    let journal = sidecar_path(&real_path, "-journal");
+    let main_state = source_file_state(&real_path, "database file")?;
+    if !main_state.exists {
+        return Err(CliError::data("database file does not exist"));
+    }
+    let wal_state = source_file_state(&wal, "-wal sidecar")?;
+    let shm_state = source_file_state(&shm, "-shm sidecar")?;
+    let journal_state = source_file_state(&journal, "-journal sidecar")?;
+    if shm_state.exists && !wal_state.exists {
+        return Err(CliError::data(
+            "missing SQLite WAL sidecar: shared-memory file exists without -wal; refusing to read a possibly stale main file",
+        ));
+    }
+    let before = SnapshotStates {
+        main: main_state,
+        wal: wal_state.clone(),
+        shm: shm_state,
+        journal: journal_state.clone(),
+    };
+
+    let dir = create_snapshot_dir()?;
+    let snapshot = DatabaseSnapshot {
+        main: dir.join("snapshot.sqlite"),
+        dir,
+    };
+    copy_snapshot_file(&real_path, &snapshot.main)?;
+    if before.wal.exists {
+        copy_snapshot_file(&wal, &sidecar_path(&snapshot.main, "-wal"))?;
+    }
+    if before.journal.exists {
+        copy_snapshot_file(&journal, &sidecar_path(&snapshot.main, "-journal"))?;
+    }
+    let after = SnapshotStates {
+        main: source_file_state(&real_path, "database file")?,
+        wal: source_file_state(&wal, "-wal sidecar")?,
+        shm: source_file_state(&shm, "-shm sidecar")?,
+        journal: source_file_state(&journal, "-journal sidecar")?,
+    };
+    if before != after {
+        return Err(CliError::data(
+            "source SQLite files changed while snapshotting; retry when the database is not being written",
+        ));
+    }
+    Ok(snapshot)
+}
+
+#[derive(Debug, Default)]
+struct UsageAccumulator {
+    records: u64,
+    priced_records: u64,
+    unpriced_records: u64,
+    total_tokens: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
+    total: f64,
+    parts: PriceCostParts,
+    total_cny: f64,
+    parts_cny: PriceCostParts,
+}
+
+fn checked_add_counter(target: &mut u64, label: &str) -> Result<(), CliError> {
+    *target = target
+        .checked_add(1)
+        .ok_or_else(|| CliError::data(format!("{label} overflow")))?;
+    Ok(())
+}
+
+fn checked_add_tokens(target: &mut i64, value: i64, label: &str) -> Result<(), CliError> {
+    *target = target
+        .checked_add(value)
+        .ok_or_else(|| CliError::data(format!("{label} overflow")))?;
+    Ok(())
+}
+
+fn add_usage_cost(
+    scope_total: &mut f64,
+    scope_parts: &mut PriceCostParts,
+    total: f64,
+    parts: PriceCostParts,
+) -> Result<(), CliError> {
+    let next_total = *scope_total + total;
+    let next_parts = PriceCostParts {
+        non_cache_input: scope_parts.non_cache_input + parts.non_cache_input,
+        cache_read: scope_parts.cache_read + parts.cache_read,
+        cache_write: scope_parts.cache_write + parts.cache_write,
+        output: scope_parts.output + parts.output,
+    };
+    if !next_total.is_finite() || !parts_are_finite(&next_parts) {
+        return Err(CliError::data("aggregate cost overflow"));
+    }
+    *scope_total = next_total;
+    *scope_parts = next_parts;
+    Ok(())
+}
+
+impl UsageAccumulator {
+    #[allow(clippy::too_many_arguments)]
+    fn add_row(
+        &mut self,
+        source: &str,
+        model_id: &str,
+        raw_input: i64,
+        raw_output: i64,
+        raw_cache_read: i64,
+        raw_cache_write: i64,
+        raw_total: i64,
+        pricing: Option<&PriceTable>,
+        fx: Option<f64>,
+    ) -> Result<(), CliError> {
+        let normalized = [
+            normalize_usage_counter(raw_input)?,
+            normalize_usage_counter(raw_output)?,
+            normalize_usage_counter(raw_cache_read)?,
+            normalize_usage_counter(raw_cache_write)?,
+            normalize_usage_counter(raw_total)?,
+        ];
+        let [raw_input, raw_output, raw_cache_read, raw_cache_write, raw_total] = normalized;
+        let prompt = prompt_tokens_of(source, raw_input, raw_cache_read, raw_cache_write);
+        let tokens = total_tokens_of(source, prompt, raw_output, raw_total);
+        checked_add_counter(&mut self.records, "record count")?;
+        checked_add_tokens(&mut self.total_tokens, tokens, "total_tokens")?;
+        checked_add_tokens(&mut self.input_tokens, prompt, "input_tokens")?;
+        checked_add_tokens(&mut self.output_tokens, raw_output.max(0), "output_tokens")?;
+        checked_add_tokens(
+            &mut self.cache_read_tokens,
+            raw_cache_read.max(0),
+            "cache_read_tokens",
+        )?;
+        checked_add_tokens(
+            &mut self.cache_write_tokens,
+            raw_cache_write.max(0),
+            "cache_write_tokens",
+        )?;
+
+        let known = pricing.and_then(|table| {
+            priced_cost_parts_for_model(
+                table,
+                model_id,
+                source,
+                raw_input,
+                raw_output,
+                raw_cache_read,
+                raw_cache_write,
+                raw_total,
+            )
+        });
+        if let Some((total, parts)) = known {
+            if !total.is_finite() || !parts_are_finite(&parts) {
+                return Err(CliError::data(
+                    "computed cost is not finite; database token values or prices are too large",
+                ));
+            }
+            checked_add_counter(&mut self.priced_records, "priced record count")?;
+            add_usage_cost(&mut self.total, &mut self.parts, total, parts)?;
+            if let Some(rate) = fx {
+                let (cny_total, cny_parts) = convert_cost(total, parts, rate)?;
+                add_usage_cost(
+                    &mut self.total_cny,
+                    &mut self.parts_cny,
+                    cny_total,
+                    cny_parts,
+                )?;
+            }
+        } else {
+            checked_add_counter(&mut self.unpriced_records, "unpriced record count")?;
+        }
+        Ok(())
+    }
+
+    fn into_output(self, source: &str, fx: Option<f64>) -> UsageOutput {
+        let has_priced = self.priced_records > 0;
+        let cny = fx.map(|_| BatchCnyOutput {
+            currency: "CNY",
+            total: has_priced.then_some(self.total_cny),
+            parts: has_priced.then_some(self.parts_cny),
+        });
+        UsageOutput {
+            source: source.to_string(),
+            currency: "USD",
+            records: self.records,
+            priced_records: self.priced_records,
+            unpriced_records: self.unpriced_records,
+            total_tokens: self.total_tokens,
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cache_read_tokens: self.cache_read_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+            total: has_priced.then_some(self.total),
+            parts: has_priced.then_some(self.parts),
+            fx_rate: fx,
+            cny,
+        }
+    }
+}
+
+fn normalize_usage_counter(raw: i64) -> Result<i64, CliError> {
+    if raw < 0 {
+        Ok(0)
+    } else if raw > MAX_TOKENS {
+        Err(CliError::data(
+            "model_usage token count exceeds the supported cost safety range",
+        ))
+    } else {
+        Ok(raw)
+    }
+}
+
+fn query_usage(
+    source: &str,
+    db: &Path,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+    pricing: Option<&PriceTable>,
+    fx: Option<f64>,
+) -> Result<UsageOutput, CliError> {
+    let snapshot = snapshot_database(db)?;
+    let conn = Connection::open(&snapshot.main)
+        .map_err(|_| CliError::data("could not open SQLite database snapshot"))?;
+
+    let table_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'model_usage'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| {
+            CliError::data(
+                "could not inspect SQLite database (unsupported, corrupt or not a database)",
+            )
+        })?;
+    if table_count == 0 {
+        return Err(CliError::data(
+            "SQLite database has no model_usage table; expected an AgentHUD-imported codex or claude database",
+        ));
+    }
+
+    let mut columns = BTreeSet::new();
+    {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(model_usage)")
+            .map_err(|_| CliError::data("could not inspect model_usage schema"))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|_| CliError::data("could not inspect model_usage schema"))?;
+        for column in rows {
+            columns.insert(
+                column.map_err(|_| CliError::data("could not inspect model_usage schema"))?,
+            );
+        }
+    }
+    let required = [
+        "started_at",
+        "model_id",
+        "input_tokens",
+        "output_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+        "computed_total_tokens",
+    ];
+    let missing: Vec<&str> = required
+        .iter()
+        .filter(|column| !columns.contains(**column))
+        .copied()
+        .collect();
+    if !missing.is_empty() {
+        return Err(CliError::data(format!(
+            "SQLite model_usage table is missing required column(s): {}",
+            missing.join(", ")
+        )));
+    }
+    // 真实 codex/claude 表各有一个明确标识列；无标识的旧库仍按显式 --source 处理，
+    // 绝不按文件名猜来源。
+    let has_event_seq = columns.contains("event_seq");
+    let has_dedupe_key = columns.contains("dedupe_key");
+    if has_event_seq && has_dedupe_key {
+        return Err(CliError::data(
+            "model_usage schema is ambiguous: both codex event_seq and claude dedupe_key are present",
+        ));
+    }
+    if source == "claude" && has_event_seq {
+        return Err(CliError::data(
+            "model_usage schema has codex event_seq evidence but --source claude was selected; use --source codex",
+        ));
+    }
+    if source == "codex" && has_dedupe_key {
+        return Err(CliError::data(
+            "model_usage schema has claude dedupe_key evidence but --source codex was selected; use --source claude",
+        ));
+    }
+
+    let mut sql = String::from(
+        "SELECT COALESCE(input_tokens,0), COALESCE(output_tokens,0), \
+         COALESCE(cache_read_input_tokens,0), COALESCE(cache_creation_input_tokens,0), \
+         COALESCE(computed_total_tokens,0), COALESCE(model_id,'') FROM model_usage",
+    );
+    let mut predicates = Vec::new();
+    let mut bounds = Vec::new();
+    if let Some(from) = from_ms {
+        bounds.push(from);
+        predicates.push("started_at >= ?");
+    }
+    if let Some(to) = to_ms {
+        bounds.push(to);
+        predicates.push("started_at < ?");
+    }
+    if !predicates.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&predicates.join(" AND "));
+    }
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|_| CliError::data("could not prepare model_usage query (unsupported schema)"))?;
+    let mut rows = stmt
+        .query(rusqlite::params_from_iter(bounds.iter()))
+        .map_err(|_| {
+            CliError::data(
+                "could not read model_usage rows (unsupported schema or corrupt database)",
+            )
+        })?;
+    let mut accumulator = UsageAccumulator::default();
+    while let Some(row) = rows.next().map_err(|_| {
+        CliError::data("could not read model_usage rows (unsupported schema or corrupt database)")
+    })? {
+        let read_error =
+            |_| CliError::data("model_usage token and model columns have unexpected types");
+        let raw_input: i64 = row.get(0).map_err(read_error)?;
+        let raw_output: i64 = row.get(1).map_err(read_error)?;
+        let raw_cache_read: i64 = row.get(2).map_err(read_error)?;
+        let raw_cache_write: i64 = row.get(3).map_err(read_error)?;
+        let raw_total: i64 = row.get(4).map_err(read_error)?;
+        let model_id: String = row.get(5).map_err(read_error)?;
+        accumulator.add_row(
+            source,
+            &model_id,
+            raw_input,
+            raw_output,
+            raw_cache_read,
+            raw_cache_write,
+            raw_total,
+            pricing,
+            fx,
+        )?;
+    }
+    Ok(accumulator.into_output(source, fx))
+}
+
+enum UsageRun {
+    Help,
+    Output(UsageOutput),
+}
+
+fn run_usage(args: &[String]) -> Result<UsageRun, CliError> {
+    let mut source: Option<String> = None;
+    let mut db: Option<PathBuf> = None;
+    let mut from_ms: Option<i64> = None;
+    let mut to_ms: Option<i64> = None;
+    let mut pricing_path: Option<PathBuf> = None;
+    let mut fx: Option<f64> = None;
+    let mut options_ended = false;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if options_ended {
+            return Err(CliError::usage(
+                "usage does not accept positional arguments; use --db PATH",
+            ));
+        }
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(UsageRun::Help),
+            "--" => options_ended = true,
+            "--source" => {
+                if source.is_some() {
+                    return Err(CliError::usage("--source was specified more than once"));
+                }
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| CliError::usage("missing codex|claude after --source"))?;
+                source = Some(value.clone());
+            }
+            "--db" => {
+                if db.is_some() {
+                    return Err(CliError::usage("--db was specified more than once"));
+                }
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| CliError::usage("missing PATH after --db"))?;
+                db = Some(PathBuf::from(value));
+            }
+            "--from-ms" => {
+                if from_ms.is_some() {
+                    return Err(CliError::usage("--from-ms was specified more than once"));
+                }
+                index += 1;
+                let raw = args
+                    .get(index)
+                    .ok_or_else(|| CliError::usage("missing N after --from-ms"))?;
+                from_ms = Some(parse_ms(raw, "--from-ms")?);
+            }
+            "--to-ms" => {
+                if to_ms.is_some() {
+                    return Err(CliError::usage("--to-ms was specified more than once"));
+                }
+                index += 1;
+                let raw = args
+                    .get(index)
+                    .ok_or_else(|| CliError::usage("missing N after --to-ms"))?;
+                to_ms = Some(parse_ms(raw, "--to-ms")?);
+            }
+            "--pricing" => {
+                if pricing_path.is_some() {
+                    return Err(CliError::usage("--pricing was specified more than once"));
+                }
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| CliError::usage("missing FILE after --pricing"))?;
+                pricing_path = Some(PathBuf::from(value));
+            }
+            "--fx" => {
+                if fx.is_some() {
+                    return Err(CliError::usage("--fx was specified more than once"));
+                }
+                index += 1;
+                let raw = args
+                    .get(index)
+                    .ok_or_else(|| CliError::usage("missing RATE after --fx"))?;
+                fx = Some(parse_fx(raw)?);
+            }
+            _ if arg.starts_with("--source=") => {
+                if source.is_some() {
+                    return Err(CliError::usage("--source was specified more than once"));
+                }
+                source = Some(
+                    arg.split_once('=')
+                        .map(|(_, v)| v)
+                        .unwrap_or("")
+                        .to_string(),
+                );
+            }
+            _ if arg.starts_with("--db=") => {
+                if db.is_some() {
+                    return Err(CliError::usage("--db was specified more than once"));
+                }
+                let value = arg.split_once('=').map(|(_, v)| v).unwrap_or("");
+                if value.is_empty() {
+                    return Err(CliError::usage("missing PATH after --db"));
+                }
+                db = Some(PathBuf::from(value));
+            }
+            _ if arg.starts_with("--from-ms=") => {
+                if from_ms.is_some() {
+                    return Err(CliError::usage("--from-ms was specified more than once"));
+                }
+                let raw = arg.split_once('=').map(|(_, v)| v).unwrap_or("");
+                from_ms = Some(parse_ms(raw, "--from-ms")?);
+            }
+            _ if arg.starts_with("--to-ms=") => {
+                if to_ms.is_some() {
+                    return Err(CliError::usage("--to-ms was specified more than once"));
+                }
+                let raw = arg.split_once('=').map(|(_, v)| v).unwrap_or("");
+                to_ms = Some(parse_ms(raw, "--to-ms")?);
+            }
+            _ if arg.starts_with("--pricing=") => {
+                if pricing_path.is_some() {
+                    return Err(CliError::usage("--pricing was specified more than once"));
+                }
+                let value = arg.split_once('=').map(|(_, v)| v).unwrap_or("");
+                if value.is_empty() {
+                    return Err(CliError::usage("missing FILE after --pricing"));
+                }
+                pricing_path = Some(PathBuf::from(value));
+            }
+            _ if arg.starts_with("--fx=") => {
+                if fx.is_some() {
+                    return Err(CliError::usage("--fx was specified more than once"));
+                }
+                let raw = arg.split_once('=').map(|(_, v)| v).unwrap_or("");
+                fx = Some(parse_fx(raw)?);
+            }
+            _ if arg.starts_with('-') => {
+                return Err(CliError::usage(
+                    "unknown option; run agenthud-cli usage --help",
+                ));
+            }
+            _ => {
+                return Err(CliError::usage(
+                    "usage does not accept positional arguments; use --db PATH",
+                ))
+            }
+        }
+        index += 1;
+    }
+
+    let source = source.ok_or_else(|| CliError::usage("missing --source codex|claude"))?;
+    if !matches!(source.as_str(), "codex" | "claude") {
+        return Err(CliError::usage("--source must be one of: codex, claude"));
+    }
+    let db = db.ok_or_else(|| CliError::usage("missing --db PATH"))?;
+    if db.as_os_str().is_empty() {
+        return Err(CliError::usage("missing PATH after --db"));
+    }
+    if let (Some(from), Some(to)) = (from_ms, to_ms) {
+        if from > to {
+            return Err(CliError::usage(
+                "--from-ms must not be greater than --to-ms",
+            ));
+        }
+    }
+    let pricing = match &pricing_path {
+        Some(path) => Some(load_pricing(path)?),
+        None => None,
+    };
+    let output = query_usage(&source, &db, from_ms, to_ms, pricing.as_ref(), fx)?;
+    Ok(UsageRun::Output(output))
+}
+
+fn parse_ms(raw: &str, flag: &str) -> Result<i64, CliError> {
+    raw.parse::<i64>().map_err(|_| {
+        CliError::usage(format!(
+            "{flag} must be an integer epoch millisecond timestamp"
+        ))
+    })
+}
+
 fn read_input(file: Option<PathBuf>) -> Result<String, CliError> {
     if let Some(path) = file {
         if path != PathBuf::from("-") {
@@ -886,6 +1636,8 @@ fn execute(args: &[String]) -> Result<String, CliError> {
         "--help" | "-h" | "help" => {
             if args.get(1).map(String::as_str) == Some("cost") {
                 Ok(COST_HELP.to_string())
+            } else if args.get(1).map(String::as_str) == Some("usage") {
+                Ok(USAGE_HELP.to_string())
             } else {
                 Ok(GENERAL_HELP.to_string())
             }
@@ -899,6 +1651,11 @@ fn execute(args: &[String]) -> Result<String, CliError> {
             };
             text.map_err(|_| CliError::data("could not serialize output JSON"))
         }
+        "usage" => match run_usage(&args[1..])? {
+            UsageRun::Help => Ok(USAGE_HELP.to_string()),
+            UsageRun::Output(output) => serde_json::to_string_pretty(&output)
+                .map_err(|_| CliError::data("could not serialize output JSON")),
+        },
         _ => Err(CliError::usage("unknown command; run agenthud-cli --help")),
     }
 }
