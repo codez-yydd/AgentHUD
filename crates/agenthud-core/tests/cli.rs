@@ -102,10 +102,14 @@ struct UsageFixture {
 
 #[derive(serde::Deserialize)]
 struct UsageFixtureCase {
+    #[serde(default)]
+    name: String,
     source: String,
     rows: Vec<UsageFixtureRow>,
     expected: Value,
     expected_models: Vec<Value>,
+    #[serde(default)]
+    expected_days: Vec<Value>,
 }
 
 #[derive(Clone, serde::Deserialize)]
@@ -1868,4 +1872,96 @@ fn make_day_rows(times: &[i64]) -> Vec<UsageFixtureRow> {
             retry_count: 0,
         })
         .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn usage_shared_parity_cases_match_both_scopes_and_time_bounds() {
+    let usage_fixture = load_usage_fixture();
+    let pricing = fixture("pricing.json");
+    let fx = usage_fixture.fx_rate.to_string();
+    let parity_cases: Vec<_> = usage_fixture
+        .cases
+        .iter()
+        .filter(|case| !case.name.is_empty())
+        .collect();
+    assert_eq!(parity_cases.len(), 3);
+    for case in parity_cases {
+        let dir = temp_test_dir(&format!("usage-parity-{}", case.name));
+        let db = dir.join("usage.sqlite");
+        let conn = Connection::open(&db).expect("create shared parity SQLite");
+        create_usage_table(&conn, &case.source);
+        insert_usage_rows(&conn, &case.rows);
+        drop(conn);
+        let db_arg = db.to_string_lossy().into_owned();
+        let output = run_with_env(
+            &[
+                "usage",
+                "--source",
+                &case.source,
+                "--db",
+                &db_arg,
+                "--pricing",
+                &pricing,
+                "--fx",
+                &fx,
+                "--by-model",
+                "--by-day",
+            ],
+            &[("TZ", "UTC")],
+        );
+        let actual = stdout_json(&output);
+        assert_value_close(&actual, &case.expected);
+        assert_value_close(
+            &actual["models"],
+            &Value::Array(case.expected_models.clone()),
+        );
+        assert_value_close(&actual["days"], &Value::Array(case.expected_days.clone()));
+        if case.name == "codex-cross-day-range" {
+            let bounded = stdout_json(&run_with_env(
+                &[
+                    "usage",
+                    "--source",
+                    &case.source,
+                    "--db",
+                    &db_arg,
+                    "--pricing",
+                    &pricing,
+                    "--fx",
+                    &fx,
+                    "--from-ms",
+                    "1710072000000",
+                    "--to-ms",
+                    "1710158400000",
+                    "--by-model",
+                    "--by-day",
+                ],
+                &[("TZ", "UTC")],
+            ));
+            assert_eq!(bounded["records"], 2);
+            assert_eq!(bounded["priced_records"], 1);
+            assert_eq!(bounded["unpriced_records"], 1);
+            assert_eq!(bounded["total_tokens"], 185);
+            assert_eq!(bounded["input_tokens"], 170);
+            assert_eq!(bounded["output_tokens"], 15);
+            assert_eq!(bounded["cache_read_tokens"], 95);
+            assert_eq!(bounded["cache_write_tokens"], 20);
+            assert_close(bounded["total"].as_f64().unwrap(), 0.0001875);
+            assert_close(bounded["parts"]["cache_read"].as_f64().unwrap(), 0.0000475);
+            assert_close(bounded["parts"]["cache_write"].as_f64().unwrap(), 0.00004);
+            assert_close(bounded["parts"]["output"].as_f64().unwrap(), 0.0001);
+            assert_value_close(
+                &bounded["days"],
+                &Value::Array(vec![case.expected_days[0].clone()]),
+            );
+            assert_value_close(
+                &bounded["models"],
+                &Value::Array(vec![
+                    case.expected_models[0].clone(),
+                    case.expected_models[2].clone(),
+                ]),
+            );
+        }
+        std::fs::remove_dir_all(&dir).expect("remove shared parity dir");
+    }
 }

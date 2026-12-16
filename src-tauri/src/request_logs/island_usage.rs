@@ -171,7 +171,12 @@ pub(super) fn select_source(
                 "NULL"
             }
         };
-        let (input, output, read, write, total) = model_usage_token_exprs(local);
+        let tokens = usage_token_sql(local, source);
+        let input = &tokens.input;
+        let output = &tokens.output;
+        let read = &tokens.cache_read;
+        let write = &tokens.cache_write;
+        let total = &tokens.raw_total;
         let project = project_expr(local, source).unwrap_or_else(|| "NULL".into());
         format!(
             "SELECT started_at, model_id, {}, {input}, {output}, {read}, {write}, {total},
@@ -325,7 +330,7 @@ mod tests {
             130
         );
         assert_eq!(
-            query_source_heat(&all, from, now)
+            query_source_heat(&all, "codex", from, now)
                 .unwrap()
                 .iter()
                 .map(|item| item.2)

@@ -236,13 +236,15 @@ impl CodexModeBreakdown {
 fn query_codex_modes(
     conn: &Connection, from_ms: i64, to_ms: i64,
 ) -> rusqlite::Result<CodexModeBreakdown> {
+    let tokens = usage_token_sql(conn, "codex");
+    let total_expr = &tokens.total;
     let tier = if crate::db::has_column(conn, "model_usage", "service_tier") {
         "service_tier"
     } else {
         "NULL"
     };
     let mut stmt = conn.prepare(&format!(
-        "SELECT {tier}, COUNT(*), COALESCE(SUM(computed_total_tokens), 0)
+        "SELECT {tier}, COUNT(*), COALESCE(SUM({total_expr}), 0)
          FROM model_usage WHERE started_at >= ?1 AND started_at < ?2 GROUP BY {tier}",
     ))?;
     let groups = stmt.query_map(rusqlite::params![from_ms, to_ms], |row| {
@@ -283,6 +285,9 @@ pub(crate) struct ModelTokens {
     cache_read_tokens: i64,
     total_tokens: i64,
     cache_write_tokens: i64,
+    /// SQL 已按行回退/夹取后的计费权重；远端聚合或旧构造缺省时仍走共享
+    /// `price_cost` 的既有合计口径。
+    billing: Option<BillingWeights>,
 }
 
 impl SourceTotals {
@@ -726,7 +731,18 @@ fn merge_summaries(
         summary.cache_write_tokens += item.cache_write_tokens;
         summary.total_tokens += item.total_tokens;
         for group in &item.by_model {
-            summary.cost_usd += crate::cost_for_source(group, pricing, source);
+            summary.cost_usd += match group.billing {
+                Some(weights) => lookup_model_price(&group.model_id, pricing)
+                    .map(|price| {
+                        price_cost_from_billing_weights(
+                            crate::pricing::source_is_separate(source),
+                            price,
+                            weights,
+                        )
+                    })
+                    .unwrap_or(0.0),
+                None => crate::cost_for_source(group, pricing, source),
+            };
         }
     }
     let (hit_numerator, hit_denominator) = cache_counts(totals);
@@ -1097,6 +1113,7 @@ fn merge_remote_usage_with_fetch<F>(
                 cache_read_tokens: model.cache_read_tokens,
                 cache_write_tokens: model.cache_write_tokens,
                 total_tokens: model.total_tokens,
+                billing: None,
             };
             summary.cost_usd += crate::cost_for_source(&tokens, pricing, source);
             *hit_numerator += model.cache_read_tokens;
@@ -1145,6 +1162,7 @@ fn merge_remote_usage_with_fetch<F>(
                         cache_read_tokens: model.cache_read_tokens,
                         cache_write_tokens: 0,
                         total_tokens: model.total_tokens,
+                        billing: None,
                     },
                     pricing,
                     source,
@@ -1162,18 +1180,25 @@ fn merge_remote_usage_with_fetch<F>(
 /// SourceTotals；请求数为 0 时不必再发分组查询）。
 fn query_source_totals(
     conn: &Connection,
+    source: &str,
     from_ms: i64,
     to_ms: i64,
     model: Option<&str>,
 ) -> rusqlite::Result<SourceTotals> {
+    let tokens = usage_token_sql(conn, source);
+    let input_expr = &tokens.input;
+    let output_expr = &tokens.output;
+    let cache_read_expr = &tokens.cache_read;
+    let cache_write_expr = &tokens.cache_write;
+    let total_expr = &tokens.total;
     let mut totals = conn.query_row(
         &format!(
             "SELECT COUNT(*), \
-                    COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), \
-                    COALESCE(SUM(cache_read_input_tokens),0), \
-                    COALESCE(SUM(cache_creation_input_tokens),0), \
+                    COALESCE(SUM({input_expr}),0), COALESCE(SUM({output_expr}),0), \
+                    COALESCE(SUM({cache_read_expr}),0), \
+                    COALESCE(SUM({cache_write_expr}),0), \
                     COALESCE(SUM(reasoning_tokens),0), \
-                    COALESCE(SUM(computed_total_tokens),0) \
+                    COALESCE(SUM({total_expr}),0) \
              FROM model_usage {WHERE_LOG}"
         ),
         params![from_ms, to_ms, model],
@@ -1194,9 +1219,18 @@ fn query_source_totals(
         return Ok(totals);
     }
     let mut stmt = conn.prepare(&format!(
-        "SELECT COALESCE(model_id,''), COALESCE(SUM(input_tokens),0), \
-                COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read_input_tokens),0), COALESCE(SUM(computed_total_tokens),0), COALESCE(SUM(cache_creation_input_tokens),0) \
-         FROM model_usage {WHERE_LOG} GROUP BY model_id"
+        "SELECT COALESCE(model_id,''), COALESCE(SUM({input_expr}),0), \
+                COALESCE(SUM({output_expr}),0), COALESCE(SUM({cache_read_expr}),0), \
+                COALESCE(SUM({total_expr}),0), COALESCE(SUM({cache_write_expr}),0), \
+                COALESCE(SUM({billed_non_cache_input}),0), \
+                COALESCE(SUM({billed_cache_read}),0), \
+                COALESCE(SUM({billed_cache_write}),0), \
+                COALESCE(SUM({billed_output}),0) \
+         FROM model_usage {WHERE_LOG} GROUP BY model_id",
+        billed_non_cache_input = &tokens.billed_non_cache_input,
+        billed_cache_read = &tokens.billed_cache_read,
+        billed_cache_write = &tokens.billed_cache_write,
+        billed_output = &tokens.billed_output,
     ))?;
     let groups = stmt
         .query_map(params![from_ms, to_ms, model], |row| {
@@ -1207,6 +1241,12 @@ fn query_source_totals(
                 cache_read_tokens: row.get(3)?,
                 total_tokens: row.get(4)?,
                 cache_write_tokens: row.get(5)?,
+                billing: Some(BillingWeights {
+                    non_cache_input: row.get(6)?,
+                    cache_read: row.get(7)?,
+                    cache_write: row.get(8)?,
+                    output: row.get(9)?,
+                }),
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1239,14 +1279,28 @@ fn query_source_trend(
     bucket_expr: &str,
     pricing: &BTreeMap<String, crate::pricing::ModelPrice>,
 ) -> rusqlite::Result<Vec<UsageTrendBucket>> {
+    let tokens = usage_token_sql(conn, source);
+    let input_expr = &tokens.input;
+    let output_expr = &tokens.output;
+    let cache_read_expr = &tokens.cache_read;
+    let cache_write_expr = &tokens.cache_write;
+    let total_expr = &tokens.total;
     let mut stmt = conn.prepare(&format!(
         "SELECT {bucket_expr} AS bucket, COALESCE(model_id,''), COUNT(*), \
-                COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), \
-                COALESCE(SUM(cache_read_input_tokens),0), \
-                COALESCE(SUM(cache_creation_input_tokens),0), \
-                COALESCE(SUM(computed_total_tokens),0) \
+                COALESCE(SUM({input_expr}),0), COALESCE(SUM({output_expr}),0), \
+                COALESCE(SUM({cache_read_expr}),0), \
+                COALESCE(SUM({cache_write_expr}),0), \
+                COALESCE(SUM({total_expr}),0), \
+                COALESCE(SUM({billed_non_cache_input}),0), \
+                COALESCE(SUM({billed_cache_read}),0), \
+                COALESCE(SUM({billed_cache_write}),0), \
+                COALESCE(SUM({billed_output}),0) \
          FROM model_usage WHERE started_at >= ?1 AND started_at < ?2 \
-         GROUP BY bucket, model_id"
+         GROUP BY bucket, model_id",
+        billed_non_cache_input = &tokens.billed_non_cache_input,
+        billed_cache_read = &tokens.billed_cache_read,
+        billed_cache_write = &tokens.billed_cache_write,
+        billed_output = &tokens.billed_output,
     ))?;
     let rows = stmt.query_map(params![from_ms, to_ms], |row| {
         Ok((
@@ -1258,6 +1312,10 @@ fn query_source_trend(
             row.get::<_, i64>(5)?,
             row.get::<_, i64>(6)?,
             row.get::<_, i64>(7)?,
+            row.get::<_, i64>(8)?,
+            row.get::<_, i64>(9)?,
+            row.get::<_, i64>(10)?,
+            row.get::<_, i64>(11)?,
         ))
     })?;
 
@@ -1272,19 +1330,25 @@ fn query_source_trend(
             cache_read_tokens,
             cache_write_tokens,
             total_tokens,
+            billed_non_cache_input,
+            billed_cache_read,
+            billed_cache_write,
+            billed_output,
         ) = row?;
-        let cost = crate::cost_for_source(
-            &ModelTokens {
-                model_id,
-                input_tokens,
-                output_tokens,
-                cache_read_tokens,
-                cache_write_tokens,
-                total_tokens,
-            },
-            pricing,
-            source,
-        );
+        let cost = lookup_model_price(&model_id, pricing)
+            .map(|price| {
+                price_cost_from_billing_weights(
+                    crate::pricing::source_is_separate(source),
+                    price,
+                    BillingWeights {
+                        non_cache_input: billed_non_cache_input,
+                        cache_read: billed_cache_read,
+                        cache_write: billed_cache_write,
+                        output: billed_output,
+                    },
+                )
+            })
+            .unwrap_or(0.0);
         let entry = merged.entry(bucket.clone()).or_insert_with(|| UsageTrendBucket {
             bucket,
             ..Default::default()
@@ -1339,7 +1403,7 @@ pub fn collect_usage_overview(from_ms: i64, to_ms: i64, bucket: &str) -> UsageOv
                 }
             }
         }
-        match query_source_totals(&conn, from_ms, to_ms, None) {
+        match query_source_totals(&conn, source, from_ms, to_ms, None) {
             Ok(source_totals) => totals.push((source, source_totals)),
             Err(e) => {
                 eprintln!("[agenthud-request-logs] 来源 {source} 汇总查询失败，已跳过: {e}");
@@ -1630,22 +1694,123 @@ fn lookup_model_price<'a>(
     crate::pricing::lookup_model_price(map, model_id)
 }
 
-/// model_usage 表 token 各列的取值表达式（列缺失按 0，与既有聚合同口径）。
-/// 抽出来供模型聚合与趋势聚合两条 SQL 复用，避免两处列探测漂移。
-fn model_usage_token_exprs(conn: &Connection) -> (String, String, String, String, String) {
-    let col = |name: &str| -> String {
+/// model_usage 表逐行 token 表达式：展示列保持原始求和，回退总量与四项
+/// 计费权重都先按行计算再交给 SQL SUM，避免“先 SUM 再 price_cost”把行级
+/// 回退与上下限混成错值。权重和随后仍复用共享 `price_cost` 算价。
+#[derive(Debug, Clone)]
+struct UsageTokenSql {
+    input: String,
+    output: String,
+    cache_read: String,
+    cache_write: String,
+    raw_total: String,
+    total: String,
+    billed_non_cache_input: String,
+    billed_cache_read: String,
+    billed_cache_write: String,
+    billed_output: String,
+}
+
+fn usage_token_sql(conn: &Connection, source: &str) -> UsageTokenSql {
+    let raw_and_pos = |name: &str| -> (String, String) {
         if crate::db::has_column(conn, "model_usage", name) {
-            format!("COALESCE({name}, 0)")
+            (
+                format!("COALESCE({name}, 0)"),
+                format!("MAX(COALESCE({name}, 0), 0)"),
+            )
         } else {
-            "0".to_string()
+            ("0".to_string(), "0".to_string())
         }
     };
-    (
-        col("input_tokens"),
-        col("output_tokens"),
-        col("cache_read_input_tokens"),
-        col("cache_creation_input_tokens"),
-        col("computed_total_tokens"),
+    let (input, input_pos) = raw_and_pos("input_tokens");
+    let (output, output_pos) = raw_and_pos("output_tokens");
+    let (cache_read, cache_read_pos) = raw_and_pos("cache_read_input_tokens");
+    let (cache_write, cache_write_pos) = raw_and_pos("cache_creation_input_tokens");
+    let (raw_total, total_pos) = raw_and_pos("computed_total_tokens");
+    let separate = crate::pricing::source_is_separate(source);
+    // Same prompt-side and total fallback rules as shared `usage` helpers.
+    let prompt = if source == "copilot" {
+        input_pos.clone()
+    } else if separate {
+        format!("({input_pos} + {cache_read_pos} + {cache_write_pos})")
+    } else {
+        format!("({input_pos} + {cache_write_pos})")
+    };
+    let total = if matches!(source, "opencode" | "minimaxcode") {
+        format!("({prompt} + {output_pos})")
+    } else {
+        format!("CASE WHEN {total_pos} > 0 THEN {total_pos} ELSE ({prompt} + {output_pos}) END")
+    };
+    let billed_cache_write = if separate {
+        format!(
+            "MAX({total_pos} - {input_pos} - {output_pos} - {cache_read_pos}, {cache_write_pos})"
+        )
+    } else {
+        cache_write_pos.clone()
+    };
+    let billed_non_cache_input = if separate {
+        input_pos.clone()
+    } else {
+        format!("MAX({input_pos} - {cache_read_pos} - {cache_write_pos}, 0)")
+    };
+    UsageTokenSql {
+        input,
+        output,
+        cache_read,
+        cache_write,
+        raw_total,
+        total,
+        billed_non_cache_input,
+        billed_cache_read: cache_read_pos,
+        billed_cache_write,
+        billed_output: output_pos,
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct BillingWeights {
+    non_cache_input: i64,
+    cache_read: i64,
+    cache_write: i64,
+    output: i64,
+}
+
+impl BillingWeights {
+    fn add(&mut self, other: BillingWeights) {
+        self.non_cache_input = self.non_cache_input.saturating_add(other.non_cache_input);
+        self.cache_read = self.cache_read.saturating_add(other.cache_read);
+        self.cache_write = self.cache_write.saturating_add(other.cache_write);
+        self.output = self.output.saturating_add(other.output);
+    }
+}
+
+/// `price_cost` 接受单行 token；把 SQL 已按行求和的四项权重合成为等价单行
+/// 输入（四则运算之前仍是整数权重），继续复用共享计价公式与舍入顺序。
+fn price_cost_from_billing_weights(
+    separate: bool,
+    price: &crate::pricing::ModelPrice,
+    weights: BillingWeights,
+) -> f64 {
+    let input = if separate {
+        weights.non_cache_input
+    } else {
+        weights
+            .non_cache_input
+            .saturating_add(weights.cache_read)
+            .saturating_add(weights.cache_write)
+    };
+    let total = input
+        .saturating_add(weights.cache_read)
+        .saturating_add(weights.cache_write)
+        .saturating_add(weights.output);
+    crate::pricing::price_cost(
+        separate,
+        price,
+        input,
+        weights.output,
+        weights.cache_read,
+        weights.cache_write,
+        total,
     )
 }
 
@@ -1684,8 +1849,12 @@ fn query_source_model_usage(
     } else {
         "''"
     };
-    let (input_expr, output_expr, cache_read_expr, cache_write_expr, total_expr) =
-        model_usage_token_exprs(conn);
+    let tokens = usage_token_sql(conn, source);
+    let input_expr = &tokens.input;
+    let output_expr = &tokens.output;
+    let cache_read_expr = &tokens.cache_read;
+    let cache_write_expr = &tokens.cache_write;
+    let total_expr = &tokens.total;
     let duration_sql = duration_expr(conn);
     let ttft_sql = ttft_expr(conn);
     let status_sql = status_expr(conn);
@@ -1702,10 +1871,18 @@ fn query_source_model_usage(
                 COALESCE(SUM({duration_sql}), 0), COUNT({duration_sql}), \
                 COALESCE(SUM({ttft_sql}), 0), COUNT({ttft_sql}), \
                 COALESCE(SUM(CASE WHEN {status_sql} = 'error' THEN 1 ELSE 0 END), 0), \
-                COALESCE(SUM(CASE WHEN {status_sql} = 'cancelled' THEN 1 ELSE 0 END), 0) \
+                COALESCE(SUM(CASE WHEN {status_sql} = 'cancelled' THEN 1 ELSE 0 END), 0), \
+                COALESCE(SUM({billed_non_cache_input}), 0), \
+                COALESCE(SUM({billed_cache_read}), 0), \
+                COALESCE(SUM({billed_cache_write}), 0), \
+                COALESCE(SUM({billed_output}), 0) \
          FROM model_usage \
          WHERE started_at >= ?1 AND started_at < ?2 AND COALESCE(model_id, '') != '' \
-         GROUP BY {provider_expr}, COALESCE(model_id, '')"
+         GROUP BY {provider_expr}, COALESCE(model_id, '')",
+        billed_non_cache_input = &tokens.billed_non_cache_input,
+        billed_cache_read = &tokens.billed_cache_read,
+        billed_cache_write = &tokens.billed_cache_write,
+        billed_output = &tokens.billed_output,
     );
 
     let separate = matches!(source, "claude" | "kimi");
@@ -1716,6 +1893,7 @@ fn query_source_model_usage(
     // 再相除，等价于全部有效样本直接平均
     let mut duration_acc: BTreeMap<String, (f64, i64)> = BTreeMap::new();
     let mut ttft_acc: BTreeMap<String, (f64, i64)> = BTreeMap::new();
+    let mut weights_acc: BTreeMap<String, BillingWeights> = BTreeMap::new();
     let mut hit_numerator = 0i64;
     let mut hit_denominator = 0i64;
 
@@ -1739,23 +1917,16 @@ fn query_source_model_usage(
         let ttft_count: i64 = r.get(13)?;
         let failed: i64 = r.get(14)?;
         let cancelled: i64 = r.get(15)?;
-
-        let (cost_usd, has_price) = match lookup_model_price(&model_id, pricing) {
-            Some(p) => (
-                crate::pricing::price_cost(
-                    separate,
-                    p,
-                    input_tokens,
-                    output_tokens,
-                    cache_read_tokens,
-                    cache_write_tokens,
-                    total_tokens,
-                ),
-                true,
-            ),
-            None => (0.0, false),
+        let weights = BillingWeights {
+            non_cache_input: r.get(16)?,
+            cache_read: r.get(17)?,
+            cache_write: r.get(18)?,
+            output: r.get(19)?,
         };
-        let cost_cny = cost_usd * fx;
+        weights_acc
+            .entry(model_id.clone())
+            .or_default()
+            .add(weights);
 
         hit_numerator = hit_numerator.saturating_add(cache_read_tokens);
         hit_denominator = hit_denominator.saturating_add(if separate {
@@ -1785,9 +1956,6 @@ fn query_source_model_usage(
         entry.cache_read_tokens = entry.cache_read_tokens.saturating_add(cache_read_tokens);
         entry.cache_write_tokens = entry.cache_write_tokens.saturating_add(cache_write_tokens);
         entry.total_tokens = entry.total_tokens.saturating_add(total_tokens);
-        entry.cost_usd += cost_usd;
-        entry.cost_cny += cost_cny;
-        entry.has_price = entry.has_price || has_price;
         entry.failed_requests = entry.failed_requests.saturating_add(failed);
         entry.cancelled_requests = entry.cancelled_requests.saturating_add(cancelled);
         let duration_slot = duration_acc.entry(model_id.clone()).or_insert((0.0, 0));
@@ -1821,6 +1989,13 @@ fn query_source_model_usage(
         };
         row.cache_hit_rate = (denominator > 0)
             .then(|| row.cache_read_tokens as f64 / denominator as f64);
+        if let Some(price) = lookup_model_price(&row.model_id, pricing) {
+            let weights = weights_acc.get(&row.model_id).copied().unwrap_or_default();
+            let cost_usd = price_cost_from_billing_weights(separate, price, weights);
+            row.cost_usd = cost_usd;
+            row.cost_cny = cost_usd * fx;
+            row.has_price = true;
+        }
     }
     Ok((rows_out, hit_numerator, hit_denominator))
 }
@@ -1884,8 +2059,12 @@ fn query_source_model_usage_trend(
     bucket_expr: &str,
     pricing: &BTreeMap<String, crate::pricing::ModelPrice>,
 ) -> rusqlite::Result<BTreeMap<String, TrendAcc>> {
-    let (input_expr, output_expr, cache_read_expr, cache_write_expr, total_expr) =
-        model_usage_token_exprs(conn);
+    let tokens = usage_token_sql(conn, source);
+    let input_expr = &tokens.input;
+    let output_expr = &tokens.output;
+    let cache_read_expr = &tokens.cache_read;
+    let cache_write_expr = &tokens.cache_write;
+    let total_expr = &tokens.total;
     let separate = matches!(source, "claude" | "kimi");
     let mut stmt = conn.prepare(&format!(
         "SELECT {bucket_expr} AS bucket, COALESCE(model_id, ''), COUNT(*), \
@@ -1893,10 +2072,18 @@ fn query_source_model_usage_trend(
                 COALESCE(SUM({output_expr}), 0), \
                 COALESCE(SUM({cache_read_expr}), 0), \
                 COALESCE(SUM({cache_write_expr}), 0), \
-                COALESCE(SUM({total_expr}), 0) \
+                COALESCE(SUM({total_expr}), 0), \
+                COALESCE(SUM({billed_non_cache_input}), 0), \
+                COALESCE(SUM({billed_cache_read}), 0), \
+                COALESCE(SUM({billed_cache_write}), 0), \
+                COALESCE(SUM({billed_output}), 0) \
          FROM model_usage \
          WHERE started_at >= ?1 AND started_at < ?2 AND COALESCE(model_id, '') != '' \
-         GROUP BY bucket, COALESCE(model_id, '')"
+         GROUP BY bucket, COALESCE(model_id, '')",
+        billed_non_cache_input = &tokens.billed_non_cache_input,
+        billed_cache_read = &tokens.billed_cache_read,
+        billed_cache_write = &tokens.billed_cache_write,
+        billed_output = &tokens.billed_output,
     ))?;
     let rows = stmt.query_map(params![from_ms, to_ms], |row| {
         Ok((
@@ -1908,6 +2095,10 @@ fn query_source_model_usage_trend(
             row.get::<_, i64>(5)?,
             row.get::<_, i64>(6)?,
             row.get::<_, i64>(7)?,
+            row.get::<_, i64>(8)?,
+            row.get::<_, i64>(9)?,
+            row.get::<_, i64>(10)?,
+            row.get::<_, i64>(11)?,
         ))
     })?;
 
@@ -1922,19 +2113,24 @@ fn query_source_model_usage_trend(
             cache_read_tokens,
             cache_write_tokens,
             total_tokens,
+            billed_non_cache_input,
+            billed_cache_read,
+            billed_cache_write,
+            billed_output,
         ) = row?;
         if model_id.is_empty() {
             continue;
         }
         let cost_usd = match lookup_model_price(&model_id, pricing) {
-            Some(p) => crate::pricing::price_cost(
+            Some(p) => price_cost_from_billing_weights(
                 separate,
                 p,
-                input_tokens,
-                output_tokens,
-                cache_read_tokens,
-                cache_write_tokens,
-                total_tokens,
+                BillingWeights {
+                    non_cache_input: billed_non_cache_input,
+                    cache_read: billed_cache_read,
+                    cache_write: billed_cache_write,
+                    output: billed_output,
+                },
             ),
             None => 0.0,
         };
@@ -2209,8 +2405,12 @@ fn query_source_project_usage(
     } else {
         "''"
     };
-    let (input_expr, output_expr, cache_read_expr, cache_write_expr, total_expr) =
-        model_usage_token_exprs(conn);
+    let tokens = usage_token_sql(conn, source);
+    let input_expr = &tokens.input;
+    let output_expr = &tokens.output;
+    let cache_read_expr = &tokens.cache_read;
+    let cache_write_expr = &tokens.cache_write;
+    let total_expr = &tokens.total;
     let duration_sql = duration_expr(conn);
     let status_sql = status_expr(conn);
     let group_sql = match usage_project_expr(conn, source) {
@@ -2227,10 +2427,18 @@ fn query_source_project_usage(
                 COALESCE(SUM({cache_write_expr}), 0), \
                 COALESCE(SUM({total_expr}), 0), \
                 COALESCE(SUM({duration_sql}), 0), COUNT({duration_sql}), \
-                COALESCE(SUM(CASE WHEN {status_sql} = 'error' THEN 1 ELSE 0 END), 0) \
+                COALESCE(SUM(CASE WHEN {status_sql} = 'error' THEN 1 ELSE 0 END), 0), \
+                COALESCE(SUM({billed_non_cache_input}), 0), \
+                COALESCE(SUM({billed_cache_read}), 0), \
+                COALESCE(SUM({billed_cache_write}), 0), \
+                COALESCE(SUM({billed_output}), 0) \
          FROM model_usage \
          WHERE started_at >= ?1 AND started_at < ?2 AND COALESCE(model_id, '') != '' \
-         GROUP BY grp, {provider_expr}, COALESCE(model_id, '')"
+         GROUP BY grp, {provider_expr}, COALESCE(model_id, '')",
+        billed_non_cache_input = &tokens.billed_non_cache_input,
+        billed_cache_read = &tokens.billed_cache_read,
+        billed_cache_write = &tokens.billed_cache_write,
+        billed_output = &tokens.billed_output,
     );
     let separate = matches!(source, "claude" | "kimi");
     let mut stmt = conn.prepare(&sql)?;
@@ -2253,17 +2461,15 @@ fn query_source_project_usage(
         let duration_sum: f64 = r.get(11)?;
         let duration_count: i64 = r.get(12)?;
         let failed: i64 = r.get(13)?;
+        let weights = BillingWeights {
+            non_cache_input: r.get(14)?,
+            cache_read: r.get(15)?,
+            cache_write: r.get(16)?,
+            output: r.get(17)?,
+        };
 
         let cost_usd = match lookup_model_price(&model_id, pricing) {
-            Some(p) => crate::pricing::price_cost(
-                separate,
-                p,
-                input_tokens,
-                output_tokens,
-                cache_read_tokens,
-                cache_write_tokens,
-                total_tokens,
-            ),
+            Some(p) => price_cost_from_billing_weights(separate, p, weights),
             None => 0.0,
         };
         let cost_cny = cost_usd * fx;
@@ -2311,8 +2517,12 @@ fn query_source_session_usage(
     } else {
         "''"
     };
-    let (input_expr, output_expr, cache_read_expr, cache_write_expr, total_expr) =
-        model_usage_token_exprs(conn);
+    let tokens = usage_token_sql(conn, source);
+    let input_expr = &tokens.input;
+    let output_expr = &tokens.output;
+    let cache_read_expr = &tokens.cache_read;
+    let cache_write_expr = &tokens.cache_write;
+    let total_expr = &tokens.total;
     let duration_sql = duration_expr(conn);
     let status_sql = status_expr(conn);
     let subtitle_sql = match usage_project_expr(conn, source) {
@@ -2329,12 +2539,20 @@ fn query_source_session_usage(
                 COALESCE(SUM({cache_write_expr}), 0), \
                 COALESCE(SUM({total_expr}), 0), \
                 COALESCE(SUM({duration_sql}), 0), COUNT({duration_sql}), \
-                COALESCE(SUM(CASE WHEN {status_sql} = 'error' THEN 1 ELSE 0 END), 0) \
+                COALESCE(SUM(CASE WHEN {status_sql} = 'error' THEN 1 ELSE 0 END), 0), \
+                COALESCE(SUM({billed_non_cache_input}), 0), \
+                COALESCE(SUM({billed_cache_read}), 0), \
+                COALESCE(SUM({billed_cache_write}), 0), \
+                COALESCE(SUM({billed_output}), 0) \
          FROM model_usage \
          WHERE started_at >= ?1 AND started_at < ?2 \
            AND COALESCE(model_id, '') != '' \
            AND COALESCE(session_id, '') != '' \
-         GROUP BY session_id, {provider_expr}, COALESCE(model_id, '')"
+         GROUP BY session_id, {provider_expr}, COALESCE(model_id, '')",
+        billed_non_cache_input = &tokens.billed_non_cache_input,
+        billed_cache_read = &tokens.billed_cache_read,
+        billed_cache_write = &tokens.billed_cache_write,
+        billed_output = &tokens.billed_output,
     );
     let separate = matches!(source, "claude" | "kimi");
     let mut stmt = conn.prepare(&sql)?;
@@ -2358,17 +2576,15 @@ fn query_source_session_usage(
         let duration_sum: f64 = r.get(12)?;
         let duration_count: i64 = r.get(13)?;
         let failed: i64 = r.get(14)?;
+        let weights = BillingWeights {
+            non_cache_input: r.get(15)?,
+            cache_read: r.get(16)?,
+            cache_write: r.get(17)?,
+            output: r.get(18)?,
+        };
 
         let cost_usd = match lookup_model_price(&model_id, pricing) {
-            Some(p) => crate::pricing::price_cost(
-                separate,
-                p,
-                input_tokens,
-                output_tokens,
-                cache_read_tokens,
-                cache_write_tokens,
-                total_tokens,
-            ),
+            Some(p) => price_cost_from_billing_weights(separate, p, weights),
             None => 0.0,
         };
         let cost_cny = cost_usd * fx;
@@ -2511,10 +2727,12 @@ fn heat_days_for_window(from_ms: i64, to_ms: i64) -> Vec<String> {
 /// 单来源按（本地日期, 本地小时）聚合的合计 Token，供跨来源热力图相加。
 fn query_source_heat(
     conn: &Connection,
+    source: &str,
     from_ms: i64,
     to_ms: i64,
 ) -> rusqlite::Result<Vec<(String, usize, i64)>> {
-    let (_, _, _, _, total_expr) = model_usage_token_exprs(conn);
+    let tokens = usage_token_sql(conn, source);
+    let total_expr = &tokens.total;
     let sql = format!(
         "SELECT strftime('%Y-%m-%d', started_at / 1000, 'unixepoch', 'localtime') AS d, \
                 CAST(strftime('%H', started_at / 1000, 'unixepoch', 'localtime') AS INTEGER) AS h, \
@@ -2891,7 +3109,7 @@ pub fn collect_model_usage(
             failed_sources.push(source.to_string());
         }
         if include_heat {
-            match query_source_heat(&conn, from_ms, to_ms) {
+            match query_source_heat(&conn, source, from_ms, to_ms) {
                 Ok(cells) => heat_cells.push(cells),
                 Err(e) => {
                     eprintln!("[agenthud-request-logs] 来源 {source} 时段热力图查询失败，已跳过: {e}");
@@ -3047,7 +3265,7 @@ pub(crate) fn query_source_at(
     model: Option<&str>,
     limit: i64,
 ) -> Result<(SourceTotals, Vec<RequestLogRow>), String> {
-    let totals = query_source_totals(conn, from_ms, to_ms, model)
+    let totals = query_source_totals(conn, source, from_ms, to_ms, model)
         .map_err(|e| format!("统计 {source} 请求条数失败: {e}"))?;
     if totals.requests == 0 {
         return Ok((totals, Vec::new()));
@@ -3203,6 +3421,7 @@ fn split_remote_records(
                 cache_read_tokens: group.cache_read_tokens,
                 total_tokens: group.total_tokens,
                 cache_write_tokens: group.cache_write_tokens,
+                billing: None,
             });
         }
     }
@@ -4321,7 +4540,7 @@ mod tests {
                 (150, 'b', 'p', 40, 8, 9, 0, 0, 57);",
         )
         .unwrap();
-        let totals = query_source_totals(&conn, 0, 300, None).unwrap();
+        let totals = query_source_totals(&conn, "zcode", 0, 300, None).unwrap();
         assert_eq!(totals.requests, 3);
         assert_eq!(totals.input_tokens, 70);
         assert_eq!(totals.output_tokens, 19);
@@ -4338,6 +4557,12 @@ mod tests {
                 cache_read_tokens: 4,
                 total_tokens: 46,
     cache_write_tokens: 1,
+                billing: Some(BillingWeights {
+                    non_cache_input: 25,
+                    cache_read: 4,
+                    cache_write: 1,
+                    output: 11,
+                }),
 }
         );
         assert_eq!(
@@ -4349,17 +4574,23 @@ mod tests {
                 cache_read_tokens: 9,
                 total_tokens: 57,
     cache_write_tokens: 0,
+                billing: Some(BillingWeights {
+                    non_cache_input: 31,
+                    cache_read: 9,
+                    cache_write: 0,
+                    output: 8,
+                }),
 }
         );
 
         // 模型筛选：只算 b
-        let only_b = query_source_totals(&conn, 0, 300, Some("b")).unwrap();
+        let only_b = query_source_totals(&conn, "zcode", 0, 300, Some("b")).unwrap();
         assert_eq!(only_b.requests, 1);
         assert_eq!(only_b.input_tokens, 40);
         assert_eq!(only_b.by_model.len(), 1);
 
         // 区间内无行：0 且 by_model 空
-        let empty = query_source_totals(&conn, 10_000, 20_000, None).unwrap();
+        let empty = query_source_totals(&conn, "zcode", 10_000, 20_000, None).unwrap();
         assert_eq!(empty, SourceTotals::default());
     }
 
@@ -4382,6 +4613,7 @@ mod tests {
                 cache_read_tokens: 40,
                 total_tokens: 110,
     cache_write_tokens: 0,
+                billing: None,
 }],
         };
         // separate 源：分母 = input + read + write
@@ -4399,6 +4631,7 @@ mod tests {
                 cache_read_tokens: 30,
                 total_tokens: 105,
     cache_write_tokens: 20,
+                billing: None,
 }],
         };
         let mut pricing = BTreeMap::new();
@@ -4807,6 +5040,7 @@ mod tests {
                     cache_read_tokens: 0,
                     total_tokens: 40,
     cache_write_tokens: 0,
+                    billing: None,
 }],
             },
         )];
@@ -5955,8 +6189,8 @@ mod tests {
             )
             .unwrap();
 
-        let cells_a = query_source_heat(&src_a, from_7d, to_now + 1).unwrap();
-        let cells_b = query_source_heat(&src_b, from_7d, to_now + 1).unwrap();
+        let cells_a = query_source_heat(&src_a, "zcode", from_7d, to_now + 1).unwrap();
+        let cells_b = query_source_heat(&src_b, "zcode", from_7d, to_now + 1).unwrap();
         let heat = assemble_model_usage_heat(days_7d, &[cells_a, cells_b]);
         assert_eq!(heat.cols, 24);
         assert_eq!(heat.days.len(), 7);
@@ -6357,5 +6591,452 @@ mod tests {
         assert_eq!(req.exclude_device, " dev-1 ");
         assert_eq!(req.devices, "");
         assert_eq!(req.source, "");
+    }
+
+    fn parity_case<'a>(fixture: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+        fixture["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["name"].as_str() == Some(name))
+            .unwrap_or_else(|| panic!("missing parity fixture case {name}"))
+    }
+
+    fn parity_close(actual: f64, expected: f64) {
+        assert!(
+            (actual - expected).abs() < 1e-12,
+            "actual {actual} != expected {expected}"
+        );
+    }
+
+    /// 与 CLI 共享的离线 fixture 建一份真实 SQLite 表；usage_project 与
+    /// session_id 都写固定值，保证项目/会话维度可做相同数值断言。
+    fn parity_usage_conn(case: &serde_json::Value) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE model_usage (
+                started_at INTEGER NOT NULL,
+                model_id TEXT,
+                provider_id TEXT,
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                cache_read_input_tokens INTEGER,
+                cache_creation_input_tokens INTEGER,
+                computed_total_tokens INTEGER,
+                reasoning_tokens INTEGER,
+                session_id TEXT,
+                usage_project TEXT,
+                status TEXT,
+                service_tier TEXT
+            );",
+        )
+        .unwrap();
+        let tier = if case["source"].as_str() == Some("codex") {
+            Some("fast")
+        } else {
+            None
+        };
+        for row in case["rows"].as_array().unwrap() {
+            conn.execute(
+                "INSERT INTO model_usage VALUES (
+                    ?1, ?2, 'fixture-provider', ?3, ?4, ?5, ?6, ?7, 0,
+                    'session-parity', '/workspace/demo', 'completed', ?8
+                )",
+                params![
+                    row["started_at"].as_i64().unwrap(),
+                    row["model_id"].as_str().unwrap(),
+                    row["input_tokens"].as_i64().unwrap(),
+                    row["output_tokens"].as_i64().unwrap(),
+                    row["cache_read_tokens"].as_i64().unwrap(),
+                    row["cache_write_tokens"].as_i64().unwrap(),
+                    row["total_tokens"].as_i64().unwrap(),
+                    tier,
+                ],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    fn assert_group_parity(group: &GroupAcc, requests: i64, total_tokens: i64, cost: f64) {
+        assert_eq!(group.requests, requests);
+        assert_eq!(group.total_tokens, total_tokens);
+        parity_close(group.cost_usd, cost);
+    }
+
+    /// 桌面真实 SQL 聚合必须与 CLI 共享 fixture 的逐行独立预期一致：
+    /// Claude 逐行缓存写取大、Codex 非缓存输入下限与总量回退；同时核对
+    /// 原始展示字段与 CLI prompt-side input 的口径差异。
+    #[test]
+    fn model_usage_shared_fixture_parity_covers_per_row_rules_and_empty_model_filter() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../crates/agenthud-core/fixtures/usage.json"
+        ))
+        .unwrap();
+        let pricing: crate::pricing::PricingConfig = serde_json::from_str(include_str!(
+            "../../crates/agenthud-core/fixtures/pricing.json"
+        ))
+        .unwrap();
+        let usd = &pricing.usd;
+        let fx = fixture["fx_rate"].as_f64().unwrap();
+
+        for (name, model_id) in [
+            ("claude-per-row-cache-write", "claude-sonnet"),
+            ("codex-per-row-floor", "gpt-codex"),
+        ] {
+            let case = parity_case(&fixture, name);
+            let source = case["source"].as_str().unwrap();
+            let expected = &case["expected"];
+            let conn = parity_usage_conn(case);
+
+            let (rows, _, _) =
+                query_source_model_usage(&conn, source, 0, i64::MAX, usd, fx).unwrap();
+            assert_eq!(rows.len(), 1, "{name}");
+            let row = &rows[0];
+            assert_eq!(row.model_id, model_id, "{name}");
+            assert_eq!(row.requests, 2, "{name}");
+            // 展示列保持原始 input/output/cache；CLI input 是 prompt-side。
+            assert_eq!(row.input_tokens, 200, "{name}");
+            assert_eq!(row.output_tokens, 20, "{name}");
+            assert_eq!(
+                row.cache_read_tokens,
+                expected["cache_read_tokens"].as_i64().unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                row.cache_write_tokens,
+                expected["cache_write_tokens"].as_i64().unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                row.total_tokens,
+                expected["total_tokens"].as_i64().unwrap(),
+                "{name}"
+            );
+            assert!(row.has_price, "{name}");
+            parity_close(row.cost_usd, expected["total"].as_f64().unwrap());
+            parity_close(row.cost_cny, expected["cny"]["total"].as_f64().unwrap());
+            let cli_input = expected["input_tokens"].as_i64().unwrap();
+            assert_ne!(row.input_tokens, cli_input, "{name}");
+            if source == "claude" {
+                assert_eq!(
+                    row.input_tokens + row.cache_read_tokens + row.cache_write_tokens,
+                    cli_input
+                );
+            } else {
+                assert_eq!(row.input_tokens + row.cache_write_tokens, cli_input);
+            }
+
+            let trend = query_source_model_usage_trend(
+                &conn,
+                source,
+                0,
+                i64::MAX,
+                &trend_bucket_expr("day").unwrap(),
+                usd,
+            )
+            .unwrap();
+            assert_eq!(trend.len(), 1, "{name}");
+            let bucket = trend.values().next().unwrap();
+            assert_eq!(bucket.requests, 2, "{name}");
+            assert_eq!(bucket.input_tokens, 200, "{name}");
+            assert_eq!(bucket.total_tokens, row.total_tokens, "{name}");
+            parity_close(bucket.cost_usd, row.cost_usd);
+
+            let mut projects = BTreeMap::new();
+            query_source_project_usage(&conn, source, 0, i64::MAX, usd, fx, &mut projects).unwrap();
+            assert_eq!(projects.len(), 1, "{name}");
+            assert_group_parity(
+                &projects["/workspace/demo"],
+                2,
+                row.total_tokens,
+                row.cost_usd,
+            );
+            assert_eq!(projects["/workspace/demo"].input_tokens, 200, "{name}");
+            assert_eq!(projects["/workspace/demo"].output_tokens, 20, "{name}");
+
+            let mut sessions = BTreeMap::new();
+            query_source_session_usage(&conn, source, 0, i64::MAX, usd, fx, &mut sessions).unwrap();
+            assert_eq!(sessions.len(), 1, "{name}");
+            assert_group_parity(
+                &sessions["session-parity"],
+                2,
+                row.total_tokens,
+                row.cost_usd,
+            );
+            assert_eq!(sessions["session-parity"].input_tokens, 200, "{name}");
+            assert_eq!(sessions["session-parity"].output_tokens, 20, "{name}");
+
+            let heat = query_source_heat(&conn, source, 0, i64::MAX).unwrap();
+            assert_eq!(heat.len(), 1, "{name}");
+            assert_eq!(
+                heat.iter().map(|cell| cell.2).sum::<i64>(),
+                row.total_tokens,
+                "{name}"
+            );
+            if source == "codex" {
+                let modes = query_codex_modes(&conn, 0, i64::MAX).unwrap();
+                assert_eq!(modes.requests, 2, "{name}");
+                assert_eq!(modes.total_tokens, row.total_tokens, "{name}");
+                assert_eq!(modes.modes["fast"].total_tokens, row.total_tokens, "{name}");
+            }
+        }
+
+        // 跨日：前缀模型按共享价表计价、缺价/零价区分、空模型列按桌面
+        // 既有 SQL 过滤排除（CLI 保留 "" 桶，差值为该行 55 tokens）。
+        let case = parity_case(&fixture, "codex-cross-day-range");
+        let expected = &case["expected"];
+        let expected_models = case["expected_models"].as_array().unwrap();
+        let conn = parity_usage_conn(case);
+        let (rows, _, _) = query_source_model_usage(&conn, "codex", 0, i64::MAX, usd, fx).unwrap();
+        assert_eq!(rows.len(), 3, "空模型行有意不进桌面模型列表");
+        assert!(rows.iter().all(|row| !row.model_id.is_empty()));
+        for row in &rows {
+            let expected_model = expected_models
+                .iter()
+                .find(|model| model["model_id"] == row.model_id)
+                .unwrap();
+            assert_eq!(row.requests, 1, "{}", row.model_id);
+            // CLI input 是 prompt-side；桌面展示保留原始 input。
+            assert_eq!(
+                row.input_tokens + row.cache_write_tokens,
+                expected_model["input_tokens"].as_i64().unwrap()
+            );
+            assert_eq!(
+                row.output_tokens,
+                expected_model["output_tokens"].as_i64().unwrap()
+            );
+            assert_eq!(
+                row.cache_read_tokens,
+                expected_model["cache_read_tokens"].as_i64().unwrap()
+            );
+            assert_eq!(
+                row.cache_write_tokens,
+                expected_model["cache_write_tokens"].as_i64().unwrap()
+            );
+            assert_eq!(
+                row.total_tokens,
+                expected_model["total_tokens"].as_i64().unwrap()
+            );
+            assert_eq!(row.has_price, expected_model["total"].is_number());
+            parity_close(
+                row.cost_usd,
+                expected_model["total"].as_f64().unwrap_or(0.0),
+            );
+            parity_close(
+                row.cost_cny,
+                expected_model["cny"]["total"].as_f64().unwrap_or(0.0),
+            );
+        }
+        let prefix = rows
+            .iter()
+            .find(|row| row.model_id == "openai/gpt-codex")
+            .unwrap();
+        assert_ne!(
+            prefix.input_tokens,
+            expected_models[0]["input_tokens"].as_i64().unwrap()
+        );
+        assert!(prefix.has_price);
+        let unknown = rows
+            .iter()
+            .find(|row| row.model_id == "unknown-model")
+            .unwrap();
+        assert!(!unknown.has_price);
+        let free = rows
+            .iter()
+            .find(|row| row.model_id == "free-model")
+            .unwrap();
+        assert!(free.has_price, "显式零价与缺价必须区分");
+        assert_eq!(free.cost_usd, 0.0);
+        assert_eq!(rows.iter().map(|row| row.total_tokens).sum::<i64>(), 212);
+        assert_eq!(
+            expected["total_tokens"].as_i64().unwrap() - 212,
+            55,
+            "CLI 保留空模型行，桌面模型查询按既有 WHERE 排除"
+        );
+        assert_eq!(rows.iter().map(|row| row.input_tokens).sum::<i64>(), 150);
+        assert_eq!(rows.iter().map(|row| row.output_tokens).sum::<i64>(), 19);
+        assert_eq!(
+            rows.iter().map(|row| row.cache_read_tokens).sum::<i64>(),
+            105
+        );
+        assert_eq!(
+            rows.iter().map(|row| row.cache_write_tokens).sum::<i64>(),
+            25
+        );
+        parity_close(rows.iter().map(|row| row.cost_usd).sum(), 0.0001875);
+
+        let trend = query_source_model_usage_trend(
+            &conn,
+            "codex",
+            0,
+            i64::MAX,
+            &trend_bucket_expr("day").unwrap(),
+            usd,
+        )
+        .unwrap();
+        assert_eq!(trend.len(), 2, "跨本地自然日两个桶");
+        let buckets: Vec<_> = trend.values().collect();
+        assert_eq!(buckets[0].requests, 1);
+        assert_eq!(buckets[0].input_tokens, 100);
+        assert_eq!(buckets[0].total_tokens, 130);
+        parity_close(buckets[0].cost_usd, 0.0001875);
+        assert_eq!(buckets[1].requests, 2);
+        assert_eq!(buckets[1].input_tokens, 50);
+        assert_eq!(buckets[1].total_tokens, 82);
+        parity_close(buckets[1].cost_usd, 0.0);
+
+        let mut projects = BTreeMap::new();
+        query_source_project_usage(&conn, "codex", 0, i64::MAX, usd, fx, &mut projects).unwrap();
+        assert_eq!(projects.len(), 1);
+        let project = &projects["/workspace/demo"];
+        assert_group_parity(project, 3, 212, 0.0001875);
+        assert_eq!(project.input_tokens, 150);
+        assert_eq!(project.output_tokens, 19);
+        assert_eq!(project.models.len(), 3);
+        parity_close(project.cost_cny, 0.00135);
+
+        let mut sessions = BTreeMap::new();
+        query_source_session_usage(&conn, "codex", 0, i64::MAX, usd, fx, &mut sessions).unwrap();
+        assert_eq!(sessions.len(), 1);
+        let session = &sessions["session-parity"];
+        assert_group_parity(session, 3, 212, 0.0001875);
+        assert_eq!(session.input_tokens, 150);
+        assert_eq!(session.output_tokens, 19);
+        assert_eq!(session.models.len(), 3);
+        parity_close(session.cost_cny, 0.00135);
+
+        let heat = query_source_heat(&conn, "codex", 0, i64::MAX).unwrap();
+        assert_eq!(heat.len(), 2);
+        assert_eq!(heat.iter().map(|cell| cell.2).sum::<i64>(), 212);
+
+        // 半开区间边界 [from, to)：从首行 inclusive 到次日首行 exclusive。
+        let (bounded, _, _) =
+            query_source_model_usage(&conn, "codex", 1710072000000, 1710158400000, usd, fx)
+                .unwrap();
+        assert_eq!(bounded.len(), 1);
+        assert_eq!(bounded[0].model_id, "openai/gpt-codex");
+        assert_eq!(bounded[0].requests, 1);
+        assert_eq!(bounded[0].total_tokens, 130);
+        parity_close(bounded[0].cost_usd, 0.0001875);
+
+        let unknown_only =
+            query_source_totals(&conn, "codex", 0, i64::MAX, Some("unknown-model")).unwrap();
+        assert_eq!(unknown_only.requests, 1);
+        assert_eq!(unknown_only.input_tokens, 30);
+        assert_eq!(unknown_only.output_tokens, 7);
+        assert_eq!(unknown_only.cache_read_tokens, 10);
+        assert_eq!(unknown_only.cache_write_tokens, 5);
+        assert_eq!(unknown_only.total_tokens, 60);
+        let unknown_summary = merge_summaries(&[("codex", unknown_only)], usd, fx);
+        assert_eq!(unknown_summary.total_tokens, 60);
+        assert_eq!(unknown_summary.cost_usd, 0.0);
+        assert_eq!(unknown_summary.cache_hit_rate, Some(10.0 / 30.0));
+
+        let modes = query_codex_modes(&conn, 0, i64::MAX).unwrap();
+        assert_eq!(modes.requests, 4);
+        assert_eq!(modes.total_tokens, 267);
+        assert_eq!(modes.modes["fast"].total_tokens, 267);
+    }
+
+    /// 用量总览本机汇总 `query_source_totals + merge_summaries` 与同页趋势
+    /// `query_source_trend` 必须逐项一致；两组复现行分别验证 Claude 缓存写
+    /// 逐行取大与 Codex 非缓存输入下限，汇总价不能再按聚合后的假想单行算。
+    #[test]
+    fn usage_overview_summary_matches_trend_for_per_row_billing() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../crates/agenthud-core/fixtures/usage.json"
+        ))
+        .unwrap();
+        let pricing: crate::pricing::PricingConfig = serde_json::from_str(include_str!(
+            "../../crates/agenthud-core/fixtures/pricing.json"
+        ))
+        .unwrap();
+        let usd = &pricing.usd;
+        let fx = fixture["fx_rate"].as_f64().unwrap();
+
+        for name in [
+            "claude-per-row-cache-write",
+            "codex-per-row-floor",
+            "codex-cross-day-range",
+        ] {
+            let case = parity_case(&fixture, name);
+            let source = case["source"].as_str().unwrap();
+            let expected = &case["expected"];
+            let conn = parity_usage_conn(case);
+            let totals = query_source_totals(&conn, source, 0, i64::MAX, None).unwrap();
+            let summary = merge_summaries(&[(source, totals)], usd, fx);
+            let trend = query_source_trend(
+                &conn,
+                source,
+                0,
+                i64::MAX,
+                &trend_bucket_expr("day").unwrap(),
+                usd,
+            )
+            .unwrap();
+            let trend_requests: i64 = trend.iter().map(|item| item.requests).sum();
+            let trend_input: i64 = trend.iter().map(|item| item.input_tokens).sum();
+            let trend_output: i64 = trend.iter().map(|item| item.output_tokens).sum();
+            let trend_read: i64 = trend.iter().map(|item| item.cache_read_tokens).sum();
+            let trend_write: i64 = trend.iter().map(|item| item.cache_write_tokens).sum();
+            let trend_total: i64 = trend.iter().map(|item| item.total_tokens).sum();
+            let trend_cost: f64 = trend.iter().map(|item| item.cost_usd).sum();
+            assert_eq!(summary.requests, trend_requests, "{name}");
+            assert_eq!(summary.input_tokens, trend_input, "{name}");
+            assert_eq!(summary.output_tokens, trend_output, "{name}");
+            assert_eq!(summary.cache_read_tokens, trend_read, "{name}");
+            assert_eq!(summary.cache_write_tokens, trend_write, "{name}");
+            assert_eq!(summary.total_tokens, trend_total, "{name}");
+            parity_close(summary.cost_usd, trend_cost);
+
+            assert_eq!(
+                summary.requests,
+                expected["records"].as_i64().unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                summary.total_tokens,
+                expected["total_tokens"].as_i64().unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                summary.output_tokens,
+                expected["output_tokens"].as_i64().unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                summary.cache_read_tokens,
+                expected["cache_read_tokens"].as_i64().unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                summary.cache_write_tokens,
+                expected["cache_write_tokens"].as_i64().unwrap(),
+                "{name}"
+            );
+            parity_close(summary.cost_usd, expected["total"].as_f64().unwrap());
+            parity_close(summary.cost_cny, expected["cny"]["total"].as_f64().unwrap());
+            // 桌面总览保留原始 input；与 CLI 的 prompt-side input 相差
+            // separate 源的缓存读写 / included 源的缓存写。
+            let cli_input = expected["input_tokens"].as_i64().unwrap();
+            assert_ne!(summary.input_tokens, cli_input, "{name}");
+            if source == "claude" {
+                assert_eq!(
+                    summary.input_tokens + summary.cache_read_tokens + summary.cache_write_tokens,
+                    cli_input,
+                    "{name}"
+                );
+            } else {
+                assert_eq!(
+                    summary.input_tokens + summary.cache_write_tokens,
+                    cli_input,
+                    "{name}"
+                );
+                let modes = query_codex_modes(&conn, 0, i64::MAX).unwrap();
+                assert_eq!(modes.requests, trend_requests, "{name}");
+                assert_eq!(modes.total_tokens, trend_total, "{name}");
+            }
+        }
     }
 }
