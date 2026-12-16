@@ -1307,9 +1307,6 @@ pub fn query_trend(
 ) -> Result<Vec<db::TrendBucketRaw>, String> {
     import_incremental()?;
     let conn = open_kimi_db()?;
-    let width = if bucket == "hour" { 3_600_000 } else { 86_400_000 };
-
-    let mut start = db::align_bucket_start(from_ms, bucket);
     let sql = "SELECT
                 model_id,
                 provider_id,
@@ -1327,10 +1324,9 @@ pub fn query_trend(
         .map_err(|e| format!("准备 Kimi 趋势查询失败: {e}"))?;
 
     let mut out: Vec<db::TrendBucketRaw> = Vec::new();
-    while start < to_ms {
-        let end = start + width;
+    for range in db::TrendRanges::new(from_ms, to_ms, bucket, false, None) {
         let by_model: Vec<db::BucketModelStat> = stmt
-            .query_map(rusqlite::params![start, end], |row| {
+            .query_map(rusqlite::params![range.query_from, range.query_to], |row| {
                 Ok(db::BucketModelStat {
                     model_id: row.get(0)?,
                     provider_id: row.get(1)?,
@@ -1350,13 +1346,11 @@ pub fn query_trend(
         let requests = by_model.iter().map(|m| m.requests).sum();
 
         out.push(db::TrendBucketRaw {
-            label: db::bucket_label(start, bucket),
+            label: db::bucket_label(range.start_ms, bucket),
             by_model,
             total_tokens,
             requests,
         });
-
-        start = end;
     }
 
     Ok(out)

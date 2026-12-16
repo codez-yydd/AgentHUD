@@ -1448,8 +1448,6 @@ pub(crate) fn query_trend_at(
     to_ms: i64,
     bucket: &str,
 ) -> Result<Vec<db::TrendBucketRaw>, String> {
-    let width = if bucket == "hour" { 3_600_000 } else { 86_400_000 };
-    let mut start = db::align_bucket_start(from_ms, bucket);
     let mut stmt = conn
         .prepare(
             "SELECT
@@ -1467,10 +1465,15 @@ pub(crate) fn query_trend_at(
         .map_err(|e| format!("准备 MiniMax Code 趋势查询失败: {e}"))?;
 
     let mut out: Vec<db::TrendBucketRaw> = Vec::new();
-    while start < to_ms && out.len() < MAX_TREND_BUCKETS {
-        let end = start.saturating_add(width);
+    for range in db::TrendRanges::new(
+        from_ms,
+        to_ms,
+        bucket,
+        false,
+        Some(MAX_TREND_BUCKETS),
+    ) {
         let by_model: Vec<db::BucketModelStat> = stmt
-            .query_map(rusqlite::params![start, end], |row| {
+            .query_map(rusqlite::params![range.query_from, range.query_to], |row| {
                 Ok(db::BucketModelStat {
                     model_id: row.get(0)?,
                     provider_id: row.get(1)?,
@@ -1489,12 +1492,11 @@ pub(crate) fn query_trend_at(
         let total_tokens = by_model.iter().map(|m| m.total_tokens).sum();
         let requests = by_model.iter().map(|m| m.requests).sum();
         out.push(db::TrendBucketRaw {
-            label: db::bucket_label(start, bucket),
+            label: db::bucket_label(range.start_ms, bucket),
             by_model,
             total_tokens,
             requests,
         });
-        start = end;
     }
     Ok(out)
 }

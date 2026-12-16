@@ -2185,9 +2185,6 @@ fn trend_and_modes(
     bucket: &str,
     with_modes: bool,
 ) -> Result<(Vec<db::TrendBucketRaw>, Vec<ModeUsageBucket>), String> {
-    let width = if bucket == "hour" { 3_600_000 } else { 86_400_000 };
-
-    let mut start = db::align_bucket_start(from_ms, bucket);
     let tier = if with_modes { "service_tier" } else { "NULL" };
     let sql = format!("SELECT
                 model_id,
@@ -2208,10 +2205,9 @@ fn trend_and_modes(
 
     let mut out: Vec<db::TrendBucketRaw> = Vec::new();
     let mut mode_buckets = Vec::new();
-    while start < to_ms {
-        let end = start + width;
+    for range in db::TrendRanges::new(from_ms, to_ms, bucket, false, None) {
         let groups = stmt
-            .query_map(rusqlite::params![start, end], |row| {
+            .query_map(rusqlite::params![range.query_from, range.query_to], |row| {
                 Ok((db::BucketModelStat {
                     model_id: row.get(0)?,
                     provider_id: row.get(1)?,
@@ -2224,7 +2220,7 @@ fn trend_and_modes(
                 }, row.get::<_, Option<String>>(7)?))
             })
             .map_err(|e| format!("读取 Codex 趋势统计失败: {e}"))?;
-        let label = db::bucket_label(start, bucket);
+        let label = db::bucket_label(range.start_ms, bucket);
         let mut models = std::collections::BTreeMap::new();
         let mut modes: std::collections::BTreeMap<_, ModeUsage> = std::collections::BTreeMap::new();
         for group in groups {
@@ -2258,8 +2254,6 @@ fn trend_and_modes(
             total_tokens,
             requests,
         });
-
-        start = end;
     }
 
     Ok((out, mode_buckets))
@@ -3921,6 +3915,41 @@ mod tests {
         assert_eq!(mode_buckets[0].modes["fast"].requests, 2);
         assert_eq!(mode_buckets[0].modes.len(), 2);
         assert!(no_modes.is_empty());
+    }
+
+    #[test]
+    fn codex_day_trend_modes_follow_local_boundaries() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_SQL).unwrap();
+        let noon = ms("2026-03-08T12:00:00.000Z");
+        let d1 = db::day_bucket_start(noon).unwrap();
+        let d2 = db::next_day_bucket_start(d1).unwrap();
+        let d3 = db::next_day_bucket_start(d2).unwrap();
+        for (seq, started_at, tier, total) in [
+            (1, d2 - 1, Some("default"), 1),
+            (2, d2, Some("fast"), 2),
+            (3, d3 - 1, Some("default"), 4),
+            (4, d3, Some("fast"), 8),
+        ] {
+            conn.execute(
+                "INSERT INTO model_usage
+                 (session_id, event_seq, started_at, model_id, service_tier, computed_total_tokens)
+                 VALUES ('s', ?1, ?2, 'sol', ?3, ?4)",
+                rusqlite::params![seq, started_at, tier, total],
+            )
+            .unwrap();
+        }
+        let (trend, modes) = trend_and_modes(&conn, d1, d3, "day", true).unwrap();
+        assert_eq!(
+            trend.iter().map(|b| b.total_tokens).collect::<Vec<_>>(),
+            vec![1, 6]
+        );
+        assert_eq!(modes.len(), 2);
+        assert_eq!(modes[0].label, trend[0].label);
+        assert_eq!(modes[0].modes["standard"].total_tokens, 1);
+        assert_eq!(modes[1].label, trend[1].label);
+        assert_eq!(modes[1].modes["standard"].total_tokens, 4);
+        assert_eq!(modes[1].modes["fast"].total_tokens, 2);
     }
 
     #[test]

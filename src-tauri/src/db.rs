@@ -864,7 +864,8 @@ pub struct TrendBucketRaw {
 
 /// 把毫秒时间戳对齐到桶起点。
 /// - hour：对齐到所在小时的整点（按 UTC 毫秒取整，配合本地时区偏移）
-/// - day ：对齐到本地 0 点
+/// - day ：对齐到所在本地自然日的日界（重复午夜取较早，缺失午夜取当天
+///   首个有效时刻；极端不可表示时间回退原值）
 /// codex 模块的趋势查询复用这两个函数，保持与 zcode 一致的桶边界。
 pub(crate) fn align_bucket_start(ms: i64, bucket: &str) -> i64 {
     if bucket == "hour" {
@@ -873,20 +874,278 @@ pub(crate) fn align_bucket_start(ms: i64, bucket: &str) -> i64 {
         // 因此桶边界与本地时钟的整点是一致的。
         (ms / 3_600_000) * 3_600_000
     } else {
-        // 本地 0 点对齐：取本地日期，重设为 0 点。
-        chrono::Local
-            .timestamp_millis_opt(ms)
-            .single()
-            .map(|d| {
-                d.date_naive()
-                    .and_hms_opt(0, 0, 0)
-                    .unwrap()
-                    .and_local_timezone(chrono::Local)
-                    .single()
-                    .map(|dt| dt.timestamp_millis())
-                    .unwrap_or(ms)
-            })
-            .unwrap_or(ms)
+        day_bucket_start(ms).unwrap_or(ms)
+    }
+}
+
+/// 把本地 naive 时间解析成毫秒：重复时间取较早的有效候选；时区库返回的
+/// 伪候选必须能转回同一个 naive 时间。缺失或全为伪候选时返回 None。
+fn earliest_roundtrip_candidate<I, F>(
+    naive: chrono::NaiveDateTime,
+    candidates: I,
+    local_naive: F,
+) -> Option<i64>
+where
+    I: IntoIterator<Item = i64>,
+    F: Fn(i64) -> Option<chrono::NaiveDateTime>,
+{
+    candidates
+        .into_iter()
+        .filter(|ms| local_naive(*ms) == Some(naive))
+        .min()
+}
+
+/// 把 UTC 毫秒转成可表示的本地 naive 时间；本地日期越过 NaiveDateTime
+/// 可表示范围时返回 None（不能直接调用会 panic 的 naive_local）。
+fn local_naive_at(ms: i64) -> Option<chrono::NaiveDateTime> {
+    let dt = chrono::Local.timestamp_millis_opt(ms).single()?;
+    dt.naive_utc().checked_add_offset(*dt.offset())
+}
+
+fn local_naive_ms(naive: chrono::NaiveDateTime) -> Option<i64> {
+    let local_naive = local_naive_at;
+    match chrono::Local.from_local_datetime(&naive) {
+        chrono::LocalResult::Single(dt) => earliest_roundtrip_candidate(
+            naive,
+            [dt.timestamp_millis()],
+            local_naive,
+        ),
+        chrono::LocalResult::Ambiguous(a, b) => earliest_roundtrip_candidate(
+            naive,
+            [a, b]
+            .into_iter()
+            .map(|dt| dt.timestamp_millis()),
+            local_naive,
+        ),
+        chrono::LocalResult::None => None,
+    }
+}
+
+/// 指定本地日期内第一个可表示的分钟整点；午夜缺失时从 00:00 向后找。
+fn first_valid_day_start_with<F>(
+    date: chrono::NaiveDate,
+    resolve: &mut F,
+) -> Option<i64>
+where
+    F: FnMut(chrono::NaiveDateTime) -> Option<i64>,
+{
+    for minute in 0..(24_u32 * 60) {
+        let time = chrono::NaiveTime::from_hms_opt(minute / 60, minute % 60, 0)?;
+        if let Some(ms) = resolve(date.and_time(time)) {
+            return Some(ms);
+        }
+    }
+    None
+}
+
+fn first_valid_day_start(date: chrono::NaiveDate) -> Option<i64> {
+    first_valid_day_start_with(date, &mut local_naive_ms)
+}
+
+const DAY_START_LOOKAHEAD_DAYS: usize = 7;
+
+/// 从 date 起找第一个可表示的本地日界；整天被跳过时向后有界查找。
+fn day_start_on_or_after_with<F>(
+    mut date: chrono::NaiveDate,
+    resolve: &mut F,
+) -> Option<i64>
+where
+    F: FnMut(chrono::NaiveDateTime) -> Option<i64>,
+{
+    for _ in 0..=DAY_START_LOOKAHEAD_DAYS {
+        if let Some(ms) = first_valid_day_start_with(date, resolve) {
+            return Some(ms);
+        }
+        date = date.succ_opt()?;
+    }
+    None
+}
+
+fn day_start_on_or_after(date: chrono::NaiveDate) -> Option<i64> {
+    day_start_on_or_after_with(date, &mut local_naive_ms)
+}
+
+/// 本地自然日的日界毫秒：重复午夜取较早，午夜不存在取当天首个有效时刻。
+pub(crate) fn day_bucket_start(ms: i64) -> Option<i64> {
+    let local = local_naive_at(ms)?;
+    first_valid_day_start(local.date())
+}
+
+/// 严格晚于 start_ms 的下一个可表示本地日界；跳过的日期会向后合并。
+pub(crate) fn next_day_bucket_start(start_ms: i64) -> Option<i64> {
+    let local = local_naive_at(start_ms)?;
+    let next = day_start_on_or_after(local.date().succ_opt()?)?;
+    (next > start_ms).then_some(next)
+}
+
+/// 一个本地自然日桶的起点及严格裁剪到 [from, to) 后的 SQL 查询区间。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DayBucketRange {
+    pub start_ms: i64,
+    pub query_from: i64,
+    pub query_to: i64,
+}
+
+pub(crate) const MAX_DAY_BUCKETS: usize = 5_000;
+
+/// 按本地自然日推进 [from, to)：空/反向窗口不产生桶，首尾查询区间严格裁到
+/// [from, to)，桶数沿用趋势查询的 5000 上限并防止无界极值卡死。
+pub(crate) struct DayBuckets {
+    from_ms: i64,
+    to_ms: i64,
+    next_start: Option<i64>,
+    yielded: usize,
+}
+
+impl DayBuckets {
+    pub(crate) fn new(from_ms: i64, to_ms: i64) -> Self {
+        let next_start = (to_ms > from_ms)
+            .then(|| day_bucket_start(from_ms))
+            .flatten();
+        Self {
+            from_ms,
+            to_ms,
+            next_start,
+            yielded: 0,
+        }
+    }
+}
+
+impl Iterator for DayBuckets {
+    type Item = DayBucketRange;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.yielded >= MAX_DAY_BUCKETS {
+                self.next_start = None;
+                return None;
+            }
+            let start = self.next_start?;
+            if start >= self.to_ms {
+                self.next_start = None;
+                return None;
+            }
+            let next = next_day_bucket_start(start);
+            let end = next.unwrap_or(self.to_ms);
+            let query_from = start.max(self.from_ms);
+            let query_to = end.min(self.to_ms);
+            self.next_start = match next {
+                Some(next) if next > start && next < self.to_ms => Some(next),
+                _ => None,
+            };
+            if query_from < query_to {
+                self.yielded += 1;
+                return Some(DayBucketRange {
+                    start_ms: start,
+                    query_from,
+                    query_to,
+                });
+            }
+        }
+    }
+}
+
+const HOUR_MS: i64 = 3_600_000;
+
+/// 一个趋势桶的起点及实际 SQL 查询区间。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TrendBucketRange {
+    pub start_ms: i64,
+    pub query_from: i64,
+    pub query_to: i64,
+}
+
+enum TrendRangeState {
+    Hour {
+        next_start: i64,
+        clip_to_window: bool,
+        limit: Option<usize>,
+        yielded: usize,
+    },
+    Day(DayBuckets),
+}
+
+/// 共享趋势区间迭代器：
+/// - hour：保持原有 UTC 整点推进与（默认为不裁剪的）SQL 区间；只有
+///   `clip_to_window` 时按 [from, to) 裁剪（session_usage 原行为）；
+///   `hour_limit` 仅用于原本已有桶数上限的来源，其余不截断正常查询；
+/// - day：复用 DayBuckets 的本地自然日边界、首尾裁剪与 5000 上限。
+/// hour 路径不会计算任何本地日界，避免正常小时查询的额外开销。
+pub(crate) struct TrendRanges {
+    from_ms: i64,
+    to_ms: i64,
+    state: TrendRangeState,
+}
+
+impl TrendRanges {
+    pub(crate) fn new(
+        from_ms: i64,
+        to_ms: i64,
+        bucket: &str,
+        clip_hour_to_window: bool,
+        hour_limit: Option<usize>,
+    ) -> Self {
+        let state = if bucket == "hour" {
+            TrendRangeState::Hour {
+                next_start: align_bucket_start(from_ms, "hour"),
+                clip_to_window: clip_hour_to_window,
+                limit: hour_limit,
+                yielded: 0,
+            }
+        } else {
+            TrendRangeState::Day(DayBuckets::new(from_ms, to_ms))
+        };
+        Self {
+            from_ms,
+            to_ms,
+            state,
+        }
+    }
+}
+
+impl Iterator for TrendRanges {
+    type Item = TrendBucketRange;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.state {
+            TrendRangeState::Hour {
+                next_start,
+                clip_to_window,
+                limit,
+                yielded,
+            } => {
+                if limit.is_some_and(|limit| *yielded >= limit) {
+                    return None;
+                }
+                let start = *next_start;
+                if start >= self.to_ms {
+                    return None;
+                }
+                let end = start.saturating_add(HOUR_MS);
+                let query_from = if *clip_to_window {
+                    start.max(self.from_ms)
+                } else {
+                    start
+                };
+                let query_to = if *clip_to_window {
+                    end.min(self.to_ms)
+                } else {
+                    end
+                };
+                *next_start = end;
+                *yielded += 1;
+                Some(TrendBucketRange {
+                    start_ms: start,
+                    query_from,
+                    query_to,
+                })
+            }
+            TrendRangeState::Day(days) => days.next().map(|range| TrendBucketRange {
+                start_ms: range.start_ms,
+                query_from: range.query_from,
+                query_to: range.query_to,
+            }),
+        }
     }
 }
 
@@ -908,17 +1167,24 @@ pub(crate) fn bucket_label(start_ms: i64, bucket: &str) -> String {
 /// 查询 [from_ms, to_ms) 内的分桶统计。
 ///
 /// `bucket` 为 "hour" 或 "day"。采用逐桶循环查询：
-/// 把 from 对齐到桶起点，按桶宽逐步推进直到覆盖 to。
-/// 桶数 = (to - aligned_from) / 桶宽，通常 ≤31（日）或 ≤24（小时），开销可接受。
+/// 小时桶保持原有整点推进；日桶按本地自然日推进并严格裁剪 SQL 首尾到
+/// [from, to)，空/反向窗口不产生桶。
 pub fn query_trend(
     from_ms: i64,
     to_ms: i64,
     bucket: &str,
 ) -> Result<Vec<TrendBucketRaw>, String> {
     let conn = open_db()?;
-    let width = if bucket == "hour" { 3_600_000 } else { 86_400_000 };
+    query_trend_at(&conn, from_ms, to_ms, bucket)
+}
 
-    let mut start = align_bucket_start(from_ms, bucket);
+/// `query_trend` 的连接注入内核，供离线测试使用。
+pub(crate) fn query_trend_at(
+    conn: &Connection,
+    from_ms: i64,
+    to_ms: i64,
+    bucket: &str,
+) -> Result<Vec<TrendBucketRaw>, String> {
     let sql = "SELECT
                 model_id,
                 provider_id,
@@ -936,12 +1202,9 @@ pub fn query_trend(
         .map_err(|e| format!("准备趋势查询失败: {e}"))?;
 
     let mut out: Vec<TrendBucketRaw> = Vec::new();
-    while start < to_ms {
-        let end = start + width;
-        // 查询区间与桶对齐；最后一桶的 end 可能超过 to_ms，但 SQL 用 < end，
-        // 而 to_ms 之后的本就没有数据，不影响结果。
+    for range in TrendRanges::new(from_ms, to_ms, bucket, false, None) {
         let by_model: Vec<BucketModelStat> = stmt
-            .query_map(rusqlite::params![start, end], |row| {
+            .query_map(rusqlite::params![range.query_from, range.query_to], |row| {
                 Ok(BucketModelStat {
                     model_id: row.get(0)?,
                     provider_id: row.get(1)?,
@@ -961,13 +1224,11 @@ pub fn query_trend(
         let requests = by_model.iter().map(|m| m.requests).sum();
 
         out.push(TrendBucketRaw {
-            label: bucket_label(start, bucket),
+            label: bucket_label(range.start_ms, bucket),
             by_model,
             total_tokens,
             requests,
         });
-
-        start = end;
     }
 
     Ok(out)
@@ -1581,5 +1842,260 @@ mod tests {
         assert!(json.get("error_code").is_none());
         assert!(json.get("timing_estimated").is_none());
         assert_eq!(json["retry_count"], 0);
+    }
+
+    fn insert_trend_row(conn: &Connection, started_at: i64, tokens: i64) {
+        conn.execute(
+            "INSERT INTO model_usage
+                (started_at, model_id, provider_id, input_tokens, output_tokens,
+                 cache_read_input_tokens, computed_total_tokens)
+             VALUES (?1, 'm', 'p', 0, 0, 0, ?2)",
+            rusqlite::params![started_at, tokens],
+        )
+        .unwrap();
+    }
+
+    /// 午夜重复取较早有效候选、伪候选过滤、缺失午夜从当天首个有效分钟起。
+    #[test]
+    fn local_midnight_resolution_handles_ambiguous_missing_and_skipped() {
+        use chrono::{Duration, NaiveDate};
+        let date = NaiveDate::from_ymd_opt(2024, 1, 1).unwrap();
+        let midnight = date.and_hms_opt(0, 0, 0).unwrap();
+        let pseudo = midnight - Duration::minutes(30);
+        let roundtrip = |ms: i64| match ms {
+            1_000 => Some(midnight),
+            1_500 => Some(pseudo),
+            2_000 => Some(midnight),
+            _ => None,
+        };
+        assert_eq!(
+            earliest_roundtrip_candidate(midnight, [2_000, 1_500, 1_000], roundtrip),
+            Some(1_000),
+            "重复午夜应取较早时间戳，伪候选必须丢弃"
+        );
+
+        let first = first_valid_day_start_with(date, &mut |naive| {
+            (naive != midnight).then(|| naive.and_utc().timestamp_millis())
+        })
+        .expect("00:01 应为当天首个有效分钟");
+        assert_eq!(first, date.and_hms_opt(0, 1, 0).unwrap().and_utc().timestamp_millis());
+        assert!(first_valid_day_start_with(date, &mut |_| None).is_none());
+
+        let skipped = NaiveDate::from_ymd_opt(2011, 12, 30).unwrap();
+        let next = skipped.succ_opt().unwrap();
+        let next_start = next.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp_millis();
+        let mut called_dates = Vec::new();
+        let found = day_start_on_or_after_with(skipped, &mut |naive| {
+            let day = naive.date();
+            if called_dates.last() != Some(&day) {
+                called_dates.push(day);
+            }
+            (day != skipped && naive.time() == chrono::NaiveTime::MIN)
+                .then(|| naive.and_utc().timestamp_millis())
+        });
+        assert_eq!(found, Some(next_start), "整日跳过时推进到下一可表示日界");
+        assert_eq!(called_dates, vec![skipped, next]);
+        assert!(day_start_on_or_after_with(skipped, &mut |_| None).is_none());
+    }
+
+    /// 日桶严格按本地自然日推进，SQL 首尾裁到 [from, to)，空/反向为空。
+    #[test]
+    fn day_buckets_clip_and_stay_strictly_increasing() {
+        use chrono::{Datelike as _, TimeZone as _};
+        let anchor = chrono::Local
+            .with_ymd_and_hms(2026, 1, 15, 12, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        let d1 = day_bucket_start(anchor).expect("正常本地日界");
+        let d2 = next_day_bucket_start(d1).expect("下一日界");
+        let d3 = next_day_bucket_start(d2).expect("再下一日界");
+        assert_eq!(day_bucket_start(anchor), Some(d1));
+        assert_eq!(align_bucket_start(anchor, "day"), d1);
+        assert!(d1 <= anchor && anchor < d2 && d2 < d3);
+        let local = chrono::Local.timestamp_millis_opt(d1).single().unwrap();
+        assert_eq!(
+            bucket_label(d1, "day"),
+            format!("{:02}-{:02}", local.month(), local.day())
+        );
+
+        let from = d1 + 1_234;
+        let to = d2 + 5_678;
+        let ranges: Vec<_> = DayBuckets::new(from, to).collect();
+        assert_eq!(
+            ranges,
+            vec![
+                DayBucketRange {
+                    start_ms: d1,
+                    query_from: from,
+                    query_to: d2,
+                },
+                DayBucketRange {
+                    start_ms: d2,
+                    query_from: d2,
+                    query_to: to,
+                },
+            ]
+        );
+        assert!(DayBuckets::new(from, from).next().is_none());
+        assert!(DayBuckets::new(to, from).next().is_none());
+        assert!(DayBuckets::new(i64::MIN, 0).next().is_none());
+        assert_eq!(
+            TrendRanges::new(from, to, "day", false, None)
+                .map(|range| (range.start_ms, range.query_from, range.query_to))
+                .collect::<Vec<_>>(),
+            ranges
+                .iter()
+                .map(|range| (range.start_ms, range.query_from, range.query_to))
+                .collect::<Vec<_>>()
+        );
+
+        let mut bounded = DayBuckets::new(0, i64::MAX);
+        let mut previous = None;
+        let mut count = 0;
+        while let Some(range) = bounded.next() {
+            if let Some(prev) = previous {
+                assert!(range.start_ms > prev, "日桶必须严格推进");
+            }
+            assert_eq!(range.query_from, range.start_ms.max(0));
+            assert!(range.query_from < range.query_to);
+            previous = Some(range.start_ms);
+            count += 1;
+        }
+        assert_eq!(count, MAX_DAY_BUCKETS);
+    }
+
+    /// 极值本地日期不可表示时返回空/有界结果，不因 naive_local 溢出 panic。
+    #[test]
+    fn local_day_extremes_do_not_panic() {
+        use chrono::{DateTime, Utc};
+        let max_ms = DateTime::<Utc>::MAX_UTC.timestamp_millis().saturating_sub(1);
+        let min_ms = DateTime::<Utc>::MIN_UTC.timestamp_millis().saturating_add(1);
+        let _ = day_bucket_start(max_ms);
+        let _ = day_bucket_start(min_ms);
+        let _ = next_day_bucket_start(max_ms);
+        let _ = next_day_bucket_start(min_ms);
+        assert!(DayBuckets::new(max_ms, i64::MAX).count() <= MAX_DAY_BUCKETS);
+        assert!(DayBuckets::new(min_ms, i64::MAX).count() <= MAX_DAY_BUCKETS);
+    }
+
+    /// 小时趋势保持原始区间/裁剪/上限规则；步进防溢出，未设上限不被截断。
+    #[test]
+    fn trend_ranges_hour_semantics_and_overflow() {
+        const HOUR: i64 = 3_600_000;
+        let from = HOUR + 123;
+        let to = 4 * HOUR + 456;
+        let plain: Vec<_> = TrendRanges::new(from, to, "hour", false, None).collect();
+        assert_eq!(plain.len(), 4);
+        assert_eq!(
+            plain[0],
+            TrendBucketRange {
+                start_ms: HOUR,
+                query_from: HOUR,
+                query_to: 2 * HOUR,
+            }
+        );
+        let clipped: Vec<_> = TrendRanges::new(from, to, "hour", true, None).collect();
+        assert_eq!(
+            clipped[0],
+            TrendBucketRange {
+                start_ms: HOUR,
+                query_from: from,
+                query_to: 2 * HOUR,
+            }
+        );
+        assert_eq!(clipped.last().unwrap().query_to, to);
+
+        assert_eq!(
+            TrendRanges::new(0, 5_001 * HOUR, "hour", false, None).count(),
+            5_001
+        );
+        assert_eq!(
+            TrendRanges::new(0, 5_001 * HOUR, "hour", false, Some(5_000)).count(),
+            5_000
+        );
+
+        let block = (i64::MAX / HOUR) * HOUR;
+        let near = block - 2 * HOUR;
+        let end: Vec<_> = TrendRanges::new(near, i64::MAX, "hour", false, None).collect();
+        assert_eq!(end.len(), 3);
+        assert_eq!(end.last().unwrap().query_to, i64::MAX);
+    }
+
+    /// 日趋势按本地自然日分桶，SQL 严格裁到 [from,to)；连续两自然日
+    /// 的次日零点前 1ms / 次日零点 / 结束前 1ms / 结束时刻分别归 1 和 6。
+    #[test]
+    fn query_trend_day_buckets_use_local_boundaries_and_clip_sql() {
+        use chrono::TimeZone as _;
+        const HOUR: i64 = 3_600_000;
+        const MINUTE: i64 = 60_000;
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE model_usage (
+                started_at INTEGER, model_id TEXT, provider_id TEXT,
+                input_tokens INTEGER, output_tokens INTEGER,
+                cache_read_input_tokens INTEGER, computed_total_tokens INTEGER
+            );",
+        )
+        .unwrap();
+
+        for (year, month, day) in [
+            (2026, 3, 8),
+            (2026, 11, 1),
+            (2026, 4, 5),
+            (2026, 10, 4),
+            (2011, 12, 29),
+        ] {
+            let noon = chrono::Local
+                .with_ymd_and_hms(year, month, day, 12, 0, 0)
+                .single()
+                .unwrap()
+                .timestamp_millis();
+            let d1 = day_bucket_start(noon).unwrap();
+            let d2 = next_day_bucket_start(d1).unwrap();
+            let d3 = next_day_bucket_start(d2).unwrap();
+            conn.execute("DELETE FROM model_usage", []).unwrap();
+            insert_trend_row(&conn, d2 - 1, 1);
+            insert_trend_row(&conn, d2, 2);
+            insert_trend_row(&conn, d3 - 1, 4);
+            insert_trend_row(&conn, d3, 8);
+            let trend = query_trend_at(&conn, d1, d3, "day").unwrap();
+            assert_eq!(
+                trend.iter().map(|b| b.total_tokens).collect::<Vec<_>>(),
+                vec![1, 6]
+            );
+            assert_eq!(
+                trend.iter().map(|b| b.requests).collect::<Vec<_>>(),
+                vec![1, 2]
+            );
+            assert_eq!(
+                trend.iter().map(|b| b.label.as_str()).collect::<Vec<_>>(),
+                vec![
+                    bucket_label(d1, "day").as_str(),
+                    bucket_label(d2, "day").as_str(),
+                ]
+            );
+
+            // 首尾非整点窗口：from 前、to 后的数据不得混入首末桶。
+            conn.execute("DELETE FROM model_usage", []).unwrap();
+            let from = d2 - HOUR;
+            let to = d2 + HOUR;
+            insert_trend_row(&conn, d2 - 2 * HOUR, 100);
+            insert_trend_row(&conn, from, 10);
+            insert_trend_row(&conn, d2, 2);
+            insert_trend_row(&conn, d2 + 30 * MINUTE, 20);
+            insert_trend_row(&conn, d2 + 2 * HOUR, 200);
+            let clipped = query_trend_at(&conn, from, to, "day").unwrap();
+            assert_eq!(
+                clipped.iter().map(|b| b.total_tokens).collect::<Vec<_>>(),
+                vec![10, 22]
+            );
+            assert!(query_trend_at(&conn, to, to, "day").unwrap().is_empty());
+            assert!(query_trend_at(&conn, to, from, "day").unwrap().is_empty());
+        }
+
+        let capped = query_trend_at(&conn, 0, i64::MAX, "day").unwrap();
+        assert_eq!(capped.len(), MAX_DAY_BUCKETS);
+        assert!(query_trend_at(&conn, i64::MIN, 0, "day").unwrap().is_empty());
     }
 }
