@@ -1,5 +1,6 @@
 // Exercise the real desktop registries and dashboard projection with offline samples.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
@@ -222,6 +223,166 @@ try {
   );
   assert.equal(boundaryTrend.hourly.peak, null);
   assert.equal(boundaryTrend.emptyState, "noRecent");
+
+  const hourLabel = (index) => `${String(index % 24).padStart(2, "0")}:00`;
+
+  // 非整点滚动 24h 的 25 桶轴：首段唯一用量也必须保留，峰值/图例/空态同步。
+  const firstOnlyBuckets = Array.from({ length: 25 }, (_, index) =>
+    tokenBucket(
+      index === 0 ? "00:00" : index === 24 ? "01:00" : hourLabel(index),
+      index === 0 ? 10 : 0,
+      index === 0 ? 1 : 0
+    )
+  );
+  const firstOnlyAxis = tokenCard({
+    todayTokens: 10,
+    todayRequests: 1,
+    dayTokens: 10,
+    dayRequests: 1,
+    buckets: firstOnlyBuckets,
+  });
+  assert.equal(firstOnlyAxis.hourly.buckets.length, 25);
+  assert.equal(firstOnlyAxis.hourly.buckets[0].tokens, 10);
+  assert.equal(firstOnlyAxis.hourly.hasData, true);
+  assert.equal(firstOnlyAxis.hourly.peak.label, "00:00");
+  assert.equal(firstOnlyAxis.hourly.peak.tokens, 10);
+  assert.deepEqual(firstOnlyAxis.hourly.sums, {
+    input: 10,
+    output: 0,
+    cache: 0,
+  });
+  assert.equal(firstOnlyAxis.emptyState, null);
+
+  // 首尾同标签不拒绝；首尾都计入总数与峰值。
+  const sameEdgeBuckets = Array.from({ length: 25 }, (_, index) =>
+    tokenBucket(
+      hourLabel(index),
+      index === 0 ? 6 : index === 24 ? 4 : 0,
+      index === 0 || index === 24 ? 1 : 0
+    )
+  );
+  const sameEdgeAxis = tokenCard({
+    dayTokens: 10,
+    dayRequests: 2,
+    buckets: sameEdgeBuckets,
+  });
+  assert.equal(sameEdgeAxis.hourly.buckets.length, 25);
+  assert.equal(sameEdgeAxis.hourly.buckets[0].label, "00:00");
+  assert.equal(sameEdgeAxis.hourly.buckets[24].label, "00:00");
+  assert.equal(sameEdgeAxis.hourly.buckets[24].tokens, 4);
+  assert.equal(sameEdgeAxis.hourly.peak.tokens, 6);
+  assert.equal(sameEdgeAxis.hourly.sums.input, 10);
+  assert.equal(sameEdgeAxis.emptyState, null);
+
+  // DST 异标签同样只按 25 个有效 HH:00 与总数吻合判定。
+  const dstLabels = [
+    ...Array.from({ length: 24 }, (_, index) => hourLabel(index + 1)),
+    "00:00",
+  ];
+  const dstAxis = tokenCard({
+    dayTokens: 10,
+    dayRequests: 2,
+    buckets: dstLabels.map((label, index) =>
+      tokenBucket(
+        label,
+        index === 0 || index === 24 ? 5 : 0,
+        index === 0 || index === 24 ? 1 : 0
+      )
+    ),
+  });
+  assert.equal(dstAxis.hourly.buckets.length, 25);
+  assert.notEqual(dstAxis.hourly.buckets[0].label, dstAxis.hourly.buckets[24].label);
+  assert.equal(dstAxis.hourly.peak.tokens, 5);
+  assert.equal(dstAxis.hourly.sums.input, 10);
+
+  const regular24 = tokenCard({
+    dayTokens: 10,
+    dayRequests: 1,
+    buckets: Array.from({ length: 24 }, (_, index) =>
+      tokenBucket(hourLabel(index), index === 0 ? 10 : 0, index === 0 ? 1 : 0)
+    ),
+  });
+  assert.equal(regular24.hourly.buckets.length, 24);
+  assert.equal(regular24.hourly.hasData, true);
+
+  const mismatchTokens = tokenCard({
+    dayTokens: 11,
+    dayRequests: 1,
+    buckets: firstOnlyBuckets,
+  });
+  assert.equal(mismatchTokens.hourly.buckets.length, 24);
+  assert.equal(mismatchTokens.hourly.hasData, false);
+  assert.equal(
+    mismatchTokens.hourly.buckets.some((bucket) => bucket.tokens === 10),
+    false,
+    "Token 总数不符时不得保留首段 10 token"
+  );
+  const mismatchRequests = tokenCard({
+    dayTokens: 10,
+    dayRequests: 2,
+    buckets: firstOnlyBuckets,
+  });
+  assert.equal(mismatchRequests.hourly.buckets.length, 24);
+  assert.equal(mismatchRequests.hourly.hasData, false);
+
+  for (const overrides of [
+    { dayTokens: null, dayRequests: 1 },
+    { dayTokens: 10, dayRequests: null },
+  ]) {
+    const missingSummary = tokenCard({
+      ...overrides,
+      buckets: firstOnlyBuckets,
+    });
+    assert.equal(missingSummary.hourly.buckets.length, 24);
+    assert.equal(missingSummary.hourly.hasData, false);
+  }
+
+  const invalidBucketAxis = [...firstOnlyBuckets];
+  invalidBucketAxis[1] = null;
+  const invalidEntry = tokenCard({
+    dayTokens: 10,
+    dayRequests: 1,
+    buckets: invalidBucketAxis,
+  });
+  assert.equal(invalidEntry.hourly.buckets.length, 23);
+  assert.equal(invalidEntry.hourly.hasData, false);
+
+  const invalidLabelAxis = [...firstOnlyBuckets];
+  invalidLabelAxis[2] = { ...invalidLabelAxis[2], label: "bad" };
+  const invalidLabel = tokenCard({
+    dayTokens: 10,
+    dayRequests: 1,
+    buckets: invalidLabelAxis,
+  });
+  assert.equal(invalidLabel.hourly.buckets.length, 24);
+  assert.equal(invalidLabel.hourly.hasData, false);
+
+  const over25Axis = tokenCard({
+    dayTokens: 10,
+    dayRequests: 1,
+    buckets: [
+      tokenBucket("00:00", 10, 1),
+      ...Array.from({ length: 25 }, (_, index) =>
+        tokenBucket(hourLabel(index + 1), 0, 0)
+      ),
+    ],
+  });
+  assert.equal(over25Axis.hourly.buckets.length, 24);
+  assert.equal(over25Axis.hourly.hasData, false);
+
+  // paintChart 只消费模型已收口的桶，绘制层不得再次截掉 25 桶轴。
+  const hudMainSource = readFileSync(
+    new URL("../src/hud-main.ts", import.meta.url),
+    "utf8"
+  );
+  const paintStart = hudMainSource.indexOf("function paintChart(");
+  const paintEnd = hudMainSource.indexOf("\n}\n", paintStart);
+  assert.ok(paintStart >= 0 && paintEnd > paintStart);
+  assert.equal(
+    hudMainSource.slice(paintStart, paintEnd).includes(".slice(-CHART_BARS)"),
+    false,
+    "paintChart 不得二次裁掉 25 桶轴"
+  );
 
   const blankLabelToken = tokenCard({
     todayTokens: 70,

@@ -62,6 +62,7 @@ mod quota_history;
 mod quota_samples;
 // 额度重置提醒：额度窗口临近重置时弹系统通知（只读内存登记表，不发网络请求）
 mod quota_reminder;
+mod remote_time;
 mod request_logs;
 mod session_hud;
 // 主窗口「会话」页取数：实时会话账本 + 单会话上下文水位（复用 request_logs
@@ -1018,25 +1019,10 @@ where
     })
 }
 
-/// 远端桶起始时间 → UTC 毫秒。兼容毫秒/秒时间戳与带偏移的 RFC3339；
-/// 无效、负值或超出时间可表示范围的输入返回 None。
+/// 远端桶起始时间 → UTC 毫秒。复用共享的绝对时间解析（正整数秒/毫秒与
+/// 严格带时区 ISO），共享入口已确保 Chrono UTC 可表示；无效输入返回 None。
 fn remote_trend_ms(label: &str) -> Option<i64> {
-    let ms = match label.parse::<i64>() {
-        Ok(n) if n < 0 => return None,
-        Ok(n) if n < 1_000_000_000_000 => n.checked_mul(1000)?,
-        Ok(n) => n,
-        Err(_) => {
-            let ms = chrono::DateTime::parse_from_rfc3339(label)
-                .ok()?
-                .timestamp_millis();
-            if ms < 0 {
-                return None;
-            }
-            ms
-        }
-    };
-    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)?;
-    Some(ms)
+    crate::remote_time::parse_remote_absolute_ms(label)
 }
 
 /// 本地 24h 轴的完整小时桶序列（含首尾对齐后的第一桶与空桶）。
@@ -5060,6 +5046,60 @@ mod tests {
         assert_eq!(remote_trend_ms("not-a-time"), None);
         assert_eq!(remote_trend_ms("-1"), None);
         assert_eq!(remote_trend_ms("9223372036854775807"), None);
+        assert_eq!(
+            remote_trend_ms("2026-12-16T02:00Z"),
+            Some(1_797_386_400_000)
+        );
+        assert_eq!(
+            remote_trend_ms("2026-12-16T10:00:00+0800"),
+            Some(1_797_386_400_000)
+        );
+        assert_eq!(remote_trend_ms("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(remote_trend_ms("0"), None);
+        assert_eq!(remote_trend_ms("+1700000000"), None);
+        assert_eq!(remote_trend_ms("2026-12-16 02:00:00Z"), None);
+        assert_eq!(remote_trend_ms("2026-12-16T02:00:60Z"), None);
+    }
+
+    /// HUD 24h 合并兼容严格秒/毫秒和带时区 ISO，并保留按绝对小时分段累加。
+    #[test]
+    fn merge_remote_trend_accepts_hud_seconds_and_zone_iso_labels() {
+        let start = 1_797_386_400_000_i64;
+        let to = start + 2 * HOUR_MS;
+        let mut buckets = hour_axis(start, to);
+        let remote = vec![
+            remote_bucket("2026-12-16T02:00Z", 10, 1, 4, 3, 3),
+            remote_bucket("2026-12-16T10:00:00+0800", 5, 1, 2, 1, 1),
+            remote_bucket("2026-12-16T11:00:00+0800", 20, 2, 8, 6, 4),
+            remote_bucket("2026-12-16T12:00:00+0800", 777, 1, 0, 0, 0),
+            remote_bucket("2026-12-16 02:00:00Z", 777, 1, 0, 0, 0),
+            remote_bucket("2026-12-16T02:00:60Z", 777, 1, 0, 0, 0),
+            remote_bucket("+1797386400", 777, 1, 0, 0, 0),
+        ];
+
+        merge_remote_trend(&mut buckets, &remote, start, to);
+
+        assert_eq!(buckets.len(), 2);
+        assert_eq!(
+            (
+                buckets[0].tokens,
+                buckets[0].requests,
+                buckets[0].input_tokens,
+                buckets[0].output_tokens,
+                buckets[0].cache_tokens,
+            ),
+            (15, 2, 6, 4, 4)
+        );
+        assert_eq!(
+            (
+                buckets[1].tokens,
+                buckets[1].requests,
+                buckets[1].input_tokens,
+                buckets[1].output_tokens,
+                buckets[1].cache_tokens,
+            ),
+            (20, 2, 8, 6, 4)
+        );
     }
 
     /// 远端 24h 桶按绝对小时位置并入：总量、请求和分段逐项相加，轴外跳过。

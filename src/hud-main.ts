@@ -940,7 +940,8 @@ function paintChart(
   chart.classList.toggle("anim", animate);
   chart.querySelectorAll(".hud-bar").forEach((el) => el.remove());
   chart.querySelector(".hud-chart-empty")?.classList.remove("on");
-  const rows = buckets.slice(-CHART_BARS);
+  // 模型已按常规 24 根 / 校验通过的 25 根轴收口，绘制层不再二次截断。
+  const rows = buckets;
   if (rows.length === 0) {
     chart.querySelector(".hud-chart-empty")?.classList.add("on");
     return;

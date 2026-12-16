@@ -121,6 +121,40 @@ function readBucket(value: unknown): AgentTokenBucket | null {
   };
 }
 
+const HOUR_BUCKET_LABEL = /^(?:[01]\d|2[0-3]):00$/;
+
+/**
+ * 非整点滚动 24h 窗口可能横跨 25 个本地小时桶（首尾为部分小时）。
+ * 仅在恰好 25 个完整有效的 HH:00 桶、且 Token 与请求总数同时匹配后端
+ * 精确 24h 汇总时保留整条轴；否则返回 null 走旧的“先取最后 24 个”回退。
+ * 不要求首尾标签相同：DST 回拨/跨小时可能出现同标签或不同标签。
+ */
+function fullHourAxis(
+  rawBuckets: unknown[],
+  dayTokens: number | null,
+  dayRequests: number | null
+): AgentTokenBucket[] | null {
+  if (
+    rawBuckets.length !== TOKEN_CHART_BARS + 1 ||
+    dayTokens === null ||
+    dayRequests === null
+  ) {
+    return null;
+  }
+  const buckets: AgentTokenBucket[] = [];
+  for (const raw of rawBuckets) {
+    const bucket = readBucket(raw);
+    if (!bucket || !HOUR_BUCKET_LABEL.test(bucket.label)) return null;
+    buckets.push(bucket);
+  }
+  const tokens = buckets.reduce((sum, bucket) => sum + bucket.tokens, 0);
+  const requests = buckets.reduce((sum, bucket) => sum + bucket.requests, 0);
+  if (!Number.isSafeInteger(tokens) || !Number.isSafeInteger(requests)) {
+    return null;
+  }
+  return tokens === dayTokens && requests === dayRequests ? buckets : null;
+}
+
 /**
  * 汇总与小时趋势各自判断：汇总只要有已证实的正数（含仅请求、仅历史累计），
  * 或存在小时桶/真实柱子，就保留已知字段与合法 0；全零且连小时桶都没有时
@@ -144,10 +178,12 @@ export function buildTokenCardModel(data: TokenSummaryInput | null): TokenCardMo
   const hasKnownSummary = known.some((value) => value !== null);
   const summaryPositive = known.some((value) => value !== null && value > 0);
   const rawBuckets = data && Array.isArray(data.buckets) ? data.buckets : [];
-  const recent = rawBuckets
-    .slice(-TOKEN_CHART_BARS)
-    .map(readBucket)
-    .filter((bucket): bucket is AgentTokenBucket => bucket !== null);
+  const recent =
+    fullHourAxis(rawBuckets, dayTokens, dayRequests) ??
+    rawBuckets
+      .slice(-TOKEN_CHART_BARS)
+      .map(readBucket)
+      .filter((bucket): bucket is AgentTokenBucket => bucket !== null);
   const hasBuckets = recent.length > 0;
   const hasHourlyData = recent.some((bucket) => bucket.tokens > 0);
   const bucketActivity = recent.some(
