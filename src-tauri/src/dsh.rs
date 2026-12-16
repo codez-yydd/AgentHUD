@@ -1112,6 +1112,8 @@ pub fn query_stats(from_ms: i64, to_ms: i64) -> Result<db::Stats, String> {
     })
 }
 
+const MAX_TREND_BUCKETS: usize = 5_000;
+
 /// 查询 [from_ms, to_ms) 内的分桶统计；bucket 为 "hour" 或 "day"。
 ///
 /// **桶数上限**：本函数按桶逐个查询，桶数由时间跨度决定。若调用方传入
@@ -1140,9 +1142,6 @@ pub fn query_trend(
              GROUP BY provider_id, model_id",
         )
         .map_err(|e| format!("准备 DSH 趋势查询失败: {e}"))?;
-
-    /// 分桶数量上限（防 to_ms = i64::MAX 之类的无界调用卡死）。
-    const MAX_TREND_BUCKETS: usize = 5_000;
 
     let mut out: Vec<db::TrendBucketRaw> = Vec::new();
     for range in db::TrendRanges::new(
@@ -1179,6 +1178,16 @@ pub fn query_trend(
         });
     }
     Ok(out)
+}
+
+/// HUD 24h 专用：复用 db 共享 SQL 的精确 [from, to) 小时裁剪。
+pub(crate) fn query_hud_hour_trend(
+    from_ms: i64,
+    to_ms: i64,
+) -> Result<Vec<db::TrendBucketRaw>, String> {
+    import_incremental()?;
+    let conn = open_dsh_db()?;
+    db::query_hud_hour_trend_at(&conn, from_ms, to_ms, Some(MAX_TREND_BUCKETS))
 }
 
 /// 列出出现过的所有 (provider_id, model_id)，供价格配置用。

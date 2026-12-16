@@ -1214,6 +1214,16 @@ pub fn query_trend(
     query_trend_at(&conn, from_ms, to_ms, bucket)
 }
 
+/// HUD 24h 专用：复用 db 共享 SQL 的精确 [from, to) 小时裁剪。
+pub(crate) fn query_hud_hour_trend(
+    from_ms: i64,
+    to_ms: i64,
+) -> Result<Vec<db::TrendBucketRaw>, String> {
+    import_incremental()?;
+    let conn = open_opencode_db()?;
+    db::query_hud_hour_trend_at(&conn, from_ms, to_ms, Some(MAX_TREND_BUCKETS))
+}
+
 /// `query_trend` 的纯查询内核（连接注入版，供单元测试）。
 pub(crate) fn query_trend_at(
     conn: &Connection,

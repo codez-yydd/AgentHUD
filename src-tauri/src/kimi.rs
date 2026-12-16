@@ -1356,6 +1356,16 @@ pub fn query_trend(
     Ok(out)
 }
 
+/// HUD 24h 专用：复用 db 共享 SQL 的精确 [from, to) 小时裁剪。
+pub(crate) fn query_hud_hour_trend(
+    from_ms: i64,
+    to_ms: i64,
+) -> Result<Vec<db::TrendBucketRaw>, String> {
+    import_incremental()?;
+    let conn = open_kimi_db()?;
+    db::query_hud_hour_trend_at(&conn, from_ms, to_ms, None)
+}
+
 /// 查询 id > since 的明细记录（同步增量上传用，见 sync.rs 的 kimi 阶段）。
 /// source 固定 "kimi"，local_rowid = id。项目维度（project_key / project_display）
 /// 暂不带：kimi 的项目维度在 session_meta 表、需 join 才拿得到，而服务端的

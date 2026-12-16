@@ -2155,6 +2155,16 @@ pub fn query_trend(
     query_trend_and_modes(from_ms, to_ms, bucket, false).map(|(trend, _)| trend)
 }
 
+/// HUD 24h 专用：复用 db 共享 SQL 的精确 [from, to) 小时裁剪。
+pub(crate) fn query_hud_hour_trend(
+    from_ms: i64,
+    to_ms: i64,
+) -> Result<Vec<db::TrendBucketRaw>, String> {
+    import_incremental()?;
+    let conn = open_codex_db()?;
+    db::query_hud_hour_trend_at(&conn, from_ms, to_ms, None)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct ModeUsage {
     pub requests: i64,
@@ -4903,4 +4913,3 @@ mod tests {
         }
     }
 }
-

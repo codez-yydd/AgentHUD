@@ -2308,6 +2308,16 @@ pub fn query_trend(
     Ok(out)
 }
 
+/// HUD 24h 专用：复用 db 共享 SQL 的精确 [from, to) 小时裁剪。
+pub(crate) fn query_hud_hour_trend(
+    from_ms: i64,
+    to_ms: i64,
+) -> Result<Vec<db::TrendBucketRaw>, String> {
+    import_incremental()?;
+    let conn = open_claude_db()?;
+    db::query_hud_hour_trend_at(&conn, from_ms, to_ms, None)
+}
+
 /// 查询 id > since 的明细记录（同步上传用）。source 固定 "claude"，local_rowid = id。
 /// proto 5：附带会话 id 与项目维度（project_key / 原始 cwd 为行内列，
 /// 未回填的旧行两字段为 None，服务端落 NULL）。
@@ -5237,4 +5247,3 @@ mod tests {
         }
     }
 }
-

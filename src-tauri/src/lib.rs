@@ -898,13 +898,13 @@ fn agent_token_trend_blocking(
     to_ms: i64,
 ) -> Result<Vec<AgentTokenBucket>, String> {
     let buckets = match source {
-        "zai" => db::query_trend(from_ms, to_ms, "hour"),
-        "codex" => codex::query_trend(from_ms, to_ms, "hour"),
-        "claude" => claude::query_trend(from_ms, to_ms, "hour"),
-        "kimi" => kimi::query_trend(from_ms, to_ms, "hour"),
-        "dsh" => dsh::query_trend(from_ms, to_ms, "hour"),
-        "opencode" => opencode::query_trend(from_ms, to_ms, "hour"),
-        "minimaxcode" => minimaxcode::query_trend(from_ms, to_ms, "hour"),
+        "zai" => db::query_hud_hour_trend(from_ms, to_ms),
+        "codex" => codex::query_hud_hour_trend(from_ms, to_ms),
+        "claude" => claude::query_hud_hour_trend(from_ms, to_ms),
+        "kimi" => kimi::query_hud_hour_trend(from_ms, to_ms),
+        "dsh" => dsh::query_hud_hour_trend(from_ms, to_ms),
+        "opencode" => opencode::query_hud_hour_trend(from_ms, to_ms),
+        "minimaxcode" => minimaxcode::query_hud_hour_trend(from_ms, to_ms),
         // Session importers register their query implementation in local_agents.
         // Cursor and unknown sources have no local hourly series.
         other => match local_agents::find(other) {

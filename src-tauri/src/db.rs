@@ -1081,12 +1081,47 @@ pub fn query_trend(
     query_trend_at(&conn, from_ms, to_ms, bucket)
 }
 
+/// HUD 24h 精确小时统计入口：仅用于本地 HUD 趋势，按 [from, to) 精确裁剪
+/// 首尾部分小时；普通 `query_trend` / `query_trend_at` 仍保持整小时桶。
+pub(crate) fn query_hud_hour_trend(
+    from_ms: i64,
+    to_ms: i64,
+) -> Result<Vec<TrendBucketRaw>, String> {
+    let conn = open_db()?;
+    query_hud_hour_trend_at(&conn, from_ms, to_ms, None)
+}
+
 /// `query_trend` 的连接注入内核，供离线测试使用。
 pub(crate) fn query_trend_at(
     conn: &Connection,
     from_ms: i64,
     to_ms: i64,
     bucket: &str,
+) -> Result<Vec<TrendBucketRaw>, String> {
+    query_trend_at_with(conn, from_ms, to_ms, bucket, false, None)
+}
+
+/// HUD 专用精确小时内核：clip_hour_to_window=true 裁剪首尾 SQL 区间；
+/// 空/反向窗口不生成桶，其他状态与 `query_trend_at` 同源。
+pub(crate) fn query_hud_hour_trend_at(
+    conn: &Connection,
+    from_ms: i64,
+    to_ms: i64,
+    hour_limit: Option<usize>,
+) -> Result<Vec<TrendBucketRaw>, String> {
+    if from_ms >= to_ms {
+        return Ok(Vec::new());
+    }
+    query_trend_at_with(conn, from_ms, to_ms, "hour", true, hour_limit)
+}
+
+fn query_trend_at_with(
+    conn: &Connection,
+    from_ms: i64,
+    to_ms: i64,
+    bucket: &str,
+    clip_hour_to_window: bool,
+    hour_limit: Option<usize>,
 ) -> Result<Vec<TrendBucketRaw>, String> {
     let sql = "SELECT
                 model_id,
@@ -1105,7 +1140,13 @@ pub(crate) fn query_trend_at(
         .map_err(|e| format!("准备趋势查询失败: {e}"))?;
 
     let mut out: Vec<TrendBucketRaw> = Vec::new();
-    for range in TrendRanges::new(from_ms, to_ms, bucket, false, None) {
+    for range in TrendRanges::new(
+        from_ms,
+        to_ms,
+        bucket,
+        clip_hour_to_window,
+        hour_limit,
+    ) {
         let by_model: Vec<BucketModelStat> = stmt
             .query_map(rusqlite::params![range.query_from, range.query_to], |row| {
                 Ok(BucketModelStat {
@@ -2003,5 +2044,103 @@ mod tests {
         let capped = query_trend_at(&conn, 0, i64::MAX, "day").unwrap();
         assert_eq!(capped.len(), MAX_DAY_BUCKETS);
         assert!(query_trend_at(&conn, i64::MIN, 0, "day").unwrap().is_empty());
+    }
+
+    /// HUD 精确小时窗按 [from, to) 裁剪首尾部分小时；普通查询仍保留整小时桶。
+    #[test]
+    fn query_hud_hour_trend_clips_partial_bounds_and_keeps_ordinary_full_hours() {
+        const HOUR: i64 = 3_600_000;
+        const MINUTE: i64 = 60_000;
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE model_usage (
+                started_at INTEGER, model_id TEXT, provider_id TEXT,
+                input_tokens INTEGER, output_tokens INTEGER,
+                cache_read_input_tokens INTEGER, computed_total_tokens INTEGER
+            );",
+        )
+        .unwrap();
+        let insert =
+            |started_at: i64, input: i64, output: i64, cache: i64, total: i64| {
+                conn.execute(
+                    "INSERT INTO model_usage
+                        (started_at, model_id, provider_id, input_tokens, output_tokens,
+                         cache_read_input_tokens, computed_total_tokens)
+                     VALUES (?1, 'm', 'p', ?2, ?3, ?4, ?5)",
+                    rusqlite::params![started_at, input, output, cache, total],
+                )
+                .unwrap();
+            };
+
+        let base = 1_797_386_400_000_i64; // UTC 整点
+        let from = base + 30 * MINUTE;
+        let to = from + 24 * HOUR;
+        insert(from - 1, 80, 5, 5, 90);
+        insert(from, 4, 3, 3, 10);
+        insert(to - 1, 3, 1, 1, 5);
+        insert(to, 50, 0, 0, 50);
+        insert(to + 1, 60, 0, 0, 60);
+
+        let hud = query_hud_hour_trend_at(&conn, from, to, None).unwrap();
+        assert_eq!(hud.len(), 25, "非整点 24h 窗口横跨 25 个小时段");
+        assert_eq!(hud[0].total_tokens, 10, "起点前 1ms 的 90 不得计入首段");
+        assert_eq!(hud[0].requests, 1);
+        assert_eq!(
+            (
+                hud[0].by_model[0].input_tokens,
+                hud[0].by_model[0].output_tokens,
+                hud[0].by_model[0].cache_read_tokens,
+                hud[0].by_model[0].total_tokens,
+            ),
+            (4, 3, 3, 10)
+        );
+        assert_eq!(hud[24].total_tokens, 5);
+        assert_eq!(hud[24].requests, 1);
+        assert_eq!(
+            (
+                hud[24].by_model[0].input_tokens,
+                hud[24].by_model[0].output_tokens,
+                hud[24].by_model[0].cache_read_tokens,
+                hud[24].by_model[0].total_tokens,
+            ),
+            (3, 1, 1, 5)
+        );
+        assert_eq!(
+            hud.iter().map(|bucket| bucket.total_tokens).sum::<i64>(),
+            15,
+            "结束时刻及其后数据不得计入"
+        );
+        assert_eq!(hud[0].label, bucket_label(base, "hour"));
+        assert_eq!(hud[24].label, bucket_label(base + 24 * HOUR, "hour"));
+
+        let full = query_trend_at(&conn, from, to, "hour").unwrap();
+        assert_eq!(full.len(), 25);
+        assert_eq!(full[0].total_tokens, 100, "普通查询首桶保留整小时");
+        assert_eq!(full[0].requests, 2);
+        assert_eq!(full[24].total_tokens, 115, "普通查询末桶仍含整小时数据");
+        assert_eq!(full[24].requests, 3);
+
+        let aligned_base = base + 10 * 86_400_000;
+        let aligned_to = aligned_base + 86_400_000;
+        insert(aligned_base - 1, 80, 5, 5, 90);
+        insert(aligned_base, 4, 3, 3, 10);
+        insert(aligned_to - 1, 3, 1, 1, 5);
+        insert(aligned_to, 50, 0, 0, 50);
+        insert(aligned_to + 1, 60, 0, 0, 60);
+        let aligned = query_hud_hour_trend_at(&conn, aligned_base, aligned_to, None).unwrap();
+        assert_eq!(aligned.len(), 24, "整点 24h 窗口保持 24 桶");
+        assert_eq!(aligned[0].total_tokens, 10);
+        assert_eq!(aligned[23].total_tokens, 5);
+        assert_eq!(
+            aligned.iter().map(|bucket| bucket.total_tokens).sum::<i64>(),
+            15
+        );
+
+        assert!(query_hud_hour_trend_at(&conn, from, from, None)
+            .unwrap()
+            .is_empty());
+        assert!(query_hud_hour_trend_at(&conn, to, from, None)
+            .unwrap()
+            .is_empty());
     }
 }
