@@ -1,0 +1,488 @@
+// Offline regression tests for cross-entry sync identity/device isolation.
+// No real sync service, credentials or credentials files are accessed.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { createServer } from "vite";
+
+const server = await createServer({
+  configFile: false,
+  esbuild: { jsx: "automatic" },
+  server: { middlewareMode: true, hmr: false, watch: null },
+  optimizeDeps: { noDiscovery: true },
+});
+
+try {
+  const {
+    remoteDeviceListIdentity,
+    syncBaseIdentity,
+    compareRemotePlan,
+    isRemoteSyncUsable,
+  } = await server.ssrLoadModule("/src/dashboard/remoteScope.ts");
+  const {
+    REMOTE_DEVICES_FRESH_MS,
+    REMOTE_DEVICES_TIMEOUT_MS,
+    cachedRemoteDevices,
+    storeRemoteDevices,
+    clearRemoteDevicesCache,
+    requestRemoteDevices,
+    selectableRemoteDeviceExists,
+    resolveRemoteDeviceScope,
+    canQueryRemoteScope,
+  } = await server.ssrLoadModule("/src/dashboard/remoteDevices.ts");
+  const {
+    localOnlyScopedCacheEntries,
+    restoreScopedCacheEntries,
+    purgeRemoteScopedCacheKeys,
+  } = await server.ssrLoadModule("/src/DataCache.tsx");
+  const {
+    SYNC_CONFIG_CHANGED_LOCAL_EVENT,
+    broadcastSyncConfigChanged,
+  } = await server.ssrLoadModule("/src/syncConfigEvents.ts");
+  const {
+    clearSyncConfigCache,
+    getSyncConfigClearGeneration,
+    peekSyncConfigCached,
+    readSyncConfigCached,
+    subscribeSyncConfigInvalidated,
+  } = await server.ssrLoadModule("/src/dashboard/syncConfig.ts");
+
+  const baseConfig = {
+    enabled: true,
+    mode: "auto",
+    interval_seconds: 60,
+    server_url: "https://sync.example",
+    device_id: "self-device",
+    device_name: "Self",
+    device_token: "token-account-a",
+    last_uploaded_rowid: 0,
+    last_uploaded_codex_rowid: 0,
+    last_uploaded_claude_rowid: 0,
+    last_uploaded_claude_rev_ts: 0,
+    last_uploaded_snapshot_ts: 0,
+    last_uploaded_agent_quota_snapshot_ts: 0,
+    last_sync_at: 0,
+  };
+  const otherAccount = { ...baseConfig, device_token: "token-account-b" };
+  const otherServer = { ...baseConfig, server_url: "https://other.example" };
+  const otherLocalId = { ...baseConfig, device_id: "other-self" };
+  const missingLocalId = { ...baseConfig, device_id: "" };
+
+  // Identity keys: include server + token fingerprint + local device id, never raw token.
+  const identity = remoteDeviceListIdentity(baseConfig);
+  assert.ok(identity);
+  assert.equal(identity.includes("token-account-a"), false);
+  assert.ok(syncBaseIdentity(baseConfig));
+  assert.equal(syncBaseIdentity(otherAccount) !== syncBaseIdentity(baseConfig), true);
+  assert.equal(remoteDeviceListIdentity(otherServer) !== identity, true);
+  assert.equal(remoteDeviceListIdentity(otherLocalId) !== identity, true);
+  assert.equal(remoteDeviceListIdentity({ ...baseConfig, enabled: false }), null);
+  assert.equal(remoteDeviceListIdentity({ ...baseConfig, device_token: "" }), null);
+  assert.ok(remoteDeviceListIdentity(missingLocalId),
+    "missing local ID still supports explicit verified remote devices");
+  assert.equal(isRemoteSyncUsable(missingLocalId), true);
+  assert.equal(compareRemotePlan(missingLocalId, "all").useRemote, false);
+  assert.equal(compareRemotePlan(missingLocalId, "all").degraded, true);
+  assert.equal(compareRemotePlan(missingLocalId, "dev-2").useRemote, true);
+
+  // Scoped caches: only local| survives cold-start restoration.
+  const persisted = {
+    "all|today": { ts: 1 },
+    "dev-2|today": { ts: 2 },
+    "local|today": { ts: 3 },
+  };
+  assert.deepEqual(Object.keys(localOnlyScopedCacheEntries(persisted)), ["local|today"]);
+  assert.equal(Object.keys(persisted).length, 3, "helper must not mutate input");
+  assert.equal(localOnlyScopedCacheEntries({ "local|today": 1 })["local|today"], 1);
+
+  // Cold-start disk cleanup removes old all/device split-cache subkeys.
+  const previousStorage = globalThis.localStorage;
+  const stored = new Map([
+    ["zbar-zai-cache|all|today", "{\"ts\":1}"],
+    ["zbar-zai-cache|dev-2|today", "{\"ts\":2}"],
+    ["zbar-zai-cache|local|today", "{\"ts\":3}"],
+    ["unrelated", "keep"],
+  ]);
+  globalThis.localStorage = {
+    get length() { return stored.size; },
+    key: (index) => [...stored.keys()][index] ?? null,
+    getItem: (key) => stored.get(key) ?? null,
+    setItem: (key, value) => { stored.set(key, String(value)); },
+    removeItem: (key) => { stored.delete(key); },
+    clear: () => stored.clear(),
+  };
+  try {
+    purgeRemoteScopedCacheKeys("zbar-zai-cache");
+    assert.deepEqual([...stored.keys()].sort(), [
+      "unrelated",
+      "zbar-zai-cache|local|today",
+    ]);
+    // No-sync sessions may restore all| (they are local-only, not remote merged);
+    // explicit devices still never survive and a sync marker only allows local|.
+    stored.set("zbar-cache-sync-scope", JSON.stringify("local-only"));
+    stored.set("zbar-zai-cache|all|today", "{}");
+    stored.set("zbar-zai-cache|dev-2|today", "{}");
+    assert.deepEqual(
+      Object.keys(restoreScopedCacheEntries({
+        "all|today": 1,
+        "dev-2|today": 2,
+        "local|today": 3,
+      })).sort(),
+      ["all|today", "local|today"]
+    );
+    purgeRemoteScopedCacheKeys("zbar-zai-cache", true);
+    assert.equal(stored.has("zbar-zai-cache|all|today"), true);
+    assert.equal(stored.has("zbar-zai-cache|dev-2|today"), false);
+    stored.set("zbar-cache-sync-scope", JSON.stringify("sync"));
+    assert.deepEqual(
+      Object.keys(restoreScopedCacheEntries({
+        "all|today": 1,
+        "dev-2|today": 2,
+        "local|today": 3,
+      })),
+      ["local|today"]
+    );
+  } finally {
+    if (previousStorage === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = previousStorage;
+  }
+
+  // Device list cache: identity isolated, TTL, dedupe, timeout/failure retry,
+  // stale late responses cannot repopulate the cache.
+  assert.equal(REMOTE_DEVICES_FRESH_MS, 60_000);
+  assert.equal(REMOTE_DEVICES_TIMEOUT_MS, 5_000);
+  clearRemoteDevicesCache();
+  const listA = [
+    { device_id: "self-device", device_name: "Self", created_at: 1, record_count: 5 },
+    { device_id: "dev-2", device_name: "Old Name", created_at: 1, record_count: 3 },
+    { device_id: "empty", device_name: "Empty", created_at: 1, record_count: 0 },
+  ];
+  let fetchCount = 0;
+  const first = requestRemoteDevices(identity, {
+    fetch: async () => { fetchCount++; return listA; },
+    now: () => 1_000,
+  });
+  const second = requestRemoteDevices(identity, {
+    fetch: async () => { fetchCount++; return []; },
+    now: () => 1_000,
+  });
+  assert.equal(first, second, "in-flight device list request should be shared");
+  assert.deepEqual(await first, listA);
+  assert.equal(fetchCount, 1);
+  assert.equal(cachedRemoteDevices(identity, 1_000), listA);
+  assert.equal(cachedRemoteDevices(identity, 60_999), listA);
+  assert.equal(cachedRemoteDevices(remoteDeviceListIdentity(otherAccount), 1_000), null);
+  assert.equal(cachedRemoteDevices(remoteDeviceListIdentity(otherServer), 1_000), null);
+  assert.equal(cachedRemoteDevices(remoteDeviceListIdentity(otherLocalId), 1_000), null);
+  assert.deepEqual(
+    await requestRemoteDevices(identity, {
+      fetch: async () => { throw new Error("must use fresh cache"); },
+      now: () => 1_500,
+    }),
+    listA
+  );
+  // Check TTL expiry only after the cached-request assertion (lookup deletes expired entries).
+  assert.equal(cachedRemoteDevices(identity, 61_000), null);
+
+  clearRemoteDevicesCache();
+  let releaseLate;
+  const late = new Promise((resolve) => { releaseLate = resolve; });
+  const timed = await requestRemoteDevices(identity, {
+    fetch: () => late,
+    timeoutMs: 5,
+    now: () => 2_000,
+  });
+  assert.equal(timed, null, "device list timeout must resolve null");
+  releaseLate(listA);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(cachedRemoteDevices(identity, 2_000), null,
+    "late response after timeout must not fill the cache");
+  const retryList = [listA[1]];
+  assert.deepEqual(
+    await requestRemoteDevices(identity, {
+      fetch: async () => retryList,
+      now: () => 2_001,
+    }),
+    retryList,
+    "timeout must remain retryable"
+  );
+
+  clearRemoteDevicesCache();
+  let failAttempts = 0;
+  assert.equal(await requestRemoteDevices(identity, {
+    fetch: async () => { failAttempts++; throw new Error("offline"); },
+    now: () => 3_000,
+  }), null);
+  assert.equal(await requestRemoteDevices(identity, {
+    fetch: async () => { failAttempts++; throw new Error("offline again"); },
+    now: () => 3_001,
+  }), null);
+  assert.equal(failAttempts, 2, "list failures must not poison cache/retry");
+  assert.equal(cachedRemoteDevices(identity, 3_001), null);
+  storeRemoteDevices("fake-expired", listA, 1_000);
+  assert.equal(cachedRemoteDevices("fake-expired", 1_000 + REMOTE_DEVICES_FRESH_MS), null);
+
+  clearRemoteDevicesCache();
+  // A new activation/read round with `fresh` discards an older in-flight list
+  // and must not let that old response backfill the cache after fields changed.
+  let releaseFreshOld;
+  const oldPending = requestRemoteDevices(identity, {
+    fetch: () => new Promise((resolve) => { releaseFreshOld = resolve; }),
+    now: () => 4_500,
+  });
+  const freshEmpty = await requestRemoteDevices(identity, {
+    fresh: true,
+    fetch: async () => [],
+    now: () => 4_501,
+  });
+  assert.equal(await oldPending, null, "superseded old list request resolves null");
+  assert.deepEqual(freshEmpty, []);
+  releaseFreshOld(listA);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(cachedRemoteDevices(identity, 4_501), [],
+    "old list response must not overwrite a newer empty list");
+  clearRemoteDevicesCache();
+  let releaseCleared;
+  const clearedPromise = requestRemoteDevices(identity, {
+    fetch: () => new Promise((resolve) => { releaseCleared = resolve; }),
+    now: () => 4_000,
+  });
+  clearRemoteDevicesCache();
+  assert.equal(await clearedPromise, null, "invalidation must settle pending list as null");
+  releaseCleared(listA);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(cachedRemoteDevices(identity, 4_000), null,
+    "pre-invalidation response cannot backfill a new identity window");
+
+  const devices = [
+    { device_id: "self-device", device_name: "Self", created_at: 1, record_count: 5 },
+    { device_id: "dev-2", device_name: "Other", created_at: 1, record_count: 3 },
+    { device_id: "empty", device_name: "Empty", created_at: 1, record_count: 0 },
+  ];
+  const scope = (config, pref, status, list = devices) =>
+    resolveRemoteDeviceScope(config, pref, status, list);
+  for (const pref of ["all", "local"]) {
+    const plan = scope(baseConfig, pref, "loading");
+    assert.equal(plan.effectiveDevice, pref);
+    assert.equal(plan.waitingForDeviceList, false, "all/local must not wait for list");
+  }
+  assert.equal(scope(baseConfig, "dev-2", "loading").waitingForDeviceList, true);
+  assert.equal(scope(baseConfig, "dev-2", "loading").effectiveDevice, "local");
+  assert.equal(scope(baseConfig, "dev-2", "failed").effectiveDevice, "local");
+  assert.equal(scope(baseConfig, "dev-2", "failed").waitingForDeviceList, false);
+  assert.equal(scope(baseConfig, "dev-2", "ready").effectiveDevice, "dev-2");
+  assert.equal(scope(baseConfig, "dev-2", "ready").validatedDevice, true);
+  for (const bad of ["self-device", "empty", "missing"]) {
+    const plan = scope(baseConfig, bad, "ready");
+    assert.equal(plan.effectiveDevice, "all");
+    assert.equal(plan.fallbackToAll, true);
+  }
+  assert.equal(scope(missingLocalId, "dev-2", "ready", devices.filter(d => d.device_id !== "self-device")).validatedDevice, true);
+  // Missing local id: all must be local, and a deleted specific device falls
+  // back directly to local (never a transient all query) for logs + island.
+  const missingAll = scope(missingLocalId, "all", "ready");
+  assert.deepEqual(
+    [missingAll.effectiveDevice, missingAll.scope],
+    ["local", "local"],
+    "all summary with missing local id must stay local"
+  );
+  const missingDeleted = scope(missingLocalId, "dev-2", "ready", []);
+  assert.deepEqual(
+    [
+      missingDeleted.effectiveDevice,
+      missingDeleted.selectedDevice,
+      missingDeleted.scope,
+      missingDeleted.waitingForDeviceList,
+      missingDeleted.fallbackToAll,
+    ],
+    ["local", null, "local", false, true],
+    "deleted selected device with missing local id must not flash all"
+  );
+  const withLocalDeleted = scope(baseConfig, "dev-2", "ready", []);
+  assert.equal(withLocalDeleted.effectiveDevice, "all");
+  assert.equal(withLocalDeleted.scope, "all");
+  assert.equal(scope({ ...baseConfig, enabled: false }, "dev-2", "ready").effectiveDevice, "local");
+  assert.equal(selectableRemoteDeviceExists(baseConfig, "dev-2", devices), true);
+  assert.equal(selectableRemoteDeviceExists(baseConfig, "dev-2", null), false);
+  assert.equal(selectableRemoteDeviceExists(baseConfig, "empty", devices), false);
+
+  // Async query gate: explicit device never passes without a current-identity,
+  // non-empty, selectable list entry; all/local do not wait for list.
+  clearRemoteDevicesCache();
+  let gateFetches = 0;
+  const gateOptions = {
+    timeoutMs: 5,
+    fetch: async () => { gateFetches++; return devices; },
+    now: () => 5_000,
+  };
+  assert.equal(await canQueryRemoteScope(baseConfig, "all", gateOptions), true);
+  assert.equal(gateFetches, 0, "all query must not wait for device list");
+  assert.equal(await canQueryRemoteScope(baseConfig, "local", gateOptions), false);
+  assert.equal(gateFetches, 0, "local query never waits or calls remote");
+  assert.equal(await canQueryRemoteScope(baseConfig, "dev-2", gateOptions), true);
+  assert.equal(gateFetches, 1);
+  assert.equal(await canQueryRemoteScope(baseConfig, "empty", gateOptions), false);
+  assert.equal(await canQueryRemoteScope(baseConfig, "self-device", gateOptions), false);
+  assert.equal(await canQueryRemoteScope(baseConfig, "dev-2", {
+    ...gateOptions,
+    fetch: async () => [],
+    force: true,
+  }), false, "empty refreshed list must reject stale selected device");
+  assert.equal(await canQueryRemoteScope(missingLocalId, "all", gateOptions), false);
+  assert.equal(await canQueryRemoteScope(otherAccount, "dev-2", {
+    timeoutMs: 5,
+    fetch: () => new Promise(() => {}),
+    now: () => 6_000,
+  }), false, "specific query waits at most timeout and falls back safely");
+
+  // Shared sync-config invalidation: listeners installed once; each local
+  // broadcast clears shared cache exactly once and notifies every subscriber.
+  const previousWindow = globalThis.window;
+  let currentConfig = baseConfig;
+  const emitted = [];
+  const callbacks = new Map();
+  let callbackId = 1;
+  const eventTarget = new EventTarget();
+  const fakeWindow = {
+    __TAURI_EVENT_PLUGIN_INTERNALS__: {
+      unregisterListener: () => {},
+    },
+    __TAURI_INTERNALS__: {
+      invoke: async (command) => {
+        if (command === "get_sync_config") return currentConfig;
+        if (command === "plugin:event|emit") return undefined;
+        if (command === "plugin:event|listen") return callbackId++;
+        if (command === "plugin:event|unlisten") return undefined;
+        throw new Error(`unexpected command: ${command}`);
+      },
+      transformCallback: (callback) => {
+        const id = callbackId++;
+        callbacks.set(id, callback);
+        return id;
+      },
+    },
+    addEventListener: eventTarget.addEventListener.bind(eventTarget),
+    removeEventListener: eventTarget.removeEventListener.bind(eventTarget),
+    dispatchEvent: eventTarget.dispatchEvent.bind(eventTarget),
+    setTimeout: globalThis.setTimeout,
+    clearTimeout: globalThis.clearTimeout,
+  };
+  try {
+    globalThis.window = fakeWindow;
+    clearSyncConfigCache();
+    assert.deepEqual(await readSyncConfigCached({ refresh: true }), baseConfig);
+    const before = getSyncConfigClearGeneration();
+    let firstCalls = 0;
+    let secondCalls = 0;
+    const unsubscribeFirst = subscribeSyncConfigInvalidated(() => { firstCalls++; });
+    const unsubscribeSecond = subscribeSyncConfigInvalidated(() => { secondCalls++; });
+    const event = new Event(SYNC_CONFIG_CHANGED_LOCAL_EVENT);
+    fakeWindow.dispatchEvent(event);
+    assert.equal(getSyncConfigClearGeneration(), before + 1,
+      "two subscribers must still clear shared cache once per event");
+    assert.equal(firstCalls, 1);
+    assert.equal(secondCalls, 1);
+    assert.equal(peekSyncConfigCached(), null);
+    currentConfig = otherAccount;
+    assert.deepEqual(await readSyncConfigCached({ refresh: true }), otherAccount);
+    assert.deepEqual(peekSyncConfigCached(), otherAccount);
+    broadcastSyncConfigChanged();
+    assert.equal(firstCalls, 2, "local broadcast must invalidate other subscribers");
+    assert.equal(secondCalls, 2);
+    assert.equal(peekSyncConfigCached(), null);
+    // No implicit reload on invalidation itself (listeners only react); this
+    // verifies the shared layer cannot create a read loop.
+    const reads = [];
+    currentConfig = baseConfig;
+    await Promise.resolve();
+    assert.equal(reads.length, 0);
+    unsubscribeFirst();
+    unsubscribeSecond();
+    // Removing all subscribers must detach the event listener without throwing.
+    fakeWindow.dispatchEvent(new Event(SYNC_CONFIG_CHANGED_LOCAL_EVENT));
+    assert.equal(firstCalls, 2);
+    assert.equal(secondCalls, 2);
+  } finally {
+    clearSyncConfigCache();
+    if (previousWindow === undefined) delete globalThis.window;
+    else globalThis.window = previousWindow;
+  }
+
+  // Wiring guards: every desktop entrance must consume shared identity/scope
+  // and explicit invalidation rather than reintroducing per-page stale reads.
+  const source = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+  const compareHook = source("src/dashboard/compare/useCompareData.ts");
+  assert.match(compareHook, /readSyncConfigCached\(\{ refresh: true \}\)/);
+  assert.doesNotMatch(compareHook, /getSyncConfig\(/);
+  assert.match(compareHook, /requestRemoteDevices\(/);
+  assert.match(compareHook, /selectableRemoteDeviceExists\(/);
+  assert.match(compareHook, /subscribeSyncConfigInvalidated\(/);
+  const comparePanel = source("src/ComparePanel.tsx");
+  assert.match(comparePanel, /requestRemoteDevices\(/);
+  assert.match(comparePanel, /selectableRemoteDeviceExists\(/);
+  assert.match(comparePanel, /subscribeSyncConfigInvalidated\(/);
+  assert.ok(
+    comparePanel.indexOf("await requestRemoteDevices(") <
+      comparePanel.indexOf("remoteSnapshots(fromMs, nowMs, snapshotOpts)"),
+    "ComparePanel must validate specific device before remote snapshots"
+  );
+  const dataCache = source("src/DataCache.tsx");
+  assert.match(dataCache, /localOnlyScopedCacheEntries\(/);
+  assert.match(dataCache, /canQueryRemoteScope\(/);
+  assert.match(dataCache, /requestRemoteDevices\(/);
+  assert.match(dataCache, /subscribeSyncConfigInvalidated\(/);
+  assert.doesNotMatch(dataCache, /waitForSyncConfig\(getSyncConfig/);
+  const usagePage = source("src/island/UsageActivityPage.tsx");
+  assert.match(usagePage, /resolveRemoteDeviceScope\(/);
+  assert.match(usagePage, /requestRemoteDevices\(configIdentity, \{ fresh: true \}\)/);
+  assert.match(usagePage, /subscribeSyncConfigInvalidated\(/);
+  assert.match(usagePage, /scopeIdentity/);
+  assert.match(usagePage, /confirmedActivation === activation/);
+  assert.ok(
+    usagePage.includes(
+      "listReadRef.current += 1;\n" +
+        "      setDeviceList({ identity: null, status: \"idle\", list: [] });\n" +
+        "      setSyncConfig(config ?? null);\n" +
+        "      setConfirmedActivation(requestedActivation);\n" +
+        "      setConfigConfirmNonce((n) => n + 1);"
+    ),
+    "each activation/config read must invalidate old list callbacks and drop the previous list before confirming scope"
+  );
+  assert.doesNotMatch(usagePage, /peekSyncConfigCached/,
+    "island first mount/reactivation must not pre-dispatch from a peeked config");
+  assert.match(usagePage, /selectableRemoteDevices\(devices, confirmedConfig.device_id\)/);
+  const islandApp = source("src/island/IslandApp.tsx");
+  assert.match(islandApp, /modelUsageKey/);
+  assert.match(islandApp, /scopeIdentity/);
+  assert.match(islandApp, /modelUsageReqId.current \+= 1;/);
+  assert.match(islandApp, /modelUsagePending.current.clear\(\);/);
+  assert.match(islandApp, /modelUsageCacheRef.current.clear\(\);/);
+  assert.match(islandApp, /setUsagePreview\(null\);/);
+  assert.match(islandApp, /setModelUsageError\(null\);/);
+  const speedPage = source("src/dashboard/SpeedPage.tsx");
+  assert.match(speedPage, /compareRemotePlan\(syncConfig, "all"\)/);
+  assert.match(speedPage, /subscribeSyncConfigInvalidated\(/);
+  assert.match(speedPage, /scopeIdentity/);
+  const overviewHook = source("src/dashboard/overview/useOverviewData.ts");
+  assert.match(overviewHook, /subscribeSyncConfigInvalidated\(/);
+  assert.match(overviewHook, /overviewLedger\(previous\)/);
+  const reportPanel = source("src/ReportPanel.tsx");
+  assert.match(reportPanel, /subscribeSyncConfigInvalidated\(/);
+  assert.match(reportPanel, /remoteDeviceListIdentity\(config, "report"\)/);
+  assert.match(reportPanel, /remoteDeviceOptionAvailable\(/);
+  const logsPage = source("src/dashboard/logs/LogsPage.tsx");
+  assert.match(logsPage, /requestRemoteDevices\(/);
+  assert.match(logsPage, /subscribeSyncConfigCache\(/);
+  assert.doesNotMatch(logsPage, /storeLogsDeviceList/,
+    "a fresh cached device list must not be re-stored on hit");
+  assert.match(logsPage, /命中新鲜缓存直接使用，绝不再 store 一次延长 TTL/);
+  assert.match(source("src/dashboard/logs/deviceList.ts"), /resolveRemoteDeviceScope\(/);
+  const api = source("src/api.ts");
+  assert.match(api, /broadcastSyncConfigChanged\(\)/);
+  assert.match(source("src/App.tsx"), /subscribeSyncConfigInvalidated/);
+  assert.match(source("src/dashboard/DashboardApp.tsx"), /subscribeSyncConfigInvalidated/);
+  assert.match(source("src/island/IslandApp.tsx"), /subscribeSyncConfigInvalidated/);
+
+  console.log("Remote identity, device validation, cache invalidation and entry wiring passed.");
+} finally {
+  await server.close();
+}

@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { broadcastSyncConfigChanged } from "./syncConfigEvents";
 import type {
   AccountsState,
   AccountMeta,
@@ -231,18 +232,23 @@ export async function getSyncConfig(): Promise<SyncConfig> {
   }
 }
 
-export function recoverSyncConfig(): Promise<boolean> {
-  return invoke<boolean>("recover_sync_config");
+export async function recoverSyncConfig(): Promise<boolean> {
+  const recovered = await invoke<boolean>("recover_sync_config");
+  broadcastSyncConfigChanged();
+  return recovered;
 }
 
 export async function setSyncConfig(config: SyncConfig): Promise<void> {
   await invoke("set_sync_config", { config });
+  broadcastSyncConfigChanged();
 }
 
 export async function registerDevice(
   req: RegisterRequest
 ): Promise<SyncConfig> {
-  return invoke<SyncConfig>("register_device", { req });
+  const config = await invoke<SyncConfig>("register_device", { req });
+  broadcastSyncConfigChanged();
+  return config;
 }
 
 export async function syncNow(): Promise<SyncOutcome> {
@@ -251,6 +257,7 @@ export async function syncNow(): Promise<SyncOutcome> {
 
 export async function disconnectDevice(): Promise<void> {
   await invoke("disconnect_device");
+  broadcastSyncConfigChanged();
 }
 
 export async function remoteUsage(
@@ -431,7 +438,7 @@ export async function cleanupServer(
   deviceId?: string,
   days?: number
 ): Promise<CleanupResult> {
-  return invoke<CleanupResult>("cleanup_server", {
+  const result = await invoke<CleanupResult>("cleanup_server", {
     req: {
       master_token: masterToken,
       action,
@@ -439,6 +446,8 @@ export async function cleanupServer(
       days: days ?? 0,
     },
   });
+  broadcastSyncConfigChanged();
+  return result;
 }
 
 export async function mergeDevices(
@@ -446,13 +455,15 @@ export async function mergeDevices(
   sourceDeviceId: string,
   targetDeviceId: string
 ): Promise<MergeResult> {
-  return invoke<MergeResult>("merge_devices", {
+  const result = await invoke<MergeResult>("merge_devices", {
     req: {
       master_token: masterToken,
       source_device_id: sourceDeviceId,
       target_device_id: targetDeviceId,
     },
   });
+  broadcastSyncConfigChanged();
+  return result;
 }
 
 export async function renameDevice(
@@ -460,13 +471,15 @@ export async function renameDevice(
   deviceId: string,
   deviceName: string
 ): Promise<RenameResult> {
-  return invoke<RenameResult>("rename_device", {
+  const result = await invoke<RenameResult>("rename_device", {
     req: {
       master_token: masterToken,
       device_id: deviceId,
       device_name: deviceName,
     },
   });
+  broadcastSyncConfigChanged();
+  return result;
 }
 
 export async function setAutoCleanup(

@@ -1,3 +1,4 @@
+import { subscribeSyncConfigInvalidated } from "./dashboard/syncConfig";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { NowProvider } from "./nowClock";
@@ -55,6 +56,8 @@ const StatsPanel = lazy(() => import("./StatsPanel").then(m => ({ default: m.Sta
 const SettingsPanel = lazy(() => import("./SettingsPanel").then(m => ({ default: m.SettingsPanel })));
 
 export default function App() {
+  useEffect(() => subscribeSyncConfigInvalidated(() => {}), []);
+
   const { locale, setLocale, t } = useI18n();
   const shown = useFirstShow();
   const [view, setView] = useState<View>("stats");

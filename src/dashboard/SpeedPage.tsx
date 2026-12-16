@@ -90,7 +90,12 @@ import {
 import {
   peekSyncConfigCached,
   readSyncConfigCached,
+  subscribeSyncConfigInvalidated,
 } from "./syncConfig";
+import {
+  compareRemotePlan,
+  remoteDeviceListIdentity,
+} from "./remoteScope";
 
 /** 时间档位（后端 days 参数：今日 = 0 由后端同刻定界，其余 = 滚动窗口） */
 type SpeedDays = "today" | "7d" | "30d" | "90d";
@@ -572,28 +577,65 @@ export function SpeedPage() {
   // 五个 setter（stats / remoteFailed / updatedAt / error / loading）全覆盖
   const requestSeq = useRef(0);
 
-  // 同步配置读一次（共享缓存，失败静默按未启用处理）；本页不订阅实时变化
+  // 同步配置每次失效/手动刷新重读；只留下最新一次读取结果。
+  const syncReadRef = useRef(0);
+  const syncIdentityRef = useRef<string | null>(null);
+  const [syncNonce, setSyncNonce] = useState(0);
+  const [configRefreshNonce, setConfigRefreshNonce] = useState(0);
   useEffect(() => {
     let cancelled = false;
-    readSyncConfigCached().then((config) => {
-      if (!cancelled) {
-        setSyncConfig(config);
-        setSyncReady(true);
+    const requestId = ++syncReadRef.current;
+    void readSyncConfigCached({ refresh: true }).then((config) => {
+      if (cancelled || requestId !== syncReadRef.current) return;
+      const nextIdentity = remoteDeviceListIdentity(config);
+      if (syncIdentityRef.current !== nextIdentity) {
+        // 身份切换/断开时立刻清掉旧身份的行，避免等待新请求时显示旧值。
+        requestSeq.current++;
+        setStats(null);
+        setRemoteFailed(false);
+        setUpdatedAt(null);
+        setError(null);
       }
+      syncIdentityRef.current = nextIdentity;
+      setSyncConfig(config);
+      setSyncReady(true);
+      setSyncNonce((n) => n + 1);
     });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [configRefreshNonce]);
 
-  const syncEnabled = !!syncConfig?.enabled && !!syncConfig.device_token;
-  // 同步未启用时「全部设备」无从取数：固定本机口径（偏好保留，重开同步后
-  // 自动恢复；总览页 effectiveScope 同款处理），分段按钮的「全部」禁用
-  const effectiveScope: ModelSpeedScope = syncEnabled ? scope : "local";
+  // 其他桌面窗口保存/注册/断开同步或改设备后：立即撤销旧身份数据与在途
+  // 请求，再重读一次配置；不轮询、不监听普通缓存成功事件。
+  useEffect(() => subscribeSyncConfigInvalidated(() => {
+    syncReadRef.current++;
+    requestSeq.current++;
+    syncIdentityRef.current = null;
+    setSyncConfig(null);
+    setSyncReady(false);
+    setStats(null);
+    setRemoteFailed(false);
+    setUpdatedAt(null);
+    setError(null);
+    setLoading(false);
+    setConfigRefreshNonce((n) => n + 1);
+  }), []);
+
+  const allScopeAvailable = compareRemotePlan(syncConfig, "all").useRemote;
+  // 同步未启用（或缺本机 device_id，无法可靠排除本机）时「全部设备」无从
+  // 取数：固定本机口径（偏好保留，重开同步后自动恢复）。
+  const effectiveScope: ModelSpeedScope = allScopeAvailable ? scope : "local";
+  const scopeIdentity = syncConfig
+    ? remoteDeviceListIdentity(syncConfig) ?? "local"
+    : "local";
 
   const load = useCallback(
     (resetError: boolean, silent = false) => {
       const seq = ++requestSeq.current;
+      const requestIdentity = scopeIdentity;
+      const isCurrentRequest = () =>
+        seq === requestSeq.current && requestIdentity === scopeIdentity;
       if (resetError) setError(null);
       // 静默刷新（30 秒定时）不置 loading：刷新按钮不转圈、表格与指标不压
       // 暗、不闪骨架（LogsPage 明文先例）
@@ -609,20 +651,20 @@ export function SpeedPage() {
             : getModelSpeed(DAYS_VALUE[days], effectiveScope, daysWindow(days));
       request
         .then((resp) => {
-          if (seq !== requestSeq.current) return;
+          if (!isCurrentRequest()) return;
           setStats(resp.stats);
           setRemoteFailed(resp.remoteFailed);
           setUpdatedAt(Date.now());
           setError(null);
         })
         .catch((e) => {
-          if (seq !== requestSeq.current) return;
+          if (!isCurrentRequest()) return;
           // 静默刷新失败：保留已展示数据不打断（下一次刷新自愈），只有
           // 手动 / 切档位触发的查询失败才切整页错误态
           if (!silent) setError(String(e));
         })
         .finally(() => {
-          if (seq !== requestSeq.current) return;
+          if (!isCurrentRequest()) return;
           // 无条件清 loading：静默路径从不置 true（不转圈不闪骨架），但任何
           // 「仍是最新的在途请求」完成都要把转圈态收掉——非静默请求被后续
           // 静默请求取代序号后，loading 若只由非静默路径清理会永久卡 true
@@ -630,14 +672,14 @@ export function SpeedPage() {
           setLoading(false);
         });
     },
-    [days, custom, effectiveScope]
+    [days, custom, effectiveScope, scopeIdentity]
   );
 
   // 首帧 + 档位切换即重查（load 身份随 days / effectiveScope 变化）；首帧
   // 挂在同步配置读毕之后（见 syncReady 注释）
   useEffect(() => {
     if (syncReady) load(true);
-  }, [load, syncReady]);
+  }, [load, syncReady, syncNonce]);
 
   // 30 秒自动刷新（静默）：document.hidden（主窗口关闭 = 隐藏）时跳过本轮，
   // 避免后台空转查询（LogsPage 同款约定）
@@ -676,6 +718,12 @@ export function SpeedPage() {
   function changeScope(next: ModelSpeedScope) {
     setScope(next);
     savePref(SCOPE_KEY, next);
+  }
+
+  /** 手动刷新先重读共享同步配置（跨窗失效也走同一入口），生效后再取数。 */
+  function refreshFromConfig() {
+    if (!syncReady) return;
+    setConfigRefreshNonce((n) => n + 1);
   }
 
   // 来源筛选：纯前端过滤（分组粒度几十级，不重查）
@@ -865,9 +913,9 @@ export function SpeedPage() {
                 key={value}
                 type="button"
                 onClick={() => changeScope(value)}
-                disabled={value === "all" && !syncEnabled}
+                disabled={value === "all" && !allScopeAvailable}
                 title={
-                  value === "all" && !syncEnabled
+                  value === "all" && !allScopeAvailable
                     ? t("dashboard.overview.syncDisabledHint")
                     : undefined
                 }
@@ -888,7 +936,7 @@ export function SpeedPage() {
           <button
             type="button"
             className="db-btn"
-            onClick={() => load(true)}
+            onClick={refreshFromConfig}
             disabled={loading}
             title={
               updatedAt != null
@@ -960,7 +1008,7 @@ export function SpeedPage() {
           <button
             type="button"
             className="db-btn"
-            onClick={() => load(true)}
+            onClick={refreshFromConfig}
             disabled={loading}
           >
             <RefreshIcon className={`h-3.5 w-3.5 ${loading ? "db-spin" : ""}`} />
@@ -997,7 +1045,7 @@ export function SpeedPage() {
             title={t("speed.empty")}
             hint={t("speed.emptyHint")}
             action={
-              <button type="button" className="db-btn mt-1" onClick={() => load(true)}>
+              <button type="button" className="db-btn mt-1" onClick={refreshFromConfig}>
                 {t("common.refresh")}
               </button>
             }

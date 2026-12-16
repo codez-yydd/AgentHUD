@@ -55,11 +55,9 @@ import {
   fetchTrend,
   loadFxRate,
   getQuotaHistory,
-  getSyncConfig,
   getTodayDelta,
   fetchProviderQuota,
   listProviderCredentials,
-  listRemoteDevices,
   remoteUsage,
   remoteSnapshots,
   showNotification,
@@ -108,7 +106,21 @@ import {
   parseDatedTodayDelta,
 } from "./todayDeltaCache";
 import { foldByModelStats, foldCursorModelRows } from "./modelName";
-import { compareRemotePlan, isRemoteSyncUsable } from "./dashboard/remoteScope";
+import {
+  compareRemotePlan,
+  isRemoteSyncUsable,
+  remoteDeviceListIdentity,
+  syncBaseIdentity,
+} from "./dashboard/remoteScope";
+import {
+  canQueryRemoteScope,
+  requestRemoteDevices,
+  selectableRemoteDeviceExists,
+} from "./dashboard/remoteDevices";
+import {
+  readSyncConfigCached,
+  subscribeSyncConfigInvalidated,
+} from "./dashboard/syncConfig";
 
 /**
  * 全局数据缓存层（v2：按范围缓存 + 后台定时刷新 + 展示只读）。
@@ -394,6 +406,16 @@ interface LocalCollectAgent<T extends LocalCollectSnapshot> {
 /** refreshLocalCollectRangeImpl 需要的外部依赖（组件闭包里的同步状态）。 */
 interface LocalCollectCtx {
   syncConfig: SyncConfig | null;
+  /** 发起时的同步身份世代；await 后不一致则不得回填缓存。 */
+  scopeEpoch: number;
+  isCurrent: () => boolean;
+  remoteUsage: (
+    from: number,
+    to: number,
+    bucket: TrendBucket,
+    df: string,
+    source: string | null
+  ) => Promise<RemoteUsage | null>;
   pricing: PricingConfig;
   fxRate: number;
   /** 无数据错误文案（key + 名称 → 本地化文本） */
@@ -437,8 +459,13 @@ async function refreshLocalCollectRangeImpl<T extends LocalCollectSnapshot>(
     reloadAgentQuota,
   } = agent;
   // 同步段（await 之前）：同 key 已在刷新则直接返回，并立刻置 refreshing
-  if (inflight.has(key)) return;
-  inflight.add(key);
+  const inflightKey = `${ctx.scopeEpoch}|${key}`;
+  if (inflight.has(inflightKey)) return;
+  inflight.add(inflightKey);
+  if (!ctx.isCurrent()) {
+    inflight.delete(inflightKey);
+    return;
+  }
   setCache((prev) => ({
     ...prev,
     [key]: {
@@ -469,13 +496,9 @@ async function refreshLocalCollectRangeImpl<T extends LocalCollectSnapshot>(
       );
     }
     if (source && makeRemoteOnly && wantRemote && ctx.syncConfig) {
-      const opts =
-        df === "all"
-          ? { excludeDevice: ctx.syncConfig.device_id, source }
-          : { devices: df, source };
       const isSpecificRemote = df !== "all";
       tasks.push(
-        remoteUsage(from, to, bucket, opts)
+        ctx.remoteUsage(from, to, bucket, df, source)
           .then((r) => (remote = r))
           .catch((e) => {
             if (isSpecificRemote) throw e;
@@ -485,6 +508,7 @@ async function refreshLocalCollectRangeImpl<T extends LocalCollectSnapshot>(
     }
 
     await Promise.all(tasks);
+    if (!ctx.isCurrent()) return;
     const local = localBox.snapshot;
 
     // 合并本地 + 远端（与 refreshAgentRange 同款三分支；spread 本机快照以
@@ -511,7 +535,7 @@ async function refreshLocalCollectRangeImpl<T extends LocalCollectSnapshot>(
       snapshot = local;
     }
 
-    setCache((prev) =>
+    if (ctx.isCurrent()) setCache((prev) =>
       trimCustomEntries(
         {
           ...prev,
@@ -527,7 +551,7 @@ async function refreshLocalCollectRangeImpl<T extends LocalCollectSnapshot>(
       )
     );
   } catch (e) {
-    setCache((prev) =>
+    if (ctx.isCurrent()) setCache((prev) =>
       trimCustomEntries(
         {
           ...prev,
@@ -542,7 +566,7 @@ async function refreshLocalCollectRangeImpl<T extends LocalCollectSnapshot>(
       )
     );
   } finally {
-    inflight.delete(key);
+    inflight.delete(inflightKey);
     if (reloadAgentQuota) ctx.onSettled();
   }
 }
@@ -641,6 +665,54 @@ export function withoutAllScopedCacheEntries<T>(
     delete filtered[key];
   }
   return filtered ?? map;
+}
+
+/** 冷启动只恢复明确属于本机的范围缓存；all / 具体设备结果依赖同步身份与
+ * 已验证清单，不能在身份未知时从磁盘复活。 */
+export function localOnlyScopedCacheEntries<T>(
+  map: Record<string, T>
+): Record<string, T> {
+  let filtered: Record<string, T> | null = null;
+  for (const key of Object.keys(map)) {
+    if (key.startsWith("local|")) continue;
+    if (!filtered) filtered = { ...map };
+    delete filtered[key];
+  }
+  return filtered ?? map;
+}
+
+/** 上一次持久化缓存所属同步口径：仅在明确无同步时允许恢复 all|（纯本机）缓存。 */
+const SCOPED_CACHE_SCOPE_KEY = "zbar-cache-sync-scope";
+
+/** 冷启动只恢复可安全复用的范围缓存：有同步身份的会话仅保留 local|；明确
+ * 无同步的上一次会话保留 all| + local|（都是纯本机结果），具体设备一律丢弃。 */
+export function restoreScopedCacheEntries<T>(
+  map: Record<string, T>
+): Record<string, T> {
+  const lastScope = loadCache<string>(SCOPED_CACHE_SCOPE_KEY);
+  if (lastScope !== "local-only") return localOnlyScopedCacheEntries(map);
+  let filtered: Record<string, T> | null = null;
+  for (const key of Object.keys(map)) {
+    if (key.startsWith("local|") || key.startsWith("all|")) continue;
+    if (!filtered) filtered = { ...map };
+    delete filtered[key];
+  }
+  return filtered ?? map;
+}
+
+/** 冷启动清理磁盘上的不可复用范围缓存子键（all / 具体设备可能属于旧身份）。 */
+export function purgeRemoteScopedCacheKeys(
+  baseKey: string,
+  keepLocalOnlyAll = false
+): void {
+  const prefix = `${baseKey}|`;
+  for (const key of Object.keys(loadCacheByPrefix(baseKey + "|"))) {
+    if (
+      key.startsWith("local|") ||
+      (keepLocalOnlyAll && key.startsWith("all|"))
+    ) continue;
+    removeCache(prefix + key);
+  }
 }
 
 export const SYNC_CONFIG_TIMEOUT_MS = 5_000;
@@ -1063,7 +1135,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
           loadCacheByPrefix<ZaiEntry>("zbar-zai-cache|")
       );
       const migrated = LEGACY_SPEED_CACHE ? migrateSpeedEntries(raw) : raw;
-      return withoutAllScopedCacheEntries(migrated);
+      return restoreScopedCacheEntries(migrated);
     }
   );
   // Every field, including event totals, belongs to a specific Cursor login.
@@ -1075,13 +1147,13 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     }
   }, []);
   const [codexCache, setCodexCache] = useState<Record<string, AgentEntry>>(
-    () => withoutAllScopedCacheEntries(restoreAgentCache("zbar-codex-cache"))
+    () => restoreScopedCacheEntries(restoreAgentCache("zbar-codex-cache"))
   );
   const [claudeCache, setClaudeCache] = useState<Record<string, AgentEntry>>(
     () => {
       const raw = restoreAgentCache("zbar-claude-cache");
       const migrated = LEGACY_SPEED_CACHE ? migrateSpeedEntries(raw) : raw;
-      return withoutAllScopedCacheEntries(migrated);
+      return restoreScopedCacheEntries(migrated);
     }
   );
   const [kimiCache, setKimiCache] = useState<Record<string, KimiEntry>>(
@@ -1097,14 +1169,14 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
         entry.ts = 0;
       }
       const migrated = LEGACY_SPEED_CACHE ? migrateSpeedEntries(raw) : raw;
-      return withoutAllScopedCacheEntries(migrated);
+      return restoreScopedCacheEntries(migrated);
     }
   );
   // dsh 缓存：速度契约迁移不适用——zbar-dsh-cache 是本版本全新引入的键，
   // 磁盘上不可能存在旧口径速度条目（其余处理与 claude/kimi 完全一致）
   const [dshCache, setDshCache] = useState<Record<string, DshEntry>>(
     () =>
-      withoutAllScopedCacheEntries(
+      restoreScopedCacheEntries(
         stripRefreshing(
           migrateSplitCacheKey<DshEntry>("zbar-dsh-cache") ??
             loadCacheByPrefix<DshEntry>("zbar-dsh-cache|")
@@ -1115,7 +1187,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
   // 条目需要迁移，速度字段照旧由后端下发）
   const [opencodeCache, setOpencodeCache] = useState<Record<string, OpencodeEntry>>(
     () =>
-      withoutAllScopedCacheEntries(
+      restoreScopedCacheEntries(
         stripRefreshing(
           migrateSplitCacheKey<OpencodeEntry>("zbar-opencode-cache") ??
             loadCacheByPrefix<OpencodeEntry>("zbar-opencode-cache|")
@@ -1128,13 +1200,31 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     Record<string, MinimaxcodeEntry>
   >(
     () =>
-      withoutAllScopedCacheEntries(
+      restoreScopedCacheEntries(
         stripRefreshing(
           migrateSplitCacheKey<MinimaxcodeEntry>("zbar-minimaxcode-cache") ??
             loadCacheByPrefix<MinimaxcodeEntry>("zbar-minimaxcode-cache|")
         )
       )
   );
+
+  // 冷启动也清掉磁盘上的 all / 具体设备旧子键：状态只恢复 local，这里把
+  // 磁盘同样收口，避免后续换身份时这些旧结果再被任何路径读到。
+  useEffect(() => {
+    const keepLocalOnlyAll =
+      loadCache<string>(SCOPED_CACHE_SCOPE_KEY) === "local-only";
+    for (const base of [
+      "zbar-zai-cache",
+      "zbar-codex-cache",
+      "zbar-claude-cache",
+      "zbar-kimi-cache",
+      "zbar-dsh-cache",
+      "zbar-opencode-cache",
+      "zbar-minimaxcode-cache",
+    ]) {
+      purgeRemoteScopedCacheKeys(base, keepLocalOnlyAll);
+    }
+  }, []);
 
   // ===== 其他数据（持久化）=====
   const [fxRate, setFxRate] = useState<number>(
@@ -1195,8 +1285,93 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
   const [syncConfig, setSyncConfig] = useState<SyncConfig | null>(null);
   const [syncConfigReady, setSyncConfigReady] = useState(false);
   const [remoteDevices, setRemoteDevices] = useState<DeviceInfo[]>([]);
+  const [deviceListRevision, setDeviceListRevision] = useState(0);
   const syncEnabled = isRemoteSyncUsable(syncConfig);
   const pendingManualRefreshRef = useRef(false);
+  const manualConfigRetryRef = useRef(false);
+  /** 当前同步配置的同步镜像，供异步刷新在 await 后核对。 */
+  const syncConfigRef = useRef<SyncConfig | null>(null);
+  /** 配置失效 / 设备筛选切换时递增；旧世代响应不得回填缓存。 */
+  const remoteEpochRef = useRef(0);
+  const syncReadReqIdRef = useRef(0);
+
+  const clearRemoteScopedCaches = useCallback(() => {
+    setZaiCache((prev) => localOnlyScopedCacheEntries(prev));
+    setCodexCache((prev) => localOnlyScopedCacheEntries(prev));
+    setClaudeCache((prev) => localOnlyScopedCacheEntries(prev));
+    setKimiCache((prev) => localOnlyScopedCacheEntries(prev));
+    setDshCache((prev) => localOnlyScopedCacheEntries(prev));
+    setOpencodeCache((prev) => localOnlyScopedCacheEntries(prev));
+    setMinimaxcodeCache((prev) => localOnlyScopedCacheEntries(prev));
+    setCopilotCache((prev) => localOnlyScopedCacheEntries(prev));
+    setGeminiCache((prev) => localOnlyScopedCacheEntries(prev));
+    // 同步身份变化立刻作废依赖远端合并的增量请求，不能让事件与 React
+    // 重渲染之间到达的旧响应再写回状态。
+    accountTodayDeltasReqId.current += 1;
+    accountTodayDeltasDayStartRef.current = null;
+    accountAnchorsRef.current = null;
+    setAccountTodayDeltas({});
+    agentQuotaReqId.current += 1;
+    agentQuotaDayStartRef.current = null;
+    setAgentQuotaDeltas({});
+  }, []);
+
+  const applySyncConfig = useCallback((cfg: SyncConfig | null) => {
+    syncConfigRef.current = cfg;
+    // 成功后清零手动重试标记；失败/超时保留标记，避免手动刷新后反复重读。
+    if (cfg) manualConfigRetryRef.current = false;
+    setSyncConfig(cfg);
+    setSyncConfigReady(true);
+    setDeviceFilter((previous) =>
+      normalizeDeviceFilterForConfig(cfg, previous)
+    );
+  }, []);
+
+  const readSyncConfig = useCallback((): Promise<SyncConfig | null> => {
+    const requestId = ++syncReadReqIdRef.current;
+    return readSyncConfigCached({ refresh: true }).then((cfg) => {
+      if (requestId !== syncReadReqIdRef.current) return null;
+      const result = cfg ?? null;
+      applySyncConfig(result);
+      return result;
+    });
+  }, [applySyncConfig]);
+
+  // 记录本次缓存口径供下一次冷启动判定能否安全恢复 all| 本机缓存。
+  useEffect(() => {
+    if (!syncConfigReady) return;
+    saveCache(
+      SCOPED_CACHE_SCOPE_KEY,
+      isRemoteSyncUsable(syncConfigRef.current) ? "sync" : "local-only"
+    );
+  }, [syncConfigReady, syncConfig]);
+
+
+  /** 所有范围刷新共用的远端查询闸门：all/local 不等待清单；具体设备先等
+   * 当前身份清单（最多 5 秒）并用 selectableRemoteDevices 验证，未通过不
+   * 发 remote_usage。epoch 变化后旧等待结果/响应全部作废。 */
+  const queryRemoteUsage = useCallback(
+    async (
+      config: SyncConfig | null,
+      df: string,
+      epoch: number,
+      from: number,
+      to: number,
+      bucket: TrendBucket,
+      source?: string
+    ): Promise<RemoteUsage | null> => {
+      if (!config || epoch !== remoteEpochRef.current) return null;
+      const allowed = await canQueryRemoteScope(config, df);
+      if (epoch !== remoteEpochRef.current) return null;
+      if (!allowed) return null;
+      const opts =
+        df === "all"
+          ? { excludeDevice: config.device_id, ...(source ? { source } : {}) }
+          : { devices: df, ...(source ? { source } : {}) };
+      return remoteUsage(from, to, bucket, opts);
+    },
+    []
+  );
 
   // ===== 通用凭证缓存（挂点：内存缓存 + 事件失效刷新，不实现轮询）=====
   // 只缓存掩码元数据且不进 localStorage——凭证属敏感数据，按需从后端拉取。
@@ -1549,10 +1724,13 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
       bucket: TrendBucket
     ) => {
       if (!syncConfigReady) return;
-      const remotePlan = compareRemotePlan(syncConfig, df);
+      const epoch = remoteEpochRef.current;
+      const config = syncConfig;
+      const remotePlan = compareRemotePlan(config, df);
       if (remotePlan.resetToLocal) return;
-      if (zaiInflight.current.has(key)) return; // 同范围已在刷新，跳过
-      zaiInflight.current.add(key);
+      const inflightKey = `${epoch}|${key}`;
+      if (zaiInflight.current.has(inflightKey)) return; // 同范围已在刷新，跳过
+      zaiInflight.current.add(inflightKey);
       setZaiCache((prev) => ({
         ...prev,
         [key]: { ...(prev[key] ?? EMPTY_ZAI), refreshing: true },
@@ -1576,16 +1754,12 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
             fetchTrend(from, to, bucket).then((t) => (localTrend = t))
           );
         }
-        if (wantRemote && syncConfig) {
+        if (wantRemote && config) {
           // source 固定 zcode：服务端不传 source 会合并全部来源，
           // 其他设备上传的 Codex 数据会混入 Z.ai 口径并在汇总页重复计数
-          const opts =
-            df === "all"
-              ? { excludeDevice: syncConfig.device_id, source: "zcode" }
-              : { devices: df, source: "zcode" };
           const isSpecificRemote = df !== "all";
           tasks.push(
-            remoteUsage(from, to, bucket, opts)
+            queryRemoteUsage(config, df, epoch, from, to, bucket, "zcode")
               .then((r) => (remote = r))
               .catch((e) => {
                 if (isSpecificRemote) throw e;
@@ -1595,6 +1769,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
         }
 
         await Promise.all(tasks);
+        if (epoch !== remoteEpochRef.current) return;
 
         // 合并本地 + 远端
         let stats: Stats | null;
@@ -1618,7 +1793,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
           trend = localTrend;
         }
 
-        setZaiCache((prev) =>
+        if (epoch === remoteEpochRef.current) setZaiCache((prev) =>
           trimCustomEntries(
             {
               ...prev,
@@ -1636,7 +1811,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
           )
         );
       } catch (e) {
-        setZaiCache((prev) =>
+        if (epoch === remoteEpochRef.current) setZaiCache((prev) =>
           trimCustomEntries(
             {
               ...prev,
@@ -1651,12 +1826,12 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
           )
         );
       } finally {
-        zaiInflight.current.delete(key);
+        zaiInflight.current.delete(inflightKey);
       }
     },
     // 注意不含 currency：花费是双货币一次算齐的，切货币只需展示层换字段，
     // 不需要重刷数据；若把 currency 列进依赖会导致切货币触发全范围刷新风暴（UI 卡顿）
-    [syncConfig, syncConfigReady, pricing, fxRate]
+    [syncConfig, syncConfigReady, pricing, fxRate, queryRemoteUsage]
   );
 
   // Ranges may complete out of order. Only a newer request may change the
@@ -1664,13 +1839,16 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
   const cursorSequence = useRef(0);
   const cursorAccepted = useRef({ sequence: 0, period: "" });
   const refreshCursorRange = useCallback((key: string, from: number, to: number) => {
-    if (cursorInflight.current.has(key)) return;
-    cursorInflight.current.add(key);
+    const epoch = remoteEpochRef.current;
+    const inflightKey = `${epoch}|${key}`;
+    if (cursorInflight.current.has(inflightKey)) return;
+    cursorInflight.current.add(inflightKey);
     const sequence = ++cursorSequence.current;
     setCursorCache(prev => ({
       ...prev, [key]: { ...(prev[key] ?? EMPTY_CURSOR), refreshing: true },
     }));
     const finish = (snapshot: CursorSnapshot | null, error: string | null) => {
+      if (epoch !== remoteEpochRef.current) return;
       const period = snapshot?.login_period ?? "";
       const accepted = cursorAccepted.current;
       if (sequence < accepted.sequence && period !== accepted.period) return;
@@ -1684,7 +1862,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     fetchCursorUsage(from, to)
       .then(data => finish(data, null), e => finish(null, String(e)))
       .finally(() => {
-        cursorInflight.current.delete(key);
+        cursorInflight.current.delete(inflightKey);
         scheduleAgentQuotaReload();
       });
   }, [scheduleAgentQuotaReload]);
@@ -1720,10 +1898,13 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     ) => {
       const { source, label, fetchLocal, inflight, setCache } = agent;
       if (!syncConfigReady) return;
-      const remotePlan = compareRemotePlan(syncConfig, df);
+      const epoch = remoteEpochRef.current;
+      const config = syncConfig;
+      const remotePlan = compareRemotePlan(config, df);
       if (remotePlan.resetToLocal) return;
-      if (inflight.has(key)) return;
-      inflight.add(key);
+      const inflightKey = `${epoch}|${key}`;
+      if (inflight.has(inflightKey)) return;
+      inflight.add(inflightKey);
       setCache((prev) => ({
         ...prev,
         [key]: { ...(prev[key] ?? EMPTY_AGENT), refreshing: true },
@@ -1750,14 +1931,10 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
               })
           );
         }
-        if (wantRemote && syncConfig) {
-          const opts =
-            df === "all"
-              ? { excludeDevice: syncConfig.device_id, source }
-              : { devices: df, source };
+        if (wantRemote && config) {
           const isSpecificRemote = df !== "all";
           tasks.push(
-            remoteUsage(from, to, bucket, opts)
+            queryRemoteUsage(config, df, epoch, from, to, bucket, source)
               .then((r) => (remote = r))
               .catch((e) => {
                 if (isSpecificRemote) throw e;
@@ -1767,6 +1944,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
         }
 
         await Promise.all(tasks);
+        if (epoch !== remoteEpochRef.current) return;
         const local = localBox.snapshot;
 
         // 合并本地 + 远端（与 z.ai 同款三分支）
@@ -1790,7 +1968,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
           snapshot = local;
         }
 
-        setCache((prev) =>
+        if (epoch === remoteEpochRef.current) setCache((prev) =>
           trimCustomEntries(
             {
               ...prev,
@@ -1808,7 +1986,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
           )
         );
       } catch (e) {
-        setCache((prev) =>
+        if (epoch === remoteEpochRef.current) setCache((prev) =>
           trimCustomEntries(
             {
               ...prev,
@@ -1823,11 +2001,11 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
           )
         );
       } finally {
-        inflight.delete(key);
+        inflight.delete(inflightKey);
         scheduleAgentQuotaReload();
       }
     },
-    [syncConfig, syncConfigReady, pricing, fxRate, scheduleAgentQuotaReload]
+    [syncConfig, syncConfigReady, pricing, fxRate, scheduleAgentQuotaReload, queryRemoteUsage]
   );
 
   const [codexLive, fetchLocalCodex] = useLoginUsage(fetchCodexUsage);
@@ -1917,9 +2095,15 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
       bucket: TrendBucket
     ) => {
       if (!syncConfigReady) return;
-      if (compareRemotePlan(syncConfig, df).resetToLocal) return;
+      const epoch = remoteEpochRef.current;
+      const config = syncConfig;
+      if (compareRemotePlan(config, df).resetToLocal) return;
       void refreshLocalCollectRangeImpl(agent, df, key, from, to, bucket, {
-        syncConfig,
+        syncConfig: config,
+        scopeEpoch: epoch,
+        isCurrent: () => epoch === remoteEpochRef.current,
+        remoteUsage: (f, t, b, targetDf, source) =>
+          queryRemoteUsage(config, targetDf, epoch, f, t, b, source ?? undefined),
         pricing,
         fxRate,
         noDataText: (label) =>
@@ -1927,7 +2111,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
         onSettled: scheduleAgentQuotaReload,
       });
     },
-    [syncConfig, syncConfigReady, pricing, fxRate, scheduleAgentQuotaReload]
+    [syncConfig, syncConfigReady, pricing, fxRate, scheduleAgentQuotaReload, queryRemoteUsage]
   );
 
   /**
@@ -2366,7 +2550,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
    *  回落上限）；差异：后端只读本机 quota_history、没有远端合并，前端在
    *  异常路径多了"换回本机源"这一步，两端算法本身勿单独改动。
    *  失败静默保留旧值（后端 account_quotas 的本机 today_delta 仍在兜底）。 */
-  const accountTodayScope = `${compareRemotePlan(syncConfig, "all").useRemote ? "1" : "0"}|${syncConfig?.device_id ?? ""}`;
+  const accountTodayScope = `${syncBaseIdentity(syncConfig) ?? ""}|${compareRemotePlan(syncConfig, "all").useRemote ? "1" : "0"}|${syncConfig?.device_id ?? ""}`;
   accountTodayScopeRef.current = accountTodayScope;
   const loadAccountTodayDeltas = useCallback(() => {
     if (!syncConfigReady) return;
@@ -2695,35 +2879,67 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     };
   }, [expireStaleAgentQuotaDeltas, expireStaleZaiTodayDeltas]);
 
-  // 初次加载：同步配置 + 设备列表（仅一次）
+  // 初次加载读取共享同步配置；显式保存/注册/断开/设备管理失效通知到达
+  // 时先丢弃旧身份的非本机缓存与在途结果，再重读一次（不轮询，不监听普通
+  // 缓存命中/成功读取，避免刷新循环）。
   useEffect(() => {
+    let disposed = false;
+    const invalidateAndReload = () => {
+      if (disposed) return;
+      remoteEpochRef.current += 1;
+      syncReadReqIdRef.current += 1;
+      manualConfigRetryRef.current = false;
+      syncConfigRef.current = null;
+      clearRemoteScopedCaches();
+      setRemoteDevices([]);
+      setSyncConfig(null);
+      setSyncConfigReady(false);
+      readSyncConfig();
+    };
+    readSyncConfig();
+    const unsubscribe = subscribeSyncConfigInvalidated(invalidateAndReload);
+    return () => {
+      disposed = true;
+      unsubscribe();
+      syncReadReqIdRef.current += 1;
+      remoteEpochRef.current += 1;
+    };
+  }, [clearRemoteScopedCaches, readSyncConfig]);
+
+  // 同步配置就绪/变更后：all/local 不等待设备清单；具体设备用当前身份的
+  // selectableRemoteDevices 清单（最多 5 秒）验证，失败/超时或不存在则安全
+  // 回落本机重跑，不向未验证设备发查询。
+  useEffect(() => {
+    if (!syncConfigReady) return;
+    const normalized = normalizeDeviceFilterForConfig(syncConfig, deviceFilter);
+    if (normalized !== deviceFilter) {
+      setDeviceFilter(normalized);
+      return;
+    }
+    if (!syncConfig || !isRemoteSyncUsable(syncConfig)) {
+      setRemoteDevices((prev) => (prev.length ? [] : prev));
+      return;
+    }
+    const identity = remoteDeviceListIdentity(syncConfig);
+    if (!identity) return;
     let cancelled = false;
-    const cancel = waitForSyncConfig(getSyncConfig, (cfg) => {
-      setSyncConfig(cfg);
-      setDeviceFilter((previous) =>
-        normalizeDeviceFilterForConfig(cfg, previous)
-      );
-      if (isRemoteSyncUsable(cfg)) {
-        listRemoteDevices()
-          .then((devices) => {
-            if (!cancelled) setRemoteDevices(devices);
-          })
-          .catch(() => {});
+    const epoch = remoteEpochRef.current;
+    void requestRemoteDevices(identity).then((list) => {
+      if (cancelled || epoch !== remoteEpochRef.current) return;
+      if (remoteDeviceListIdentity(syncConfigRef.current) !== identity) return;
+      setRemoteDevices(list ?? []);
+      if (
+        deviceFilter !== "all" &&
+        deviceFilter !== "local" &&
+        !selectableRemoteDeviceExists(syncConfig, deviceFilter, list)
+      ) {
+        setDeviceFilter("local");
       }
-      setSyncConfigReady(true);
     });
     return () => {
       cancelled = true;
-      cancel();
     };
-  }, []);
-
-  useEffect(() => {
-    if (!syncConfigReady) return;
-    setDeviceFilter((previous) =>
-      normalizeDeviceFilterForConfig(syncConfig, previous)
-    );
-  }, [syncConfigReady, syncConfig, deviceFilter]);
+  }, [syncConfig, syncConfigReady, deviceFilter, deviceListRevision]);
 
   const currentPreset = useCallback(() => presetRef.current, []);
   const refreshLocalPreset = useCallback((range: RangePreset) => {
@@ -2749,6 +2965,16 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     const [from, to] = resolveRange(range, customRange);
     void refreshCursorRange(rangeKey(range, customRange), from, to);
   }, [refreshCursorRange]);
+
+  const previousDeviceFilterRef = useRef(deviceFilter);
+  useEffect(() => {
+    if (previousDeviceFilterRef.current === deviceFilter) return;
+    previousDeviceFilterRef.current = deviceFilter;
+    // 设备口径切换立即让上一口径的在途响应失效，再刷新当前预设的全部来源。
+    remoteEpochRef.current += 1;
+    if (!syncConfigReady || isDocHidden()) return;
+    refreshLocalPreset(currentPreset());
+  }, [deviceFilter, syncConfigReady, refreshLocalPreset, currentPreset]);
 
   useRangeRefresh(rangesEnabled && syncConfigReady, currentPreset, refreshLocalPreset, 30_000, 500);
   useRangeRefresh(rangesEnabled, currentPreset, refreshCursorPreset, 180_000, 1_500);
@@ -2960,15 +3186,38 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
 
   // 手动刷新：刷新当前范围（z.ai + Codex + Claude + Cursor + Kimi + DSH + OpenCode
   // + MiniMax Code）一次
-  const refresh = useCallback(() => {
+  const refresh = useCallback(async () => {
     if (!syncConfigReady) {
       // 配置未就绪前先登记，避免把 all 误当本机写进缓存。
       pendingManualRefreshRef.current = true;
       return;
     }
+    const startEpoch = remoteEpochRef.current;
+    if (!syncConfig) {
+      if (!manualConfigRetryRef.current) {
+        // 每次手动刷新最多重试一次同步配置；重试期间保持 pending，成功后
+        // 的状态变化会以新闭包再进 refresh 做完整刷新。
+        manualConfigRetryRef.current = true;
+        pendingManualRefreshRef.current = true;
+        const recovered = await readSyncConfig();
+        if (startEpoch !== remoteEpochRef.current) return;
+        if (recovered) return;
+        // 仍失败/超时：消费本次重试标记，不等 React（null→null 可能无重放），
+        // 立即按当前本机口径继续刷新；下一次手动点击可再次重试配置。
+        manualConfigRetryRef.current = false;
+      } else {
+        // 本次手动点击的重试已消费；继续安全本机，下次点击可再试。
+        manualConfigRetryRef.current = false;
+      }
+    }
+    pendingManualRefreshRef.current = false;
+    // 手动刷新同时重试一次设备清单（失败/超时后共享请求已清掉在途条目）。
+    setDeviceListRevision((n) => n + 1);
     const nextFilter = normalizeDeviceFilterForConfig(syncConfig, deviceFilter);
     if (nextFilter !== deviceFilter) {
       pendingManualRefreshRef.current = true;
+      // 这次归一化本身就是本机 fallback，不能让后续 pending 再重读配置。
+      if (!syncConfig) manualConfigRetryRef.current = true;
       setDeviceFilter(nextFilter);
       return;
     }
@@ -3000,13 +3249,13 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
       if (!agentQuotaActiveRef.current) return;
       agentQuotaDeltaRefreshRef.current();
     }, 1_000);
-  }, [preset, custom, deviceFilter, trendBucket, syncConfig, syncConfigReady, refreshZaiRange, refreshCodexRange, refreshClaudeRange, refreshKimiRange, refreshDshRange, refreshCopilotRange, refreshGeminiRange, refreshOpencodeRange, refreshMinimaxcodeRange, refreshCursorRange, refreshProviderQuota]);
+  }, [preset, custom, deviceFilter, trendBucket, syncConfig, syncConfigReady, refreshZaiRange, refreshCodexRange, refreshClaudeRange, refreshKimiRange, refreshDshRange, refreshCopilotRange, refreshGeminiRange, refreshOpencodeRange, refreshMinimaxcodeRange, refreshCursorRange, refreshProviderQuota, readSyncConfig]);
 
   useEffect(() => {
     if (!syncConfigReady || !pendingManualRefreshRef.current) return;
     if (normalizeDeviceFilterForConfig(syncConfig, deviceFilter) !== deviceFilter) return;
     pendingManualRefreshRef.current = false;
-    refresh();
+    void refresh();
   }, [syncConfigReady, syncConfig, deviceFilter, refresh]);
 
   const refreshQuota = useCallback(() => loadQuota(), [loadQuota]);

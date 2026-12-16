@@ -1,6 +1,52 @@
 /** 远端同步可用性/设备范围的共享纯判定（主对比页、总览页、窄对比窗共用）。 */
 import type { SyncConfig } from "../types";
 
+
+/** 只存配置的不可逆短指纹，避免把设备令牌原值写入缓存键/日志。 */
+export function tokenFingerprint(token: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < token.length; i++) {
+    hash ^= token.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+/**
+ * 同一同步服务 + 账号令牌的身份（不含本机 device_id）：远端设备/用量缓存
+ * 必须按它隔离。未启用同步或没有令牌时返回 null。
+ */
+export function syncBaseIdentity(
+  config: SyncConfig | null | undefined
+): string | null {
+  if (!isRemoteSyncUsable(config)) return null;
+  return `sync|${encodeURIComponent((config?.server_url ?? "").trim())}|${tokenFingerprint(
+    config?.device_token ?? ""
+  )}`;
+}
+
+/**
+ * 同步配置的完整身份（服务 + 令牌指纹 + 本机 device_id）。设备列表与
+ * 查询范围（all 排除本机）都依赖它；仍然不包含令牌原文。
+ */
+export function remoteDeviceListIdentity(
+  config: SyncConfig | null | undefined,
+  namespace = "devices"
+): string | null {
+  const base = syncBaseIdentity(config);
+  if (!base) return null;
+  return `${namespace}|${base}|${encodeURIComponent(config?.device_id ?? "")}`;
+}
+
+/** 当前配置是否是某条已确认设备列表所属的同一同步身份。 */
+export function sameRemoteDeviceListIdentity(
+  expected: string | null,
+  config: SyncConfig | null | undefined,
+  namespace = "devices"
+): boolean {
+  return expected != null && remoteDeviceListIdentity(config, namespace) === expected;
+}
+
 /** 同步基础可用（已启用且有设备 token）；具体设备筛选不依赖本机 device_id。 */
 export function isRemoteSyncUsable(
   config: SyncConfig | null | undefined

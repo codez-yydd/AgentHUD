@@ -1,3 +1,4 @@
+import { subscribeSyncConfigInvalidated } from "../dashboard/syncConfig";
 /** 灵动岛外壳：收起胶囊 / 展开面板 / 标签导航 / 右键菜单 / 主题 / 事件桥 */
 
 import {
@@ -569,6 +570,8 @@ export default function IslandApp() {
   const todayUsageSeqRef = useRef(0);
   const [modelUsage, setModelUsage] = useState<ModelUsageOverview | null>(null);
   const [modelUsageDevice, setModelUsageDevice] = useState<string | null>(null);
+  /** 当前 modelUsage 所属的「同步身份 + 设备」键；换号/切设备时门控旧数据。 */
+  const [modelUsageKey, setModelUsageKey] = useState<string | null>(null);
   const [modelUsageRange, setModelUsageRange] = useState<ModelUsageRange>("today");
   const [modelUsageLoading, setModelUsageLoading] = useState(false);
   const [modelUsageError, setModelUsageError] = useState<string | null>(null);
@@ -579,6 +582,22 @@ export default function IslandApp() {
     preview?: Promise<ModelUsageOverview>;
   }>());
   const [usagePreview, setUsagePreview] = useState<ModelUsageOverview | null>(null);
+  const [usagePreviewKey, setUsagePreviewKey] = useState<string | null>(null);
+
+  // 同步配置/设备写入失效：面板是否正在用量页都不能保留上一身份的结果。
+  // 立即清 usage 缓存、在途记录、预览、错误并推进请求代数，旧响应无法回填。
+  useEffect(() => subscribeSyncConfigInvalidated(() => {
+    modelUsageReqId.current += 1;
+    modelUsagePending.current.clear();
+    modelUsageCacheRef.current.clear();
+    setModelUsage(null);
+    setModelUsageDevice(null);
+    setModelUsageKey(null);
+    setUsagePreview(null);
+    setUsagePreviewKey(null);
+    setModelUsageError(null);
+    setModelUsageLoading(false);
+  }), []);
   const [weather, setWeather] = useState<WeatherState | null>(null);
   const [stocks, setStocks] = useState<StocksState | null>(null);
   const [mediaState, setMedia] = useState<MediaState>(EMPTY_MEDIA);
@@ -619,21 +638,39 @@ export default function IslandApp() {
   // 「用量」页按需拉取：仅在面板展开、位于 usage 标签且页面可见时触发；
   // 分设备、日期和档位复用最近四份快照。预览只在今日全部设备冷启动时使用。
   const loadModelUsage = useCallback(
-    async (targetRange: ModelUsageRange, device: string, force = false) => {
+    async (
+      targetRange: ModelUsageRange,
+      device: string,
+      force = false,
+      scopeIdentity = "local"
+    ) => {
       const reqId = ++modelUsageReqId.current;
-      const key = JSON.stringify([device, targetRange, new Date().toDateString()]);
+      const usageKey = `${scopeIdentity}\0${device}`;
+      const key = JSON.stringify([
+        scopeIdentity,
+        device,
+        targetRange,
+        new Date().toDateString(),
+      ]);
       const cache = modelUsageCacheRef.current;
       const pending = modelUsagePending.current;
       const cached = cache.get(key);
       setUsagePreview(null);
+      setUsagePreviewKey(null);
       setModelUsageError(null);
       if (cached) {
         setModelUsage(cached);
         setModelUsageDevice(device);
+        setModelUsageKey(usageKey);
         if (!force && !pending.has(key) && Date.now() - cached.generatedAt < USAGE_CACHE_MS) {
           setModelUsageLoading(false);
           return;
         }
+      } else {
+        // 不同同步身份/设备的旧结果立即撤下，等待新请求完成前不展示。
+        setModelUsage(null);
+        setModelUsageDevice(null);
+        setModelUsageKey(null);
       }
       setModelUsageLoading(true);
       let task = pending.get(key);
@@ -648,6 +685,7 @@ export default function IslandApp() {
         void task.preview.then((snapshot) => {
           if (reqId === modelUsageReqId.current && pending.get(key) === task && snapshot.summary.totalRequests > 0) {
             setUsagePreview(snapshot);
+            setUsagePreviewKey(usageKey);
           }
         }).catch(() => { /* 完整查询负责错误提示 */ });
       }
@@ -656,10 +694,11 @@ export default function IslandApp() {
         if (reqId !== modelUsageReqId.current) return;
         setModelUsage(res);
         setModelUsageDevice(device);
+        setModelUsageKey(usageKey);
         cache.delete(key);
         if (!res.failedSources.length) {
           cache.set(key, res);
-          if (cache.size > 4) cache.delete(cache.keys().next().value!);
+          if (cache.size > 8) cache.delete(cache.keys().next().value!);
         }
       } catch (err) {
         if (reqId !== modelUsageReqId.current) return;
@@ -668,6 +707,7 @@ export default function IslandApp() {
         if (pending.get(key) === task) pending.delete(key);
         if (reqId === modelUsageReqId.current) {
           setUsagePreview(null);
+          setUsagePreviewKey(null);
           setModelUsageLoading(false);
         }
       }
@@ -1540,8 +1580,10 @@ export default function IslandApp() {
     modelUsageCacheRef.current.clear();
     modelUsagePending.current.clear();
     setUsagePreview(null);
+    setUsagePreviewKey(null);
     setModelUsage(null);
     setModelUsageDevice(null);
+    setModelUsageKey(null);
     setModelUsageLoading(false);
     setModelUsageError(null);
   }, [panelMounted]);
@@ -3513,7 +3555,9 @@ export default function IslandApp() {
             currency={todayUsage?.currency === "USD" ? "usd" : "cny"}
             data={modelUsage}
             dataDevice={modelUsageDevice}
+            dataKey={modelUsageKey}
             preview={usagePreview}
+            previewKey={usagePreviewKey}
             range={modelUsageRange}
             loading={modelUsageLoading}
             error={modelUsageError}

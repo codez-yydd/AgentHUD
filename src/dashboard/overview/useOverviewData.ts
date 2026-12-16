@@ -87,6 +87,7 @@ import { compareRemotePlan, isRemoteSyncUsable } from "../remoteScope";
 import {
   peekSyncConfigCached,
   readSyncConfigCached,
+  subscribeSyncConfigInvalidated,
 } from "../syncConfig";
 import {
   QUOTA_LOOKBACK_DAYS,
@@ -850,6 +851,18 @@ export function useOverviewData(visibility: AgentVisibility, showQuota: boolean)
       dispose?.();
     };
   }, []);
+
+  // 同步配置保存/注册/断开/设备管理写入后：立即去掉旧身份的远端合并
+  // （保留本机聚合），作废在途请求并重读一次共享配置；只响应显式失效事件。
+  useEffect(() => subscribeSyncConfigInvalidated(() => {
+    reqIdRef.current++;
+    setSyncConfig(null);
+    setSyncReady(false);
+    setData((previous) => (previous ? overviewLedger(previous) : previous));
+    setRemotePending(false);
+    setError(null);
+    setNonce((n) => n + 1);
+  }), []);
 
   // 每次挂载和手动刷新重新核对登录。范围切换只做视图切片。
   useEffect(() => {

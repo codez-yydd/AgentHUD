@@ -1,3 +1,4 @@
+import { subscribeSyncConfigInvalidated } from "./syncConfig";
 /**
  * 主窗口（Dashboard）应用壳：平台差异由 db-shell--mac / db-shell--win
  * 修饰类表达（两侧结构都渲染在 DOM 里，CSS 决定显示哪一套）——
@@ -286,6 +287,8 @@ function SidebarShellTop() {
 }
 
 export function DashboardApp() {
+  useEffect(() => subscribeSyncConfigInvalidated(() => {}), []);
+
   const { locale, setLocale, t } = useI18n();
   // Task reminders deep-link into the Sessions tab, including on cold start.
   const [route, setView] = useState<View | "tasks" | TaskReminder>("overview");

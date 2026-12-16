@@ -18,6 +18,8 @@
  * 缓存只存在于本窗口的 JS 模块内存里，不落盘；进程退出即失效。
  */
 import { getSyncConfig } from "../api";
+import { subscribeSyncConfigChanged } from "../syncConfigEvents";
+import { clearRemoteDevicesCache } from "./remoteDevices";
 import type { SyncConfig } from "../types";
 
 /** 配置等待上限：超时按「未启用同步」处理（不卡首屏） */
@@ -141,4 +143,39 @@ export function readSyncConfigCached(
         );
       });
   });
+}
+
+/**
+ * 订阅同步配置/设备管理的跨窗失效通知：每个事件在本窗口只清一次共享配置
+ * 缓存，再通知页面重读。只由显式写入广播触发，不监听普通缓存命中/成功
+ * 读取，因此不会形成刷新环。返回取消订阅函数。
+ */
+const invalidationListeners = new Set<(local: boolean) => void>();
+let invalidationStop: (() => void) | null = null;
+
+export function subscribeSyncConfigInvalidated(
+  listener: (local: boolean) => void
+): () => void {
+  invalidationListeners.add(listener);
+  if (!invalidationStop) {
+    invalidationStop = subscribeSyncConfigChanged((local) => {
+      clearSyncConfigCache();
+      // 设备改名/合并/清理后旧清单与旧设备名也不能复用。
+      clearRemoteDevicesCache();
+      for (const current of [...invalidationListeners]) {
+        try {
+          current(local);
+        } catch {
+          /* 单个页面失败不影响其他订阅方 */
+        }
+      }
+    });
+  }
+  return () => {
+    invalidationListeners.delete(listener);
+    if (invalidationListeners.size === 0 && invalidationStop) {
+      invalidationStop();
+      invalidationStop = null;
+    }
+  };
 }

@@ -28,7 +28,8 @@ import { AlertBanner } from "../layout";
 import { DropdownMenu } from "../DropdownMenu";
 import { Card, PageTitleWithDesc, Skeleton } from "./primitives";
 import { RefreshIcon } from "./icons";
-import { clearSyncConfigCache } from "./syncConfig";
+import { clearSyncConfigCache, subscribeSyncConfigInvalidated } from "./syncConfig";
+import { clearRemoteDevicesCache } from "./remoteDevices";
 import type {
   CleanupResult,
   CleanupStatus,
@@ -137,10 +138,13 @@ export function SyncPage() {
   const loadReqId = useRef(0);
   /** 配置成功写入代数：写前发出的 refreshAll 旧读在返回时作废，避免覆盖已保存状态 */
   const configWriteVersion = useRef(0);
+  const refreshAllRef = useRef<() => Promise<void>>(async () => {});
+  const configNotifyTimer = useRef<number | null>(null);
 
+  // 写入命令成功后 API 层会广播 sync-config-changed；各窗口统一清共享缓存。
+  // 这里只递增写代数，让写前发出的 refreshAll 旧读失效。
   const invalidateConfigReads = () => {
     configWriteVersion.current++;
-    clearSyncConfigCache();
   };
 
   // ---- 草稿 ----
@@ -210,6 +214,11 @@ export function SyncPage() {
   /** 全量刷新：配置重读（不走 syncConfig.ts 缓存）→ 注册则并行拉附属数据。
    *  开头清一次操作错误（刷新即重试入口）；仅最新请求收尾 loading/refreshing */
   async function refreshAll() {
+    // 显式刷新已会读到最新配置，取消刚排队的失效重读，避免本地写入双刷。
+    if (configNotifyTimer.current != null) {
+      window.clearTimeout(configNotifyTimer.current);
+      configNotifyTimer.current = null;
+    }
     const reqId = ++loadReqId.current;
     const writeVersion = configWriteVersion.current;
     setRefreshing(true);
@@ -255,7 +264,9 @@ export function SyncPage() {
       const corrupt = e instanceof SyncConfigCorruptError;
       if (corrupt) {
         setConfig(null);
+        // 配置坏档不能被共享缓存/设备清单继续当作有效身份使用。
         clearSyncConfigCache();
+        clearRemoteDevicesCache();
       }
       setConfigError({ message: String(e), corrupt });
     } finally {
@@ -266,9 +277,54 @@ export function SyncPage() {
     }
   }
 
+  refreshAllRef.current = refreshAll;
+
   useEffect(() => {
     void refreshAll();
-    return () => window.clearTimeout(flashTimer.current);
+    const unsubscribe = subscribeSyncConfigInvalidated((local) => {
+      // 其他桌面窗口保存/注册/断开/管理设备后，本页也重读一次；本窗操作
+      // 已由各自 handler 显式刷新/更新，避免重复拉设备表。延后一个
+      // macrotask 让本窗写入路径先推进 configWriteVersion，避免旧读回写。
+      if (local) return;
+      // 先同步作废在途读取/附属取数，再撤掉旧服务器/旧身份的设备、计数、
+      // 清理状态、弹层与已输入 master token，等待期间不能操作旧设备表。
+      loadReqId.current += 1;
+      configWriteVersion.current += 1;
+      setConfig(null);
+      setConfigError(null);
+      setDevices(null);
+      setDevicesError(null);
+      setPending(0);
+      setPing(null);
+      setCleanupStatus(null);
+      setCleanupError(null);
+      setActionError(null);
+      setFlash(null);
+      window.clearTimeout(flashTimer.current);
+      setConfirm(null);
+      setRenameTarget(null);
+      setMergeSource(null);
+      setMasterInput("");
+      setShowMaster(false);
+      setRegForm({ server_url: "", master_token: "", device_name: "" });
+      setLoading(true);
+      setRefreshing(false);
+      if (configNotifyTimer.current != null) {
+        window.clearTimeout(configNotifyTimer.current);
+      }
+      configNotifyTimer.current = window.setTimeout(() => {
+        configNotifyTimer.current = null;
+        void refreshAllRef.current();
+      }, 0);
+    });
+    return () => {
+      unsubscribe();
+      window.clearTimeout(flashTimer.current);
+      if (configNotifyTimer.current != null) {
+        window.clearTimeout(configNotifyTimer.current);
+        configNotifyTimer.current = null;
+      }
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 

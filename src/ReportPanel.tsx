@@ -81,8 +81,15 @@ import { dateLocale, type Locale } from "./i18n/locale";
 import { loadCache, saveCache, removeCache } from "./cache";
 import { DropdownMenu } from "./DropdownMenu";
 import { useLoginChange } from "./dashboard/useLoginChange";
-import { readSyncConfigCached } from "./dashboard/syncConfig";
-import { compareRemotePlan, isRemoteSyncUsable } from "./dashboard/remoteScope";
+import {
+  readSyncConfigCached,
+  subscribeSyncConfigInvalidated,
+} from "./dashboard/syncConfig";
+import {
+  compareRemotePlan,
+  isRemoteSyncUsable,
+  remoteDeviceListIdentity,
+} from "./dashboard/remoteScope";
 
 const EMPTY_PRICING: PricingConfig = { usd: {} };
 const DEVICE_LIST_TIMEOUT_MS = 5_000;
@@ -623,14 +630,7 @@ export function getOrStartDeviceListRequest(
 }
 
 function syncConfigIdentity(config: SyncConfig | null): string | null {
-  if (!config || !isRemoteSyncUsable(config)) return null;
-  let hash = 2166136261;
-  const token = config.device_token ?? "";
-  for (let i = 0; i < token.length; i++) {
-    hash ^= token.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return `${(config.server_url ?? "").trim()}\0${config.device_id ?? ""}\0${(hash >>> 0).toString(36)}`;
+  return remoteDeviceListIdentity(config, "report");
 }
 
 /** 缓存条目 → 两阶段装配的「本地」口径（花费在装配时按缓存汇率重算）。 */
@@ -1459,6 +1459,27 @@ export function ReportContent({
     setShareOpen(false);
     void load();
   }, !!agentVisibility.cursor && (deviceFilter === "all" || deviceFilter === "local"), "cursor");
+
+  // 其他桌面窗口保存/注册/断开同步或增删设备后立即作废当前报告、设备名
+  // 与在途响应，再按新身份重读一次。只响应显式失效事件，不监听普通缓存。
+  useEffect(() => subscribeSyncConfigInvalidated(() => {
+    loadReqId.current++;
+    deviceListReqIdRef.current++;
+    deviceListRequestsRef.current.clear();
+    syncIdentityRef.current = undefined;
+    deviceListIdentityRef.current = undefined;
+    displayedFilterRef.current = deviceFilter;
+    setReport(null);
+    setStale(false);
+    setRemoteDegraded(false);
+    setSyncConfig(null);
+    setRemoteDevices([]);
+    setShareOpen(false);
+    setError(null);
+    setLocalLoading(true);
+    setSyncing(deviceFilter !== "local");
+    void load();
+  }), [deviceFilter, load]);
 
   // ===== Agent 筛选（纯前端 useMemo，切换不发请求） =====
   // 筛选胶囊列表：agentVisibility 开启 ∩ 本次加载实际有数据——

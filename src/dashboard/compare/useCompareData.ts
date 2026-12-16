@@ -40,9 +40,7 @@ import type {
 import {
   getCompareTokensForAgent,
   getQuotaHistory,
-  getSyncConfig,
   listAccounts,
-  listRemoteDevices,
   remoteSnapshots,
   remoteUsage,
 } from "../../api";
@@ -53,6 +51,20 @@ import { mergeAgentQuotaSnapshots } from "../../agentQuota";
 import { useI18n } from "../../i18n";
 import type { CustomRangeValue } from "../CustomRangeMenu";
 import {
+  isRemoteSyncUsable,
+  remoteDeviceListIdentity,
+  syncBaseIdentity,
+} from "../remoteScope";
+import {
+  requestRemoteDevices,
+  selectableRemoteDeviceExists,
+} from "../remoteDevices";
+import {
+  peekSyncConfigCached,
+  readSyncConfigCached,
+  subscribeSyncConfigInvalidated,
+} from "../syncConfig";
+import {
   COMPARE_AGENTS,
   LOCAL_COMPARE_SOURCE,
   agentColorOf,
@@ -62,7 +74,6 @@ import {
   compareRemotePlan,
   compareWindows,
   historyStartMs,
-  isRemoteSyncUsable,
   mergeQuotaSnapshots,
   selectedWindow,
   remoteSourceOf,
@@ -76,9 +87,6 @@ import {
   type QuotaTimeline,
   type TokenComparison,
 } from "./model";
-
-/** 同步配置等待上限：超时按「未启用同步」回退本地口径单次加载（不卡首屏） */
-const SYNC_CONFIG_TIMEOUT_MS = 5000;
 
 /** 缓存新鲜期：超过则在后台静默刷新（不阻塞界面，完成后替换数据） */
 const CACHE_FRESH_MS = 60_000;
@@ -166,6 +174,8 @@ interface Generation {
 type LocalTotalsCache = {
   at: number;
   customKey: string;
+  /** 服务地址 + 令牌指纹；跨同步身份不复用本机 Token 汇总缓存。 */
+  identity: string;
   totals: Generation["localTotals"];
 };
 let localCache: LocalTotalsCache | null = null;
@@ -369,8 +379,12 @@ export function useCompareData(
       const isCurrent = () => gen === genRef.current;
 
       const now = Date.now();
+      // 同步配置与本地阶段并行读取；共享缓存自带 5 秒超时和失败兜底。
+      const syncPromise = readSyncConfigCached({ refresh: true });
+      const cacheIdentity = syncBaseIdentity(peekSyncConfigCached() ?? undefined) ?? "";
       const cached = !manual && (deviceFilter === "all" || deviceFilter === "local") &&
-        localCache && localCache.customKey === customKey &&
+        localCache && localCache.identity === cacheIdentity &&
+        localCache.customKey === customKey &&
         now >= localCache.at && now - localCache.at < CACHE_FRESH_MS &&
         new Date(now).toDateString() === new Date(localCache.at).toDateString()
         ? localCache : null;
@@ -418,32 +432,6 @@ export function useCompareData(
       setQuotaPending(true);
       setTokensPending(true);
 
-      // 同步配置与本地取数并行发起：仅远端阶段等待它（读取失败 / 超时按
-      // 「未启用同步」处理，本地口径照常出数，不卡首屏）
-      let syncTimer: number | null = null;
-      const syncPromise = Promise.race([
-        getSyncConfig().catch(() => null),
-        new Promise<null>((resolve) => {
-          syncTimer = window.setTimeout(() => resolve(null), SYNC_CONFIG_TIMEOUT_MS);
-        }),
-      ]);
-      g.cleanup = () => {
-        if (syncTimer != null) window.clearTimeout(syncTimer);
-      };
-      syncPromise.then((config) => {
-        if (syncTimer != null) window.clearTimeout(syncTimer);
-        if (!isCurrent()) return;
-        setSyncConfig(config);
-        if (isRemoteSyncUsable(config)) {
-          listRemoteDevices()
-            .then((list) => {
-              if (isCurrent()) setDevices(list);
-            })
-            .catch(() => {
-              /* 静默：设备列表读不到时筛选只留本机口径 */
-            });
-        }
-      });
 
       // ===== ① 本地：额度历史（本机）+ 本地 Token（全部窗口一次取回）=====
       const localTasks: Promise<unknown>[] = [];
@@ -504,9 +492,6 @@ export function useCompareData(
         return;
       }
       if (!isCurrent()) return;
-      if (wantLocal) {
-        localCache = { at: nowMs, customKey, totals: reusableLocalTotals(g.localTotals) };
-      }
       publish(g);
       setLastUpdatedAt(Date.now());
       setQuotaPending(!wantLocal);
@@ -517,6 +502,44 @@ export function useCompareData(
       const config = await syncPromise;
       g.cleanup = null;
       if (!isCurrent()) return;
+      setSyncConfig(config);
+      const nowIdentity = syncBaseIdentity(config) ?? "";
+      if (wantLocal) {
+        localCache = {
+          at: nowMs,
+          customKey,
+          identity: nowIdentity,
+          totals: reusableLocalTotals(g.localTotals),
+        };
+      }
+
+      const syncUsable = isRemoteSyncUsable(config);
+      const listIdentity = syncUsable ? remoteDeviceListIdentity(config) : null;
+      const specificFilter =
+        deviceFilter !== "all" && deviceFilter !== "local" ? deviceFilter : null;
+      if (listIdentity) {
+        if (specificFilter) {
+          // 具体设备必须先等当前身份清单，并用 selectableRemoteDevices 校验；
+          // 失败/超时或新清单里已不存在时安全回落本机，不能沿用旧设备名/旧数据。
+          const list = await requestRemoteDevices(listIdentity);
+          if (!isCurrent()) return;
+          if (list) setDevices(list);
+          if (!selectableRemoteDeviceExists(config, specificFilter, list)) {
+            setQuotaPending(true);
+            setTokensPending(true);
+            setDeviceFilter("local");
+            return;
+          }
+        } else {
+          // all/local 不等清单：下拉名称异步补全，不阻塞取数。
+          void requestRemoteDevices(listIdentity).then((list) => {
+            if (!isCurrent() || !list) return;
+            if (remoteDeviceListIdentity(config) !== listIdentity) return;
+            setDevices(list);
+          });
+        }
+      }
+
       const remotePlan = compareRemotePlan(config, deviceFilter);
       if (remotePlan.resetToLocal) {
         // 同步不可用（禁用/读取失败/超时）：具体设备筛选不能按空的本机口径
@@ -613,6 +636,25 @@ export function useCompareData(
     subscriptions.recheck(changed, full);
     if (full) reload();
   }, true, "quota", subscriptions.displayed);
+
+  // 配置保存/注册/断开/设备管理写入后立即作废当前代际与界面数据，
+  // 再重读一次配置；只响应显式失效广播，不监听普通缓存更新，避免刷新环。
+  useEffect(() => subscribeSyncConfigInvalidated(() => {
+    genRef.current += 1;
+    genStateRef.current?.cleanup?.();
+    genStateRef.current = null;
+    localCache = null;
+    setData(null);
+    setDevices([]);
+    setSyncConfig(null);
+    setRemotePending(false);
+    setRemoteDegraded(false);
+    setError(null);
+    setQuotaPending(true);
+    setTokensPending(true);
+    setLoading(true);
+    setNonce((n) => n + 1);
+  }), []);
 
   const display = useMemo(() => {
     if (!data || !local || !subscriptions.rows.length) return data;

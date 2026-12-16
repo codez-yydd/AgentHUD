@@ -53,7 +53,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useI18n, type MessageKey } from "../../i18n";
 import { EmptyState } from "../../layout";
 import { DropdownMenu, type DropdownOption } from "../../DropdownMenu";
-import { listRemoteDevices, selectableRemoteDevices } from "../../api";
+import { selectableRemoteDevices } from "../../api";
 import type { SyncConfig } from "../../types";
 import {
   formatCost,
@@ -91,13 +91,12 @@ import { LogTable, LogTableSkeleton } from "./LogTable";
 import { RequestDetailDrawer } from "./RequestDetailDrawer";
 import { useLogsData } from "./useLogsData";
 import {
-  LOGS_DEVICE_LIST_TIMEOUT_MS,
   cachedLogsDeviceList,
   logsDeviceListIdentity,
   resolveLogsDeviceScope,
-  storeLogsDeviceList,
   type LogsDeviceListStatus,
 } from "./deviceList";
+import { requestRemoteDevices } from "../remoteDevices";
 import {
   LOG_PAGE_SIZE,
   LOG_SOURCES,
@@ -593,10 +592,12 @@ function LogsPageContent({
   ]);
   exportContextKeyRef.current = exportContextKey;
 
-  // 远端设备清单：按同步身份隔离缓存，60 秒新鲜期内命中复用；失败/超时
-  // 安全降级为无清单（具体设备偏好回本机），手动刷新可重试。
+  // 远端设备清单：共享模块按同步身份缓存、5 秒超时并去重；失败/超时安全
+  // 降级为无清单（具体设备偏好回本机），手动刷新可重试。
   useEffect(() => {
     if (!deviceListIdentity) return;
+    let cancelled = false;
+    const reqId = ++deviceListReqRef.current;
     const cached = cachedLogsDeviceList(deviceListIdentity);
     if (cached) {
       setDeviceListState((previous) =>
@@ -607,16 +608,15 @@ function LogsPageContent({
           ? previous
           : { identity: deviceListIdentity, list: cached, status: "ready" }
       );
+      // 命中新鲜缓存直接使用，绝不再 store 一次延长 TTL。
       return;
     }
-    const reqId = ++deviceListReqRef.current;
-    let cancelled = false;
     setDeviceListState({
       identity: deviceListIdentity,
       list: [],
       status: "loading",
     });
-    const timer = window.setTimeout(() => {
+    void requestRemoteDevices(deviceListIdentity).then((list) => {
       if (
         cancelled ||
         reqId !== deviceListReqRef.current ||
@@ -624,44 +624,19 @@ function LogsPageContent({
       ) {
         return;
       }
-      deviceListReqRef.current++;
-      setDeviceListState({
-        identity: deviceListIdentity,
-        list: [],
-        status: "failed",
-      });
-    }, LOGS_DEVICE_LIST_TIMEOUT_MS);
-    listRemoteDevices()
-      .then((list) => {
-        if (
-          cancelled ||
-          reqId !== deviceListReqRef.current ||
-          deviceListIdentityRef.current !== deviceListIdentity
-        ) {
-          return;
-        }
-        window.clearTimeout(timer);
-        storeLogsDeviceList(deviceListIdentity, list);
+      // requestRemoteDevices 自己只在真实成功读取时写缓存和 TTL。
+      if (list) {
         setDeviceListState({ identity: deviceListIdentity, list, status: "ready" });
-      })
-      .catch(() => {
-        if (
-          cancelled ||
-          reqId !== deviceListReqRef.current ||
-          deviceListIdentityRef.current !== deviceListIdentity
-        ) {
-          return;
-        }
-        window.clearTimeout(timer);
+      } else {
         setDeviceListState({
           identity: deviceListIdentity,
           list: [],
           status: "failed",
         });
-      });
+      }
+    });
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
       deviceListReqRef.current++;
     };
   }, [deviceListIdentity, deviceListRetry]);
