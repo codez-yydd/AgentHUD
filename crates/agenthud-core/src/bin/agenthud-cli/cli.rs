@@ -24,7 +24,7 @@ agenthud-cli — read-only AgentHUD usage cost calculator
 
 USAGE:
   agenthud-cli cost [FILE] [--file FILE] [--jsonl] [--pricing FILE] [--fx RATE]
-  agenthud-cli usage --source codex|claude --db PATH [--from-ms N] [--to-ms N] [--pricing FILE] [--fx RATE]
+  agenthud-cli usage --source codex|claude --db PATH [--from-ms N] [--to-ms N] [--pricing FILE] [--fx RATE] [--by-model]
   agenthud-cli --help
   agenthud-cli cost --help
   agenthud-cli usage --help
@@ -120,7 +120,7 @@ const USAGE_HELP: &str = "\
 agenthud-cli usage — read-only token/cost summary from an explicitly supplied AgentHUD SQLite
 
 USAGE:
-  agenthud-cli usage --source codex|claude --db PATH [--from-ms N] [--to-ms N] [--pricing FILE] [--fx RATE]
+  agenthud-cli usage --source codex|claude --db PATH [--from-ms N] [--to-ms N] [--pricing FILE] [--fx RATE] [--by-model]
   agenthud-cli usage --help
 
 REQUIRED:
@@ -141,6 +141,15 @@ OPTIONAL:
                           price is a known zero. Pricing is looked up by model_id using the shared
                           desktop rules (case, provider prefix, '.'/'-' normalization).
   --fx RATE               Optional finite positive USD→CNY rate; adds fx_rate and cny totals/parts.
+  --by-model              Opt in to a models array grouped by the exact raw model_id. Without this
+                          flag output is unchanged and contains no model IDs. Empty/NULL model_id
+                          rows share the unlabeled \"\" bucket. Price lookup still uses the shared
+                          case/prefix/dot normalization, but differently normalized raw IDs remain
+                          separate groups. Groups sort by total_tokens descending, then model_id
+                          ascending. Empty ranges return models: []. Each object has model_id, the
+                          same scope fields as the top level (records, priced_records,
+                          unpriced_records, all five token fields, total, parts and optional cny)
+                          plus cost_share.
   -h, --help              Show this help.
 
 READ-ONLY SNAPSHOT / WAL:
@@ -174,7 +183,14 @@ OUTPUT:
   (non_cache_input, cache_read, cache_write, output). Known costs cover priced records only. If no
   record is priced (including no --pricing), total and parts are null, never zero; a real zero-price
   record is priced and yields numeric 0. --fx adds fx_rate and cny (whose total/parts are null when
-  no record is priced). The output never includes raw rows, model ids, session ids or database paths.
+  no record is priced). The default output never includes raw rows, model ids, session ids or
+  database paths. With explicit --by-model, models[].model_id exposes only the original model id;
+  raw rows, session ids and paths remain absent. Per-group cny is present with --fx even when its
+  total/parts are null. cost_share is a fraction in 0..1 of the top-level known positive USD total
+  (not a percent; multiply by 100 for percent): it is null when the group has no known price or
+  when the top-level known total is not positive, while a known zero-price group with a positive
+  denominator has cost_share 0. Group records/tokens/costs sum to the top-level totals; group
+  orders and counts stay based on the requested time range.
 
 FAILURES:
   Bad/missing arguments, unknown sources, from > to, non-integer milliseconds, unreadable or invalid
@@ -359,9 +375,7 @@ struct BatchOutput {
 }
 
 #[derive(Debug, Serialize)]
-struct UsageOutput {
-    source: String,
-    currency: &'static str,
+struct UsageScopeOutput {
     records: u64,
     priced_records: u64,
     unpriced_records: u64,
@@ -373,9 +387,27 @@ struct UsageOutput {
     total: Option<f64>,
     parts: Option<PriceCostParts>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    cny: Option<BatchCnyOutput>,
+}
+
+#[derive(Debug, Serialize)]
+struct UsageModelOutput {
+    model_id: String,
+    #[serde(flatten)]
+    summary: UsageScopeOutput,
+    cost_share: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
+struct UsageOutput {
+    source: String,
+    currency: &'static str,
+    #[serde(flatten)]
+    summary: UsageScopeOutput,
+    #[serde(skip_serializing_if = "Option::is_none")]
     fx_rate: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    cny: Option<BatchCnyOutput>,
+    models: Option<Vec<UsageModelOutput>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1023,6 +1055,14 @@ struct UsageAccumulator {
     parts: PriceCostParts,
     total_cny: f64,
     parts_cny: PriceCostParts,
+    models: Option<BTreeMap<String, UsageAccumulator>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct UsageRowCost {
+    total: f64,
+    parts: PriceCostParts,
+    cny: Option<(f64, PriceCostParts)>,
 }
 
 fn checked_add_counter(target: &mut u64, label: &str) -> Result<(), CliError> {
@@ -1084,21 +1124,6 @@ impl UsageAccumulator {
         let [raw_input, raw_output, raw_cache_read, raw_cache_write, raw_total] = normalized;
         let prompt = prompt_tokens_of(source, raw_input, raw_cache_read, raw_cache_write);
         let tokens = total_tokens_of(source, prompt, raw_output, raw_total);
-        checked_add_counter(&mut self.records, "record count")?;
-        checked_add_tokens(&mut self.total_tokens, tokens, "total_tokens")?;
-        checked_add_tokens(&mut self.input_tokens, prompt, "input_tokens")?;
-        checked_add_tokens(&mut self.output_tokens, raw_output.max(0), "output_tokens")?;
-        checked_add_tokens(
-            &mut self.cache_read_tokens,
-            raw_cache_read.max(0),
-            "cache_read_tokens",
-        )?;
-        checked_add_tokens(
-            &mut self.cache_write_tokens,
-            raw_cache_write.max(0),
-            "cache_write_tokens",
-        )?;
-
         let known = pricing.and_then(|table| {
             priced_cost_parts_for_model(
                 table,
@@ -1111,16 +1136,71 @@ impl UsageAccumulator {
                 raw_total,
             )
         });
-        if let Some((total, parts)) = known {
-            if !total.is_finite() || !parts_are_finite(&parts) {
-                return Err(CliError::data(
-                    "computed cost is not finite; database token values or prices are too large",
-                ));
+        // Price lookup and currency conversion happen exactly once per row;
+        // the same estimate is added to the top-level and model scopes.
+        let cost = match known {
+            Some((total, parts)) => {
+                if !total.is_finite() || !parts_are_finite(&parts) {
+                    return Err(CliError::data(
+                        "computed cost is not finite; database token values or prices are too large",
+                    ));
+                }
+                let cny = match fx {
+                    Some(rate) => Some(convert_cost(total, parts, rate)?),
+                    None => None,
+                };
+                Some(UsageRowCost { total, parts, cny })
             }
+            None => None,
+        };
+        self.add_scope_row(
+            prompt,
+            raw_output,
+            raw_cache_read,
+            raw_cache_write,
+            tokens,
+            cost,
+        )?;
+        if let Some(models) = &mut self.models {
+            models
+                .entry(model_id.to_string())
+                .or_default()
+                .add_scope_row(
+                    prompt,
+                    raw_output,
+                    raw_cache_read,
+                    raw_cache_write,
+                    tokens,
+                    cost,
+                )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_scope_row(
+        &mut self,
+        prompt: i64,
+        output: i64,
+        cache_read: i64,
+        cache_write: i64,
+        tokens: i64,
+        cost: Option<UsageRowCost>,
+    ) -> Result<(), CliError> {
+        checked_add_counter(&mut self.records, "record count")?;
+        checked_add_tokens(&mut self.total_tokens, tokens, "total_tokens")?;
+        checked_add_tokens(&mut self.input_tokens, prompt, "input_tokens")?;
+        checked_add_tokens(&mut self.output_tokens, output, "output_tokens")?;
+        checked_add_tokens(&mut self.cache_read_tokens, cache_read, "cache_read_tokens")?;
+        checked_add_tokens(
+            &mut self.cache_write_tokens,
+            cache_write,
+            "cache_write_tokens",
+        )?;
+        if let Some(cost) = cost {
             checked_add_counter(&mut self.priced_records, "priced record count")?;
-            add_usage_cost(&mut self.total, &mut self.parts, total, parts)?;
-            if let Some(rate) = fx {
-                let (cny_total, cny_parts) = convert_cost(total, parts, rate)?;
+            add_usage_cost(&mut self.total, &mut self.parts, cost.total, cost.parts)?;
+            if let Some((cny_total, cny_parts)) = cost.cny {
                 add_usage_cost(
                     &mut self.total_cny,
                     &mut self.parts_cny,
@@ -1134,16 +1214,14 @@ impl UsageAccumulator {
         Ok(())
     }
 
-    fn into_output(self, source: &str, fx: Option<f64>) -> UsageOutput {
+    fn scope_output(&self, fx: Option<f64>) -> UsageScopeOutput {
         let has_priced = self.priced_records > 0;
         let cny = fx.map(|_| BatchCnyOutput {
             currency: "CNY",
             total: has_priced.then_some(self.total_cny),
             parts: has_priced.then_some(self.parts_cny),
         });
-        UsageOutput {
-            source: source.to_string(),
-            currency: "USD",
+        UsageScopeOutput {
             records: self.records,
             priced_records: self.priced_records,
             unpriced_records: self.unpriced_records,
@@ -1154,8 +1232,41 @@ impl UsageAccumulator {
             cache_write_tokens: self.cache_write_tokens,
             total: has_priced.then_some(self.total),
             parts: has_priced.then_some(self.parts),
-            fx_rate: fx,
             cny,
+        }
+    }
+
+    fn into_output(self, source: &str, fx: Option<f64>) -> UsageOutput {
+        let denominator = (self.priced_records > 0 && self.total > 0.0).then_some(self.total);
+        let models = self.models.as_ref().map(|groups| {
+            let mut outputs: Vec<UsageModelOutput> = groups
+                .iter()
+                .map(|(model_id, group)| {
+                    let summary = group.scope_output(fx);
+                    let cost_share = summary
+                        .total
+                        .and_then(|total| denominator.map(|denominator| total / denominator));
+                    UsageModelOutput {
+                        model_id: model_id.clone(),
+                        summary,
+                        cost_share,
+                    }
+                })
+                .collect();
+            outputs.sort_by(|a, b| {
+                b.summary
+                    .total_tokens
+                    .cmp(&a.summary.total_tokens)
+                    .then_with(|| a.model_id.cmp(&b.model_id))
+            });
+            outputs
+        });
+        UsageOutput {
+            source: source.to_string(),
+            currency: "USD",
+            summary: self.scope_output(fx),
+            fx_rate: fx,
+            models,
         }
     }
 }
@@ -1179,6 +1290,7 @@ fn query_usage(
     to_ms: Option<i64>,
     pricing: Option<&PriceTable>,
     fx: Option<f64>,
+    by_model: bool,
 ) -> Result<UsageOutput, CliError> {
     let snapshot = snapshot_database(db)?;
     let conn = Connection::open(&snapshot.main)
@@ -1285,6 +1397,9 @@ fn query_usage(
             )
         })?;
     let mut accumulator = UsageAccumulator::default();
+    if by_model {
+        accumulator.models = Some(BTreeMap::new());
+    }
     while let Some(row) = rows.next().map_err(|_| {
         CliError::data("could not read model_usage rows (unsupported schema or corrupt database)")
     })? {
@@ -1323,6 +1438,7 @@ fn run_usage(args: &[String]) -> Result<UsageRun, CliError> {
     let mut to_ms: Option<i64> = None;
     let mut pricing_path: Option<PathBuf> = None;
     let mut fx: Option<f64> = None;
+    let mut by_model = false;
     let mut options_ended = false;
     let mut index = 0;
     while index < args.len() {
@@ -1394,6 +1510,12 @@ fn run_usage(args: &[String]) -> Result<UsageRun, CliError> {
                     .get(index)
                     .ok_or_else(|| CliError::usage("missing RATE after --fx"))?;
                 fx = Some(parse_fx(raw)?);
+            }
+            "--by-model" => {
+                if by_model {
+                    return Err(CliError::usage("--by-model was specified more than once"));
+                }
+                by_model = true;
             }
             _ if arg.starts_with("--source=") => {
                 if source.is_some() {
@@ -1480,7 +1602,7 @@ fn run_usage(args: &[String]) -> Result<UsageRun, CliError> {
         Some(path) => Some(load_pricing(path)?),
         None => None,
     };
-    let output = query_usage(&source, &db, from_ms, to_ms, pricing.as_ref(), fx)?;
+    let output = query_usage(&source, &db, from_ms, to_ms, pricing.as_ref(), fx, by_model)?;
     Ok(UsageRun::Output(output))
 }
 

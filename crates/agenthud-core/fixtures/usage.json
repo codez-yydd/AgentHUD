@@ -64,7 +64,86 @@
             "output": 0.0144
           }
         }
-      }
+      },
+      "expected_models": [
+        {
+          "model_id": "gpt-codex",
+          "records": 1,
+          "priced_records": 1,
+          "unpriced_records": 0,
+          "total_tokens": 1300,
+          "input_tokens": 1100,
+          "output_tokens": 200,
+          "cache_read_tokens": 800,
+          "cache_write_tokens": 100,
+          "total": 0.0028,
+          "parts": {
+            "non_cache_input": 0.0002,
+            "cache_read": 0.0004,
+            "cache_write": 0.0002,
+            "output": 0.002
+          },
+          "cny": {
+            "currency": "CNY",
+            "total": 0.02016,
+            "parts": {
+              "non_cache_input": 0.00144,
+              "cache_read": 0.00288,
+              "cache_write": 0.00144,
+              "output": 0.0144
+            }
+          },
+          "cost_share": 1.0
+        },
+        {
+          "model_id": "free-model",
+          "records": 1,
+          "priced_records": 1,
+          "unpriced_records": 0,
+          "total_tokens": 500,
+          "input_tokens": 500,
+          "output_tokens": 0,
+          "cache_read_tokens": 0,
+          "cache_write_tokens": 0,
+          "total": 0.0,
+          "parts": {
+            "non_cache_input": 0.0,
+            "cache_read": 0.0,
+            "cache_write": 0.0,
+            "output": 0.0
+          },
+          "cny": {
+            "currency": "CNY",
+            "total": 0.0,
+            "parts": {
+              "non_cache_input": 0.0,
+              "cache_read": 0.0,
+              "cache_write": 0.0,
+              "output": 0.0
+            }
+          },
+          "cost_share": 0.0
+        },
+        {
+          "model_id": "unknown-model",
+          "records": 1,
+          "priced_records": 0,
+          "unpriced_records": 1,
+          "total_tokens": 470,
+          "input_tokens": 320,
+          "output_tokens": 100,
+          "cache_read_tokens": 50,
+          "cache_write_tokens": 20,
+          "total": null,
+          "parts": null,
+          "cny": {
+            "currency": "CNY",
+            "total": null,
+            "parts": null
+          },
+          "cost_share": null
+        }
+      ]
     },
     {
       "source": "claude",
@@ -139,7 +218,86 @@
             "output": 0.018
           }
         }
-      }
+      },
+      "expected_models": [
+        {
+          "model_id": "claude-sonnet",
+          "records": 2,
+          "priced_records": 2,
+          "unpriced_records": 0,
+          "total_tokens": 1550,
+          "input_tokens": 1300,
+          "output_tokens": 250,
+          "cache_read_tokens": 120,
+          "cache_write_tokens": 80,
+          "total": 0.00506,
+          "parts": {
+            "non_cache_input": 0.0022,
+            "cache_read": 0.00006,
+            "cache_write": 0.0003,
+            "output": 0.0025
+          },
+          "cny": {
+            "currency": "CNY",
+            "total": 0.036432,
+            "parts": {
+              "non_cache_input": 0.01584,
+              "cache_read": 0.000432,
+              "cache_write": 0.00216,
+              "output": 0.018
+            }
+          },
+          "cost_share": 1.0
+        },
+        {
+          "model_id": "unknown-model",
+          "records": 1,
+          "priced_records": 0,
+          "unpriced_records": 1,
+          "total_tokens": 300,
+          "input_tokens": 250,
+          "output_tokens": 50,
+          "cache_read_tokens": 30,
+          "cache_write_tokens": 20,
+          "total": null,
+          "parts": null,
+          "cny": {
+            "currency": "CNY",
+            "total": null,
+            "parts": null
+          },
+          "cost_share": null
+        },
+        {
+          "model_id": "free-model",
+          "records": 1,
+          "priced_records": 1,
+          "unpriced_records": 0,
+          "total_tokens": 60,
+          "input_tokens": 50,
+          "output_tokens": 10,
+          "cache_read_tokens": 0,
+          "cache_write_tokens": 0,
+          "total": 0.0,
+          "parts": {
+            "non_cache_input": 0.0,
+            "cache_read": 0.0,
+            "cache_write": 0.0,
+            "output": 0.0
+          },
+          "cny": {
+            "currency": "CNY",
+            "total": 0.0,
+            "parts": {
+              "non_cache_input": 0.0,
+              "cache_read": 0.0,
+              "cache_write": 0.0,
+              "output": 0.0
+            }
+          },
+          "cost_share": 0.0
+        }
+      ]
     }
   ]
 }

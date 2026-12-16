@@ -89,6 +89,7 @@ struct UsageFixtureCase {
     source: String,
     rows: Vec<UsageFixtureRow>,
     expected: Value,
+    expected_models: Vec<Value>,
 }
 
 #[derive(serde::Deserialize)]
@@ -617,6 +618,11 @@ fn usage_help_documents_read_only_contract() {
         "model_usage",
         "session_inspect semantics",
         "retry_count",
+        "--by-model",
+        "contains no model IDs",
+        "models: []",
+        "cost_share",
+        "fraction in 0..1",
     ] {
         assert!(text.contains(phrase), "usage help missing {phrase:?}");
     }
@@ -650,7 +656,119 @@ fn usage_shared_fixture_matches_both_sources() {
             None,
         );
         let actual = stdout_json(&output);
+        let raw_output = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            actual.get("models").is_none(),
+            "default output must omit models"
+        );
+        for row in &case.rows {
+            if !row.model_id.is_empty() {
+                assert!(
+                    !raw_output.contains(&row.model_id),
+                    "default output must not expose model ids"
+                );
+            }
+        }
         assert_value_close(&actual, &case.expected);
+
+        let grouped_args = [
+            "usage",
+            "--source",
+            &case.source,
+            "--db",
+            &db_arg,
+            "--pricing",
+            &pricing,
+            "--fx",
+            &fx,
+            "--by-model",
+        ];
+        let grouped_output = run(&grouped_args, None);
+        let grouped = stdout_json(&grouped_output);
+        assert_value_close(&grouped, &case.expected);
+        assert_value_close(
+            &grouped["models"],
+            &Value::Array(case.expected_models.clone()),
+        );
+        let models = grouped["models"].as_array().expect("models array");
+        let mut records = 0u64;
+        let mut priced_records = 0u64;
+        let mut unpriced_records = 0u64;
+        let mut total_tokens = 0i64;
+        let mut input_tokens = 0i64;
+        let mut output_tokens = 0i64;
+        let mut cache_read_tokens = 0i64;
+        let mut cache_write_tokens = 0i64;
+        let mut known_cost = 0.0f64;
+        let mut known_cny = 0.0f64;
+        let mut parts = [0.0f64; 4];
+        let mut cost_share = 0.0f64;
+        for model in models {
+            records += model["records"].as_u64().unwrap();
+            priced_records += model["priced_records"].as_u64().unwrap();
+            unpriced_records += model["unpriced_records"].as_u64().unwrap();
+            total_tokens += model["total_tokens"].as_i64().unwrap();
+            input_tokens += model["input_tokens"].as_i64().unwrap();
+            output_tokens += model["output_tokens"].as_i64().unwrap();
+            cache_read_tokens += model["cache_read_tokens"].as_i64().unwrap();
+            cache_write_tokens += model["cache_write_tokens"].as_i64().unwrap();
+            if let Some(group_total) = model["total"].as_f64() {
+                known_cost += group_total;
+                for (slot, key) in
+                    parts
+                        .iter_mut()
+                        .zip(["non_cache_input", "cache_read", "cache_write", "output"])
+                {
+                    *slot += model["parts"][key].as_f64().unwrap();
+                }
+                if let Some(group_share) = model["cost_share"].as_f64() {
+                    cost_share += group_share;
+                }
+            }
+            if let Some(group_cny) = model["cny"]["total"].as_f64() {
+                known_cny += group_cny;
+            }
+        }
+        assert_eq!(records, grouped["records"].as_u64().unwrap());
+        assert_eq!(priced_records, grouped["priced_records"].as_u64().unwrap());
+        assert_eq!(
+            unpriced_records,
+            grouped["unpriced_records"].as_u64().unwrap()
+        );
+        assert_eq!(total_tokens, grouped["total_tokens"].as_i64().unwrap());
+        assert_eq!(input_tokens, grouped["input_tokens"].as_i64().unwrap());
+        assert_eq!(output_tokens, grouped["output_tokens"].as_i64().unwrap());
+        assert_eq!(
+            cache_read_tokens,
+            grouped["cache_read_tokens"].as_i64().unwrap()
+        );
+        assert_eq!(
+            cache_write_tokens,
+            grouped["cache_write_tokens"].as_i64().unwrap()
+        );
+        assert_close(known_cost, grouped["total"].as_f64().unwrap());
+        assert_close(known_cny, grouped["cny"]["total"].as_f64().unwrap());
+        for (slot, key) in
+            parts
+                .iter()
+                .zip(["non_cache_input", "cache_read", "cache_write", "output"])
+        {
+            assert_close(*slot, grouped["parts"][key].as_f64().unwrap());
+        }
+        assert_close(cost_share, 1.0);
+        let grouped_text = String::from_utf8_lossy(&grouped_output.stdout);
+        assert!(!grouped_text.contains("fixture-session"));
+        assert!(!grouped_text.contains(&db_arg));
+        assert!(!grouped_text.contains("model_usage"));
+        let mut without_models = grouped.clone();
+        without_models
+            .as_object_mut()
+            .expect("usage object")
+            .remove("models");
+        assert_eq!(
+            without_models, actual,
+            "by-model must not change summary totals"
+        );
         std::fs::remove_dir_all(&dir).expect("remove fixture dir");
     }
 }
@@ -1091,6 +1209,31 @@ fn usage_negative_counters_are_normalized_before_pricing_and_huge_counters_fail(
     assert_eq!(output["parts"]["cache_read"], 0.0);
     assert_eq!(output["parts"]["cache_write"], 0.0);
     assert_eq!(output["parts"]["output"], 0.0);
+    let grouped = stdout_json(&run(
+        &[
+            "usage",
+            "--source",
+            "codex",
+            "--db",
+            &db_arg,
+            "--pricing",
+            &pricing,
+            "--by-model",
+        ],
+        None,
+    ));
+    assert_eq!(grouped["models"].as_array().unwrap().len(), 1);
+    let group = &grouped["models"][0];
+    assert_eq!(group["model_id"], "gpt-codex");
+    assert_eq!(group["total_tokens"], 100);
+    assert_eq!(group["output_tokens"], 0);
+    assert_eq!(group["cache_read_tokens"], 0);
+    assert_eq!(group["cache_write_tokens"], 0);
+    assert_close(group["total"].as_f64().unwrap(), 0.0002);
+    assert_close(group["cost_share"].as_f64().unwrap(), 1.0);
+    assert_eq!(group["parts"]["cache_read"], 0.0);
+    assert_eq!(group["parts"]["cache_write"], 0.0);
+    assert_eq!(group["parts"]["output"], 0.0);
 
     let huge_db = dir.join("huge.sqlite");
     let conn = Connection::open(&huge_db).expect("create huge SQLite");
@@ -1123,4 +1266,216 @@ fn usage_negative_counters_are_normalized_before_pricing_and_huge_counters_fail(
     assert!(!stderr.contains("9223372036854775807"));
     assert!(!stderr.contains("panicked"));
     std::fs::remove_dir_all(&dir).expect("remove counters dir");
+}
+
+#[test]
+fn usage_by_model_respects_time_bounds_empty_ranges_and_missing_pricing() {
+    let usage_fixture = load_usage_fixture();
+    let codex = &usage_fixture.cases[0];
+    let pricing = fixture("pricing.json");
+    let dir = temp_test_dir("usage-by-model-bounds");
+    let db = dir.join("codex.sqlite");
+    let conn = Connection::open(&db).expect("create by-model bounds SQLite");
+    create_usage_table(&conn, "codex");
+    insert_usage_rows(&conn, &codex.rows);
+    drop(conn);
+    let db_arg = db.to_string_lossy().into_owned();
+
+    let free_only = stdout_json(&run(
+        &[
+            "usage",
+            "--source",
+            "codex",
+            "--db",
+            &db_arg,
+            "--pricing",
+            &pricing,
+            "--fx",
+            "7.2",
+            "--from-ms",
+            "2000",
+            "--to-ms",
+            "3000",
+            "--by-model",
+        ],
+        None,
+    ));
+    assert_eq!(free_only["records"], 1);
+    assert_eq!(free_only["total"], 0.0);
+    assert_eq!(free_only["models"].as_array().unwrap().len(), 1);
+    let group = &free_only["models"][0];
+    assert_eq!(group["model_id"], "free-model");
+    assert_eq!(group["records"], 1);
+    assert_eq!(group["priced_records"], 1);
+    assert_eq!(group["total_tokens"], 500);
+    assert_eq!(group["input_tokens"], 500);
+    assert_eq!(group["total"], 0.0);
+    assert_eq!(group["cny"]["total"], 0.0);
+    assert!(
+        group["cost_share"].is_null(),
+        "zero denominator is null, not zero"
+    );
+
+    let unknown_only = stdout_json(&run(
+        &[
+            "usage",
+            "--source",
+            "codex",
+            "--db",
+            &db_arg,
+            "--pricing",
+            &pricing,
+            "--from-ms",
+            "3000",
+            "--by-model",
+        ],
+        None,
+    ));
+    assert_eq!(unknown_only["records"], 1);
+    assert!(unknown_only["total"].is_null());
+    let group = &unknown_only["models"][0];
+    assert_eq!(group["model_id"], "unknown-model");
+    assert_eq!(group["priced_records"], 0);
+    assert_eq!(group["unpriced_records"], 1);
+    assert!(group["total"].is_null());
+    assert!(group["parts"].is_null());
+    assert!(group["cost_share"].is_null());
+    assert!(group.get("cny").is_none());
+
+    let empty = stdout_json(&run(
+        &[
+            "usage",
+            "--source",
+            "codex",
+            "--db",
+            &db_arg,
+            "--pricing",
+            &pricing,
+            "--from-ms",
+            "2000",
+            "--to-ms",
+            "2000",
+            "--by-model",
+        ],
+        None,
+    ));
+    assert_eq!(empty["records"], 0);
+    assert_eq!(empty["models"], serde_json::json!([]));
+    assert!(empty["total"].is_null());
+
+    let no_pricing = stdout_json(&run(
+        &["usage", "--source", "codex", "--db", &db_arg, "--by-model"],
+        None,
+    ));
+    assert_eq!(no_pricing["records"], 3);
+    assert_eq!(no_pricing["priced_records"], 0);
+    assert_eq!(no_pricing["total"], Value::Null);
+    let groups = no_pricing["models"].as_array().unwrap();
+    assert_eq!(groups.len(), 3);
+    assert_eq!(groups[0]["model_id"], "gpt-codex");
+    assert_eq!(groups[1]["model_id"], "free-model");
+    assert_eq!(groups[2]["model_id"], "unknown-model");
+    for group in groups {
+        assert_eq!(group["priced_records"], 0);
+        assert_eq!(group["unpriced_records"], 1);
+        assert!(group["total"].is_null());
+        assert!(group["parts"].is_null());
+        assert!(group["cost_share"].is_null());
+        assert!(group.get("cny").is_none());
+    }
+
+    let duplicate = run(
+        &[
+            "usage",
+            "--source",
+            "codex",
+            "--db",
+            &db_arg,
+            "--by-model",
+            "--by-model",
+        ],
+        None,
+    );
+    assert!(!duplicate.status.success());
+    assert!(duplicate.stdout.is_empty());
+    std::fs::remove_dir_all(&dir).expect("remove by-model bounds dir");
+}
+
+#[test]
+fn usage_by_model_legacy_empty_ids_keep_raw_groups_and_stable_tie_order() {
+    let pricing = fixture("pricing.json");
+    let dir = temp_test_dir("usage-by-model-legacy");
+    let db = dir.join("legacy-empty-models.sqlite");
+    let conn = Connection::open(&db).expect("create legacy empty-model SQLite");
+    conn.execute_batch(
+        "CREATE TABLE model_usage (
+            started_at INTEGER NOT NULL, model_id TEXT, provider_id TEXT,
+            input_tokens INTEGER, output_tokens INTEGER,
+            cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER,
+            reasoning_tokens INTEGER, computed_total_tokens INTEGER
+        );
+        INSERT INTO model_usage VALUES
+            (1000, NULL, 'codex', 100, 0, 0, 0, 0, 100),
+            (2000, '', 'codex', 50, 0, 0, 0, 0, 50),
+            (3000, 'GPT-CODEX', 'codex', 1000, 200, 800, 100, 0, 1300),
+            (4000, 'gpt-codex', 'codex', 1000, 200, 800, 100, 0, 1300);",
+    )
+    .expect("create legacy empty-model rows");
+    drop(conn);
+    let db_arg = db.to_string_lossy().into_owned();
+    let output = run(
+        &[
+            "usage",
+            "--source",
+            "codex",
+            "--db",
+            &db_arg,
+            "--pricing",
+            &pricing,
+            "--by-model",
+        ],
+        None,
+    );
+    let result = stdout_json(&output);
+    assert_eq!(result["records"], 4);
+    assert_eq!(result["priced_records"], 2);
+    assert_eq!(result["unpriced_records"], 2);
+    assert_eq!(result["total_tokens"], 2750);
+    assert_eq!(result["input_tokens"], 2350);
+    assert_eq!(result["output_tokens"], 400);
+    assert_eq!(result["cache_read_tokens"], 1600);
+    assert_eq!(result["cache_write_tokens"], 200);
+    assert_close(result["total"].as_f64().unwrap(), 0.0056);
+    let groups = result["models"].as_array().unwrap();
+    let ids: Vec<&str> = groups
+        .iter()
+        .map(|group| group["model_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["GPT-CODEX", "gpt-codex", ""]);
+    for group in &groups[..2] {
+        assert_eq!(group["records"], 1);
+        assert_eq!(group["priced_records"], 1);
+        assert_eq!(group["unpriced_records"], 0);
+        assert_eq!(group["total_tokens"], 1300);
+        assert_eq!(group["input_tokens"], 1100);
+        assert_eq!(group["output_tokens"], 200);
+        assert_eq!(group["cache_read_tokens"], 800);
+        assert_eq!(group["cache_write_tokens"], 100);
+        assert_close(group["total"].as_f64().unwrap(), 0.0028);
+        assert_close(group["cost_share"].as_f64().unwrap(), 0.5);
+        assert!(group.get("cny").is_none());
+    }
+    let unlabeled = &groups[2];
+    assert_eq!(unlabeled["records"], 2);
+    assert_eq!(unlabeled["priced_records"], 0);
+    assert_eq!(unlabeled["unpriced_records"], 2);
+    assert_eq!(unlabeled["total_tokens"], 150);
+    assert_eq!(unlabeled["input_tokens"], 150);
+    assert!(unlabeled["total"].is_null());
+    assert!(unlabeled["parts"].is_null());
+    assert!(unlabeled["cost_share"].is_null());
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(!text.contains(&db_arg));
+    assert!(!text.contains("session"));
+    std::fs::remove_dir_all(&dir).expect("remove by-model legacy dir");
 }
