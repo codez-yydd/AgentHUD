@@ -834,16 +834,6 @@ function bucketKey(date: Date, bucket: "hour" | "day"): string {
   return bucket === "hour" ? `${day}T${pad2(date.getHours())}` : day;
 }
 
-function floorBucket(date: Date, bucket: "hour" | "day"): Date {
-  const next = new Date(date);
-  if (bucket === "hour") {
-    next.setMinutes(0, 0, 0);
-  } else {
-    next.setHours(0, 0, 0, 0);
-  }
-  return next;
-}
-
 const MONTHS_EN = [
   "Jan",
   "Feb",
@@ -872,54 +862,102 @@ function fullBucketLabel(date: Date, bucket: "hour" | "day"): string {
     : `${day}, ${date.getFullYear()}`;
 }
 
+function localDateParts(date: Date): [number, number, number] {
+  return [date.getFullYear(), date.getMonth(), date.getDate()];
+}
+
 /** 补齐空桶：从区间起点到终点按小时/日逐格走，缺数据的桶补 0 */
 function buildSeries(data: TrayMenuUsage): ChartPoint[] {
   if (data.trend.length === 0) return [];
   const first = parseBucket(data.trend[0].bucket, data.bucket);
   if (!first) return [];
-  const start = floorBucket(
-    data.fromMs > 0 ? new Date(data.fromMs) : first,
-    data.bucket
-  );
-  const end = floorBucket(new Date(data.toMs), data.bucket);
-  if (start.getTime() > end.getTime()) return [];
-
   const byBucket = new Map(
     data.trend.map((point) => [point.bucket, point] as const)
   );
+
+  if (data.bucket === "hour") {
+    const start = data.fromMs > 0 ? new Date(data.fromMs) : first;
+    const end = new Date(data.toMs);
+    if (start.getTime() > end.getTime()) return [];
+    const points: ChartPoint[] = [];
+    const seen = new Set<string>();
+    // 当天小时只沿真实时间轴扫到当前小时；30/45 分钟跳变、重复小时与
+    // 缺失小时都由时间轴本身表达，按本地小时键去重后只留一个标签。
+    const scanStart = Math.floor(start.getTime() / 60_000) * 60_000;
+    const scanEnd = end.getTime();
+    const maxScanSteps = MAX_SERIES_BUCKETS * 60;
+    for (
+      let scanMs = scanStart, guard = 0;
+      scanMs <= scanEnd &&
+      guard < maxScanSteps &&
+      points.length < MAX_SERIES_BUCKETS;
+      scanMs += 60_000, guard += 1
+    ) {
+      const cursor = new Date(scanMs);
+      const key = bucketKey(cursor, "hour");
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const item = byBucket.get(key);
+      points.push({
+        key,
+        label: `${pad2(cursor.getHours())}:00`,
+        fullLabel: fullBucketLabel(cursor, "hour"),
+        tokens: item?.tokens ?? 0,
+        requests: item?.requests ?? 0,
+        costUsd: item?.costUsd ?? 0,
+        costCny: item?.costCny ?? 0,
+      });
+    }
+    return points;
+  }
+
+  const startSource = data.fromMs > 0 ? new Date(data.fromMs) : first;
+  const startParts = localDateParts(startSource);
+  const endParts = localDateParts(new Date(data.toMs));
+  const startUtc = Date.UTC(startParts[0], startParts[1], startParts[2]);
+  const endUtc = Date.UTC(endParts[0], endParts[1], endParts[2]);
+  if (startUtc > endUtc) return [];
+  const start = new Date(startParts[0], startParts[1], startParts[2]);
+  const end = new Date(endParts[0], endParts[1], endParts[2]);
   // 跨半年以上的日序列在 X 轴用「年-月」，避免「全部」档 05-23 到底
   // 是哪一年看不出来、也避免 8 位日期标签互相重叠；7/30 天档仍用
   // MM-DD，保持标签短。
-  const longSpan =
-    data.bucket === "day" &&
-    end.getTime() - start.getTime() > 180 * 86_400_000;
+  const longSpan = end.getTime() - start.getTime() > 180 * 86_400_000;
   const points: ChartPoint[] = [];
-  const cursor = new Date(start);
-  for (let guard = 0; guard < MAX_SERIES_BUCKETS; guard += 1) {
-    if (cursor.getTime() > end.getTime()) break;
-    const key = bucketKey(cursor, data.bucket);
-    const item = byBucket.get(key);
-    points.push({
-      key,
-      label:
-        data.bucket === "hour"
-          ? `${pad2(cursor.getHours())}:00`
-          : longSpan
-            ? `${String(cursor.getFullYear()).slice(2)}-${pad2(
-                cursor.getMonth() + 1
-              )}`
-            : `${pad2(cursor.getMonth() + 1)}-${pad2(cursor.getDate())}`,
-      fullLabel: fullBucketLabel(cursor, data.bucket),
-      tokens: item?.tokens ?? 0,
-      requests: item?.requests ?? 0,
-      costUsd: item?.costUsd ?? 0,
-      costCny: item?.costCny ?? 0,
-    });
-    if (data.bucket === "hour") {
-      cursor.setHours(cursor.getHours() + 1);
-    } else {
-      cursor.setDate(cursor.getDate() + 1);
+  // 日游标用 UTC 日历只推进日期，再按本地日期构造标签，避免夏令时
+  // 偏移累计。整天被跳过时本地日期对不上，跳过该格。
+  const cursor = new Date(startUtc);
+  for (
+    let guard = 0;
+    guard < MAX_SERIES_BUCKETS && cursor.getTime() <= endUtc;
+    guard += 1
+  ) {
+    const year = cursor.getUTCFullYear();
+    const month = cursor.getUTCMonth();
+    const day = cursor.getUTCDate();
+    const localDate = new Date(year, month, day);
+    if (
+      localDate.getFullYear() === year &&
+      localDate.getMonth() === month &&
+      localDate.getDate() === day
+    ) {
+      const key = bucketKey(localDate, "day");
+      const item = byBucket.get(key);
+      points.push({
+        key,
+        label: longSpan
+          ? `${String(localDate.getFullYear()).slice(2)}-${pad2(
+              localDate.getMonth() + 1
+            )}`
+          : `${pad2(localDate.getMonth() + 1)}-${pad2(localDate.getDate())}`,
+        fullLabel: fullBucketLabel(localDate, "day"),
+        tokens: item?.tokens ?? 0,
+        requests: item?.requests ?? 0,
+        costUsd: item?.costUsd ?? 0,
+        costCny: item?.costCny ?? 0,
+      });
     }
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
   }
   return points;
 }

@@ -736,18 +736,86 @@ fn merge_summaries(
     summary
 }
 
+/// 2 月 29 日在公历中最多隔 8 年才出现一次，倒查年份必须有界。
+const LEGACY_DAY_YEAR_LOOKBACK: i32 = 8;
+
+/// 旧版小时标签：严格两位小时 + `:00`，仅接受 00..23。
+fn parse_legacy_hour(label: &str) -> Option<u32> {
+    let bytes = label.as_bytes();
+    if bytes.len() != 5
+        || bytes[2] != b':'
+        || bytes[3] != b'0'
+        || bytes[4] != b'0'
+        || !bytes[0].is_ascii_digit()
+        || !bytes[1].is_ascii_digit()
+    {
+        return None;
+    }
+    let hour = u32::from(bytes[0] - b'0') * 10 + u32::from(bytes[1] - b'0');
+    (hour <= 23).then_some(hour)
+}
+
+/// 旧版日标签：严格 `MM-DD`，月 / 日的真实存在性由具体年份校验。
+fn parse_legacy_month_day(label: &str) -> Option<(u32, u32)> {
+    let bytes = label.as_bytes();
+    if bytes.len() != 5
+        || bytes[2] != b'-'
+        || !bytes[0].is_ascii_digit()
+        || !bytes[1].is_ascii_digit()
+        || !bytes[3].is_ascii_digit()
+        || !bytes[4].is_ascii_digit()
+    {
+        return None;
+    }
+    let month = u32::from(bytes[0] - b'0') * 10 + u32::from(bytes[1] - b'0');
+    let day = u32::from(bytes[3] - b'0') * 10 + u32::from(bytes[4] - b'0');
+    ((1..=12).contains(&month) && (1..=31).contains(&day)).then_some((month, day))
+}
+
+/// 局部时间窗内是否真的出现过指定的本地日期 / 小时。按真实时间轴
+/// 分钟级探测（补最后一个覆盖毫秒），用于处理交错重复小时与半小时间隔；
+/// 调用方只在窗口起点晚于该小时首次出现时进入这里，窗口受标签当天跨度约束。
+fn hour_occurs_in_window<F>(
+    date: chrono::NaiveDate,
+    hour: u32,
+    from_ms: i64,
+    to_ms: i64,
+    mut local_at: F,
+) -> bool
+where
+    F: FnMut(i64) -> Option<(chrono::NaiveDate, u32)>,
+{
+    if from_ms >= to_ms {
+        return false;
+    }
+    let Some(last_ms) = to_ms.checked_sub(1) else {
+        return false;
+    };
+    let mut probe = from_ms;
+    loop {
+        if local_at(probe) == Some((date, hour)) {
+            return true;
+        }
+        if probe >= last_ms {
+            return false;
+        }
+        probe = probe.saturating_add(60_000).min(last_ms);
+    }
+}
+
 /// 远端趋势标签 → 本机使用的完整桶键。新版服务端回桶起点的 epoch 毫秒，
-/// 直接按本地时区格式化；旧版回 `HH:00`（小时）或 `MM-DD`（日），这里
-/// 按查询区间推出完整日期：
-/// - 小时：区间终点所在本地日期 + 小时（「当天」档专用）；
-/// - 日：在区间起止年份内找第一个落在 [from, to) 的候选日期，优先较晚
-///   年份（跨年 30 天档不会把 12-31 错配到上一年）。
+/// 直接按本地时区格式化（不按查询片段过滤）；旧版回 `HH:00`（当天小时）
+/// 或 `MM-DD`（自然日）：
+/// - 小时：按 `[from, to)` 最后覆盖的本地日期推断，只接受区间实际覆盖且
+///   真实存在的小时（含重复小时 / 半小时间隔里的部分小时）；
+/// - 日：推断与 `[from, to)` 有交集的真实本地自然日，跨年优先较晚年份。
 fn remote_bucket_key(
     label: &str,
     bucket: &str,
     from_ms: i64,
     to_ms: i64,
 ) -> Option<String> {
+    use chrono::Timelike as _;
     // 新版服务端直接回桶起点的 epoch 毫秒（字符串形式）；按本地时区格式
     // 化成与本地趋势一致的 key。旧服务端回 "HH:00" / "MM-DD"，走下面
     // 的兼容分支。
@@ -761,34 +829,59 @@ fn remote_bucket_key(
             });
         }
     }
-    if bucket == "hour" {
-        let hour: u32 = label.split(':').next()?.parse().ok()?;
-        let date = chrono::Local
-            .timestamp_millis_opt(to_ms)
-            .single()?
-            .format("%Y-%m-%d")
-            .to_string();
-        return Some(format!("{date}T{hour:02}"));
+    if to_ms <= from_ms {
+        return None;
     }
-    let (month, day) = label.split_once('-')?;
-    let month: u32 = month.parse().ok()?;
-    let day: u32 = day.parse().ok()?;
-    let from_year = chrono::Local.timestamp_millis_opt(from_ms).single()?.year();
-    let to_year = chrono::Local.timestamp_millis_opt(to_ms).single()?.year();
-    for year in (from_year..=to_year).rev() {
-        let Some(date) = chrono::NaiveDate::from_ymd_opt(year, month, day) else {
-            continue;
-        };
-        let Some(start) = date
-            .and_hms_opt(0, 0, 0)
-            .and_then(|naive| naive.and_local_timezone(chrono::Local).single())
-        else {
-            continue;
-        };
-        let start_ms = start.timestamp_millis();
-        if start_ms >= from_ms && start_ms < to_ms {
-            return Some(format!("{year}-{month:02}-{day:02}"));
+    let from_dt = chrono::Local.timestamp_millis_opt(from_ms).single()?;
+    let last_dt = chrono::Local
+        .timestamp_millis_opt(to_ms.checked_sub(1)?)
+        .single()?;
+    if bucket == "hour" {
+        let hour = parse_legacy_hour(label)?;
+        let date = last_dt.date_naive();
+        let start = earliest_local_hour_start(date, hour)?;
+        if start >= to_ms {
+            return None;
         }
+        let key = format!("{}T{hour:02}", date.format("%Y-%m-%d"));
+        if from_ms <= start {
+            return Some(key);
+        }
+        return hour_occurs_in_window(date, hour, from_ms, to_ms, |ms| {
+            chrono::Local
+                .timestamp_millis_opt(ms)
+                .single()
+                .map(|dt| (dt.date_naive(), dt.hour()))
+        })
+        .then_some(key);
+    }
+    let (month, day) = parse_legacy_month_day(label)?;
+    let last_date = last_dt.date_naive();
+    let mut year = last_date.year();
+    if (month, day) > (last_date.month(), last_date.day()) {
+        year = year.checked_sub(1)?;
+    }
+    for _ in 0..=LEGACY_DAY_YEAR_LOOKBACK {
+        if year < from_dt.year() {
+            break;
+        }
+        let Some(date) = chrono::NaiveDate::from_ymd_opt(year, month, day) else {
+            year = year.checked_sub(1)?;
+            continue;
+        };
+        let start = crate::today_usage::local_day_start_on_date(date);
+        let end = date
+            .succ_opt()
+            .and_then(crate::today_usage::local_day_start_on_or_after_date);
+        if let (Some(start), Some(end)) = (start, end) {
+            if start < to_ms && from_ms < end {
+                return Some(format!("{year}-{month:02}-{day:02}"));
+            }
+            if end <= from_ms {
+                return None;
+            }
+        }
+        year = year.checked_sub(1)?;
     }
     None
 }
@@ -3580,8 +3673,8 @@ mod tests {
         assert!(trend_bucket_expr("week").is_none());
     }
 
-    /// 远端趋势标签兼容：新版 epoch 毫秒直接按本地时间格式化；旧版
-    /// "MM-DD"/"HH:00" 用查询区间推年份（跨年时选落在区间内的那一年）。
+    /// 远端趋势标签兼容：新版 epoch 毫秒直接按本地时间格式化；旧版日标签
+    /// 按真实自然日交集推断，小时标签按半开区间最后覆盖的本地日期。
     #[test]
     fn remote_bucket_keys_accept_epoch_and_legacy_labels() {
         use chrono::TimeZone;
@@ -3612,11 +3705,134 @@ mod tests {
             remote_bucket_key("01-02", "day", from, to).as_deref(),
             Some("2026-01-02")
         );
+        let hour_now = 1_700_000_000_000_i64;
+        let hour_from = crate::today_usage::local_day_start(hour_now);
+        let hour_date = chrono::Local
+            .timestamp_millis_opt(hour_from)
+            .single()
+            .unwrap()
+            .date_naive();
+        let hour_to = crate::today_usage::local_day_start_on_or_after_date(
+            hour_date.succ_opt().unwrap(),
+        )
+        .unwrap();
+        let expected_hour = format!("{}T11", hour_date.format("%Y-%m-%d"));
         assert_eq!(
-            remote_bucket_key("11:00", "hour", from, to).as_deref(),
-            Some("2026-01-05T11")
+            remote_bucket_key("11:00", "hour", hour_from, hour_to).as_deref(),
+            Some(expected_hour.as_str()),
+            "半开区间到次日零点仍归前一日"
         );
         assert!(remote_bucket_key("nonsense", "day", from, to).is_none());
+    }
+
+    /// 旧版日标签按 [from, to) 与真实自然日的交集推断；切在当天中午也
+    /// 接受当日，跨年优先较晚年份；非法范围 / 日期安全返回 None。
+    #[test]
+    fn remote_bucket_key_legacy_day_overlap_and_range_validation() {
+        use chrono::TimeZone;
+        let at = |y: i32, m: u32, d: u32, h: u32| {
+            chrono::Local
+                .with_ymd_and_hms(y, m, d, h, 0, 0)
+                .single()
+                .unwrap()
+        };
+        let midday = at(2026, 6, 15, 12).timestamp_millis();
+        let evening = at(2026, 6, 15, 18).timestamp_millis();
+        assert_eq!(
+            remote_bucket_key("06-15", "day", midday, evening).as_deref(),
+            Some("2026-06-15"),
+            "当天中午到晚间仍应接受当日"
+        );
+        assert!(remote_bucket_key("06-14", "day", midday, evening).is_none());
+
+        // 399 天分片跨两个 12-31，取较晚年份。
+        let from = at(2025, 12, 25, 0).timestamp_millis();
+        let to = at(2027, 1, 28, 0).timestamp_millis();
+        assert_eq!(
+            remote_bucket_key("12-31", "day", from, to).as_deref(),
+            Some("2026-12-31")
+        );
+
+        let day_from = at(2026, 6, 15, 0).timestamp_millis();
+        let day_to = at(2026, 6, 16, 0).timestamp_millis();
+        for label in [
+            "", "nonsense", "02-30", "13-01", "00-01", "06-00", "6-15",
+        ] {
+            assert!(
+                remote_bucket_key(label, "day", day_from, day_to).is_none(),
+                "应拒绝非法日标签: {label}"
+            );
+        }
+        assert!(remote_bucket_key("06-15", "day", day_to, day_from).is_none());
+        assert!(remote_bucket_key("06-15", "day", day_from, day_from).is_none());
+        assert!(remote_bucket_key("06-15", "day", i64::MIN, i64::MAX).is_none());
+        assert!(remote_bucket_key("06-15", "day", day_from, i64::MAX).is_none());
+    }
+
+    /// 旧版小时标签只接受区间实际覆盖的真实小时；格式不合法（含 25:00、
+    /// 12:30、12:xx）拒绝；反向 / 空区间安全返回 None。
+    #[test]
+    fn remote_bucket_key_legacy_hour_coverage_and_format() {
+        use chrono::TimeZone;
+        let at = |y: i32, m: u32, d: u32, h: u32, min: u32| {
+            chrono::Local
+                .with_ymd_and_hms(y, m, d, h, min, 0)
+                .single()
+                .unwrap()
+        };
+        let from = at(2026, 6, 15, 11, 30).timestamp_millis();
+        let to = at(2026, 6, 15, 12, 0).timestamp_millis();
+        assert_eq!(
+            remote_bucket_key("11:00", "hour", from, to).as_deref(),
+            Some("2026-06-15T11"),
+            "切入一小时中部仍覆盖该小时"
+        );
+        assert!(remote_bucket_key("10:00", "hour", from, to).is_none());
+        assert!(
+            remote_bucket_key("12:00", "hour", from, to).is_none(),
+            "排他终点的下一小时不覆盖"
+        );
+
+        let later = at(2026, 6, 15, 13, 0).timestamp_millis();
+        assert_eq!(
+            remote_bucket_key("12:00", "hour", from, later).as_deref(),
+            Some("2026-06-15T12")
+        );
+
+        let day_from = at(2026, 6, 15, 0, 0).timestamp_millis();
+        let day_to = at(2026, 6, 16, 0, 0).timestamp_millis();
+        for label in ["", "25:00", "24:00", "12:30", "12:xx", "1:00", "12:0"] {
+            assert!(
+                remote_bucket_key(label, "hour", day_from, day_to).is_none(),
+                "应拒绝非法小时标签: {label}"
+            );
+        }
+        assert!(remote_bucket_key("11:00", "hour", day_to, day_from).is_none());
+        assert!(remote_bucket_key("11:00", "hour", day_from, day_from).is_none());
+        assert!(remote_bucket_key("11:00", "hour", i64::MIN, i64::MAX).is_none());
+        assert!(remote_bucket_key("11:00", "hour", day_from, i64::MAX).is_none());
+    }
+
+    /// 局部小时窗按真实时间轴判断标签交集：非整点回拨后同一小时标签
+    /// 可以再次出现，交错窗口仍能识别其中的 02 / 03。
+    #[test]
+    fn remote_bucket_hour_local_window_handles_interleaved_occurrences() {
+        use chrono::NaiveDate;
+        let date = NaiveDate::from_ymd_opt(2026, 4, 5).unwrap();
+        let local_at = |ms: i64| match ms / 60_000 {
+            0 | 1 | 4 | 5 => Some((date, 3)),
+            2 | 3 => Some((date, 2)),
+            6 | 7 => Some((date, 4)),
+            _ => None,
+        };
+        let minute = 60_000_i64;
+        assert!(hour_occurs_in_window(date, 3, 0, 4 * minute, &local_at));
+        assert!(hour_occurs_in_window(date, 2, 0, 4 * minute, &local_at));
+        assert!(!hour_occurs_in_window(date, 4, 0, 4 * minute, &local_at));
+        assert!(hour_occurs_in_window(date, 2, 2 * minute, 3 * minute, &local_at));
+        assert!(!hour_occurs_in_window(date, 3, 2 * minute, 3 * minute, &local_at));
+        assert!(hour_occurs_in_window(date, 3, 4 * minute, 6 * minute, &local_at));
+        assert!(!hour_occurs_in_window(date, 3, 2 * minute, 2 * minute, &local_at));
     }
 
     #[test]
