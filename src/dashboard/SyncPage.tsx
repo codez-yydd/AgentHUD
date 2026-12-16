@@ -86,6 +86,19 @@ type ConfirmState =
   | { kind: "all" }
   | { kind: "reset" };
 
+/** refreshAll 的迟到读判定：仍是最新刷新且期间没有成功写入配置才可应用。 */
+export function isCurrentConfigRead(
+  readReqId: number,
+  currentReqId: number,
+  readWriteVersion: number,
+  currentWriteVersion: number
+): boolean {
+  return (
+    readReqId === currentReqId &&
+    readWriteVersion === currentWriteVersion
+  );
+}
+
 export function SyncPage() {
   const { t } = useI18n();
 
@@ -122,6 +135,13 @@ export function SyncPage() {
   /** 请求序号守卫（照 ReportPanel 的 loadReqId 先例）：快速连点刷新时，
    *  旧请求的响应不再写 state，防止旧数据覆盖新一轮结果 */
   const loadReqId = useRef(0);
+  /** 配置成功写入代数：写前发出的 refreshAll 旧读在返回时作废，避免覆盖已保存状态 */
+  const configWriteVersion = useRef(0);
+
+  const invalidateConfigReads = () => {
+    configWriteVersion.current++;
+    clearSyncConfigCache();
+  };
 
   // ---- 草稿 ----
   const [modeDraft, setModeDraft] = useState<SyncMode>("manual");
@@ -191,11 +211,21 @@ export function SyncPage() {
    *  开头清一次操作错误（刷新即重试入口）；仅最新请求收尾 loading/refreshing */
   async function refreshAll() {
     const reqId = ++loadReqId.current;
+    const writeVersion = configWriteVersion.current;
     setRefreshing(true);
     setActionError(null);
     try {
       const cfg = await getSyncConfig();
-      if (reqId !== loadReqId.current) return;
+      if (
+        !isCurrentConfigRead(
+          reqId,
+          loadReqId.current,
+          writeVersion,
+          configWriteVersion.current
+        )
+      ) {
+        return;
+      }
       setConfig(cfg);
       setConfigError(null);
       setModeDraft(cfg.mode);
@@ -212,7 +242,16 @@ export function SyncPage() {
         setCleanupError(null);
       }
     } catch (e) {
-      if (reqId !== loadReqId.current) return;
+      if (
+        !isCurrentConfigRead(
+          reqId,
+          loadReqId.current,
+          writeVersion,
+          configWriteVersion.current
+        )
+      ) {
+        return;
+      }
       const corrupt = e instanceof SyncConfigCorruptError;
       if (corrupt) {
         setConfig(null);
@@ -238,7 +277,7 @@ export function SyncPage() {
     setActionError(null);
     try {
       const archived = await recoverSyncConfig();
-      clearSyncConfigCache();
+      invalidateConfigReads();
       await refreshAll();
       if (archived) showFlash(t("dashboard.sync.recovered"), 6000);
     } catch (e) {
@@ -265,6 +304,8 @@ export function SyncPage() {
     const changes = typeof patch === "function" ? patch(latest) : patch;
     const next = { ...latest, ...changes };
     await setSyncConfig(next);
+    // 写入成功即令在途旧读取失效；失败路径不触发，保留原有效缓存。
+    invalidateConfigReads();
     setConfig(next);
     setModeDraft(next.mode);
     setIntervalDraft(next.interval_seconds);
@@ -276,6 +317,7 @@ export function SyncPage() {
     setActionError(null);
     try {
       await registerDevice(regForm);
+      invalidateConfigReads();
       setRegForm({ server_url: "", master_token: "", device_name: "" });
       await refreshAll();
     } catch (e) {
@@ -342,6 +384,7 @@ export function SyncPage() {
     setActionError(null);
     try {
       await disconnectDevice();
+      invalidateConfigReads();
       setConfirm(null);
       await refreshAll();
     } catch (e) {

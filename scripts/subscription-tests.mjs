@@ -638,6 +638,196 @@ try {
   assert.equal(failureResult, null);
   cancelFailed();
 
+  // Sync config cache concurrency with controlled IPC and timeout timers.
+  {
+    const {
+      clearSyncConfigCache,
+      peekSyncConfigCached,
+      readSyncConfigCached,
+    } = await server.ssrLoadModule("/src/dashboard/syncConfig.ts");
+    const previousWindow = globalThis.window;
+    const requests = [];
+    const timers = new Map();
+    let nextTimerId = 1;
+    globalThis.window = {
+      __TAURI_INTERNALS__: {
+        invoke: (command) => {
+          assert.equal(command, "get_sync_config");
+          return new Promise((resolve, reject) => {
+            requests.push({ resolve, reject });
+          });
+        },
+      },
+      setTimeout: (fn, delay) => {
+        const id = nextTimerId++;
+        timers.set(id, { fn, delay });
+        return id;
+      },
+      clearTimeout: (id) => {
+        timers.delete(id);
+      },
+    };
+    const flush = async () => {
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+    };
+    const lastRequest = () => requests[requests.length - 1];
+    const fireLastTimer = () => {
+      const entry = [...timers.entries()].at(-1);
+      assert.ok(entry, "real read should schedule a timeout");
+      const [id, timer] = entry;
+      assert.equal(timer.delay, 5000);
+      timer.fn();
+      assert.equal(timers.has(id), false);
+    };
+    const cfgA = { ...validSync, device_id: "dev-A" };
+    const cfgB = { ...validSync, device_id: "dev-B" };
+    const cfgC = { ...validSync, device_id: "dev-C" };
+    try {
+      clearSyncConfigCache();
+
+      // 并发强刷：旧响应不覆盖最新缓存，但两个调用方都拿到自己的正常结果。
+      const pFirst = readSyncConfigCached({ refresh: true });
+      const reqFirst = lastRequest();
+      const pSecond = readSyncConfigCached({ refresh: true });
+      const reqSecond = lastRequest();
+      reqSecond.resolve(cfgB);
+      await flush();
+      assert.deepEqual(await pSecond, cfgB);
+      assert.deepEqual(peekSyncConfigCached(), cfgB);
+      reqFirst.resolve(cfgA);
+      await flush();
+      assert.deepEqual(await pFirst, cfgA);
+      assert.deepEqual(peekSyncConfigCached(), cfgB);
+
+      // 压力顺序反转：旧读取先成功也不能写入（最新启动才有写资格）。
+      clearSyncConfigCache();
+      const pOld = readSyncConfigCached({ refresh: true });
+      const reqOld = lastRequest();
+      const pLatest = readSyncConfigCached({ refresh: true });
+      const reqLatest = lastRequest();
+      reqOld.resolve(cfgA);
+      await flush();
+      assert.deepEqual(await pOld, cfgA);
+      assert.equal(peekSyncConfigCached(), null);
+      reqLatest.resolve(cfgB);
+      await flush();
+      assert.deepEqual(await pLatest, cfgB);
+      assert.deepEqual(peekSyncConfigCached(), cfgB);
+
+      // 缓存命中正常返回，且不影响在途刷新的写入资格。
+      clearSyncConfigCache();
+      const pSeed = readSyncConfigCached({ refresh: true });
+      lastRequest().resolve(cfgA);
+      await pSeed;
+      assert.deepEqual(peekSyncConfigCached(), cfgA);
+      const pRefresh = readSyncConfigCached({ refresh: true });
+      const reqRefresh = lastRequest();
+      const requestCount = requests.length;
+      assert.deepEqual(await readSyncConfigCached(), cfgA);
+      assert.equal(requests.length, requestCount, "cache hit must not issue IPC");
+      reqRefresh.resolve(cfgB);
+      await flush();
+      assert.deepEqual(await pRefresh, cfgB);
+      assert.deepEqual(peekSyncConfigCached(), cfgB);
+
+      // clear 立即失效清空前在途读取：调用方得到 null，迟到结果不复活缓存。
+      clearSyncConfigCache();
+      const pBeforeClear = readSyncConfigCached({ refresh: true });
+      const reqBeforeClear = lastRequest();
+      assert.equal(timers.size, 1);
+      clearSyncConfigCache();
+      assert.equal(peekSyncConfigCached(), null);
+      assert.equal(timers.size, 0, "clear should cancel pending timeout");
+      assert.equal(await pBeforeClear, null);
+      reqBeforeClear.resolve(cfgA);
+      await flush();
+      assert.equal(peekSyncConfigCached(), null);
+      const pAfterClear = readSyncConfigCached({ refresh: true });
+      const reqAfterClear = lastRequest();
+      reqAfterClear.resolve(cfgB);
+      await flush();
+      assert.deepEqual(await pAfterClear, cfgB);
+      assert.deepEqual(peekSyncConfigCached(), cfgB);
+
+      // 5 秒超时后旧响应迟到：不覆盖后来写入的新配置，也不写入清空后的缓存。
+      clearSyncConfigCache();
+      const pSeedTimeout = readSyncConfigCached({ refresh: true });
+      lastRequest().resolve(cfgA);
+      await pSeedTimeout;
+      const pSlow = readSyncConfigCached({ refresh: true });
+      const reqSlow = lastRequest();
+      fireLastTimer();
+      assert.equal(await pSlow, null);
+      assert.deepEqual(peekSyncConfigCached(), cfgA, "timeout keeps valid cache");
+      const pNew = readSyncConfigCached({ refresh: true });
+      const reqNew = lastRequest();
+      reqNew.resolve(cfgB);
+      await pNew;
+      assert.deepEqual(peekSyncConfigCached(), cfgB);
+      reqSlow.resolve(cfgC);
+      await flush();
+      assert.deepEqual(peekSyncConfigCached(), cfgB, "late response cannot overwrite newer cache");
+
+      clearSyncConfigCache();
+      const pLateOnly = readSyncConfigCached({ refresh: true });
+      const reqLateOnly = lastRequest();
+      fireLastTimer();
+      assert.equal(await pLateOnly, null);
+      reqLateOnly.resolve(cfgC);
+      await flush();
+      assert.equal(peekSyncConfigCached(), null);
+
+      // 失败不清有效缓存；后续刷新/缓存未命中读取继续重试。
+      clearSyncConfigCache();
+      const pSeedFailure = readSyncConfigCached({ refresh: true });
+      lastRequest().resolve(cfgA);
+      await pSeedFailure;
+      const pFailure = readSyncConfigCached({ refresh: true });
+      lastRequest().reject(new Error("sync config unavailable"));
+      await flush();
+      assert.equal(await pFailure, null);
+      assert.deepEqual(peekSyncConfigCached(), cfgA);
+      const retryCount = requests.length;
+      const pRetry = readSyncConfigCached({ refresh: true });
+      assert.equal(requests.length, retryCount + 1);
+      lastRequest().resolve(cfgB);
+      await flush();
+      assert.deepEqual(await pRetry, cfgB);
+      assert.deepEqual(peekSyncConfigCached(), cfgB);
+
+      clearSyncConfigCache();
+      const pMissFailure = readSyncConfigCached();
+      lastRequest().reject(new Error("sync config unavailable"));
+      await flush();
+      assert.equal(await pMissFailure, null);
+      assert.equal(peekSyncConfigCached(), null);
+      const missRetryCount = requests.length;
+      const pMissRetry = readSyncConfigCached();
+      assert.equal(requests.length, missRetryCount + 1);
+      lastRequest().resolve(cfgC);
+      await flush();
+      assert.deepEqual(await pMissRetry, cfgC);
+      assert.deepEqual(peekSyncConfigCached(), cfgC);
+    } finally {
+      clearSyncConfigCache();
+      if (previousWindow === undefined) delete globalThis.window;
+      else globalThis.window = previousWindow;
+    }
+  }
+  {
+    const { isCurrentConfigRead } = await server.ssrLoadModule(
+      "/src/dashboard/SyncPage.tsx"
+    );
+    assert.equal(isCurrentConfigRead(2, 2, 3, 3), true);
+    assert.equal(isCurrentConfigRead(1, 2, 3, 3), false, "older refresh must be ignored");
+    assert.equal(
+      isCurrentConfigRead(2, 2, 2, 3),
+      false,
+      "a successful config write must retire the earlier refresh read"
+    );
+    assert.equal(isCurrentConfigRead(1, 2, 2, 3), false);
+  }
+
   // Cursor events are daily. They must work without a plan or any other agent,
   // and must never be restored from an old account's persisted report.
   const {
