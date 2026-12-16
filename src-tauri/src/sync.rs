@@ -1801,8 +1801,26 @@ pub fn fetch_remote_usage(req: RemoteUsageRequest) -> Result<RemoteUsage, String
 
 /// HUD 滚动 24h 专用：仅小时请求显式 opt in clip_trend=1，要求服务端
 /// 精确裁剪 [from_ms, to_ms)；今日 day 查询和普通入口不带该参数。
+#[allow(dead_code)]
 pub(crate) fn fetch_hud_remote_usage(req: RemoteUsageRequest) -> Result<RemoteUsage, String> {
     fetch_remote_usage_inner(req, true)
+}
+
+/// 用调用方已经读取并校验过的同一份同步配置查询 `/usage`，避免请求期间
+/// 二次读配置导致 token/server/设备身份漂移；裁剪规则与普通入口一致。
+pub(crate) fn fetch_remote_usage_with_config(
+    req: RemoteUsageRequest,
+    cfg: &SyncConfig,
+) -> Result<RemoteUsage, String> {
+    fetch_remote_usage_inner_with_config(req, cfg, false)
+}
+
+/// HUD 专用同配置入口：保留小时请求的 clip_trend=1 裁剪语义。
+pub(crate) fn fetch_hud_remote_usage_with_config(
+    req: RemoteUsageRequest,
+    cfg: &SyncConfig,
+) -> Result<RemoteUsage, String> {
+    fetch_remote_usage_inner_with_config(req, cfg, true)
 }
 
 fn fetch_remote_usage_inner(
@@ -1810,6 +1828,14 @@ fn fetch_remote_usage_inner(
     allow_clip_trend: bool,
 ) -> Result<RemoteUsage, String> {
     let cfg = load_sync_config()?;
+    fetch_remote_usage_inner_with_config(req, &cfg, allow_clip_trend)
+}
+
+fn fetch_remote_usage_inner_with_config(
+    req: RemoteUsageRequest,
+    cfg: &SyncConfig,
+    allow_clip_trend: bool,
+) -> Result<RemoteUsage, String> {
     if !cfg.enabled || cfg.device_token.is_empty() {
         return Err("同步未启用或未注册设备".into());
     }

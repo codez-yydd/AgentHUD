@@ -10,21 +10,27 @@ pub(super) fn load_remote_usage(
     speed_from_ms: Option<i64>,
 ) -> Result<Connection, String> {
     let cfg = crate::sync::load_sync_config()?;
-    if cfg.device_id.is_empty() {
-        return Err("同步未注册设备".into());
-    }
-    let request = remote_records_request(
+    let request = remote_usage_request(&cfg, from_ms, to_ms, device)?;
+    load_remote_usage_with(request, speed_from_ms, |req| {
+        crate::sync::fetch_remote_usage_records_with_config(req, &cfg)
+    })
+}
+
+fn remote_usage_request(
+    cfg: &crate::sync::SyncConfig,
+    from_ms: i64,
+    to_ms: i64,
+    device: Option<&str>,
+) -> Result<RemoteUsageRecordsRequest, String> {
+    remote_records_request_for_scope(
+        cfg,
         &SOURCES,
         from_ms,
         to_ms,
         None,
         MAX_FETCH_ROWS,
         device,
-        &cfg.device_id,
-    );
-    load_remote_usage_with(request, speed_from_ms, |req| {
-        crate::sync::fetch_remote_usage_records_with_config(req, &cfg)
-    })
+    )
 }
 
 fn load_remote_usage_with(
@@ -354,5 +360,53 @@ mod tests {
         drop(all);
         drop(local);
         std::fs::remove_file(local_path).unwrap();
+    }
+
+    #[test]
+    fn island_remote_request_gates_all_devices_and_allows_selected_without_local_id() {
+        let cfg = |enabled: bool, token: &str, device_id: &str| {
+            crate::sync::SyncConfig {
+                enabled,
+                device_token: token.to_string(),
+                device_id: device_id.to_string(),
+                server_url: "https://sync.invalid".into(),
+                ..Default::default()
+            }
+        };
+        for (label, config) in [
+            ("disabled", cfg(false, "token", "dev-1")),
+            ("no token", cfg(true, "", "dev-1")),
+            ("missing id", cfg(true, "token", "")),
+            ("blank id", cfg(true, "token", " \t\n ")),
+        ] {
+            assert!(
+                remote_usage_request(&config, 0, 1000, None).is_err(),
+                "{label}: all-device island query must require local exclusion"
+            );
+        }
+        for (label, config) in [
+            ("disabled", cfg(false, "token", "dev-1")),
+            ("no token", cfg(true, "", "dev-1")),
+        ] {
+            assert!(
+                remote_usage_request(&config, 0, 1000, Some("dev-2")).is_err(),
+                "{label}: selected-device island query requires usable sync"
+            );
+        }
+
+        let valid = cfg(true, "token", "dev-1");
+        let all = remote_usage_request(&valid, 0, 1000, None).unwrap();
+        assert_eq!(all.devices, "");
+        assert_eq!(all.exclude_device, "dev-1");
+        assert_eq!(all.limit, MAX_FETCH_ROWS);
+
+        let missing_id = cfg(true, "token", " \t ");
+        let selected = remote_usage_request(&missing_id, 0, 1000, Some(" dev-2 "))
+            .expect("selected remote device must not depend on local id");
+        assert_eq!(selected.devices, "dev-2");
+        assert_eq!(selected.exclude_device, "");
+        assert_eq!(selected.limit, MAX_FETCH_ROWS);
+
+        assert!(remote_usage_request(&missing_id, 0, 1000, Some(" \t ")).is_err());
     }
 }

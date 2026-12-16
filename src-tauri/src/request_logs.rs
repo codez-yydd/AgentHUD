@@ -883,6 +883,61 @@ fn remote_bucket_key(
 const REMOTE_USAGE_MAX_WINDOW_MS: i64 = 399 * 86_400_000;
 const REMOTE_USAGE_MAX_CHUNKS: usize = 5;
 
+/// 指定远端设备筛选归一：None / 空串 / 纯空白 = 未选择具体设备。
+fn normalized_remote_device(device: Option<&str>) -> Option<&str> {
+    device.map(str::trim).filter(|id| !id.is_empty())
+}
+
+/// 同步基础可用（已启用且有 token）；具体设备查询不依赖本机 device_id。
+fn ensure_remote_sync_usable(cfg: &crate::sync::SyncConfig) -> Result<(), String> {
+    if !cfg.enabled || cfg.device_token.is_empty() {
+        return Err("同步未启用或未注册设备".into());
+    }
+    Ok(())
+}
+
+/// 全部设备查询必须能可靠排除本机；复用 today_usage 的同一口径，缺/空白
+/// 本机 ID 时拒绝发起远端请求，避免把本机已上传副本重复计入。
+fn validated_remote_exclusion(cfg: &crate::sync::SyncConfig) -> Result<&str, String> {
+    ensure_remote_sync_usable(cfg)?;
+    crate::today_usage::remote_usage_exclusion(
+        cfg.enabled,
+        &cfg.device_token,
+        &cfg.device_id,
+    )
+    .ok_or_else(|| "同步未注册设备".into())
+}
+
+/// 按口径构造请求：具体设备只校验同步基础可用并只带 devices；全部设备
+/// 必须能排除本机并带 exclude_device。调用方使用同一份已校验 cfg 发请求。
+fn remote_records_request_for_scope(
+    cfg: &crate::sync::SyncConfig,
+    sources: &[&'static str],
+    from_ms: i64,
+    to_ms: i64,
+    model: Option<&str>,
+    limit: i64,
+    device: Option<&str>,
+) -> Result<crate::sync::RemoteUsageRecordsRequest, String> {
+    let device = normalized_remote_device(device);
+    let local_device_id = match device {
+        Some(_) => {
+            ensure_remote_sync_usable(cfg)?;
+            ""
+        }
+        None => validated_remote_exclusion(cfg)?,
+    };
+    Ok(remote_records_request(
+        sources,
+        from_ms,
+        to_ms,
+        model,
+        limit,
+        device,
+        local_device_id,
+    ))
+}
+
 /// 远端用量查询分片：from > 0 时从 from 向后推，否则从 to 向 0 回退。
 /// 分片边界使用饱和运算，避免极值时间溢出；只生成有效的半开窗口。
 fn remote_usage_windows(from_ms: i64, to_ms: i64) -> Vec<(i64, i64)> {
@@ -936,9 +991,53 @@ fn merge_remote_usage(
         Ok(cfg) => cfg,
         Err(_) => return,
     };
+    merge_remote_usage_with_fetch(
+        summary,
+        codex_modes,
+        trend,
+        hit_numerator,
+        hit_denominator,
+        from_ms,
+        to_ms,
+        bucket,
+        pricing,
+        failed_sources,
+        &cfg,
+        |req, cfg| crate::sync::fetch_remote_usage_with_config(req, cfg),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_remote_usage_with_fetch<F>(
+    summary: &mut RequestLogSummary,
+    codex_modes: &mut CodexModeBreakdown,
+    trend: &mut BTreeMap<String, UsageTrendBucket>,
+    hit_numerator: &mut i64,
+    hit_denominator: &mut i64,
+    from_ms: i64,
+    to_ms: i64,
+    bucket: &str,
+    pricing: &BTreeMap<String, crate::pricing::ModelPrice>,
+    failed_sources: &mut Vec<String>,
+    cfg: &crate::sync::SyncConfig,
+    mut fetch: F,
+) where
+    F: FnMut(
+        crate::sync::RemoteUsageRequest,
+        &crate::sync::SyncConfig,
+    ) -> Result<crate::sync::RemoteUsage, String>,
+{
+    // 未开启同步 / 无 token：保持静默本机口径，不产生远端失败误报。
     if !cfg.enabled || cfg.device_token.is_empty() {
         return;
     }
+    let Some(exclude_device) =
+        crate::today_usage::remote_usage_exclusion(cfg.enabled, &cfg.device_token, &cfg.device_id)
+    else {
+        // 开启同步但无法可靠排除本机：不发请求，沿用远端失败的弱降级提示。
+        failed_sources.push("remote".to_string());
+        return;
+    };
     // 服务端单次查询有 400 天上限（历史数据可能更早）：「全部」档按
     // 399 天一段从近到远分片，遇到空窗口即停；7d/30d/当天仍是单次。
     // 分片是半开区间，边界不重叠、不会双计。
@@ -949,11 +1048,11 @@ fn merge_remote_usage(
             from_ms: from,
             to_ms: to,
             bucket: bucket.to_string(),
-            exclude_device: cfg.device_id.clone(),
+            exclude_device: exclude_device.to_string(),
             devices: String::new(),
             source: String::new(),
         };
-        let remote = match crate::sync::fetch_remote_usage(request) {
+        let remote = match fetch(request, cfg) {
             Ok(remote) => remote,
             Err(e) => {
                 eprintln!("[agenthud-request-logs] 远端用量查询失败，已跳过: {e}");
@@ -3202,8 +3301,37 @@ fn fetch_remote_lane(
         return Ok(Default::default());
     }
     let cfg = crate::sync::load_sync_config()?;
-    if !cfg.enabled || cfg.device_token.is_empty() || cfg.device_id.is_empty() {
-        return Err("同步未启用或未注册设备".into());
+    fetch_remote_lane_with_config(
+        &cfg,
+        sources,
+        from_ms,
+        to_ms,
+        model,
+        limit,
+        device,
+        |req, cfg| crate::sync::fetch_remote_usage_records_with_config(req, cfg),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_remote_lane_with_config<F>(
+    cfg: &crate::sync::SyncConfig,
+    sources: &[&'static str],
+    from_ms: i64,
+    to_ms: i64,
+    model: Option<&str>,
+    limit: i64,
+    device: Option<&str>,
+    fetch: F,
+) -> Result<crate::sync::RemoteUsageRecords, String>
+where
+    F: FnOnce(
+        crate::sync::RemoteUsageRecordsRequest,
+        &crate::sync::SyncConfig,
+    ) -> Result<crate::sync::RemoteUsageRecords, String>,
+{
+    if !sources.iter().any(|s| is_remote_source(s)) {
+        return Ok(Default::default());
     }
     let single = sources.len() == 1;
     let remote_limit = if single {
@@ -3213,9 +3341,16 @@ fn fetch_remote_lane(
             .saturating_mul(sources.len() as i64)
             .min(MAX_FETCH_ROWS)
     };
-    let req =
-        remote_records_request(sources, from_ms, to_ms, model, remote_limit, device, &cfg.device_id);
-    crate::sync::fetch_remote_usage_records(req)
+    let req = remote_records_request_for_scope(
+        cfg,
+        sources,
+        from_ms,
+        to_ms,
+        model,
+        remote_limit,
+        device,
+    )?;
+    fetch(req, cfg)
 }
 
 /// 远端一路的模型分组（get_request_log_models 的 scope = "all" 分支用）：
@@ -3225,20 +3360,33 @@ fn fetch_remote_model_groups(
     to_ms: i64,
 ) -> Result<crate::sync::RemoteUsageRecords, String> {
     let cfg = crate::sync::load_sync_config()?;
-    if !cfg.enabled || cfg.device_token.is_empty() || cfg.device_id.is_empty() {
-        return Err("同步未启用或未注册设备".into());
-    }
-    let req = crate::sync::RemoteUsageRecordsRequest {
+    fetch_remote_model_groups_with_config(&cfg, from_ms, to_ms, |req, cfg| {
+        crate::sync::fetch_remote_usage_records_with_config(req, cfg)
+    })
+}
+
+fn fetch_remote_model_groups_with_config<F>(
+    cfg: &crate::sync::SyncConfig,
+    from_ms: i64,
+    to_ms: i64,
+    fetch: F,
+) -> Result<crate::sync::RemoteUsageRecords, String>
+where
+    F: FnOnce(
+        crate::sync::RemoteUsageRecordsRequest,
+        &crate::sync::SyncConfig,
+    ) -> Result<crate::sync::RemoteUsageRecords, String>,
+{
+    let req = remote_records_request_for_scope(
+        cfg,
+        &[],
         from_ms,
         to_ms,
-        source: String::new(),
-        model_id: String::new(),
-        exclude_device: cfg.device_id.clone(),
-        devices: String::new(),
-        limit: 1,
-        offset: 0,
-    };
-    crate::sync::fetch_remote_usage_records(req)
+        None,
+        1,
+        None,
+    )?;
+    fetch(req, cfg)
 }
 
 /// scope 入参归一：`"all"`（启用同步的客户端由前端下发）= 全部设备；
@@ -5923,5 +6071,304 @@ mod tests {
                 .iter()
                 .all(|(start, end)| *start >= 0 && start < end));
         }
+    }
+
+    fn remote_sync_config(
+        enabled: bool,
+        device_token: &str,
+        device_id: &str,
+    ) -> crate::sync::SyncConfig {
+        crate::sync::SyncConfig {
+            enabled,
+            device_token: device_token.to_string(),
+            device_id: device_id.to_string(),
+            server_url: "https://sync.invalid".into(),
+            ..Default::default()
+        }
+    }
+
+    fn empty_remote_usage() -> crate::sync::RemoteUsage {
+        crate::sync::RemoteUsage {
+            from_ms: 0,
+            to_ms: 0,
+            overall: crate::sync::RemoteOverall::default(),
+            by_model: Vec::new(),
+            trend: Vec::new(),
+            codex_modes: None,
+        }
+    }
+
+    #[test]
+    fn remote_records_scope_validation_covers_id_device_and_sync_matrix() {
+        let invalid_all = [
+            ("disabled", remote_sync_config(false, "token", "dev-1")),
+            ("no token", remote_sync_config(true, "", "dev-1")),
+            ("missing id", remote_sync_config(true, "token", "")),
+            ("blank id", remote_sync_config(true, "token", " \t\n ")),
+        ];
+        for (label, cfg) in invalid_all {
+            assert!(
+                remote_records_request_for_scope(&cfg, &["codex"], 0, 1000, None, 10, None)
+                    .is_err(),
+                "{label}: all-device query must require reliable local exclusion"
+            );
+        }
+
+        let valid = remote_sync_config(true, "token", " dev-1 ");
+        let all = remote_records_request_for_scope(
+            &valid, &["codex"], 0, 1000, None, 10, None,
+        )
+        .unwrap();
+        assert_eq!(all.devices, "");
+        assert_eq!(all.exclude_device, " dev-1 ");
+        assert_eq!(all.source, "codex");
+
+        // 指定具体设备只要求同步基础可用，不依赖本机 device_id。
+        for (label, cfg) in [
+            ("missing id", remote_sync_config(true, "token", "")),
+            ("blank id", remote_sync_config(true, "token", " \t\n ")),
+            ("valid id", valid.clone()),
+        ] {
+            let req = remote_records_request_for_scope(
+                &cfg,
+                &["codex"],
+                0,
+                1000,
+                None,
+                10,
+                Some(" dev-2 "),
+            )
+            .unwrap_or_else(|e| panic!("{label}: selected device should be allowed: {e}"));
+            assert_eq!(req.devices, "dev-2");
+            assert_eq!(req.exclude_device, "");
+            assert_eq!(req.source, "codex");
+        }
+
+        for (label, cfg) in [
+            ("disabled", remote_sync_config(false, "token", "dev-1")),
+            ("no token", remote_sync_config(true, "", "dev-1")),
+        ] {
+            assert!(
+                remote_records_request_for_scope(
+                    &cfg,
+                    &["codex"],
+                    0,
+                    1000,
+                    None,
+                    10,
+                    Some("dev-2"),
+                )
+                .is_err(),
+                "{label}: selected device still requires usable sync"
+            );
+        }
+        for (label, cfg) in [
+            ("missing id", remote_sync_config(true, "token", "")),
+            ("blank id", remote_sync_config(true, "token", " \t\n ")),
+        ] {
+            assert!(
+                remote_records_request_for_scope(
+                    &cfg,
+                    &["codex"],
+                    0,
+                    1000,
+                    None,
+                    10,
+                    Some(" \t "),
+                )
+                .is_err(),
+                "{label}: blank device selection falls back to all-device gate"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_lane_and_model_group_requests_gate_before_fetch_and_reuse_config() {
+        fn lane_probe(
+            cfg: &crate::sync::SyncConfig,
+            device: Option<&str>,
+        ) -> (
+            Result<crate::sync::RemoteUsageRecords, String>,
+            Option<crate::sync::RemoteUsageRecordsRequest>,
+        ) {
+            let captured = std::cell::RefCell::new(None);
+            let result = fetch_remote_lane_with_config(
+                cfg,
+                &["codex"],
+                10,
+                20,
+                None,
+                5,
+                device,
+                |req, used_cfg| {
+                    assert!(std::ptr::eq(used_cfg, cfg));
+                    *captured.borrow_mut() = Some(req);
+                    Ok(Default::default())
+                },
+            );
+            (result, captured.into_inner())
+        }
+
+        for (label, cfg) in [
+            ("disabled", remote_sync_config(false, "token", "dev-1")),
+            ("no token", remote_sync_config(true, "", "dev-1")),
+            ("missing id", remote_sync_config(true, "token", "")),
+            ("blank id", remote_sync_config(true, "token", " \t\n ")),
+        ] {
+            let (result, req) = lane_probe(&cfg, None);
+            assert!(result.is_err(), "{label}: invalid all-device lane");
+            assert!(req.is_none(), "{label}: must not issue remote request");
+        }
+        for (label, cfg) in [
+            ("disabled", remote_sync_config(false, "token", "dev-1")),
+            ("no token", remote_sync_config(true, "", "dev-1")),
+        ] {
+            let (result, req) = lane_probe(&cfg, Some("dev-2"));
+            assert!(result.is_err(), "{label}: selected device requires sync");
+            assert!(req.is_none(), "{label}: must not issue selected-device request");
+        }
+
+        let valid = remote_sync_config(true, "token", "dev-1");
+        let (result, req) = lane_probe(&valid, None);
+        assert!(result.is_ok());
+        let req = req.expect("valid all-device lane should fetch");
+        assert_eq!(req.devices, "");
+        assert_eq!(req.exclude_device, "dev-1");
+        assert_eq!(req.limit, 5);
+
+        let missing_id = remote_sync_config(true, "token", " \t ");
+        let (result, req) = lane_probe(&missing_id, Some(" dev-2 "));
+        assert!(result.is_ok());
+        let req = req.expect("selected device should fetch without local id");
+        assert_eq!(req.devices, "dev-2");
+        assert_eq!(req.exclude_device, "");
+
+        let (non_remote, req) = {
+            let captured = std::cell::RefCell::new(None);
+            let result = fetch_remote_lane_with_config(
+                &remote_sync_config(false, "", ""),
+                &["cursor"],
+                0,
+                1,
+                None,
+                1,
+                None,
+                |req, _| {
+                    *captured.borrow_mut() = Some(req);
+                    Ok(Default::default())
+                },
+            );
+            (result, captured.into_inner())
+        };
+        assert!(non_remote.unwrap().rows.is_empty());
+        assert!(req.is_none());
+
+        fn model_probe(
+            cfg: &crate::sync::SyncConfig,
+        ) -> (
+            Result<crate::sync::RemoteUsageRecords, String>,
+            Option<crate::sync::RemoteUsageRecordsRequest>,
+        ) {
+            let captured = std::cell::RefCell::new(None);
+            let result = fetch_remote_model_groups_with_config(
+                cfg,
+                10,
+                20,
+                |req, used_cfg| {
+                    assert!(std::ptr::eq(used_cfg, cfg));
+                    *captured.borrow_mut() = Some(req);
+                    Ok(Default::default())
+                },
+            );
+            (result, captured.into_inner())
+        }
+        for (label, cfg) in [
+            ("disabled", remote_sync_config(false, "token", "dev-1")),
+            ("no token", remote_sync_config(true, "", "dev-1")),
+            ("missing id", remote_sync_config(true, "token", "")),
+            ("blank id", remote_sync_config(true, "token", " \t\n ")),
+        ] {
+            let (result, req) = model_probe(&cfg);
+            assert!(result.is_err(), "{label}: invalid model groups query");
+            assert!(req.is_none(), "{label}: must not issue model groups request");
+        }
+        let (result, req) = model_probe(&valid);
+        assert!(result.is_ok());
+        let req = req.expect("valid model groups should fetch");
+        assert_eq!(req.source, "");
+        assert_eq!(req.model_id, "");
+        assert_eq!(req.devices, "");
+        assert_eq!(req.exclude_device, "dev-1");
+        assert_eq!(req.limit, 1);
+    }
+
+    #[test]
+    fn merge_remote_usage_gates_exclusion_and_uses_same_config() {
+        fn run(
+            cfg: &crate::sync::SyncConfig,
+        ) -> (
+            usize,
+            Option<crate::sync::RemoteUsageRequest>,
+            Vec<String>,
+        ) {
+            let calls = std::cell::Cell::new(0usize);
+            let captured = std::cell::RefCell::new(None);
+            let mut summary = RequestLogSummary::default();
+            let mut codex_modes = CodexModeBreakdown::default();
+            let mut trend = BTreeMap::new();
+            let mut hit_numerator = 0;
+            let mut hit_denominator = 0;
+            let pricing = BTreeMap::new();
+            let mut failed_sources = Vec::new();
+            merge_remote_usage_with_fetch(
+                &mut summary,
+                &mut codex_modes,
+                &mut trend,
+                &mut hit_numerator,
+                &mut hit_denominator,
+                0,
+                10,
+                "day",
+                &pricing,
+                &mut failed_sources,
+                cfg,
+                |req, used_cfg| {
+                    assert!(std::ptr::eq(used_cfg, cfg));
+                    calls.set(calls.get() + 1);
+                    *captured.borrow_mut() = Some(req);
+                    Ok(empty_remote_usage())
+                },
+            );
+            (calls.get(), captured.into_inner(), failed_sources)
+        }
+
+        for (label, cfg) in [
+            ("disabled", remote_sync_config(false, "token", "dev-1")),
+            ("no token", remote_sync_config(true, "", "dev-1")),
+        ] {
+            let (calls, req, failed) = run(&cfg);
+            assert_eq!(calls, 0, "{label}: must skip remote");
+            assert!(req.is_none());
+            assert!(failed.is_empty(), "{label}: disabled sync must not misreport failure");
+        }
+        for (label, cfg) in [
+            ("missing id", remote_sync_config(true, "token", "")),
+            ("blank id", remote_sync_config(true, "token", " \t\n ")),
+        ] {
+            let (calls, req, failed) = run(&cfg);
+            assert_eq!(calls, 0, "{label}: cannot exclude local device");
+            assert!(req.is_none());
+            assert_eq!(failed, vec!["remote".to_string()]);
+        }
+
+        let valid = remote_sync_config(true, "token", " dev-1 ");
+        let (calls, req, failed) = run(&valid);
+        assert_eq!(calls, 1);
+        assert!(failed.is_empty());
+        let req = req.expect("valid config should query remote usage");
+        assert_eq!(req.bucket, "day");
+        assert_eq!(req.exclude_device, " dev-1 ");
+        assert_eq!(req.devices, "");
+        assert_eq!(req.source, "");
     }
 }

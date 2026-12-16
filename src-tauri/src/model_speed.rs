@@ -170,19 +170,26 @@ fn fetch_remote_speed_records(
     to_ms: i64,
 ) -> Result<Vec<crate::sync::RemoteUsageRecord>, String> {
     let cfg = crate::sync::load_sync_config()?;
-    if !cfg.enabled || cfg.device_token.is_empty() || cfg.device_id.is_empty() {
+    if !cfg.enabled || cfg.device_token.is_empty() {
         return Err("同步未启用或未注册设备".into());
     }
-    let resp = crate::sync::fetch_remote_usage_records(crate::sync::RemoteUsageRecordsRequest {
+    let exclude_device = crate::today_usage::remote_usage_exclusion(
+        cfg.enabled,
+        &cfg.device_token,
+        &cfg.device_id,
+    )
+    .ok_or_else(|| "同步未注册设备".to_string())?;
+    let req = crate::sync::RemoteUsageRecordsRequest {
         from_ms,
         to_ms,
         source: String::new(),
         model_id: String::new(),
-        exclude_device: cfg.device_id.clone(),
+        exclude_device: exclude_device.to_string(),
         devices: String::new(),
         limit: REMOTE_FETCH_LIMIT,
         offset: 0,
-    })?;
+    };
+    let resp = crate::sync::fetch_remote_usage_records_with_config(req, &cfg)?;
     Ok(resp.rows)
 }
 

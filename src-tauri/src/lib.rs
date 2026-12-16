@@ -959,8 +959,8 @@ fn fetch_hud_remote_tokens(
         today_start,
         now,
         sync::load_sync_config,
-        sync::fetch_hud_remote_usage,
-        sync::fetch_remote_usage_records,
+        sync::fetch_hud_remote_usage_with_config,
+        sync::fetch_remote_usage_records_with_config,
     )
 }
 
@@ -975,8 +975,14 @@ fn fetch_hud_remote_tokens_with<C, U, R>(
 ) -> Option<HudRemoteTokens>
 where
     C: FnOnce() -> Result<sync::SyncConfig, String>,
-    U: FnMut(sync::RemoteUsageRequest) -> Result<sync::RemoteUsage, String>,
-    R: FnOnce(sync::RemoteUsageRecordsRequest) -> Result<sync::RemoteUsageRecords, String>,
+    U: FnMut(
+        sync::RemoteUsageRequest,
+        &sync::SyncConfig,
+    ) -> Result<sync::RemoteUsage, String>,
+    R: FnOnce(
+        sync::RemoteUsageRecordsRequest,
+        &sync::SyncConfig,
+    ) -> Result<sync::RemoteUsageRecords, String>,
 {
     // 后端来源名 → 同步服务 source（`zai` 在服务端叫 `zcode`、`opencode`
     // 等异名映射统一在 today_usage 的命名表里，别再手写字面量）
@@ -995,18 +1001,21 @@ where
         devices: String::new(),
         source: sync_source.to_string(),
     };
-    let day = fetch_usage(request(now - 86_400_000, "hour")).ok()?;
-    let today = fetch_usage(request(today_start, "day")).ok()?;
-    let records = fetch_records(sync::RemoteUsageRecordsRequest {
-        from_ms: 0,
-        to_ms: now,
-        source: sync_source.to_string(),
-        model_id: String::new(),
-        exclude_device: exclude_device.to_string(),
-        devices: String::new(),
-        limit: 0,
-        offset: 0,
-    })
+    let day = fetch_usage(request(now - 86_400_000, "hour"), &cfg).ok()?;
+    let today = fetch_usage(request(today_start, "day"), &cfg).ok()?;
+    let records = fetch_records(
+        sync::RemoteUsageRecordsRequest {
+            from_ms: 0,
+            to_ms: now,
+            source: sync_source.to_string(),
+            model_id: String::new(),
+            exclude_device: exclude_device.to_string(),
+            devices: String::new(),
+            limit: 0,
+            offset: 0,
+        },
+        &cfg,
+    )
     .ok()?;
     Some(HudRemoteTokens {
         today_tokens: today.overall.total_tokens,
@@ -2973,7 +2982,7 @@ fn collect_today_usage() -> crate::today_usage::TodayUsageCollected {
             source: String::new(),
         };
         // 远端请求失败时静默降级（服务器不可达不影响菜单栏显示）
-        if let Ok(remote) = sync::fetch_remote_usage(req) {
+        if let Ok(remote) = sync::fetch_remote_usage_with_config(req, &cfg) {
             total += remote.overall.total_tokens;
             // 远端不含花费，按 pricing 自算
             cost += remote
@@ -4872,10 +4881,10 @@ mod tests {
                 today_start,
                 now,
                 || Ok(cfg),
-                |_| -> Result<sync::RemoteUsage, String> {
+                |_, _| -> Result<sync::RemoteUsage, String> {
                     panic!("usage should not be requested")
                 },
-                |_| -> Result<sync::RemoteUsageRecords, String> {
+                |_, _| -> Result<sync::RemoteUsageRecords, String> {
                     panic!("records should not be requested")
                 },
             );
@@ -4891,6 +4900,7 @@ mod tests {
         let cfg = hud_token_sync_config(true, "token", " dev-1 ");
         let usage_requests = std::cell::RefCell::new(Vec::new());
         let records_request = std::cell::RefCell::new(None);
+        let seen_configs = std::cell::RefCell::new(Vec::new());
         let day_trend = vec![remote_bucket(now.to_string(), 200, 2, 80, 20, 100)];
         let day = hud_token_usage(200, 2, day_trend.clone());
         let today = hud_token_usage(300, 3, vec![]);
@@ -4900,7 +4910,10 @@ mod tests {
             today_start,
             now,
             || Ok(cfg),
-            |req| {
+            |req, used_cfg| {
+                seen_configs
+                    .borrow_mut()
+                    .push(used_cfg as *const sync::SyncConfig as usize);
                 usage_requests.borrow_mut().push((
                     req.from_ms,
                     req.to_ms,
@@ -4915,7 +4928,10 @@ mod tests {
                     Ok(today.clone())
                 }
             },
-            |req| {
+            |req, used_cfg| {
+                seen_configs
+                    .borrow_mut()
+                    .push(used_cfg as *const sync::SyncConfig as usize);
                 *records_request.borrow_mut() = Some(req);
                 Ok(records.clone())
             },
@@ -4935,6 +4951,9 @@ mod tests {
         );
         assert_eq!(remote.trend.len(), 1);
         assert_eq!(remote.trend[0].label, now.to_string());
+        let seen_configs = seen_configs.into_inner();
+        assert_eq!(seen_configs.len(), 3);
+        assert!(seen_configs.iter().all(|ptr| *ptr == seen_configs[0]));
 
         let usage_requests = usage_requests.into_inner();
         assert_eq!(usage_requests.len(), 2);
@@ -4986,14 +5005,14 @@ mod tests {
             today_start,
             now,
             || Ok(cfg.clone()),
-            |req| -> Result<sync::RemoteUsage, String> {
+            |req, _| -> Result<sync::RemoteUsage, String> {
                 if req.bucket == "hour" {
                     Err("day query failed".into())
                 } else {
                     Ok(ok_usage.clone())
                 }
             },
-            |_| -> Result<sync::RemoteUsageRecords, String> {
+            |_, _| -> Result<sync::RemoteUsageRecords, String> {
                 panic!("records should not be requested")
             },
         );
@@ -5004,14 +5023,14 @@ mod tests {
             today_start,
             now,
             || Ok(cfg.clone()),
-            |req| -> Result<sync::RemoteUsage, String> {
+            |req, _| -> Result<sync::RemoteUsage, String> {
                 if req.bucket == "day" {
                     Err("today query failed".into())
                 } else {
                     Ok(ok_usage.clone())
                 }
             },
-            |_| -> Result<sync::RemoteUsageRecords, String> {
+            |_, _| -> Result<sync::RemoteUsageRecords, String> {
                 panic!("records should not be requested")
             },
         );
@@ -5022,8 +5041,8 @@ mod tests {
             today_start,
             now,
             || Ok(cfg),
-            |_| Ok(ok_usage.clone()),
-            |_| -> Result<sync::RemoteUsageRecords, String> {
+            |_, _| Ok(ok_usage.clone()),
+            |_, _| -> Result<sync::RemoteUsageRecords, String> {
                 Err("records query failed".into())
             },
         );
