@@ -116,6 +116,11 @@ export function computeRemoteCost(
   };
 }
 
+/** 模型身份二元键：长度前缀使任意 provider/model 字符串组合都不碰撞。 */
+function modelIdentityKey(providerId: string, modelId: string): string {
+  return `${providerId.length}:${providerId}${modelId}`;
+}
+
 /** 合并本地 stats + 远端 usage → 汇总 stats */
 export function mergeStats(local: Stats, remote: RemoteUsage): Stats {
   // 速度/TTFT 及其口径字段只在本地库有耗时数据：合并远端 token 后保留本地
@@ -142,8 +147,6 @@ export function mergeStats(local: Stats, remote: RemoteUsage): Stats {
 
   // by_model 按 model_id+provider_id 合并相加。本地行 spread 保留全部速度
   // 契约字段；远端行只叠加 token/请求（速度字段不动），远端独有模型不带速度。
-  const key = (m: { model_id: string; provider_id: string }) =>
-    `${m.provider_id}|${m.model_id}`;
   const merged = new Map<string, ModelStat>();
   for (const m of local.by_model) {
     // 本机速度权重快照：request_average 行折叠时按输出 Token 加权，而本行
@@ -159,10 +162,10 @@ export function mergeStats(local: Stats, remote: RemoteUsage): Stats {
     ) {
       row.localSpeedWeightTokens = row.output_tokens;
     }
-    merged.set(key(m), row);
+    merged.set(modelIdentityKey(m.provider_id, m.model_id), row);
   }
   for (const m of remote.by_model) {
-    const k = key(m);
+    const k = modelIdentityKey(m.provider_id, m.model_id);
     const ex = merged.get(k);
     if (ex) {
       ex.requests += m.requests;
@@ -250,33 +253,189 @@ export function mergeCost(
   };
 }
 
-/** 把远端桶的时间 label 转成本地时区 label，与本地 trend 的 label 对齐。
- * - hour 桶：本地用 "HH:00"，远端 ISO/时间戳同样格式化为本地时区 "HH:00"
- * - day 桶：本地用 "MM-DD"，远端 ISO/时间戳格式化为本地时区 "MM-DD"
- * 关键：本地 hour 桶和服务端 hour 桶都用 UTC 整点对齐，ms 一致，
- * 格式化后 label 也一致，可精确匹配。day 桶本地按本地0点、服务端按UTC0点，
- * 在非 UTC 时区可能错位——这是已知的可接受偏差（长周期趋势影响小）。 */
-export function msToLocalLabel(msStr: string, bucket: TrendBucket): string | null {
-  // 远端服务返回的 label 可能是 ISO 时间，也兼容旧服务返回的毫秒/秒时间戳。
-  const numeric = Number(msStr);
-  const ms = Number.isFinite(numeric)
-    ? numeric < 1_000_000_000_000
-      ? numeric * 1000
-      : numeric
-    : Date.parse(msStr);
-  if (!Number.isFinite(ms)) return null;
-  const d = new Date(ms);
-  if (bucket === "hour") {
-    const hh = String(d.getHours()).padStart(2, "0");
-    return `${hh}:00`;
+interface ResolvedRemoteLabel {
+  label: string;
+  /** 远端完整时间对应的本地自然日；旧版短标签没有日期时为 null。 */
+  dayKey: string | null;
+}
+
+const LEGACY_HOUR_LABEL = /^(?:[01]\d|2[0-3]):00$/;
+const LEGACY_DAY_LABEL = /^(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
+const ISO_TIMESTAMP_WITH_ZONE =
+  /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:[Zz]|([+-])(\d{2}):?(\d{2}))$/;
+
+function pad2(value: number): string {
+  return String(value).padStart(2, "0");
+}
+
+function localDaysInMonth(year: number, month: number): number {
+  if (month === 2) {
+    const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+    return leap ? 29 : 28;
   }
-  const mm = String(d.getMonth() + 1).padStart(2, "0");
-  const dd = String(d.getDate()).padStart(2, "0");
-  return `${mm}-${dd}`;
+  return [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1] ?? 0;
+}
+
+function resolvedFromDate(date: Date, bucket: TrendBucket): ResolvedRemoteLabel {
+  const mm = pad2(date.getMonth() + 1);
+  const dd = pad2(date.getDate());
+  return {
+    label: bucket === "hour" ? `${pad2(date.getHours())}:00` : `${mm}-${dd}`,
+    dayKey: `${date.getFullYear()}-${mm}-${dd}`,
+  };
+}
+
+/** 解析远端桶 label：旧版短标签严格按粒度校验，绝不交给 Date.parse；
+ * 时间戳 / ISO 必须带时区且日期时间、可表示范围合法。 */
+function resolveRemoteLabel(
+  msStr: string,
+  bucket: TrendBucket
+): ResolvedRemoteLabel | null {
+  if (bucket === "hour" && LEGACY_HOUR_LABEL.test(msStr)) {
+    return { label: msStr, dayKey: null };
+  }
+  if (bucket === "day" && LEGACY_DAY_LABEL.test(msStr)) {
+    const [month, day] = msStr.split("-").map(Number);
+    // 02-29 合法；年份未知时用闰年校验月日的最大可能范围。
+    if (day <= localDaysInMonth(2024, month)) {
+      return { label: msStr, dayKey: null };
+    }
+    return null;
+  }
+  if (/^\d+$/.test(msStr)) {
+    const numeric = Number(msStr);
+    if (!Number.isFinite(numeric) || numeric <= 0) return null;
+    const ms =
+      numeric < 1_000_000_000_000 ? numeric * 1000 : numeric;
+    if (!Number.isFinite(ms)) return null;
+    const date = new Date(ms);
+    if (Number.isNaN(date.getTime())) return null;
+    return resolvedFromDate(date, bucket);
+  }
+  const iso = ISO_TIMESTAMP_WITH_ZONE.exec(msStr);
+  if (!iso) return null;
+  const year = Number(iso[1]);
+  const month = Number(iso[2]);
+  const day = Number(iso[3]);
+  const hour = Number(iso[4]);
+  const minute = Number(iso[5]);
+  const second = iso[6] ? Number(iso[6]) : 0;
+  const fraction = iso[7]
+    ? Number(iso[7].slice(0, 3).padEnd(3, "0"))
+    : 0;
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > localDaysInMonth(year, month) ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59
+  ) {
+    return null;
+  }
+  let offsetMs = 0;
+  if (iso[8]) {
+    const offsetHour = Number(iso[9]);
+    const offsetMinute = Number(iso[10]);
+    if (offsetHour > 23 || offsetMinute > 59) return null;
+    offsetMs =
+      (iso[8] === "-" ? -1 : 1) *
+      (offsetHour * 60 + offsetMinute) *
+      60_000;
+  }
+  const utc = new Date(0);
+  utc.setUTCFullYear(year, month - 1, day);
+  utc.setUTCHours(hour, minute, second, fraction);
+  const utcMs = utc.getTime();
+  if (!Number.isFinite(utcMs)) return null;
+  const ms = utcMs - offsetMs;
+  if (!Number.isFinite(ms) || ms < 0) return null;
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) return null;
+  return resolvedFromDate(date, bucket);
+}
+
+/** 把远端桶的时间 label 转成本地时区 label，与本地 trend 的 label 对齐。
+ * 旧版 "HH:00" / "MM-DD" 只接受对应粒度且合法的短标签；新版 ISO（含时区）
+ * 与正秒/毫秒时间戳按本地时区格式化。无效或错粒度返回 null。 */
+export function msToLocalLabel(msStr: string, bucket: TrendBucket): string | null {
+  return resolveRemoteLabel(msStr, bucket)?.label ?? null;
+}
+
+interface ResolvedRemotePoint {
+  point: TrendPoint;
+  dayKey: string | null;
+}
+
+function remoteTrendEntries(
+  remote: RemoteUsage,
+  pricing: PricingConfig,
+  fxRate: number,
+  bucket: TrendBucket
+): ResolvedRemotePoint[] {
+  const entries: ResolvedRemotePoint[] = [];
+  for (const b of remote.trend) {
+    const resolved = resolveRemoteLabel(b.label, bucket);
+    if (!resolved) continue;
+    const cost_cny = b.by_model.reduce(
+      (s, m) =>
+        s +
+        modelCost(
+          m.model_id,
+          m.input_tokens,
+          m.output_tokens,
+          m.cache_read_tokens,
+          pricing,
+          "cny",
+          fxRate, m.source, m.cache_write_tokens ?? ((m.source === "claude" || m.source === "kimi") ? Math.max(0, m.total_tokens - m.input_tokens - m.output_tokens - m.cache_read_tokens) : 0)
+        ),
+      0
+    );
+    const cost_usd = b.by_model.reduce(
+      (s, m) =>
+        s +
+        modelCost(
+          m.model_id,
+          m.input_tokens,
+          m.output_tokens,
+          m.cache_read_tokens,
+          pricing,
+          "usd",
+          fxRate, m.source, m.cache_write_tokens ?? ((m.source === "claude" || m.source === "kimi") ? Math.max(0, m.total_tokens - m.input_tokens - m.output_tokens - m.cache_read_tokens) : 0)
+        ),
+      0
+    );
+    entries.push({
+      dayKey: resolved.dayKey,
+      point: {
+        label: resolved.label,
+        total_tokens: b.total_tokens,
+        requests: b.requests,
+        cost_cny,
+        cost_usd,
+        by_model: b.by_model.map((m): TrendPointModel => {
+          const point: TrendPointModel = {
+            model_id: m.model_id,
+            provider_id: m.provider_id,
+            requests: m.requests,
+            input_tokens: m.input_tokens,
+            output_tokens: m.output_tokens,
+            cache_read_tokens: m.cache_read_tokens,
+            total_tokens: m.total_tokens,
+          };
+          const cost = (m as { cost_usd?: number }).cost_usd;
+          if (typeof cost === "number") point.cost_usd = cost;
+          return point;
+        }),
+      },
+    });
+  }
+  return entries;
 }
 
 /** 远端趋势桶 → 本地 TrendPoint 格式（远端无 cost，自算）。
- * label 由 ms 转成本地时区格式，便于与本地 trend 按 label 合并；
+ * 每个有效远端桶各自成点、保持原顺序与重复短标签，不覆盖同 label 桶；
  * 桶内 by_model 同步收敛为报告页模型维度柱状图所需字段。 */
 export function remoteTrendToLocal(
   remote: RemoteUsage,
@@ -284,59 +443,12 @@ export function remoteTrendToLocal(
   fxRate: number,
   bucket: TrendBucket
 ): TrendPoint[] {
-  return remote.trend
-    .map((b): TrendPoint | null => {
-      const label = msToLocalLabel(b.label, bucket);
-      if (label === null) return null;
-      const cost_cny = b.by_model.reduce(
-        (s, m) =>
-          s +
-          modelCost(
-            m.model_id,
-            m.input_tokens,
-            m.output_tokens,
-            m.cache_read_tokens,
-            pricing,
-            "cny",
-            fxRate, m.source, m.cache_write_tokens ?? ((m.source === "claude" || m.source === "kimi") ? Math.max(0, m.total_tokens - m.input_tokens - m.output_tokens - m.cache_read_tokens) : 0)
-          ),
-        0
-      );
-      const cost_usd = b.by_model.reduce(
-        (s, m) =>
-          s +
-          modelCost(
-            m.model_id,
-            m.input_tokens,
-            m.output_tokens,
-            m.cache_read_tokens,
-            pricing,
-            "usd",
-            fxRate, m.source, m.cache_write_tokens ?? ((m.source === "claude" || m.source === "kimi") ? Math.max(0, m.total_tokens - m.input_tokens - m.output_tokens - m.cache_read_tokens) : 0)
-          ),
-        0
-      );
-      return {
-        label,
-        total_tokens: b.total_tokens,
-        requests: b.requests,
-        cost_cny,
-        cost_usd,
-        by_model: b.by_model.map((m) => ({
-          model_id: m.model_id,
-          provider_id: m.provider_id,
-          requests: m.requests,
-          input_tokens: m.input_tokens,
-          output_tokens: m.output_tokens,
-          cache_read_tokens: m.cache_read_tokens,
-          total_tokens: m.total_tokens,
-        })),
-      };
-    })
-    .filter((x): x is TrendPoint => x !== null);
+  return remoteTrendEntries(remote, pricing, fxRate, bucket).map(
+    (entry) => entry.point
+  );
 }
 
-/** 合并两份趋势桶内的模型聚合（provider|model 键求和；任一方缺省按空处理）。 */
+/** 合并两份趋势桶内的模型聚合（provider+model 二元键求和；任一方缺省按空处理）。 */
 export function mergeByModel(
   a: TrendPoint["by_model"],
   b: TrendPoint["by_model"]
@@ -344,7 +456,7 @@ export function mergeByModel(
   if ((!a || a.length === 0) && (!b || b.length === 0)) return undefined;
   const merged = new Map<string, TrendPointModel>();
   for (const m of [...(a ?? []), ...(b ?? [])]) {
-    const key = `${m.provider_id}|${m.model_id}`;
+    const key = modelIdentityKey(m.provider_id, m.model_id);
     const ex = merged.get(key);
     if (ex) {
       ex.requests += m.requests;
@@ -353,6 +465,9 @@ export function mergeByModel(
       ex.cache_read_tokens =
         (ex.cache_read_tokens ?? 0) + (m.cache_read_tokens ?? 0);
       ex.total_tokens += m.total_tokens;
+      if (ex.cost_usd !== undefined || m.cost_usd !== undefined) {
+        ex.cost_usd = (ex.cost_usd ?? 0) + (m.cost_usd ?? 0);
+      }
     } else {
       merged.set(key, { ...m });
     }
@@ -360,7 +475,10 @@ export function mergeByModel(
   return [...merged.values()].sort((x, y) => y.total_tokens - x.total_tokens);
 }
 
-/** 合并本地趋势 + 远端趋势：按 label 匹配相加，保持本地顺序 */
+/** 合并本地趋势 + 远端趋势。
+ * 本地标签没有完整时间，按 label 分组后以出现次序一一配对；远端同自然日
+ * 多出的同名桶（夏令时回拨重复小时）并入该日已配对的本地桶。远端独有桶
+ * 保持原顺序追加，跨自然日/跨年的同名短标签不按 label 全局压成一条。 */
 export function mergeTrend(
   local: TrendPoint[],
   remote: RemoteUsage,
@@ -368,30 +486,130 @@ export function mergeTrend(
   fxRate: number,
   bucket: TrendBucket
 ): TrendPoint[] {
-  const remotePts = remoteTrendToLocal(remote, pricing, fxRate, bucket);
-  // 远端按 label 建索引
-  const remoteMap = new Map<string, TrendPoint>();
-  for (const r of remotePts) {
-    remoteMap.set(r.label, r);
-  }
-  // 本地顺序为主，合并远端同 label 桶；远端多出的桶追加到末尾
-  const usedLabels = new Set<string>();
-  const out: TrendPoint[] = local.map((l) => {
-    usedLabels.add(l.label);
-    const r = remoteMap.get(l.label);
-    return {
-      label: l.label,
-      total_tokens: l.total_tokens + (r?.total_tokens ?? 0),
-      requests: l.requests + (r?.requests ?? 0),
-      cost_cny: l.cost_cny + (r?.cost_cny ?? 0),
-      cost_usd: l.cost_usd + (r?.cost_usd ?? 0),
-      by_model: mergeByModel(l.by_model, r?.by_model),
-    };
+  const remoteEntries = remoteTrendEntries(remote, pricing, fxRate, bucket);
+  const out: TrendPoint[] = local.map((l) => ({
+    label: l.label,
+    total_tokens: l.total_tokens,
+    requests: l.requests,
+    cost_cny: l.cost_cny,
+    cost_usd: l.cost_usd,
+    by_model: mergeByModel(l.by_model, undefined),
+  }));
+  const addRemote = (target: TrendPoint, source: TrendPoint) => {
+    target.total_tokens += source.total_tokens;
+    target.requests += source.requests;
+    target.cost_cny += source.cost_cny;
+    target.cost_usd += source.cost_usd;
+    target.by_model = mergeByModel(target.by_model, source.by_model);
+  };
+  const localByLabel = new Map<string, number[]>();
+  out.forEach((point, index) => {
+    const indices = localByLabel.get(point.label);
+    if (indices) indices.push(index);
+    else localByLabel.set(point.label, [index]);
   });
-  for (const r of remotePts) {
-    if (!usedLabels.has(r.label)) {
-      out.push(r);
+  const remoteByLabel = new Map<string, number[]>();
+  remoteEntries.forEach((entry, index) => {
+    const indices = remoteByLabel.get(entry.point.label);
+    if (indices) indices.push(index);
+    else remoteByLabel.set(entry.point.label, [index]);
+  });
+  const usedRemote = new Array<boolean>(remoteEntries.length).fill(false);
+  for (const [label, remoteIndices] of remoteByLabel) {
+    const localIndices = localByLabel.get(label);
+    if (!localIndices || localIndices.length === 0) continue;
+    const pairCount = Math.min(localIndices.length, remoteIndices.length);
+    // 同一 label 的已配对本地桶按远端本地自然日记住归属；只合并同一天
+    // 多出的重复小时，跨日/跨年的额外桶保留为远端独有桶。
+    const localByDay = new Map<string, number>();
+    for (let i = 0; i < pairCount; i++) {
+      const localIndex = localIndices[i];
+      const remoteIndex = remoteIndices[i];
+      const entry = remoteEntries[remoteIndex];
+      addRemote(out[localIndex], entry.point);
+      usedRemote[remoteIndex] = true;
+      if (entry.dayKey !== null) localByDay.set(entry.dayKey, localIndex);
+    }
+    for (let i = pairCount; i < remoteIndices.length; i++) {
+      const remoteIndex = remoteIndices[i];
+      const entry = remoteEntries[remoteIndex];
+      if (entry.dayKey === null) continue;
+      const localIndex = localByDay.get(entry.dayKey);
+      if (localIndex === undefined) continue;
+      addRemote(out[localIndex], entry.point);
+      usedRemote[remoteIndex] = true;
     }
   }
+  remoteEntries.forEach((entry, index) => {
+    if (!usedRemote[index]) out.push(entry.point);
+  });
   return out;
+}
+
+/** 合并多来源趋势桶（SummaryTab 用）。
+ * 每个来源内同一 label 按第 n 次出现对齐；来源按优先级依次补充并集。
+ * 已确定的相对顺序不改写（首来源时序优先），后续来源的缺失桶按其在
+ * 来源内的位置补充；空/稀疏来源只补缺。每个桶累计 Token、请求与双货币
+ * 费用，重复短标签的多次出现保持独立。 */
+export function mergeTrendSources(
+  sources: ReadonlyArray<ReadonlyArray<TrendPoint> | null | undefined>
+): TrendPoint[] {
+  const order: TrendPoint[] = [];
+  const positions = new Map<TrendPoint, number>();
+  const slotsByLabel = new Map<string, Array<TrendPoint | undefined>>();
+  const insertAt = (bucket: TrendPoint, index: number) => {
+    order.splice(index, 0, bucket);
+    for (let i = index; i < order.length; i++) positions.set(order[i], i);
+  };
+  for (const source of sources) {
+    if (!source || source.length === 0) continue;
+    const occurrences = new Map<string, number>();
+    const sequence: Array<{ bucket: TrendPoint; isNew: boolean }> = [];
+    for (const point of source) {
+      const occurrence = occurrences.get(point.label) ?? 0;
+      occurrences.set(point.label, occurrence + 1);
+      let slots = slotsByLabel.get(point.label);
+      if (!slots) {
+        slots = [];
+        slotsByLabel.set(point.label, slots);
+      }
+      let bucket = slots[occurrence];
+      const isNew = bucket === undefined;
+      if (!bucket) {
+        bucket = {
+          label: point.label,
+          total_tokens: 0,
+          requests: 0,
+          cost_cny: 0,
+          cost_usd: 0,
+        };
+        slots[occurrence] = bucket;
+      }
+      bucket.total_tokens += point.total_tokens;
+      bucket.requests += point.requests;
+      bucket.cost_cny += point.cost_cny;
+      bucket.cost_usd += point.cost_usd;
+      sequence.push({ bucket, isNew });
+    }
+    for (let i = 0; i < sequence.length; i++) {
+      const { bucket, isNew } = sequence[i];
+      if (!isNew) continue;
+      const previous =
+        i > 0 ? positions.get(sequence[i - 1].bucket) : undefined;
+      if (previous !== undefined) {
+        insertAt(bucket, previous + 1);
+        continue;
+      }
+      let index = order.length;
+      for (let j = i + 1; j < sequence.length; j++) {
+        const following = positions.get(sequence[j].bucket);
+        if (following !== undefined) {
+          index = following;
+          break;
+        }
+      }
+      insertAt(bucket, index);
+    }
+  }
+  return order;
 }

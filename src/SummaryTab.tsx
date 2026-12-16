@@ -33,7 +33,7 @@ import type {
   TrendPoint,
 } from "./types";
 import { formatCodexPlan, formatCost, formatCountdownCore, formatMs, formatResetStamp, formatTokens, formatTps, levelLabel } from "./format";
-import { modelCost } from "./merge";
+import { mergeTrendSources, modelCost } from "./merge";
 import {
   canonicalModelId,
   displayModelName,
@@ -1396,129 +1396,28 @@ export function SummaryTab({
   const totalCost = allAgents.reduce((s, a) => s + a.cost, 0);
   const totalTokens = allAgents.reduce((s, a) => s + a.tokens, 0);
 
-  // 合并趋势：纳入全部来源并按各来源的 label 建立并集（全量口径，与
-  // 顶部总量卡片一致；展示开关不参与，见上方口径说明）。
-  const cursorDailyMap = new Map<
-    string,
-    { costCny: number; costUsd: number; tokens: number }
-  >();
-  (cursor?.daily ?? []).forEach((d) => {
-    cursorDailyMap.set(d.date, {
-      costCny: d.cost_usd * fxRate,
-      costUsd: d.cost_usd,
-      tokens: d.total_tokens,
-    });
-  });
-  const zcodeTrendMap = new Map<string, TrendPoint>();
-  trend.forEach((p) => zcodeTrendMap.set(p.label, p));
-  // Codex / Claude / Kimi 趋势桶自带双货币花费，按 label 索引后直接相加（与 z.ai 桶格式一致）
-  const codexTrendMap = new Map<string, TrendPoint>();
-  (codex?.trend ?? []).forEach((p) => codexTrendMap.set(p.label, p));
-  const claudeTrendMap = new Map<string, TrendPoint>();
-  (claude?.trend ?? []).forEach((p) => claudeTrendMap.set(p.label, p));
-  const kimiTrendMap = new Map<string, TrendPoint>();
-  (kimi?.trend ?? []).forEach((p) => kimiTrendMap.set(p.label, p));
-  // DSH 趋势桶同样自带双货币花费（后端 get_dsh_usage 用同一套 cost_for 折算）
-  const copilotTrendMap = new Map((copilot?.trend ?? []).map((p) => [p.label, p]));
-  const geminiTrendMap = new Map((gemini?.trend ?? []).map((p) => [p.label, p]));
-  const dshTrendMap = new Map<string, TrendPoint>();
-  (dsh?.trend ?? []).forEach((p) => dshTrendMap.set(p.label, p));
-  // OpenCode 趋势桶同款（后端 get_opencode_usage 用同一套 cost_for 折算）
-  const opencodeTrendMap = new Map<string, TrendPoint>();
-  (opencode?.trend ?? []).forEach((p) => opencodeTrendMap.set(p.label, p));
-  // MiniMax Code 趋势桶同款（后端 get_minimaxcode_usage 用同一套 cost_for 折算）
-  const minimaxcodeTrendMap = new Map<string, TrendPoint>();
-  (minimaxcode?.trend ?? []).forEach((p) =>
-    minimaxcodeTrendMap.set(p.label, p)
-  );
-
-  const trendLabels: string[] = [];
-  const trendLabelSet = new Set<string>();
-  const addTrendLabel = (label: string) => {
-    if (!trendLabelSet.has(label)) {
-      trendLabelSet.add(label);
-      trendLabels.push(label);
-    }
-  };
-  // 趋势 label 并集与逐 label 合并均按全量来源（口径见上方 totalCost 处的
-  // 说明）：展示开关只影响来源卡片等明细位，趋势与顶部总量必须同口径
-  trend.forEach((p) => addTrendLabel(p.label));
-  codexTrendMap.forEach((_point, label) => addTrendLabel(label));
-  claudeTrendMap.forEach((_point, label) => addTrendLabel(label));
-  cursorDailyMap.forEach((_point, label) => addTrendLabel(label));
-  kimiTrendMap.forEach((_point, label) => addTrendLabel(label));
-  copilotTrendMap.forEach((_point, label) => addTrendLabel(label));
-  geminiTrendMap.forEach((_point, label) => addTrendLabel(label));
-  dshTrendMap.forEach((_point, label) => addTrendLabel(label));
-  opencodeTrendMap.forEach((_point, label) => addTrendLabel(label));
-  minimaxcodeTrendMap.forEach((_point, label) => addTrendLabel(label));
-
-  const mergedTrend: TrendPoint[] = trendLabels.map((label) => {
-    const p =
-      zcodeTrendMap.get(label) ??
-      ({
-        label,
-        total_tokens: 0,
-        requests: 0,
-        cost_cny: 0,
-        cost_usd: 0,
-      } satisfies TrendPoint);
-    const c = cursorDailyMap.get(label);
-    const x = codexTrendMap.get(label);
-    const a = claudeTrendMap.get(label);
-    const k = kimiTrendMap.get(label);
-    const cp = copilotTrendMap.get(label);
-    const g = geminiTrendMap.get(label);
-    const d = dshTrendMap.get(label);
-    const o = opencodeTrendMap.get(label);
-    const m = minimaxcodeTrendMap.get(label);
-    return {
-      label: p.label,
-      total_tokens:
-        p.total_tokens +
-        (x?.total_tokens ?? 0) +
-        (a?.total_tokens ?? 0) +
-        (k?.total_tokens ?? 0) +
-        (cp?.total_tokens ?? 0) +
-        (g?.total_tokens ?? 0) +
-        (d?.total_tokens ?? 0) +
-        (o?.total_tokens ?? 0) +
-        (m?.total_tokens ?? 0) +
-        (c?.tokens ?? 0),
-      requests:
-        p.requests +
-        (x?.requests ?? 0) +
-        (a?.requests ?? 0) +
-        (k?.requests ?? 0) +
-        (cp?.requests ?? 0) +
-        (g?.requests ?? 0) +
-        (d?.requests ?? 0) +
-        (o?.requests ?? 0) +
-        (m?.requests ?? 0),
-      cost_cny:
-        p.cost_cny +
-        (x?.cost_cny ?? 0) +
-        (a?.cost_cny ?? 0) +
-        (k?.cost_cny ?? 0) +
-        (cp?.cost_cny ?? 0) +
-        (g?.cost_cny ?? 0) +
-        (d?.cost_cny ?? 0) +
-        (o?.cost_cny ?? 0) +
-        (m?.cost_cny ?? 0) +
-        (c?.costCny ?? 0),
-      cost_usd:
-        p.cost_usd +
-        (x?.cost_usd ?? 0) +
-        (a?.cost_usd ?? 0) +
-        (k?.cost_usd ?? 0) +
-        (cp?.cost_usd ?? 0) +
-        (g?.cost_usd ?? 0) +
-        (d?.cost_usd ?? 0) +
-        (o?.cost_usd ?? 0) +
-        (m?.cost_usd ?? 0) +
-        (c?.costUsd ?? 0),
-    };
-  });
+  // 合并趋势：纳入全部来源（展示开关不参与，见上方口径说明）。每个来源内
+  // 同标签按第 n 次出现对齐，保留回拨/跨日同名桶的独立位置；来源按既有
+  // 优先顺序取并集，首来源时序优先，空/稀疏来源只补充缺失的桶。
+  const cursorTrend: TrendPoint[] = (cursor?.daily ?? []).map((d) => ({
+    label: d.date,
+    total_tokens: d.total_tokens,
+    requests: d.requests,
+    cost_cny: d.cost_usd * fxRate,
+    cost_usd: d.cost_usd,
+  }));
+  const mergedTrend = mergeTrendSources([
+    trend,
+    codex?.trend ?? [],
+    claude?.trend ?? [],
+    cursorTrend,
+    kimi?.trend ?? [],
+    copilot?.trend ?? [],
+    gemini?.trend ?? [],
+    dsh?.trend ?? [],
+    opencode?.trend ?? [],
+    minimaxcode?.trend ?? [],
+  ]);
 
   // 模型 TOP 榜同样按全量来源（口径见上方 totalCost 处说明）：展示开关
   // 只控制来源卡片等明细位，模型榜合计需与顶部总量/趋势一致

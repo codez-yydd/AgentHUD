@@ -286,7 +286,7 @@ export function TrendChart<M extends TrendMetric>({
           const isHover = hoverIdx === i;
           return (
             <div
-              key={d.label}
+              key={`${i}:${d.label}`}
               className="flex-1 h-full flex items-end justify-center relative min-w-0"
               onMouseEnter={() => setHoverIdx(i)}
               onMouseLeave={() => setHoverIdx(null)}
@@ -341,7 +341,7 @@ export function TrendChart<M extends TrendMetric>({
           const left = n > 1 ? (i / (n - 1)) * 100 : 0;
           return (
             <span
-              key={d.label}
+              key={`${i}:${d.label}`}
               className={`p-chart-label absolute top-0 ${
                 isLast ? "p-chart-label--last" : ""
               }`}
