@@ -132,7 +132,36 @@ export function formatCodexPlan(plan: string | null | undefined): string | null 
   }
 }
 
-/** 时间范围预设 → [from_ms, to_ms] 毫秒时间戳 */
+/** 解析本地日历日期 YYYY-MM-DD；格式或日历日期非法时返回 null。 */
+function parseLocalDateParts(
+  value: unknown
+): { year: number; month: number; day: number } | null {
+  if (typeof value !== "string") return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const date = localCalendarStart(year, month, day);
+  if (
+    date.getFullYear() !== year ||
+    date.getMonth() !== month - 1 ||
+    date.getDate() !== day
+  ) {
+    return null;
+  }
+  return { year, month, day };
+}
+
+/** 本地日历年月日 0 点；午夜不存在时由 Date 归一为当日首个有效时刻。 */
+function localCalendarStart(year: number, month: number, day: number): Date {
+  const date = new Date(0);
+  date.setHours(0, 0, 0, 0);
+  date.setFullYear(year, month - 1, day);
+  return date;
+}
+
+/** 时间范围预设 → [from_ms, to_ms) 毫秒时间戳 */
 export function rangeToMs(
   preset: string,
   custom?: { from: string; to: string }
@@ -140,7 +169,7 @@ export function rangeToMs(
   const now = Date.now();
   switch (preset) {
     case "today": {
-      const d = new Date();
+      const d = new Date(now);
       d.setHours(0, 0, 0, 0);
       return [d.getTime(), now];
     }
@@ -152,8 +181,17 @@ export function rangeToMs(
       return [now - 30 * 86400000, now];
     case "custom": {
       if (!custom) return [now - 86400000, now];
-      const from = new Date(custom.from + "T00:00:00").getTime();
-      const to = new Date(custom.to + "T23:59:59").getTime();
+      const fromParts = parseLocalDateParts(custom.from);
+      const toParts = parseLocalDateParts(custom.to);
+      const from = fromParts
+        ? localCalendarStart(fromParts.year, fromParts.month, fromParts.day).getTime()
+        : NaN;
+      // 结束日为半开上界：取下一本地日历日 0 点，完整包含所选结束日。
+      // 直接从日历数字构造下一日，不能对所选日 0 点 setDate(+1)：若所选日
+      // 午夜不存在（DST 跳到 01:00），会把下一日也带成 01:00。
+      const to = toParts
+        ? localCalendarStart(toParts.year, toParts.month, toParts.day + 1).getTime()
+        : NaN;
       return [from, to];
     }
     default:
@@ -170,6 +208,16 @@ export function dateStr(ms: number): string {
   const m = String(d.getMonth() + 1).padStart(2, "0");
   const day = String(d.getDate()).padStart(2, "0");
   return `${y}-${m}-${day}`;
+}
+
+/** 未保存自定义范围时的默认最近七天（含今天）：按同一 now 快照的本地
+ *  日历日期回退 6 天，不能用固定 6*24h 毫秒（DST 会错一天）。 */
+export function defaultCustomRange(
+  nowMs = Date.now()
+): { from: string; to: string } {
+  const fromDate = new Date(nowMs);
+  fromDate.setDate(fromDate.getDate() - 6);
+  return { from: dateStr(fromDate.getTime()), to: dateStr(nowMs) };
 }
 
 /** 输出速度 tok/s：≥100 取整、否则一位小数（如 53.4 / 212） */

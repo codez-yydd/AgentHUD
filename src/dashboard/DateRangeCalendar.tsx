@@ -25,33 +25,33 @@ export const CAL_COLS = 7;
 
 const pad2 = (n: number) => String(n).padStart(2, "0");
 
+/** 目标本地年月日 → 当日起点；午夜不存在时由 Date 归一为当日首个有效时刻。 */
+function localDayStart(year: number, month: number, day: number): number {
+  return new Date(year, month, day, 0, 0, 0, 0).getTime();
+}
+
 /** 本地自然日 0 点 */
 export function startOfDay(ms: number): number {
   const d = new Date(ms);
-  d.setHours(0, 0, 0, 0);
-  return d.getTime();
+  return localDayStart(d.getFullYear(), d.getMonth(), d.getDate());
 }
 
-/** 加减自然日（跨月 / 跨年 / 夏令时交给 Date） */
+/** 加减自然日：按目标本地年月日独立归一到当日起点，不继承源时分。 */
 export function addDays(ms: number, days: number): number {
   const d = new Date(ms);
-  d.setDate(d.getDate() + days);
-  return d.getTime();
+  return localDayStart(d.getFullYear(), d.getMonth(), d.getDate() + days);
 }
 
-/** 该日所在月的 1 号 0 点（月份网格的对齐基准） */
+/** 该日所在月的 1 号起点（独立构造目标日期，不继承源日时分） */
 export function startOfMonth(ms: number): number {
   const d = new Date(ms);
-  d.setHours(0, 0, 0, 0);
-  d.setDate(1);
-  return d.getTime();
+  return localDayStart(d.getFullYear(), d.getMonth(), 1);
 }
 
-/** 月份加减：先归一到 1 号再挪月，避免 31 号挪到 2 月被 Date 溢出到 3 月 */
+/** 月份加减：目标月 1 号独立归一到当日起点，不继承源时分 */
 export function addMonths(ms: number, delta: number): number {
-  const d = new Date(startOfMonth(ms));
-  d.setMonth(d.getMonth() + delta);
-  return d.getTime();
+  const d = new Date(ms);
+  return localDayStart(d.getFullYear(), d.getMonth() + delta, 1);
 }
 
 /**

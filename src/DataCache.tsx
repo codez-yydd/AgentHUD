@@ -72,7 +72,7 @@ import {
   writeAutoSwitchLog,
 } from "./autoSwitch";
 import { resolveRange } from "./RangePicker";
-import { dateStr } from "./format";
+import { defaultCustomRange } from "./format";
 import {
   computeRemoteCost,
   hasRemoteUsage,
@@ -991,10 +991,8 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
   const [custom, setCustom] = useState<{ from: string; to: string }>(() => {
     const saved = loadCache<{ from: string; to: string }>("zbar-custom");
     if (saved) return saved;
-    // 本地时区日期（dateStr）；不能用 toISOString（UTC），东八区凌晨会错一天
-    const today = dateStr(Date.now());
-    const week = dateStr(Date.now() - 6 * 86400000);
-    return { from: week, to: today };
+    // 默认最近七天（含今天）：同一 now 快照按本地日历回退 6 天
+    return defaultCustomRange(Date.now());
   });
   const [deviceFilter, setDeviceFilter] = useState<string>(
     () => loadCache<string>("zbar-device") ?? "all"

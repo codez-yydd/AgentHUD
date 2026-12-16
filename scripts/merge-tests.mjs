@@ -32,6 +32,8 @@ function loadModule(entry) {
 const compareModel = loadModule("src/dashboard/compare/model.ts");
 const overviewModel = loadModule("src/dashboard/overview/model.ts");
 const comparePanel = loadModule("src/ComparePanel.tsx");
+const formatModule = loadModule("src/format.ts");
+const calendarModule = loadModule("src/dashboard/DateRangeCalendar.tsx");
 const {
   mergeByModel,
   mergeStats,
@@ -600,6 +602,134 @@ function testRemoteHours(zone) {
   );
 }
 
+function testRangeAndCalendar(zone) {
+  const at = (y, m, d, h = 0, min = 0, sec = 0, ms = 0) =>
+    new Date(y, m - 1, d, h, min, sec, ms).getTime();
+  const parts = (ms) => {
+    const d = new Date(ms);
+    return [
+      d.getFullYear(),
+      d.getMonth() + 1,
+      d.getDate(),
+      d.getHours(),
+      d.getMinutes(),
+      d.getSeconds(),
+      d.getMilliseconds(),
+    ];
+  };
+  const [from, to] = formatModule.rangeToMs("custom", {
+    from: "2026-03-07",
+    to: "2026-03-08",
+  });
+  assert.equal(from, at(2026, 3, 7));
+  assert.equal(to, at(2026, 3, 9));
+  assert.deepEqual(parts(to - 1), [2026, 3, 8, 23, 59, 59, 999]);
+
+  const missingParts = formatModule.rangeToMs("custom", {});
+  assert.ok(Number.isNaN(missingParts[0]));
+  assert.ok(Number.isNaN(missingParts[1]));
+  const badFrom = formatModule.rangeToMs("custom", {
+    from: "2026--05",
+    to: "2026-03-01",
+  });
+  assert.ok(Number.isNaN(badFrom[0]));
+  assert.equal(badFrom[1], at(2026, 3, 2));
+  const missingTo = formatModule.rangeToMs("custom", { from: "2026-03-01" });
+  assert.equal(missingTo[0], at(2026, 3, 1));
+  assert.ok(Number.isNaN(missingTo[1]));
+  for (const invalid of ["", "2026-02-30", "2026-3-1", null, 12]) {
+    const bad = formatModule.rangeToMs("custom", {
+      from: invalid,
+      to: "2026-03-01",
+    });
+    assert.ok(Number.isNaN(bad[0]), String(invalid));
+  }
+
+  if (zone === "America/Santiago") {
+    // 9/6 本地午夜因 DST 缺失；下一日 9/7 00:00 必须存在，不能被带成 01:00。
+    assert.equal(new Date(at(2026, 9, 6)).getHours(), 1);
+    const [dstFrom, dstTo] = formatModule.rangeToMs("custom", {
+      from: "2026-09-05",
+      to: "2026-09-06",
+    });
+    assert.equal(dstFrom, at(2026, 9, 5));
+    assert.equal(dstTo, at(2026, 9, 7));
+    assert.equal(new Date(dstTo).getHours(), 0);
+    assert.deepEqual(parts(dstTo - 1), [2026, 9, 6, 23, 59, 59, 999]);
+  }
+
+  if (zone === "America/New_York") {
+    assert.deepEqual(
+      formatModule.defaultCustomRange(at(2026, 3, 9, 0, 30)),
+      { from: "2026-03-03", to: "2026-03-09" }
+    );
+    assert.deepEqual(
+      formatModule.defaultCustomRange(at(2026, 11, 1, 23, 30)),
+      { from: "2026-10-26", to: "2026-11-01" }
+    );
+  }
+  if (zone === "America/Havana") {
+    const mar8 = at(2026, 3, 8, 12);
+    assert.equal(calendarModule.startOfDay(mar8), at(2026, 3, 8, 1));
+    assert.equal(calendarModule.addDays(mar8, 1), at(2026, 3, 9));
+    assert.equal(calendarModule.addDays(mar8, -1), at(2026, 3, 7));
+    assert.equal(calendarModule.addDays(mar8, -6), at(2026, 3, 2));
+    assert.equal(calendarModule.startOfMonth(mar8), at(2026, 3, 1));
+    assert.equal(calendarModule.addMonths(mar8, 1), at(2026, 4, 1));
+    assert.equal(calendarModule.addMonths(mar8, -1), at(2026, 2, 1));
+    assert.equal(
+      calendarModule.addDays(at(2026, 3, 7), 1),
+      at(2026, 3, 8, 1)
+    );
+  }
+  const grid = calendarModule.monthGrid(at(2026, 3, 8, 12));
+  assert.equal(grid.length, 42);
+  assert.equal(new Date(grid[0]).getDay(), 1);
+  assert.equal(calendarModule.dayText(grid[0]), "2026-02-23");
+  assert.equal(calendarModule.dayText(grid[41]), "2026-04-05");
+  grid.forEach((cell, i) => {
+    const expected = new Date(Date.UTC(2026, 1, 23 + i))
+      .toISOString()
+      .slice(0, 10);
+    assert.equal(calendarModule.dayText(cell), expected, `grid ${i}`);
+  });
+  assert.equal(new Date(grid[13]).getHours(), zone === "America/Havana" ? 1 : 0);
+  assert.equal(new Date(grid[14]).getHours(), 0);
+  assert.equal(calendarModule.sameDay(null, null), false);
+  assert.deepEqual(
+    formatModule.defaultCustomRange(at(2026, 1, 2, 12)),
+    { from: "2025-12-27", to: "2026-01-02" }
+  );
+
+  const fixed = at(2026, 7, 15, 12, 34, 56, 789);
+  const realNow = Date.now;
+  Date.now = () => fixed;
+  try {
+    const [todayFrom, todayTo] = formatModule.rangeToMs("today");
+    assert.equal(todayTo, fixed);
+    assert.equal(todayFrom, at(2026, 7, 15));
+    for (const [preset, days] of [
+      ["1d", 1],
+      ["7d", 7],
+      ["30d", 30],
+    ]) {
+      const [rollingFrom, rollingTo] = formatModule.rangeToMs(preset);
+      assert.equal(rollingTo, fixed, preset);
+      assert.equal(rollingFrom, fixed - days * 86400000, preset);
+    }
+    assert.deepEqual(formatModule.rangeToMs("custom"), [
+      fixed - 86400000,
+      fixed,
+    ]);
+    assert.deepEqual(formatModule.rangeToMs("unexpected"), [
+      fixed - 86400000,
+      fixed,
+    ]);
+  } finally {
+    Date.now = realNow;
+  }
+}
+
 const ZONE_FIXTURES = {
   "America/New_York": {
     localHour: 1, baseMs: Date.UTC(2026, 10, 1, 5),
@@ -662,7 +792,12 @@ function runZone(zone) {
   }
 }
 
-if (process.argv.includes("--remote-hours")) {
+if (process.argv.includes("--range-tests")) {
+  const zone = process.env.TZ;
+  if (!zone) throw new Error("TZ is required");
+  testRangeAndCalendar(zone);
+  console.log(`merge-tests: ${zone} range-tests passed`);
+} else if (process.argv.includes("--remote-hours")) {
   const zone = process.env.TZ;
   if (!zone) throw new Error("TZ is required");
   testRemoteHours(zone);
@@ -698,6 +833,20 @@ if (process.argv.includes("--remote-hours")) {
       encoding: "utf8",
     });
     if (result.status !== 0) throw new Error(`${tz} remote-hours failed: ${result.error?.message ?? result.stderr ?? result.stdout}`);
+    process.stdout.write(result.stdout);
+  }
+  for (const tz of [
+    "America/New_York",
+    "America/Santiago",
+    "America/Havana",
+    "Asia/Shanghai",
+  ]) {
+    const result = spawnSync(process.execPath, [script, "--range-tests"], {
+      cwd: root,
+      env: { ...process.env, TZ: tz },
+      encoding: "utf8",
+    });
+    if (result.status !== 0) throw new Error(`${tz} range-tests failed: ${result.error?.message ?? result.stderr ?? result.stdout}`);
     process.stdout.write(result.stdout);
   }
   console.log("merge-tests: common passed");
