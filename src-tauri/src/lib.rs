@@ -254,10 +254,11 @@ async fn get_stats(req: StatsRequest) -> Result<db::Stats, String> {
 #[tauri::command]
 async fn list_models() -> Result<Vec<db::ModelInfo>, String> {
     tauri::async_runtime::spawn_blocking(|| {
-        // zcode 本地库是主数据源，失败照常报错；codex/claude/注册表来源/远端为
-        // 增量来源，静默降级。注册表来源由 local_agents 遍历产出——新增 agent
-        // 只要注册表加一行，这里就自动进价格配置页。
-        let zcode = db::list_models()?;
+        // ZCode 本地库是主数据源，但未安装/未使用 ZCode 的机器上库可能不存在
+        // 或打不开：按空列表降级，不能让价格设置页整体加载失败。codex/claude/
+        // 注册表来源/远端为增量来源，同样静默降级。注册表来源由 local_agents
+        // 遍历产出——新增 agent 只要注册表加一行，这里就自动进价格配置页。
+        let zcode = zcode_models_or_empty(db::list_models());
         let codex_models = codex::list_models().unwrap_or_default();
         let claude_models = claude::list_models().unwrap_or_default();
         let remote = sync::remote_models_cached()
@@ -279,6 +280,18 @@ async fn list_models() -> Result<Vec<db::ModelInfo>, String> {
     })
     .await
     .map_err(|e| format!("模型列表查询任务失败: {e}"))?
+}
+
+/// ZCode 本地库缺失/打开失败时按空列表降级（与 codex/claude 等增量来源的
+/// 降级惯例一致），保证未使用 ZCode 的机器上价格清单与更新检查仍可用。
+fn zcode_models_or_empty(result: Result<Vec<db::ModelInfo>, String>) -> Vec<db::ModelInfo> {
+    match result {
+        Ok(models) => models,
+        Err(e) => {
+            eprintln!("[agenthud-pricing] ZCode 模型清单不可用，已按空列表降级: {e}");
+            Vec::new()
+        }
+    }
 }
 
 /// 合并多个来源的模型清单：(provider_id, model_id) 去重、按 model_id 排序。
@@ -386,11 +399,13 @@ pub(crate) fn collect_relevant_models(
 ) -> Result<std::collections::HashSet<String>, String> {
     // 相关模型 = 数据库里出现过的 + 用户已配置的
     let mut relevant: std::collections::HashSet<String> = std::collections::HashSet::new();
-    db::list_models()?.into_iter().for_each(|m| {
-        relevant.insert(m.model_id);
-    });
+    zcode_models_or_empty(db::list_models())
+        .into_iter()
+        .for_each(|m| {
+            relevant.insert(m.model_id);
+        });
     // Codex 导入库出现过的模型也纳入检查主体（未安装/导入失败时静默跳过，
-    // 不影响 zcode 部分的检查）
+    // 不影响其他来源的检查；ZCode 库缺失同样按空列表跳过）
     if let Ok(models) = codex::list_models() {
         models.into_iter().for_each(|m| {
             relevant.insert(m.model_id);
@@ -4784,6 +4799,18 @@ mod tests {
         );
         // 同名不同来源不去重（cost_for 按模型 id 计价，表单按 model_id 再去重展示）
         assert_eq!(merged.len(), 4);
+    }
+
+    /// ZCode 本地库缺失/打开失败时按空列表降级，不阻断价格清单与更新检查
+    #[test]
+    fn zcode_models_missing_db_degrades_to_empty() {
+        assert!(
+            zcode_models_or_empty(Err("未找到 ZCode 数据库".into())).is_empty(),
+            "ZCode 库缺失应降级为空列表"
+        );
+        let kept = zcode_models_or_empty(Ok(vec![info("zai", "glm-4.6")]));
+        assert_eq!(kept.len(), 1, "正常读取结果原样保留");
+        assert_eq!(kept[0].model_id, "glm-4.6");
     }
 
     const HOUR_MS: i64 = 3_600_000;
