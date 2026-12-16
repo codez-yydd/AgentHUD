@@ -21,6 +21,19 @@ fn run(args: &[&str], stdin: Option<&str>) -> Output {
 }
 
 fn run_in(dir: Option<&Path>, args: &[&str], stdin: Option<&str>) -> Output {
+    run_command(dir, args, stdin, &[])
+}
+
+fn run_with_env(args: &[&str], envs: &[(&str, &str)]) -> Output {
+    run_command(None, args, None, envs)
+}
+
+fn run_command(
+    dir: Option<&Path>,
+    args: &[&str],
+    stdin: Option<&str>,
+    envs: &[(&str, &str)],
+) -> Output {
     let mut command = Command::new(bin());
     command
         .args(args)
@@ -33,6 +46,9 @@ fn run_in(dir: Option<&Path>, args: &[&str], stdin: Option<&str>) -> Output {
         });
     if let Some(dir) = dir {
         command.current_dir(dir);
+    }
+    for (key, value) in envs {
+        command.env(key, value);
     }
     let mut child = command.spawn().expect("spawn agenthud-cli");
     if let Some(text) = stdin {
@@ -92,7 +108,7 @@ struct UsageFixtureCase {
     expected_models: Vec<Value>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 struct UsageFixtureRow {
     started_at: i64,
     model_id: String,
@@ -146,6 +162,19 @@ fn assert_value_close(actual: &Value, expected: &Value) {
         }
         _ => assert_eq!(actual, expected),
     }
+}
+
+fn expected_day_group(expected_models: &[Value], model_id: &str, date: &str) -> Value {
+    let mut group = expected_models
+        .iter()
+        .find(|group| group["model_id"] == model_id)
+        .expect("fixture model group")
+        .clone();
+    let map = group.as_object_mut().expect("model group object");
+    map.remove("model_id");
+    map.remove("cost_share");
+    map.insert("date".to_string(), Value::String(date.to_string()));
+    group
 }
 
 fn create_usage_table(conn: &Connection, source: &str) {
@@ -623,6 +652,11 @@ fn usage_help_documents_read_only_contract() {
         "models: []",
         "cost_share",
         "fraction in 0..1",
+        "--by-day",
+        "days: []",
+        "YYYY-MM-DD",
+        "no day/model matrix",
+        "negative epoch milliseconds",
     ] {
         assert!(text.contains(phrase), "usage help missing {phrase:?}");
     }
@@ -686,6 +720,7 @@ fn usage_shared_fixture_matches_both_sources() {
         let grouped_output = run(&grouped_args, None);
         let grouped = stdout_json(&grouped_output);
         assert_value_close(&grouped, &case.expected);
+        assert!(grouped.get("days").is_none());
         assert_value_close(
             &grouped["models"],
             &Value::Array(case.expected_models.clone()),
@@ -1478,4 +1513,359 @@ fn usage_by_model_legacy_empty_ids_keep_raw_groups_and_stable_tie_order() {
     assert!(!text.contains(&db_arg));
     assert!(!text.contains("session"));
     std::fs::remove_dir_all(&dir).expect("remove by-model legacy dir");
+}
+
+#[cfg(unix)]
+#[test]
+fn usage_by_day_groups_both_sources_and_composes_independently_with_by_model() {
+    let usage_fixture = load_usage_fixture();
+    let pricing = fixture("pricing.json");
+    let fx = usage_fixture.fx_rate.to_string();
+    let day_ms = [1_709_985_600_000_i64, 1_710_072_000_000, 1_710_158_400_000];
+    let day_names = ["2024-03-09", "2024-03-10", "2024-03-11"];
+    let schedules: [(usize, Vec<(usize, usize)>); 2] = [
+        (0, vec![(0, 1), (1, 0), (2, 2)]),
+        (1, vec![(0, 1), (1, 1), (2, 0), (3, 2)]),
+    ];
+    for (case_index, row_to_day) in schedules {
+        let case = &usage_fixture.cases[case_index];
+        let mut rows = case.rows.clone();
+        for (row_index, day_index) in row_to_day {
+            rows[row_index].started_at = day_ms[day_index] + row_index as i64;
+        }
+        let day_models = if case_index == 0 {
+            ["free-model", "gpt-codex", "unknown-model"]
+        } else {
+            ["free-model", "claude-sonnet", "unknown-model"]
+        };
+        let expected_days: Vec<Value> = day_names
+            .iter()
+            .zip(day_models)
+            .map(|(date, model_id)| expected_day_group(&case.expected_models, model_id, date))
+            .collect();
+        let dir = temp_test_dir(&format!("usage-by-day-{}", case.source));
+        let db = dir.join("usage.sqlite");
+        let conn = Connection::open(&db).expect("create daily fixture SQLite");
+        create_usage_table(&conn, &case.source);
+        insert_usage_rows(&conn, &rows);
+        drop(conn);
+        let db_arg = db.to_string_lossy().into_owned();
+
+        let day_only_output = run_with_env(
+            &[
+                "usage",
+                "--source",
+                &case.source,
+                "--db",
+                &db_arg,
+                "--pricing",
+                &pricing,
+                "--fx",
+                &fx,
+                "--by-day",
+            ],
+            &[("TZ", "UTC")],
+        );
+        let day_only = stdout_json(&day_only_output);
+        assert_value_close(&day_only, &case.expected);
+        assert_value_close(&day_only["days"], &Value::Array(expected_days.clone()));
+        assert!(day_only.get("models").is_none());
+        let day_only_text = String::from_utf8_lossy(&day_only_output.stdout);
+        for row in &case.rows {
+            if !row.model_id.is_empty() {
+                assert!(
+                    !day_only_text.contains(&row.model_id),
+                    "--by-day alone must not expose model ids"
+                );
+            }
+        }
+        for day in day_only["days"].as_array().unwrap() {
+            assert!(day.get("model_id").is_none());
+            assert!(day.get("cost_share").is_none());
+            assert!(day.get("models").is_none());
+        }
+
+        let combined = stdout_json(&run_with_env(
+            &[
+                "usage",
+                "--source",
+                &case.source,
+                "--db",
+                &db_arg,
+                "--pricing",
+                &pricing,
+                "--fx",
+                &fx,
+                "--by-model",
+                "--by-day",
+            ],
+            &[("TZ", "UTC")],
+        ));
+        assert_value_close(&combined, &case.expected);
+        assert_value_close(
+            &combined["models"],
+            &Value::Array(case.expected_models.clone()),
+        );
+        assert_value_close(&combined["days"], &Value::Array(expected_days));
+        for model in combined["models"].as_array().unwrap() {
+            assert!(model.get("days").is_none());
+            assert!(model["cost_share"].is_number() || model["cost_share"].is_null());
+        }
+        for day in combined["days"].as_array().unwrap() {
+            assert!(day.get("models").is_none());
+            assert!(day.get("cost_share").is_none());
+        }
+        let mut top_only = combined.clone();
+        let top_map = top_only.as_object_mut().expect("combined output object");
+        top_map.remove("models");
+        top_map.remove("days");
+        let mut day_top = day_only.clone();
+        day_top.as_object_mut().unwrap().remove("days");
+        assert_eq!(top_only, day_top);
+        std::fs::remove_dir_all(&dir).expect("remove daily fixture dir");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn usage_by_day_local_timezone_dst_midnight_bounds_and_negative_epoch() {
+    let pricing = fixture("pricing.json");
+    let dir = temp_test_dir("usage-by-day-tz");
+    let make_rows = |times: &[i64]| -> Vec<UsageFixtureRow> {
+        times
+            .iter()
+            .map(|started_at| UsageFixtureRow {
+                started_at: *started_at,
+                model_id: "gpt-codex".to_string(),
+                input_tokens: 1000,
+                output_tokens: 200,
+                cache_read_tokens: 800,
+                cache_write_tokens: 100,
+                total_tokens: 1300,
+                retry_count: 0,
+            })
+            .collect()
+    };
+
+    let dst_db = dir.join("dst.sqlite");
+    let dst_times = [
+        1_710_046_799_999_i64, // New York 2024-03-09 23:59:59.999
+        1_710_046_800_000,     // New York 2024-03-10 00:00:00.000
+        1_710_129_599_999,     // New York 2024-03-10 23:59:59.999 EDT
+        1_710_129_600_000,     // New York 2024-03-11 00:00:00.000
+        1_730_606_399_999,     // New York 2024-11-02 23:59:59.999
+        1_730_606_400_000,     // New York 2024-11-03 00:00:00.000
+        1_730_696_399_999,     // New York 2024-11-03 23:59:59.999 EST
+        1_730_696_400_000,     // New York 2024-11-04 00:00:00.000
+    ];
+    let conn = Connection::open(&dst_db).expect("create DST SQLite");
+    create_usage_table(&conn, "codex");
+    insert_usage_rows(&conn, &make_rows(&dst_times));
+    drop(conn);
+    let dst_arg = dst_db.to_string_lossy().into_owned();
+    let base = [
+        "usage",
+        "--source",
+        "codex",
+        "--db",
+        &dst_arg,
+        "--pricing",
+        &pricing,
+        "--by-day",
+    ];
+    let ny_days = stdout_json(&run_with_env(&base, &[("TZ", "America/New_York")]));
+    let groups = ny_days["days"].as_array().expect("days array");
+    let dates: Vec<&str> = groups
+        .iter()
+        .map(|group| group["date"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        dates,
+        [
+            "2024-03-09",
+            "2024-03-10",
+            "2024-03-11",
+            "2024-11-02",
+            "2024-11-03",
+            "2024-11-04"
+        ]
+    );
+    for (group, count) in groups.iter().zip([1u64, 2, 1, 1, 2, 1]) {
+        assert_eq!(group["records"], count);
+        assert_eq!(group["priced_records"], count);
+        assert_eq!(group["unpriced_records"], 0);
+        assert_eq!(group["total_tokens"], count as i64 * 1300);
+        assert_eq!(group["input_tokens"], count as i64 * 1100);
+        assert_eq!(group["output_tokens"], count as i64 * 200);
+        assert_eq!(group["cache_read_tokens"], count as i64 * 800);
+        assert_eq!(group["cache_write_tokens"], count as i64 * 100);
+        assert_close(group["total"].as_f64().unwrap(), count as f64 * 0.0028);
+        assert_close(
+            group["parts"]["non_cache_input"].as_f64().unwrap(),
+            count as f64 * 0.0002,
+        );
+    }
+    let utc_days = stdout_json(&run_with_env(&base, &[("TZ", "UTC")]));
+    let utc_dates: Vec<&str> = utc_days["days"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|group| group["date"].as_str().unwrap())
+        .collect();
+    assert_ne!(dates, utc_dates, "subprocess TZ must select local dates");
+
+    let mut spring_bounds = base.to_vec();
+    spring_bounds.extend(["--from-ms", "1710046800000", "--to-ms", "1710129600000"]);
+    let spring = stdout_json(&run_with_env(&spring_bounds, &[("TZ", "America/New_York")]));
+    assert_eq!(spring["days"].as_array().unwrap().len(), 1);
+    assert_eq!(spring["days"][0]["date"], "2024-03-10");
+    assert_eq!(spring["days"][0]["records"], 2);
+    let mut fall_bounds = base.to_vec();
+    fall_bounds.extend(["--from-ms", "1730606400000", "--to-ms", "1730696400000"]);
+    let fall = stdout_json(&run_with_env(&fall_bounds, &[("TZ", "America/New_York")]));
+    assert_eq!(fall["days"].as_array().unwrap().len(), 1);
+    assert_eq!(fall["days"][0]["date"], "2024-11-03");
+    assert_eq!(fall["days"][0]["records"], 2);
+
+    let negative_db = dir.join("negative-epoch.sqlite");
+    let conn = Connection::open(&negative_db).expect("create negative epoch SQLite");
+    create_usage_table(&conn, "codex");
+    insert_usage_rows(&conn, &make_rows(&[-1, 0]));
+    drop(conn);
+    let negative_arg = negative_db.to_string_lossy().into_owned();
+    let negative_args = [
+        "usage",
+        "--source",
+        "codex",
+        "--db",
+        &negative_arg,
+        "--pricing",
+        &pricing,
+        "--by-day",
+    ];
+    let utc_negative = stdout_json(&run_with_env(&negative_args, &[("TZ", "UTC")]));
+    let utc_negative_dates: Vec<&str> = utc_negative["days"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|group| group["date"].as_str().unwrap())
+        .collect();
+    assert_eq!(utc_negative_dates, ["1969-12-31", "1970-01-01"]);
+    let shanghai_negative = stdout_json(&run_with_env(&negative_args, &[("TZ", "Asia/Shanghai")]));
+    let shanghai_days = shanghai_negative["days"].as_array().unwrap();
+    assert_eq!(shanghai_days.len(), 1);
+    assert_eq!(shanghai_days[0]["date"], "1970-01-01");
+    assert_eq!(shanghai_days[0]["records"], 2);
+    assert_eq!(shanghai_days[0]["total_tokens"], 2600);
+    assert_close(shanghai_days[0]["total"].as_f64().unwrap(), 0.0056);
+    std::fs::remove_dir_all(&dir).expect("remove by-day timezone dir");
+}
+
+#[cfg(unix)]
+#[test]
+fn usage_by_day_invalid_and_extreme_times_fail_without_partial_output_while_old_modes_work() {
+    let pricing = fixture("pricing.json");
+    let dir = temp_test_dir("usage-by-day-invalid");
+    let text_db = dir.join("text-time.sqlite");
+    let conn = Connection::open(&text_db).expect("create text time SQLite");
+    create_usage_table(&conn, "codex");
+    conn.execute(
+        "INSERT INTO model_usage (started_at, model_id, input_tokens, output_tokens,
+            cache_read_input_tokens, cache_creation_input_tokens, computed_total_tokens)
+         VALUES (1000, 'gpt-codex', 1000, 200, 800, 100, 1300),
+                ('not-a-time', 'gpt-codex', 10, 0, 0, 0, 10)",
+        [],
+    )
+    .expect("insert valid and text started_at rows");
+    drop(conn);
+    let text_arg = text_db.to_string_lossy().into_owned();
+    let default_out = stdout_json(&run(
+        &["usage", "--source", "codex", "--db", &text_arg],
+        None,
+    ));
+    assert_eq!(default_out["records"], 2);
+    assert!(default_out.get("days").is_none());
+    let modeled_out = stdout_json(&run(
+        &[
+            "usage",
+            "--source",
+            "codex",
+            "--db",
+            &text_arg,
+            "--by-model",
+        ],
+        None,
+    ));
+    assert_eq!(modeled_out["records"], 2);
+    assert!(modeled_out.get("days").is_none());
+    let bad = run(
+        &[
+            "usage",
+            "--source",
+            "codex",
+            "--db",
+            &text_arg,
+            "--pricing",
+            &pricing,
+            "--by-day",
+        ],
+        None,
+    );
+    assert!(!bad.status.success());
+    assert!(
+        bad.stdout.is_empty(),
+        "by-day failure must not emit partial JSON"
+    );
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(stderr.contains("started_at"));
+    assert!(stderr.contains("group by day"));
+    assert!(!stderr.contains("panicked"));
+    assert!(!stderr.contains("not-a-time"));
+
+    for (name, timezone, extreme_ms) in [
+        ("max", "Asia/Shanghai", 8_210_266_876_799_999_i64),
+        ("min", "America/New_York", -8_334_601_228_800_000_i64),
+    ] {
+        let db = dir.join(format!("extreme-{name}.sqlite"));
+        let conn = Connection::open(&db).expect("create extreme time SQLite");
+        create_usage_table(&conn, "codex");
+        insert_usage_rows(&conn, &make_day_rows(&[extreme_ms]));
+        drop(conn);
+        let db_arg = db.to_string_lossy().into_owned();
+        let old_mode = run(&["usage", "--source", "codex", "--db", &db_arg], None);
+        assert!(
+            old_mode.status.success(),
+            "old mode must remain compatible for extreme started_at"
+        );
+        let bad = run_with_env(
+            &["usage", "--source", "codex", "--db", &db_arg, "--by-day"],
+            &[("TZ", timezone)],
+        );
+        assert!(!bad.status.success(), "extreme time must fail by-day");
+        assert!(
+            bad.stdout.is_empty(),
+            "extreme time must not emit partial JSON"
+        );
+        let stderr = String::from_utf8_lossy(&bad.stderr);
+        assert!(stderr.contains("started_at"));
+        assert!(stderr.contains("local-date") || stderr.contains("group by day"));
+        assert!(!stderr.contains("panicked"));
+    }
+    std::fs::remove_dir_all(&dir).expect("remove invalid by-day dir");
+}
+
+fn make_day_rows(times: &[i64]) -> Vec<UsageFixtureRow> {
+    times
+        .iter()
+        .map(|started_at| UsageFixtureRow {
+            started_at: *started_at,
+            model_id: "gpt-codex".to_string(),
+            input_tokens: 1000,
+            output_tokens: 200,
+            cache_read_tokens: 800,
+            cache_write_tokens: 100,
+            total_tokens: 1300,
+            retry_count: 0,
+        })
+        .collect()
 }

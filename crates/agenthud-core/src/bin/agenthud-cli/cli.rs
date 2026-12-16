@@ -9,6 +9,7 @@ use agenthud_core::pricing::{
     source_is_separate, ModelPrice, PriceCostParts, KNOWN_SOURCES,
 };
 use agenthud_core::usage::{prompt_tokens_of, total_tokens_of};
+use chrono::{Datelike, Local, TimeZone};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,7 +25,7 @@ agenthud-cli — read-only AgentHUD usage cost calculator
 
 USAGE:
   agenthud-cli cost [FILE] [--file FILE] [--jsonl] [--pricing FILE] [--fx RATE]
-  agenthud-cli usage --source codex|claude --db PATH [--from-ms N] [--to-ms N] [--pricing FILE] [--fx RATE] [--by-model]
+  agenthud-cli usage --source codex|claude --db PATH [--from-ms N] [--to-ms N] [--pricing FILE] [--fx RATE] [--by-model] [--by-day]
   agenthud-cli --help
   agenthud-cli cost --help
   agenthud-cli usage --help
@@ -120,7 +121,7 @@ const USAGE_HELP: &str = "\
 agenthud-cli usage — read-only token/cost summary from an explicitly supplied AgentHUD SQLite
 
 USAGE:
-  agenthud-cli usage --source codex|claude --db PATH [--from-ms N] [--to-ms N] [--pricing FILE] [--fx RATE] [--by-model]
+  agenthud-cli usage --source codex|claude --db PATH [--from-ms N] [--to-ms N] [--pricing FILE] [--fx RATE] [--by-model] [--by-day]
   agenthud-cli usage --help
 
 REQUIRED:
@@ -150,6 +151,14 @@ OPTIONAL:
                           same scope fields as the top level (records, priced_records,
                           unpriced_records, all five token fields, total, parts and optional cny)
                           plus cost_share.
+  --by-day                Opt in to a days array grouped by the system-local calendar date
+                          (YYYY-MM-DD) of started_at epoch milliseconds. Dates sort ascending;
+                          only dates with records are returned and an empty range returns days: [].
+                          Without this flag output is unchanged. It composes independently with
+                          --by-model (both arrays, no day/model matrix); --by-day alone never
+                          exposes model IDs. Each object has date plus the same scope fields as the
+                          top level (records, priced/unpriced counts, all five token fields, total,
+                          parts and optional cny); day groups do not have cost_share.
   -h, --help              Show this help.
 
 READ-ONLY SNAPSHOT / WAL:
@@ -190,7 +199,14 @@ OUTPUT:
   (not a percent; multiply by 100 for percent): it is null when the group has no known price or
   when the top-level known total is not positive, while a known zero-price group with a positive
   denominator has cost_share 0. Group records/tokens/costs sum to the top-level totals; group
-  orders and counts stay based on the requested time range.
+  orders and counts stay based on the requested time range. Explicit --by-day adds days[] sorted
+  by local date (only recorded dates; empty range []); its groups omit cost_share and expose no
+  model IDs by themselves. --by-model and --by-day are independent dimensions (no day/model
+  matrix). Local dates honor the system timezone and DST across midnight, including pre-1970
+  negative epoch milliseconds; --from-ms is inclusive and --to-ms is exclusive before grouping.
+  Only with --by-day, a non-integer or out-of-range started_at fails clearly with no partial JSON;
+  output without --by-day keeps its prior compatibility. Each row is still priced once in one
+  scan and accumulated with the same checked rules into every enabled scope.
 
 FAILURES:
   Bad/missing arguments, unknown sources, from > to, non-integer milliseconds, unreadable or invalid
@@ -399,6 +415,13 @@ struct UsageModelOutput {
 }
 
 #[derive(Debug, Serialize)]
+struct UsageDayOutput {
+    date: String,
+    #[serde(flatten)]
+    summary: UsageScopeOutput,
+}
+
+#[derive(Debug, Serialize)]
 struct UsageOutput {
     source: String,
     currency: &'static str,
@@ -408,6 +431,8 @@ struct UsageOutput {
     fx_rate: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     models: Option<Vec<UsageModelOutput>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    days: Option<Vec<UsageDayOutput>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1056,6 +1081,7 @@ struct UsageAccumulator {
     total_cny: f64,
     parts_cny: PriceCostParts,
     models: Option<BTreeMap<String, UsageAccumulator>>,
+    days: Option<BTreeMap<String, UsageAccumulator>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1113,6 +1139,7 @@ impl UsageAccumulator {
         raw_total: i64,
         pricing: Option<&PriceTable>,
         fx: Option<f64>,
+        day_key: Option<&str>,
     ) -> Result<(), CliError> {
         let normalized = [
             normalize_usage_counter(raw_input)?,
@@ -1173,6 +1200,16 @@ impl UsageAccumulator {
                     tokens,
                     cost,
                 )?;
+        }
+        if let (Some(days), Some(day_key)) = (&mut self.days, day_key) {
+            days.entry(day_key.to_string()).or_default().add_scope_row(
+                prompt,
+                raw_output,
+                raw_cache_read,
+                raw_cache_write,
+                tokens,
+                cost,
+            )?;
         }
         Ok(())
     }
@@ -1261,12 +1298,22 @@ impl UsageAccumulator {
             });
             outputs
         });
+        let days = self.days.as_ref().map(|groups| {
+            groups
+                .iter()
+                .map(|(date, group)| UsageDayOutput {
+                    date: date.clone(),
+                    summary: group.scope_output(fx),
+                })
+                .collect()
+        });
         UsageOutput {
             source: source.to_string(),
             currency: "USD",
             summary: self.scope_output(fx),
             fx_rate: fx,
             models,
+            days,
         }
     }
 }
@@ -1283,6 +1330,39 @@ fn normalize_usage_counter(raw: i64) -> Result<i64, CliError> {
     }
 }
 
+fn usage_local_day(started_at_ms: i64) -> Result<String, CliError> {
+    // `DateTime<Local>::date_naive()` can panic near the NaiveDate boundary
+    // if adding the local offset overflows. Filter by UTC year well inside the
+    // chrono range first, then validate the resolved local year.
+    let utc = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(started_at_ms).ok_or_else(
+        || {
+            CliError::data(
+                "model_usage started_at is outside the supported local-date range; cannot group by day",
+            )
+        },
+    )?;
+    if !(-1..=10000).contains(&utc.year()) {
+        return Err(CliError::data(
+            "model_usage started_at is outside the supported local-date range; cannot group by day",
+        ));
+    }
+    let local = Local
+        .timestamp_millis_opt(started_at_ms)
+        .single()
+        .ok_or_else(|| {
+            CliError::data(
+                "model_usage started_at is outside the supported local-date range; cannot group by day",
+            )
+        })?;
+    let date = local.date_naive();
+    if !(0..=9999).contains(&date.year()) {
+        return Err(CliError::data(
+            "model_usage started_at cannot be formatted as a YYYY-MM-DD local date; cannot group by day",
+        ));
+    }
+    Ok(date.format("%Y-%m-%d").to_string())
+}
+
 fn query_usage(
     source: &str,
     db: &Path,
@@ -1291,6 +1371,7 @@ fn query_usage(
     pricing: Option<&PriceTable>,
     fx: Option<f64>,
     by_model: bool,
+    by_day: bool,
 ) -> Result<UsageOutput, CliError> {
     let snapshot = snapshot_database(db)?;
     let conn = Connection::open(&snapshot.main)
@@ -1370,7 +1451,7 @@ fn query_usage(
     let mut sql = String::from(
         "SELECT COALESCE(input_tokens,0), COALESCE(output_tokens,0), \
          COALESCE(cache_read_input_tokens,0), COALESCE(cache_creation_input_tokens,0), \
-         COALESCE(computed_total_tokens,0), COALESCE(model_id,'') FROM model_usage",
+         COALESCE(computed_total_tokens,0), COALESCE(model_id,''), started_at FROM model_usage",
     );
     let mut predicates = Vec::new();
     let mut bounds = Vec::new();
@@ -1400,6 +1481,9 @@ fn query_usage(
     if by_model {
         accumulator.models = Some(BTreeMap::new());
     }
+    if by_day {
+        accumulator.days = Some(BTreeMap::new());
+    }
     while let Some(row) = rows.next().map_err(|_| {
         CliError::data("could not read model_usage rows (unsupported schema or corrupt database)")
     })? {
@@ -1411,6 +1495,16 @@ fn query_usage(
         let raw_cache_write: i64 = row.get(3).map_err(read_error)?;
         let raw_total: i64 = row.get(4).map_err(read_error)?;
         let model_id: String = row.get(5).map_err(read_error)?;
+        let day_key = if by_day {
+            let started_at: i64 = row.get(6).map_err(|_| {
+                CliError::data(
+                    "model_usage started_at is not an integer epoch millisecond timestamp; cannot group by day",
+                )
+            })?;
+            Some(usage_local_day(started_at)?)
+        } else {
+            None
+        };
         accumulator.add_row(
             source,
             &model_id,
@@ -1421,6 +1515,7 @@ fn query_usage(
             raw_total,
             pricing,
             fx,
+            day_key.as_deref(),
         )?;
     }
     Ok(accumulator.into_output(source, fx))
@@ -1439,6 +1534,7 @@ fn run_usage(args: &[String]) -> Result<UsageRun, CliError> {
     let mut pricing_path: Option<PathBuf> = None;
     let mut fx: Option<f64> = None;
     let mut by_model = false;
+    let mut by_day = false;
     let mut options_ended = false;
     let mut index = 0;
     while index < args.len() {
@@ -1516,6 +1612,12 @@ fn run_usage(args: &[String]) -> Result<UsageRun, CliError> {
                     return Err(CliError::usage("--by-model was specified more than once"));
                 }
                 by_model = true;
+            }
+            "--by-day" => {
+                if by_day {
+                    return Err(CliError::usage("--by-day was specified more than once"));
+                }
+                by_day = true;
             }
             _ if arg.starts_with("--source=") => {
                 if source.is_some() {
@@ -1602,7 +1704,16 @@ fn run_usage(args: &[String]) -> Result<UsageRun, CliError> {
         Some(path) => Some(load_pricing(path)?),
         None => None,
     };
-    let output = query_usage(&source, &db, from_ms, to_ms, pricing.as_ref(), fx, by_model)?;
+    let output = query_usage(
+        &source,
+        &db,
+        from_ms,
+        to_ms,
+        pricing.as_ref(),
+        fx,
+        by_model,
+        by_day,
+    )?;
     Ok(UsageRun::Output(output))
 }
 

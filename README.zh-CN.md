@@ -241,7 +241,7 @@ cargo test --manifest-path crates/agenthud-core/Cargo.toml --offline
 `agenthud-cli usage` 读取一份**显式指定、已由 AgentHUD 导入**的 `codex` 或 `claude` SQLite 数据库。它不会发现账号、读取真实凭据或设置、导入、迁移或写入源库。`--db` 若是符号链接会先解析到真实路径，再寻找旁文件。命令把主文件及已有的 `-wal` 或回滚日志复制到私有临时目录（Unix 创建时权限为 `0700`，其他平台直接使用系统临时目录），只在快照上打开 SQLite，结束后删除快照；源文件只按字节读取。`-shm` 只检查旁文件一致性元数据、不复制，由快照重建自己的。复制前后会比较源文件的存在性、长度和 mtime，若发生变化则失败并提示重试，不承诺与并发写入者强一致。尚未 checkpoint 的已提交 WAL 记录会被包含；缺少 `-shm` 的 WAL 可在私有快照中恢复。只有 `-shm` 而没有 `-wal` 时报错，不去猜主文件是否完整。正常 checkpoint 后无旁文件的 WAL 数据库仍可读取。
 
 ```sh
-cargo run --manifest-path crates/agenthud-core/Cargo.toml --offline --bin agenthud-cli -- usage --source codex --db /path/to/codex.sqlite --pricing crates/agenthud-core/fixtures/pricing.json --fx 7.2 --by-model
+cargo run --manifest-path crates/agenthud-core/Cargo.toml --offline --bin agenthud-cli -- usage --source codex --db /path/to/codex.sqlite --pricing crates/agenthud-core/fixtures/pricing.json --fx 7.2 --by-model --by-day
 cargo run --manifest-path crates/agenthud-core/Cargo.toml --offline --bin agenthud-cli -- usage --source claude --db "/path with spaces/claude.sqlite" --from-ms 1700000000000 --to-ms 1700086400000 --pricing crates/agenthud-core/fixtures/pricing.json
 cargo test --manifest-path crates/agenthud-core/Cargo.toml --offline
 ```
@@ -251,8 +251,9 @@ cargo test --manifest-path crates/agenthud-core/Cargo.toml --offline
 - 每条匹配的 `model_usage` 行只计一次记录；`retry_count` 只是元数据，绝不乘进记录数、Token 或费用。全 0 Token 的失败行仍计入记录数。Token 沿用桌面 `session_inspect` 口径：输出的 `input_tokens` 是 prompt 侧——`codex` 为原始 input + cache write（原始 input 已含缓存读），`claude` 为非缓存 input + cache read + cache write。`output_tokens`、`cache_read_tokens`、`cache_write_tokens` 是各自夹取后的列汇总，不要再把它们加进 `input_tokens`。`total_tokens` 每行优先取正的 `computed_total_tokens`，否则取 prompt + output。库中负计数值在进入 Token 汇总**和**计费前都会先归零，因此不会产生负费用；超过与 `cost` 相同安全上限的正计数会按不支持的数据拒绝，不送入计算。
 - `--pricing FILE` 与单条 `cost` 使用同一只读 USD/百万 Token 价格表（`version`/`note`/`hidden`/旧 `cny` 元数据忽略；重复模型键拒绝）。不提供时仍汇总 Token，但所有记录都未计价。已知模型（含显式零价模型）计入 `priced_records`；未知/缺价模型保留为 `unpriced_records`（不报错，也不当零费用）。
 - 只有显式 `--by-model` 才会增加 `models` 数组；默认输出保持原样且不包含模型 ID。分组使用原始 `model_id` 精确分组（保留大小写、前缀和点号）；共享查价规则仅用于取价，绝不用于合并分组。空串与 NULL 模型共用未标注的 `model_id: ""` 桶。分组按 `total_tokens` 降序、同值按 `model_id` 升序；空范围输出 `models: []`。每组重复汇总字段——记录数、已计价/未计价记录数、五种 Token 字段、已知费用 `total`/`parts` 与可选 `cny`——并附加 `model_id` 和 `cost_share`。`cost_share` 是占顶层已知正 USD 总额的比例，取值 `0..1` 的小数（不是百分数；乘 100 才是百分比）：该组没有已知价（`total` 为 null）或顶层总额不为正时为 `null`；真实零价组在分母为正时为数值 `0`。同一遍扫描中每行只取价一次并同时累加到总计与分组；分组保持时间范围、无价/空集总计语义，绝不输出原始行、会话 ID 或路径。
+- 可选 `--by-day` 增加 `days` 数组，按每行 `started_at` 毫秒对应的系统本地自然日（`YYYY-MM-DD`）分组。日期升序，只返回有记录的日期；空范围输出 `days: []`。它与 `--by-model` 是两个独立维度，可以同时使用并分别输出两个数组，不生成日×模型矩阵；单独 `--by-day` 不暴露模型 ID。每组含 `date` 及与汇总相同的范围字段（记录数、已计价/未计价记录数、五种 Token 字段、已知费用 `total`/`parts` 与可选 `cny`），但没有 `cost_share`。本地日期按系统时区正确跨午夜与夏令时，也支持 1970 以前负毫秒；`--from-ms` 为闭下界、`--to-ms` 为开上界，过滤后再分组。只有开启 `--by-day` 时，无法解析或超出范围的时间才会清晰报错且 stdout 不输出半份 JSON；未开启时保持原有兼容行为。同一遍 checked 扫描每行只取价一次并复用到总计、模型组和日期组。
 - 输出 JSON：`source`、`currency: "USD"`、`records`、`priced_records`、`unpriced_records`、`total_tokens`、`input_tokens`、`output_tokens`、`cache_read_tokens`、`cache_write_tokens`、已知费用 `total` 与 `parts`（`non_cache_input`、`cache_read`、`cache_write`、`output`）。费用只含已计价记录；与 `cost` 一样，没有任何已计价记录时该费用为 null 而非零；真实零价记录已计价并输出数值 `0`。`--fx RATE` 添加 `fx_rate` 与 `cny`（无已计价记录时总额/分项为 null）；带 `--by-model` 时每组的 `cny` 遵循同一规则，即使总额为 null 也会保留该对象。默认输出绝不包含原始行、模型 ID、会话 ID 或数据库路径；`--by-model` 只在 `models[].model_id` 暴露原始模型 ID，仍不包含原始行、会话 ID 或路径。失败时不打印半份 JSON。
-- `agenthud-core` 默认的 `cli` feature 启用 CLI 的可选 bundled-`rusqlite` 依赖。仅用库的调用方（包括桌面端 path 依赖）会关闭默认 features；价格与共享 Token 纯函数仍不依赖 SQLite。
+- `agenthud-core` 默认的 `cli` feature 启用 CLI 的可选 bundled-`rusqlite` 及与桌面一致的 `chrono`（clock）依赖。仅用库的调用方（包括桌面端 path 依赖）会关闭默认 features；价格与共享 Token 纯函数仍不依赖 SQLite 或 chrono。
 
 ## 从源码构建
 

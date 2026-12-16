@@ -7,7 +7,7 @@ license = "MIT"
 
 [features]
 default = ["cli"]
-cli = ["dep:rusqlite"]
+cli = ["dep:rusqlite", "dep:chrono"]
 
 [lib]
 name = "agenthud_core"
@@ -27,3 +27,4 @@ required-features = ["cli"]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"], optional = true }
+chrono = { version = "=0.4.45", default-features = false, features = ["clock"], optional = true }
