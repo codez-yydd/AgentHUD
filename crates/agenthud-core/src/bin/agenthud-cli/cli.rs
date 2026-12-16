@@ -19,13 +19,15 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_TOKENS: i64 = i64::MAX / 4;
+const USAGE_SOURCES: [&str; 6] = ["codex", "claude", "dsh", "opencode", "kimi", "minimaxcode"];
+const USAGE_SOURCE_LIST: &str = "codex, claude, dsh, opencode, kimi, minimaxcode";
 
 const GENERAL_HELP: &str = "\
 agenthud-cli — read-only AgentHUD usage cost calculator
 
 USAGE:
   agenthud-cli cost [FILE] [--file FILE] [--jsonl] [--pricing FILE] [--fx RATE]
-  agenthud-cli usage --source codex|claude|dsh|opencode --db PATH [--from-ms N] [--to-ms N] [--pricing FILE] [--fx RATE] [--by-model] [--by-day]
+  agenthud-cli usage --source codex|claude|dsh|opencode|kimi|minimaxcode --db PATH [--from-ms N] [--to-ms N] [--pricing FILE] [--fx RATE] [--by-model] [--by-day]
   agenthud-cli --help
   agenthud-cli cost --help
   agenthud-cli usage --help
@@ -34,7 +36,8 @@ COMMANDS:
   cost    Read one usage JSON object (or JSONL records with --jsonl) from stdin or FILE
           and print estimated cost JSON.
   usage   Read one explicitly supplied, already-imported AgentHUD SQLite database for
-          codex, claude, dsh or opencode and print token totals and known-price estimates.
+          codex, claude, dsh, opencode, kimi or minimaxcode and print token totals and
+          known-price estimates.
 
 No network, credentials, account scan or desktop process is needed. Token prices
 are supplied manually inline or in a read-only --pricing file as USD per 1,000,000
@@ -121,11 +124,11 @@ const USAGE_HELP: &str = "\
 agenthud-cli usage — read-only token/cost summary from an explicitly supplied AgentHUD SQLite
 
 USAGE:
-  agenthud-cli usage --source codex|claude|dsh|opencode --db PATH [--from-ms N] [--to-ms N] [--pricing FILE] [--fx RATE] [--by-model] [--by-day]
+  agenthud-cli usage --source codex|claude|dsh|opencode|kimi|minimaxcode --db PATH [--from-ms N] [--to-ms N] [--pricing FILE] [--fx RATE] [--by-model] [--by-day]
   agenthud-cli usage --help
 
 REQUIRED:
-  --source codex|claude|dsh|opencode
+  --source codex|claude|dsh|opencode|kimi|minimaxcode
                           Which imported AgentHUD derived schema/row semantics to use.
   --db PATH               Existing AgentHUD-imported SQLite database (for example codex.sqlite
                           or claude.sqlite). PATH is used literally, including spaces or special
@@ -178,31 +181,34 @@ READ-ONLY SNAPSHOT / WAL:
 TOKEN SEMANTICS (desktop session_inspect semantics):
   Only model_usage rows for the selected source in the requested started_at range are counted. Each
   row is one record regardless of retry_count; retry_count is never multiplied into tokens or cost.
-  input_tokens in the output is prompt-side: for codex (included source) it is raw input + cache
-  write (raw input already includes cache read), and likewise dsh/opencode are included sources;
-  for claude (separate source) it is non-cache input + cache read + cache write. output_tokens,
+  input_tokens in the output is prompt-side: for codex, dsh, opencode and minimaxcode (included
+  sources) it is raw input + cache write (raw input already includes cache read); for claude and
+  kimi (separate sources) it is non-cache input + cache read + cache write. output_tokens,
   cache_read_tokens and cache_write_tokens are the clamped column totals and are also reported
-  separately; do not add them to input_tokens again. opencode always recomputes total_tokens as
-  prompt + output because older OpenCode totals omitted cache writes; for claude, codex and dsh a
-  positive computed_total_tokens wins, otherwise prompt + output is used. OpenCode's
-  reported_cost_usd column is never read or mixed into cost: costs are only estimates from the
-  supplied --pricing table. A 0-token failed row still counts as a record. Negative stored
-  counters are normalized to zero before both token totals and pricing (never producing negative
-  cost). A positive count above the cost safety limit is rejected as unsupported data, not passed
-  into pricing arithmetic.
+  separately; do not add them to input_tokens again. opencode and minimaxcode always recompute
+  total_tokens as prompt + output because older totals omitted cache writes; for claude, codex,
+  dsh and kimi a positive computed_total_tokens wins, otherwise prompt + output is used.
+  OpenCode and MiniMaxCode reported_cost_usd columns are never read or mixed into cost: costs are
+  only estimates from the supplied --pricing table. A 0-token failed row still counts as a record.
+  Negative stored counters are normalized to zero before both token totals and pricing (never
+  producing negative cost). A positive count above the cost safety limit is rejected as
+  unsupported data, not passed into pricing arithmetic.
 
 SOURCE IDENTIFICATION (never guessed from file path or row content):
   Fixed source-specific index names attached to model_usage are authoritative: codex
   idx_codex_model_usage_started / idx_codex_mu_session; claude idx_claude_model_usage_started /
   idx_claude_model_usage_updated / idx_claude_mu_session; dsh idx_dsh_mu_started /
   idx_dsh_mu_updated / idx_dsh_mu_session; opencode idx_opencode_mu_started /
-  idx_opencode_mu_updated / idx_opencode_mu_session. event_seq is a Codex column marker, but
-  dedupe_key is shared by Claude, DSH, OpenCode, Kimi and MiniMaxCode and is not Claude-only.
-  Conflicting markers, or explicit Kimi / MiniMaxCode / zcode-sessions source index markers, are
+  idx_opencode_mu_updated / idx_opencode_mu_session; kimi idx_kimi_model_usage_started /
+  idx_kimi_model_usage_updated / idx_kimi_mu_session; minimaxcode idx_minimaxcode_mu_started /
+  idx_minimaxcode_mu_updated / idx_minimaxcode_mu_session. event_seq is a Codex column marker,
+  but dedupe_key is shared by Claude, DSH, OpenCode, Kimi and MiniMaxCode and is not Claude-only.
+  Conflicting markers, or explicit zcode-sessions / other unsupported source index markers, are
   rejected even when --source names a supported source. Old bare Codex/Claude tables (and an old
-  dedupe_key-only Claude table) keep the explicit --source compatibility fallback. Unmarked DSH or
-  OpenCode tables, and tables with only ambiguous other-source columns and no fixed source index,
-  cannot be identified and are rejected. File name, path and business content are never evidence.
+  dedupe_key-only Claude table) keep the explicit --source compatibility fallback. Unmarked DSH,
+  OpenCode, Kimi or MiniMaxCode tables, and tables with only ambiguous other-source columns and no
+  fixed source index, cannot be identified and are rejected. File name, path and business content
+  are never evidence.
 
 OUTPUT:
   JSON: source, currency (USD), records, priced_records, unpriced_records, total_tokens,
@@ -234,9 +240,9 @@ FAILURES:
   output_tokens, cache_read_input_tokens, cache_creation_input_tokens, computed_total_tokens. Older
   imported tables without newer optional columns (session, timing, status, retry_count, project)
   are supported. Schema source markers are validated as described above: real Codex / Claude /
-  DSH / OpenCode tables reject a mismatched --source, conflicting or explicit other-source
-  markers fail, legacy unmarked Codex/Claude follow explicit --source, and unmarked DSH/OpenCode
-  are rejected.";
+  DSH / OpenCode / Kimi / MiniMaxCode tables reject a mismatched --source, conflicting or
+  explicit other-source markers fail, legacy unmarked Codex/Claude follow explicit --source, and
+  unmarked DSH/OpenCode/Kimi/MiniMaxCode are rejected.";
 
 #[derive(Debug)]
 struct CliError {
@@ -1444,9 +1450,9 @@ fn validate_usage_source_markers(
     }
 
     if let Some(marker_source) = indexed_sources.iter().next().copied() {
-        if !matches!(marker_source, "codex" | "claude" | "dsh" | "opencode") {
+        if !USAGE_SOURCES.contains(&marker_source) {
             return Err(CliError::data(format!(
-                "model_usage schema has an explicit {marker_source} source index marker, not one of the supported codex, claude, dsh or opencode schemas"
+                "model_usage schema has an explicit {marker_source} source index marker, not one of the supported {USAGE_SOURCE_LIST} schemas"
             )));
         }
         let incompatible_columns = match marker_source {
@@ -1454,6 +1460,8 @@ fn validate_usage_source_markers(
             "claude" => has_event_seq || has_reported_cost || has_delegation_depth,
             "dsh" => has_event_seq || has_reported_cost,
             "opencode" => has_event_seq,
+            "kimi" => has_event_seq || has_reported_cost || has_delegation_depth,
+            "minimaxcode" => has_event_seq,
             _ => false,
         };
         if incompatible_columns {
@@ -1486,7 +1494,7 @@ fn validate_usage_source_markers(
     if has_dedupe_key {
         if has_reported_cost || has_delegation_depth {
             return Err(CliError::data(
-                "model_usage has dedupe_key and other-source column markers but no recognized source index marker; cannot distinguish opencode/dsh from another importer",
+                "model_usage has dedupe_key and other-source column markers but no recognized source index marker; cannot distinguish opencode/dsh/kimi/minimaxcode from another importer",
             ));
         }
         if requested == "claude" {
@@ -1538,7 +1546,9 @@ fn query_usage(
         })?;
     if table_count == 0 {
         return Err(CliError::data(
-            "SQLite database has no model_usage table; expected an AgentHUD-imported codex, claude, dsh or opencode database",
+            format!(
+                "SQLite database has no model_usage table; expected an AgentHUD-imported {USAGE_SOURCE_LIST} database"
+            ),
         ));
     }
 
@@ -1698,7 +1708,9 @@ fn run_usage(args: &[String]) -> Result<UsageRun, CliError> {
                 }
                 index += 1;
                 let value = args.get(index).ok_or_else(|| {
-                    CliError::usage("missing codex|claude|dsh|opencode after --source")
+                    CliError::usage(
+                        "missing codex|claude|dsh|opencode|kimi|minimaxcode after --source",
+                    )
                 })?;
                 source = Some(value.clone());
             }
@@ -1830,12 +1842,13 @@ fn run_usage(args: &[String]) -> Result<UsageRun, CliError> {
         index += 1;
     }
 
-    let source =
-        source.ok_or_else(|| CliError::usage("missing --source codex|claude|dsh|opencode"))?;
-    if !matches!(source.as_str(), "codex" | "claude" | "dsh" | "opencode") {
-        return Err(CliError::usage(
-            "--source must be one of: codex, claude, dsh, opencode",
-        ));
+    let source = source.ok_or_else(|| {
+        CliError::usage("missing --source codex|claude|dsh|opencode|kimi|minimaxcode")
+    })?;
+    if !USAGE_SOURCES.contains(&source.as_str()) {
+        return Err(CliError::usage(format!(
+            "--source must be one of: {USAGE_SOURCE_LIST}"
+        )));
     }
     let db = db.ok_or_else(|| CliError::usage("missing --db PATH"))?;
     if db.as_os_str().is_empty() {
