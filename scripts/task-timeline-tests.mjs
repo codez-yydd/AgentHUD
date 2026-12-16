@@ -10,6 +10,7 @@ try {
   const {
     groupTasks, trackPosition, targetName, toolTracks, locateReminder, reminderWindow,
     isTaskReminder, taskCosts, estimatedCost, taskRequestCost, taskRequestCount,
+    taskTopRequests, resolveTaskSession, stamp,
   } = await server.ssrLoadModule(
     "/src/dashboard/sessions/taskTimeline.ts"
   );
@@ -406,6 +407,187 @@ try {
   assert.ok(subagentTable.includes("$0.0042"));
   assert.ok(!subagentTable.includes("gpt-codex"));
 
+  // Highest-cost requests: merge member candidates, rank raw USD, keep ties
+  // stable and never collide cross-session row keys.
+  const topRow = (row_key, ts, model_id, usd, cny) => ({
+    row_key, ts, model_id, input: 1, output: 1, cache_read: 0, retry_count: 0,
+    cost_usd: usd, cost_cny: cny, status: "completed",
+  });
+  const topSession = (session_id, top_requests, unpriced_requests = 0) => ({
+    source: "codex", session_id, top_requests, unpriced_requests,
+  });
+  const mergedTop = taskTopRequests([
+    {
+      session: topSession("main", [
+        topRow("dup", 10, "main-model", 0.5, 3.5),
+        topRow("low", 11, "main-low", 0.1, 0.7),
+      ]),
+      depth: 0,
+    },
+    {
+      session: topSession("sub", [
+        topRow("dup", 20, "sub-model", 0.7, 4.9),
+        topRow("sub-low", 21, "sub-low", 0.2, 1.4),
+      ]),
+      depth: 1,
+    },
+  ]);
+  assert.deepEqual(
+    mergedTop.items.map(item => [item.session.session_id, item.request.ts]),
+    [["sub", 20], ["main", 10], ["sub", 21]],
+  );
+  assert.equal(mergedTop.items[0].key === mergedTop.items[1].key, false);
+  assert.equal(new Set(mergedTop.items.map(item => item.key)).size, 3);
+  assert.equal(mergedTop.missingPrices, false);
+  assert.equal(mergedTop.partialCandidates, false);
+
+  const rawTop = taskTopRequests([{
+    session: topSession("raw", [
+      topRow("a", 1, "m", 0.1000003, 0.7),
+      topRow("b", 2, "m", 0.1000001, 0.7),
+      topRow("c", 3, "m", 0.1000002, 0.7),
+    ]),
+    depth: 0,
+  }]);
+  assert.deepEqual(rawTop.items.map(item => item.request.row_key), ["a", "c", "b"]);
+
+  const tiedTop = taskTopRequests([
+    {
+      session: topSession("first", [
+        topRow("t1", 1, "m", 0.3, 2.1),
+        topRow("t2", 2, "m", 0.2, 1.4),
+      ]),
+      depth: 0,
+    },
+    {
+      session: topSession("second", [
+        topRow("t3", 3, "m", 0.3, 2.1),
+        topRow("t4", 4, "m", 0.2, 1.4),
+      ]),
+      depth: 1,
+    },
+  ]);
+  assert.deepEqual(tiedTop.items.map(item => item.request.row_key), ["t1", "t3", "t2"]);
+
+  const invalidTop = taskTopRequests([{
+    session: topSession("invalid", [
+      topRow("zero", 1, "m", 0, 0),
+      topRow("nan", 2, "m", NaN, 0.7),
+      topRow("inf", 3, "m", 1, Infinity),
+      { ...topRow("bad-time", 4, "m", 0.2, 1.4), ts: NaN },
+      topRow("valid", 5, "m", 0.2, 1.4),
+    ], 2),
+    depth: 0,
+  }]);
+  assert.deepEqual(invalidTop.items.map(item => item.request.row_key), ["valid"]);
+  assert.equal(invalidTop.missingPrices, true);
+  assert.equal(invalidTop.partialCandidates, true);
+
+  const partialTop = taskTopRequests([
+    { session: { source: "codex", session_id: "old", unpriced_requests: 0 }, depth: 0 },
+    { session: topSession("new", [topRow("new", 1, "m", 0.1, 0.7)]), depth: 1 },
+  ]);
+  assert.equal(partialTop.items.length, 1);
+  assert.equal(partialTop.partialCandidates, true);
+  assert.equal(partialTop.missingPrices, false);
+  assert.equal(taskTopRequests([
+    { session: { source: "codex", session_id: "old", unpriced_requests: 0 }, depth: 0 },
+  ]).items.length, 0);
+
+  // A top-row click selects the owning session, including after a reminder
+  // linked the task to a different session.
+  nested.task_key = notice.task_key;
+  first.task_key = undefined;
+  assert.equal(resolveTaskSession(codex, undefined, nested), nested);
+  assert.equal(
+    resolveTaskSession(codex, { key: codex.key, id: root.session_id }, nested),
+    nested,
+    "a new reminder takes priority over an old selection",
+  );
+  assert.equal(
+    resolveTaskSession(codex, { key: codex.key, id: first.session_id }, undefined),
+    first,
+    "after dismissal, the clicked top row selects its owning session",
+  );
+
+  for (const session of [root, first, parallel, nested]) {
+    session.unpriced_requests = 0;
+    session.top_requests = [];
+  }
+  root.top_requests = [
+    topRow("oldest-high", 50, "old-model", 0.09, 0.63),
+    topRow("root-low", 1005, "root-low", 0.01, 0.07),
+  ];
+  nested.top_requests = [topRow("sub-high", 140, "sub-model", 0.07, 0.49)];
+  first.top_requests = [topRow("first-high", 130, "first-model", 0.04, 0.28)];
+  const topItems = markup =>
+    [...markup.matchAll(/class="db-task-cost__top-item"[^>]*>([\s\S]*?)<\/button>/g)]
+      .map(match => match[1]);
+  const renderTop = (currency, locale, reminder) => renderWithLocale(locale, createElement(TaskTimeline, {
+    sessions: [root, first, parallel, nested],
+    currency,
+    generatedAt: 2000,
+    windowHours: 6,
+    reminder,
+    onDismiss() {},
+    onOpen() {},
+  }));
+
+  const topMarkup = renderTop("usd", "zh");
+  assert.match(topMarkup, /db-task-cost__top-title/);
+  assert.match(topMarkup, /高费用请求/);
+  const usdTop = topItems(topMarkup);
+  assert.equal(usdTop.length, 3);
+  assert.ok(usdTop[0].includes("old-model"));
+  assert.ok(usdTop[0].includes("主会话 · project · a"));
+  assert.ok(usdTop[0].includes("$0.09"));
+  assert.ok(usdTop[0].includes(stamp(50)));
+  assert.ok(usdTop[1].includes("sub-model"));
+  assert.ok(usdTop[1].includes("子代理 · project · d"));
+  assert.ok(usdTop[1].includes("$0.07"));
+  assert.ok(usdTop[2].includes("first-model"));
+  assert.ok(usdTop[2].includes("子代理 · project · b"));
+  assert.ok(usdTop[2].includes("$0.04"));
+  assert.ok(!usdTop.some(item => item.includes("root-low")));
+  assert.ok(root.recent_requests.every(row => row.row_key !== "oldest-high"));
+  assert.ok(requestRows(topMarkup).every(row => !row.includes("old-model")));
+
+  const topCnyMarkup = renderTop("cny", "en");
+  const cnyTop = topItems(topCnyMarkup);
+  assert.equal(cnyTop.length, 3);
+  assert.ok(cnyTop[0].includes("Main · project · a"));
+  assert.ok(cnyTop[0].includes("¥0.63"));
+  assert.ok(cnyTop[1].includes("Subagent · project · d"));
+  assert.ok(cnyTop[1].includes("¥0.49"));
+  assert.ok(cnyTop[2].includes("¥0.28"));
+  assert.ok(!cnyTop.some(item => item.includes("$0.09")));
+
+  root.unpriced_requests = 2;
+  const knownOnlyMarkup = renderTop("usd", "zh");
+  assert.ok(topItems(knownOnlyMarkup).length === 3);
+  assert.ok(knownOnlyMarkup.includes("仅比较已知费用"));
+  root.unpriced_requests = 0;
+
+  const firstTop = first.top_requests;
+  delete first.top_requests;
+  const partialMarkup = renderTop("usd", "zh");
+  assert.ok(topItems(partialMarkup).length === 3);
+  assert.ok(partialMarkup.includes("仅比较有费用明细的会话"));
+  first.top_requests = firstTop;
+
+  const savedTop = [root.top_requests, first.top_requests, parallel.top_requests, nested.top_requests];
+  for (const session of [root, first, parallel, nested]) delete session.top_requests;
+  const legacyTopMarkup = renderTop("usd", "zh");
+  assert.ok(!legacyTopMarkup.includes("db-task-cost__top"));
+  for (const [index, session] of [root, first, parallel, nested].entries())
+    session.top_requests = savedTop[index];
+
+  nested.task_key = notice.task_key;
+  const reminderTopMarkup = renderTop("usd", "zh", notice);
+  assert.ok(topItems(reminderTopMarkup).length === 3);
+  assert.ok(reminderTopMarkup.includes("sub-model"));
+  nested.task_key = undefined;
+
   const [settings, brands, pulse] = await Promise.all([
     server.ssrLoadModule("/src/dashboard/islandSettings/wset/schema.ts"),
     server.ssrLoadModule("/src/island/notifyBrand.tsx"),
@@ -421,7 +603,7 @@ try {
     assert.match(brands.NOTIFY_BRAND_ICONS[source], /^data:image\/svg/);
     assert.notEqual(pulse.notifyPulseColor(source, {}, "fallback"), "fallback");
   }
-  console.log("Task grouping, costs, recent requests, tool intervals, quota changes and reminder navigation passed.");
+  console.log("Task grouping, costs, top/recent requests, tool intervals, quota changes and reminder navigation passed.");
 } finally {
   await server.close();
 }

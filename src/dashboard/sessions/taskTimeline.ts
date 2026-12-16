@@ -284,3 +284,77 @@ export function taskRequestCount(value: number | null | undefined): string {
     ? Math.max(0, Math.trunc(value)).toLocaleString()
     : "—";
 }
+
+export const stamp = (ts: number) => {
+  const d = new Date(ts);
+  return `${d.getMonth() + 1}/${d.getDate()} ${d.toTimeString().slice(0, 8)}`;
+};
+
+export interface TaskTopRequest {
+  key: string;
+  session: LiveSession;
+  depth: number;
+  request: TaskRequest;
+  rankUsd: number;
+  order: number;
+}
+
+export interface TaskTopRequests {
+  items: TaskTopRequest[];
+  missingPrices: boolean;
+  partialCandidates: boolean;
+}
+
+/** Merge the per-session top candidates for the selected task. Raw USD cost
+ * is the unrounded rank; ties preserve member/candidate order. */
+export function taskTopRequests(members: TaskGroup["members"]): TaskTopRequests {
+  const candidates: TaskTopRequest[] = [];
+  let missingPrices = false;
+  let partialCandidates = false;
+  let order = 0;
+  for (const { session, depth } of members) {
+    if ((session.unpriced_requests ?? 0) > 0) missingPrices = true;
+    if (!Array.isArray(session.top_requests)) {
+      partialCandidates = true;
+      continue;
+    }
+    for (const request of session.top_requests) {
+      const usd = request.cost_usd;
+      const cny = request.cost_cny;
+      if (
+        typeof usd !== "number" || !Number.isFinite(usd) || usd <= 0 ||
+        typeof cny !== "number" || !Number.isFinite(cny) || cny <= 0 ||
+        !Number.isFinite(request.ts)
+      ) {
+        partialCandidates = true;
+        continue;
+      }
+      candidates.push({
+        key: `${session.source}\u0000${session.session_id}\u0000${request.row_key}\u0000${order}`,
+        session,
+        depth,
+        request,
+        rankUsd: usd,
+        order,
+      });
+      order += 1;
+    }
+  }
+  candidates.sort((a, b) => b.rankUsd - a.rankUsd || a.order - b.order);
+  return {
+    items: candidates.slice(0, 3),
+    missingPrices,
+    partialCandidates,
+  };
+}
+
+export function resolveTaskSession(
+  task: TaskGroup,
+  selection: { key: string; id: string } | undefined,
+  matched?: LiveSession,
+): LiveSession {
+  const selected = task.key === selection?.key
+    ? task.members.find(member => member.session.session_id === selection.id)?.session
+    : undefined;
+  return matched ?? selected ?? task.root;
+}

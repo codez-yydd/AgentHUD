@@ -123,6 +123,9 @@ pub struct LiveSession {
     pub parent_missing: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub recent_requests: Vec<lineage::TaskRequest>,
+    /// Up to three highest known positive per-request costs across the full
+    /// session window, ordered by unrounded USD cost (ties keep row order).
+    pub top_requests: Vec<lineage::TaskRequest>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub task_models: Vec<TaskModel>,
     pub title: Option<String>,
@@ -303,6 +306,7 @@ fn aggregate(
     } else {
         Vec::new()
     };
+    let mut top_requests = Vec::with_capacity(if task { lineage::TOP_LIMIT } else { 0 });
     for (index, row) in rows.iter().enumerate() {
         let prompt = prompt_tokens(row);
         agg.requests += 1;
@@ -326,6 +330,28 @@ fn aggregate(
         let cost_usd = cost.unwrap_or_default();
         if task && index >= recent_start {
             recent_requests.push(lineage::task_request(row, prompt, cost, fx));
+        }
+        if task {
+            if let Some(usd) = cost {
+                if usd.is_finite()
+                    && usd > 0.0
+                    && (usd * fx).is_finite()
+                    && (top_requests.len() < lineage::TOP_LIMIT
+                        || top_requests
+                            .last()
+                            .map_or(true, |(worst, _, _)| usd > *worst))
+                {
+                    top_requests.push((
+                        usd,
+                        index,
+                        lineage::task_request(row, prompt, Some(usd), fx),
+                    ));
+                    top_requests.sort_by(|a, b| {
+                        b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+                    });
+                    top_requests.truncate(lineage::TOP_LIMIT);
+                }
+            }
         }
         agg.unpriced_requests += unpriced;
         agg.cost_usd += cost_usd;
@@ -401,6 +427,10 @@ fn aggregate(
         }
     }
     recent_requests.reverse();
+    let top_requests = top_requests
+        .into_iter()
+        .map(|(_, _, request)| request)
+        .collect();
     LiveSession {
         source: source.to_string(),
         session_id: session_id.to_string(),
@@ -410,6 +440,7 @@ fn aggregate(
         parent_session_id: None,
         parent_missing: false,
         recent_requests,
+        top_requests,
         task_models: models.into_values().collect(),
         points: downsample(points, MAX_CONTEXT_POINTS),
         context_limit: None,
@@ -768,6 +799,8 @@ mod tests {
         assert_eq!(requests[0]["ts"], 102);
         assert_eq!(requests[1]["input"], 9);
         assert_eq!(requests[99]["ts"], 3);
+        let session_json = serde_json::to_value(&session).unwrap();
+        assert_eq!(session_json["top_requests"], serde_json::json!([]));
     }
 
     #[test]
@@ -866,6 +899,122 @@ mod tests {
         assert_eq!(session.requests, 102);
         assert_eq!(session.recent_requests.len(), 100);
         close(session.cost_usd, 98.0 * 0.0028 + 0.000001);
+    }
+
+    #[test]
+    fn top_requests_cover_old_rows_raw_order_missing_prices_and_fx() {
+        let mut rows: Vec<_> = (1..=104)
+            .map(|ts| make_session_row("codex", ts, 0, 0, 0, 10))
+            .collect();
+        for (index, output) in [(0, 1090), (1, 1081), (2, 1080), (3, 1079)] {
+            rows[index].output_tokens = output;
+            rows[index].total_tokens = output;
+        }
+        rows[99].model_id = "unknown".into();
+        rows[99].output_tokens = 500_000;
+        rows[99].total_tokens = 500_000;
+        rows[100].model_id = "free".into();
+        rows[100].output_tokens = 500_000;
+        rows[100].total_tokens = 500_000;
+        rows[101].model_id = "negative".into();
+        rows[101].output_tokens = 1000;
+        rows[101].total_tokens = 1000;
+        rows[102].model_id = "nan".into();
+        rows[102].output_tokens = 1000;
+        rows[102].total_tokens = 1000;
+        let prices = BTreeMap::from([
+            (
+                "claude-sonnet".into(),
+                ModelPrice {
+                    input: 2.0,
+                    output: 10.0,
+                    cache_read: 0.5,
+                    cache_write: None,
+                },
+            ),
+            ("free".into(), ModelPrice::default()),
+            (
+                "negative".into(),
+                ModelPrice {
+                    output: -10.0,
+                    ..Default::default()
+                },
+            ),
+            (
+                "nan".into(),
+                ModelPrice {
+                    output: f64::NAN,
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let session = aggregate(
+            "codex",
+            "demo",
+            &rows,
+            &prices,
+            7.5,
+            1_000,
+            &Default::default(),
+            true,
+        );
+        let top = serde_json::to_value(&session.top_requests).unwrap();
+        let top = top.as_array().expect("top requests array");
+        assert_eq!(top.len(), 3);
+        assert_eq!(
+            top.iter().map(|row| row["ts"].as_i64().unwrap()).collect::<Vec<_>>(),
+            [1, 2, 3],
+            "raw cost order wins over equal displayed rounding; the 4th is out"
+        );
+        close(top[0]["cost_usd"].as_f64().unwrap(), 0.0109);
+        close(top[1]["cost_usd"].as_f64().unwrap(), 0.01081);
+        close(top[2]["cost_usd"].as_f64().unwrap(), 0.0108);
+        close(top[0]["cost_cny"].as_f64().unwrap(), 0.0109 * 7.5);
+        assert_eq!(top[0]["row_key"], "codex|1");
+        assert_eq!(top[0]["model_id"], "claude-sonnet");
+        assert!(top.iter().all(|row| !matches!(
+            row["model_id"].as_str(),
+            Some("unknown" | "free" | "negative" | "nan")
+        )));
+        let recent = serde_json::to_value(&session.recent_requests).unwrap();
+        let recent = recent.as_array().unwrap();
+        assert_eq!(recent.len(), 100);
+        assert_eq!(recent[0]["ts"], 104);
+        assert_eq!(recent[99]["ts"], 5, "the oldest top rows are outside recent 100");
+        assert_eq!(session.unpriced_requests, 1);
+        assert_eq!(session.requests, 104);
+    }
+
+    #[test]
+    fn top_requests_keep_stable_row_order_for_equal_costs() {
+        let rows: Vec<_> = (1..=4)
+            .map(|ts| make_session_row("codex", ts, 0, 0, 0, 100))
+            .collect();
+        let prices = BTreeMap::from([(
+            "claude-sonnet".into(),
+            ModelPrice {
+                output: 10.0,
+                ..Default::default()
+            },
+        )]);
+        let session = aggregate(
+            "codex",
+            "demo",
+            &rows,
+            &prices,
+            7.0,
+            1_000,
+            &Default::default(),
+            true,
+        );
+        let top = serde_json::to_value(&session.top_requests).unwrap();
+        let top = top.as_array().unwrap();
+        assert_eq!(top.len(), 3);
+        assert_eq!(
+            top.iter().map(|row| row["ts"].as_i64().unwrap()).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        assert!(top.iter().all(|row| row["cost_usd"].as_f64() == Some(0.001)));
     }
 
     fn aggregate_rows(source: &str, rows: Vec<RequestLogRow>) -> LiveSession {

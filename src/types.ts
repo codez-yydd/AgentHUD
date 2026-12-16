@@ -1776,6 +1776,9 @@ export interface LiveSession {
   parent_session_id?: string;
   parent_missing: boolean;
   recent_requests?: TaskRequest[];
+  /** Up to three highest known positive request costs across the full window;
+   * absent on older IPC payloads. */
+  top_requests?: TaskRequest[];
   title: string | null;
   points: ContextPoint[];
   source: RequestLogSource;

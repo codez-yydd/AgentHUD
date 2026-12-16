@@ -11,17 +11,14 @@ import {
   estimatedCost,
   groupTasks,
   locateReminder,
+  resolveTaskSession,
+  stamp,
   targetName,
   taskCosts,
   taskRequestCost,
   taskRequestCount,
   trackPosition,
 } from "./taskTimeline";
-
-const stamp = (ts: number) => {
-  const d = new Date(ts);
-  return `${d.getMonth() + 1}/${d.getDate()} ${d.toTimeString().slice(0, 8)}`;
-};
 
 function elapsed(ms: number) {
   if (ms < 1000) return `${ms} ms`;
@@ -67,9 +64,7 @@ export function TaskTimeline({
   if (!task) {
     return <EmptyState title={t("dashboard.sessions.tasks.empty")} hint={t("dashboard.sessions.tasks.hint")} />;
   }
-  const chosen = match?.session ?? (task.key === selection?.key
-    ? task.members.find(m => m.session.session_id === selection.id)?.session ?? task.root
-    : task.root);
+  const chosen = resolveTaskSession(task, selection, match?.session);
   // If the selected row ages out, do not scan the automatic fallback's log.
   const toolsOpen = showTools && selection?.key === task.key && chosen.session_id === selection.id;
   const requests = chosen.recent_requests ?? [];
@@ -123,7 +118,21 @@ export function TaskTimeline({
               : t("dashboard.sessions.tasks.fromReminder", { source: sourceLabel(reminder.source), time: stamp(reminder.time) })}
           </p>
         )}
-        {costs && <TaskCosts costs={costs} currency={currency} missing={task.missing} />}
+        {costs && (
+          <TaskCosts
+            costs={costs}
+            currency={currency}
+            missing={task.missing}
+            taskMembers={task.members}
+            onPickSession={(session) => {
+              onDismiss();
+              setToolsOpen(false);
+              // Select only the owning session; top rows beyond recent 100
+              // are not present in the request table to jump to.
+              setSelection({ key: task.key, id: session.session_id });
+            }}
+          />
+        )}
         {!!costs?.total.unpriced_requests && (
           <p className="db-task__partial">{t("dashboard.sessions.cost.partial", { n: costs.total.unpriced_requests })}</p>
         )}

@@ -22,6 +22,7 @@ pub struct TaskRequest {
 }
 
 pub(super) const RECENT_LIMIT: usize = 100;
+pub(super) const TOP_LIMIT: usize = 3;
 
 pub(super) fn task_request(
     row: &RequestLogRow,

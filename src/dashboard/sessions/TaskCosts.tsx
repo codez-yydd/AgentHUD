@@ -1,12 +1,16 @@
 import { formatTokensLocale } from "../../format";
 import { useI18n } from "../../i18n";
-import type { Currency } from "../../types";
+import type { Currency, LiveSession } from "../../types";
 import { costOf } from "../overview/derive";
+import type { TaskGroup } from "./taskTimeline";
 import {
   estimatedCost,
   formatTaskCost,
+  stamp,
   TINY_COST_DISPLAY_LIMIT,
   taskCosts,
+  taskTopRequests,
+  targetName,
 } from "./taskTimeline";
 
 type Breakdown = NonNullable<ReturnType<typeof taskCosts>>;
@@ -18,10 +22,12 @@ const BREAKDOWN_PARTS = [
   { key: "output", labelKey: "dashboard.sessions.cost.output" },
 ] as const;
 
-export function TaskCosts({ costs, currency, missing }: {
+export function TaskCosts({ costs, currency, missing, taskMembers, onPickSession }: {
   costs: Breakdown;
   currency: Currency;
   missing: boolean;
+  taskMembers?: TaskGroup["members"];
+  onPickSession?: (session: LiveSession) => void;
 }) {
   const { t, locale } = useI18n();
   const { main, agents, total, models } = costs;
@@ -37,6 +43,7 @@ export function TaskCosts({ costs, currency, missing }: {
     ? t("dashboard.sessions.tasks.single") : t("dashboard.sessions.tasks.main");
   const share = total.cost_usd > 0 && !total.unpriced_requests && agents.requests > 0
     ? agents.cost_usd / total.cost_usd : null;
+  const top = taskMembers ? taskTopRequests(taskMembers) : null;
   return (
     <details className="db-task-cost">
       <summary>
@@ -75,6 +82,61 @@ export function TaskCosts({ costs, currency, missing }: {
           })}
         </div>
       )}
+      {top?.items.length ? (
+        <div
+          className="db-task-cost__top"
+          role="group"
+          aria-label={t("dashboard.sessions.cost.topTitle")}
+        >
+          <div className="db-task-cost__top-title">
+            {t("dashboard.sessions.cost.topTitle")}
+          </div>
+          <ol className="db-task-cost__top-list">
+            {top.items.map(item => {
+              const role = item.depth > 0
+                ? t("dashboard.sessions.tasks.agent")
+                : taskMembers && taskMembers.length > 1
+                  ? t("dashboard.sessions.tasks.main")
+                  : t("dashboard.sessions.tasks.single");
+              const amount = costOf(
+                item.request.cost_usd as number,
+                item.request.cost_cny as number,
+                currency,
+              );
+              return (
+                <li key={item.key}>
+                  <button
+                    type="button"
+                    className="db-task-cost__top-item"
+                    onClick={() => onPickSession?.(item.session)}
+                  >
+                    <span className="db-task-cost__top-session">
+                      {role} · {targetName(item.session)}
+                    </span>
+                    <span className="db-task-cost__top-time num">{stamp(item.request.ts)}</span>
+                    <span className="db-task-cost__top-model">
+                      {item.request.model_id || t("dashboard.sessions.cost.unknown")}
+                    </span>
+                    <span className="db-task-cost__top-amount num">
+                      {formatTaskCost(amount, currency)}
+                    </span>
+                  </button>
+                </li>
+              );
+            })}
+          </ol>
+          {top.partialCandidates && (
+            <p className="db-task-cost__top-note">
+              {t("dashboard.sessions.cost.topPartial")}
+            </p>
+          )}
+          {top.missingPrices && (
+            <p className="db-task-cost__top-note">
+              {t("dashboard.sessions.cost.topKnownOnly")}
+            </p>
+          )}
+        </div>
+      ) : null}
       <div className="db-task__requests">
         <table className="db-table">
           <thead><tr>
