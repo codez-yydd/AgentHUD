@@ -82,8 +82,10 @@ import { loadCache, saveCache, removeCache } from "./cache";
 import { DropdownMenu } from "./DropdownMenu";
 import { useLoginChange } from "./dashboard/useLoginChange";
 import { readSyncConfigCached } from "./dashboard/syncConfig";
+import { compareRemotePlan, isRemoteSyncUsable } from "./dashboard/remoteScope";
 
 const EMPTY_PRICING: PricingConfig = { usd: {} };
+const DEVICE_LIST_TIMEOUT_MS = 5_000;
 
 interface Props {
   pricing: PricingConfig | null;
@@ -493,14 +495,14 @@ function selectedCost(
 
 // ============================================================
 // 本地秒显缓存（对齐 ComparePanel 的 zbar-compare-cache 模式）：
-// 挂载/口径变化时先渲染上次结果（标注后台刷新中），load 完成后替换。
-// 存「已合并（本地+远端）的 per-agent 原始数据」而非渲染结果，
+// 挂载时先渲染上次本机阶段快照（标注后台刷新中），load 完成后替换。
+// 只存本机阶段原始数据（不存远端合并/手选设备结果），
 // 重建时按当前 pricing 与缓存时汇率重算花费与派生结构。
 // ============================================================
 
 // Cursor is always reloaded from the current session, never persisted with the report.
-const REPORT_CACHE_KEY = "zbar-report-cache-v6";
-/** 口径固定全量后缓存为单条目，scope 恒为该常量。 */
+export const REPORT_CACHE_KEY = "zbar-report-cache-v7";
+/** 缓存仅存本机阶段、固定全量口径的单条目，scope 恒为该常量。 */
 const REPORT_CACHE_SCOPE = "all";
 /** 最多保留的范围口径数（超出滚动淘汰最旧）。 */
 const REPORT_CACHE_LIMIT = 4;
@@ -514,7 +516,7 @@ interface ReportCacheEntry {
   from_ms: number;
   to_ms: number;
   bucket: TrendBucket;
-  /** zai/codex/claude/kimi/dsh/opencodego/minimax 已合并来源（stats + trend） */
+  /** zai/codex/claude/kimi/dsh/opencodego/minimax 本机阶段来源（stats + trend） */
   sources: Partial<Record<Exclude<ReportAgentSourceId, "cursor">, ReportSource>>;
   /** 生成时的汇率（重建 cost_cny 用，刷新完成后自动纠正） */
   fxRate: number;
@@ -526,6 +528,7 @@ type ReportCacheStore = Record<string, ReportCacheEntry>;
 function readReportCache(scope: string): ReportCacheEntry | null {
   removeCache("zbar-report-cache-v4");
   removeCache("zbar-report-cache-v5");
+  removeCache("zbar-report-cache-v6");
   const store = loadCache<ReportCacheStore>(REPORT_CACHE_KEY);
   const entry = store?.[scope];
   if (!entry || !Number.isFinite(entry.ts) || !Number.isFinite(entry.fxRate)) {
@@ -585,6 +588,49 @@ function writeReportCache(scope: string, entry: ReportCacheEntry): void {
     payload = { ...next, [scope]: slim };
   }
   saveCache(REPORT_CACHE_KEY, payload);
+}
+
+/** 缓存只属于默认全部视图的本机阶段；手选具体远端设备时不覆盖。 */
+export function reportCacheWritable(deviceFilter: string): boolean {
+  return deviceFilter === "all" || deviceFilter === "local";
+}
+
+/** 手选远端设备必须仍存在于当前同步身份的可用设备列表。 */
+export function remoteDeviceOptionAvailable(
+  devices: DeviceInfo[] | null,
+  localDeviceId: string | undefined,
+  deviceId: string
+): boolean {
+  return (
+    !!devices &&
+    selectableRemoteDevices(devices, localDeviceId).some(
+      (device) => device.device_id === deviceId
+    )
+  );
+}
+
+/** 同一同步身份的在途/已确认设备列表请求跨轮复用，不被后续刷新重复发起。 */
+export function getOrStartDeviceListRequest(
+  requests: Map<string, Promise<DeviceInfo[] | null>>,
+  identity: string,
+  start: () => Promise<DeviceInfo[] | null>
+): Promise<DeviceInfo[] | null> {
+  const existing = requests.get(identity);
+  if (existing) return existing;
+  const promise = start();
+  requests.set(identity, promise);
+  return promise;
+}
+
+function syncConfigIdentity(config: SyncConfig | null): string | null {
+  if (!config || !isRemoteSyncUsable(config)) return null;
+  let hash = 2166136261;
+  const token = config.device_token ?? "";
+  for (let i = 0; i < token.length; i++) {
+    hash ^= token.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${(config.server_url ?? "").trim()}\0${config.device_id ?? ""}\0${(hash >>> 0).toString(36)}`;
 }
 
 /** 缓存条目 → 两阶段装配的「本地」口径（花费在装配时按缓存汇率重算）。 */
@@ -649,7 +695,7 @@ interface RemoteResults {
 
 interface Assembled {
   data: ReportData;
-  /** 可落盘的缓存载荷（已合并口径） */
+  /** 缓存载荷：始终只含本机阶段来源（远端合并结果不落盘） */
   cache: {
     sources: Partial<Record<Exclude<ReportAgentSourceId, "cursor">, ReportSource>>;
   };
@@ -689,8 +735,8 @@ export function assembleReport(args: {
         hasUsageInRange(source.trend, fromMs, toMs, bucket)) {
       agents.push(makeAgent(id, source, pricing, fxRate));
     }
-    // 合并后来源无条件入缓存（无用量重建后同样不出卡，口径一致）
-    cacheSources[id] = source;
+    // 缓存载荷始终只投影本机阶段来源，远端合并结果不得落盘。
+    if (localSource) cacheSources[id] = localSource;
   };
 
   addSourceAgent("zai", local.zai, remote?.zai ?? null);
@@ -977,21 +1023,20 @@ export function ReportContent({
   const [syncConfig, setSyncConfig] = useState<SyncConfig | null>();
   const [remoteDevices, setRemoteDevices] = useState<DeviceInfo[]>([]);
   const [deviceFilter, setDeviceFilter] = useState("all");
-  const syncEnabled = !!syncConfig?.enabled && !!syncConfig.device_token;
+  const syncEnabled = isRemoteSyncUsable(syncConfig);
+  const [remoteDegraded, setRemoteDegraded] = useState(false);
   const loadReqId = useRef(0);
+  const displayedFilterRef = useRef(deviceFilter);
+  const syncIdentityRef = useRef<string | null | undefined>(undefined);
+  const deviceListIdentityRef = useRef<string | null | undefined>(undefined);
+  const deviceListReqIdRef = useRef(0);
+  const deviceListRequestsRef = useRef(
+    new Map<string, Promise<DeviceInfo[] | null>>()
+  );
 
-  useEffect(() => {
-    let disposed = false;
-    void readSyncConfigCached({ refresh: true }).then((config) => {
-      if (disposed) return;
-      setSyncConfig(config);
-      if (config?.enabled && config.device_token) {
-        void listRemoteDevices()
-          .then(devices => { if (!disposed) setRemoteDevices(devices); })
-          .catch(() => {});
-      }
-    });
-    return () => { disposed = true; };
+  useEffect(() => () => {
+    deviceListReqIdRef.current++;
+    deviceListRequestsRef.current.clear();
   }, []);
 
   // 口径固定为全量后缓存为单条目（scope 不再携带范围/设备/可见性指纹，
@@ -1021,16 +1066,25 @@ export function ReportContent({
 
   const load = useCallback(async () => {
     const reqId = ++loadReqId.current;
-    // Never carry a previous account's model rows into another device scope or login.
-    setReport(previous => previous?.warnings.length || previous?.agents.some(agent => agent.id === "cursor")
-      ? null : previous);
+    const requestedFilter = deviceFilter;
+    const filterChanged = displayedFilterRef.current !== requestedFilter;
+    displayedFilterRef.current = requestedFilter;
+    if (filterChanged) {
+      // 设备口径切换：上一范围的数据不能留在新范围下展示。
+      setReport(null);
+      setStale(false);
+      setRemoteDegraded(false);
+    } else {
+      // Never carry a previous account's model rows into another login.
+      setReport(previous => previous?.warnings.length || previous?.agents.some(agent => agent.id === "cursor")
+        ? null : previous);
+    }
+    setLocalLoading(true);
+    setSyncing(requestedFilter !== "local");
+    setError(null);
     // 口径固定全量：from = 89 天收敛下限、to = 现在（热力图与报告共用同一次查询）
     const { fromMs, toMs, bucket } = fixedReportRange();
-    const wantLocal = deviceFilter === "all" || deviceFilter === "local";
-    const wantRemote =
-      syncEnabled &&
-      deviceFilter !== "local" &&
-      !!syncConfig?.device_token;
+    const wantLocal = requestedFilter === "all" || requestedFilter === "local";
     const safe = async <T,>(task: () => Promise<T>): Promise<T | null> => {
       try {
         return await task();
@@ -1137,41 +1191,59 @@ export function ReportContent({
         : Promise.resolve(null);
     const fxRatePromise = loadFxRate().catch(() => 7.2);
 
-    const remoteOptions = (source: string) =>
-      deviceFilter === "all"
-        ? { excludeDevice: syncConfig?.device_id ?? "", source }
-        : { devices: deviceFilter, source };
-    /** 有远端同步来源的 agent 统一走这里（source 字符串取自注册表）。 */
-    const remoteUsageFor = (
-      id: "zai" | "codex" | "claude" | "kimi" | "dsh" | "opencodego" | "minimax"
-    ) =>
-      agentVisibility[id] && wantRemote
-        ? safe(() =>
-            remoteUsage(fromMs, toMs, bucket, {
-              ...remoteOptions(REPORT_SOURCE_REGISTRY[id].remoteSource),
-            })
-          )
-        : Promise.resolve(null);
-    const remoteZaiPromise = remoteUsageFor("zai");
-    const remoteCodexPromise = remoteUsageFor("codex");
-    const remoteClaudePromise = remoteUsageFor("claude");
-    // Kimi 的远端 source 是 "kimi"（注册表 remoteSource），与 UI id 同字面
-    const remoteKimiPromise = remoteUsageFor("kimi");
-    // DSH 的远端 source 是 "dsh"（注册表 remoteSource），与 UI id 同字面
-    const remoteDshPromise = remoteUsageFor("dsh");
-    // OpenCode 的远端 source 是 "opencode"（注册表 remoteSource），非 UI id
-    const remoteOpencodePromise = remoteUsageFor("opencodego");
-    // MiniMax Code 的远端 source 是 "minimaxcode"（注册表 remoteSource），非 UI id
-    const remoteMinimaxPromise = remoteUsageFor("minimax");
+    // 每次加载/手动刷新都重新核对同步配置；共享读取自带 5s 超时与失败兜底。
+    const configPromise = readSyncConfigCached({ refresh: true });
+    let handoff = false;
 
-    setLocalLoading(true);
-    setSyncing(wantRemote);
-    setError(null);
+    const startDeviceListFetch = (
+      identity: string
+    ): Promise<DeviceInfo[] | null> => {
+      const listReqId = ++deviceListReqIdRef.current;
+      return new Promise<DeviceInfo[] | null>((resolve) => {
+        let settled = false;
+        let timer: number | undefined;
+        const finish = (devices: DeviceInfo[] | null, timedOut = false) => {
+          if (settled) return;
+          settled = true;
+          if (timer !== undefined) window.clearTimeout(timer);
+          if (timedOut) {
+            if (deviceListReqIdRef.current === listReqId) {
+              deviceListReqIdRef.current++;
+              deviceListRequestsRef.current.delete(identity);
+            }
+            resolve(null);
+            return;
+          }
+          if (devices === null) {
+            if (deviceListReqIdRef.current === listReqId) {
+              deviceListRequestsRef.current.delete(identity);
+            }
+            resolve(null);
+            return;
+          }
+          if (
+            deviceListReqIdRef.current !== listReqId ||
+            deviceListIdentityRef.current !== identity
+          ) {
+            resolve(null);
+            return;
+          }
+          setRemoteDevices(devices);
+          resolve(devices);
+        };
+        timer = window.setTimeout(
+          () => finish(null, true),
+          DEVICE_LIST_TIMEOUT_MS
+        );
+        Promise.resolve()
+          .then(() => listRemoteDevices())
+          .then((devices) => finish(devices))
+          .catch(() => finish(null));
+      });
+    };
 
-    let localResults: LocalResults | null = null;
-    // 本地阶段是否已渲染出内容（决定远端失败时是否提示错误）
-    let localRendered = false;
-    try {
+    let localPublished = false;
+    const localTask = (async () => {
       const [lz, lc, ll, lcur, lk, ld, lo, lm, fx] = await Promise.all([
         localZaiPromise,
         localCodexPromise,
@@ -1183,8 +1255,8 @@ export function ReportContent({
         localMinimaxPromise,
         fxRatePromise,
       ]);
-      if (reqId !== loadReqId.current) return;
-      localResults = {
+      if (reqId !== loadReqId.current) return null;
+      const localResults: LocalResults = {
         zai: lz,
         codex: lc,
         claude: ll,
@@ -1205,15 +1277,8 @@ export function ReportContent({
         local: localResults,
         remote: null,
       });
-      // 仅本地即可先渲染；启用远端但本地无任何数据时保持加载态等远端合并
-      if (built.data.agents.length > 0 || !wantRemote) {
-        setReport(built.data);
-        setStale(false);
-        localRendered = true;
-      }
-      setLocalLoading(false);
-      if (!wantRemote) {
-        // 无远端参与时本阶段即终态，直接落缓存
+      // 缓存只存本机阶段数据；手选具体远端设备时不覆盖。
+      if (reportCacheWritable(requestedFilter)) {
         writeReportCache(REPORT_CACHE_SCOPE, {
           ...built.cache,
           from_ms: fromMs,
@@ -1223,28 +1288,127 @@ export function ReportContent({
           ts: Date.now(),
         });
       }
-    } catch (e) {
-      if (reqId === loadReqId.current) {
-        setError(shortError(e));
+      if (built.data.agents.length > 0) {
+        localPublished = true;
+        setReport(built.data);
+        setStale(false);
+      }
+      setLocalLoading(false);
+      return { localResults, built };
+    })();
+
+    const configTask = (async () => {
+      const config = await configPromise;
+      if (reqId !== loadReqId.current) return null;
+      setSyncConfig(config);
+      const identity = syncConfigIdentity(config);
+      const previousIdentity = syncIdentityRef.current;
+      const identityChanged =
+        previousIdentity !== undefined && previousIdentity !== identity;
+      syncIdentityRef.current = identity;
+
+      // 设备列表随同步身份隔离，旧服务列表/迟到响应不得保留。
+      if (identity !== deviceListIdentityRef.current) {
+        deviceListIdentityRef.current = identity;
+        deviceListReqIdRef.current++;
+        deviceListRequestsRef.current.clear();
+        setRemoteDevices([]);
+      }
+      let deviceListPromise: Promise<DeviceInfo[] | null> =
+        Promise.resolve(null);
+      if (identity) {
+        deviceListPromise = getOrStartDeviceListRequest(
+          deviceListRequestsRef.current,
+          identity,
+          () => startDeviceListFetch(identity)
+        );
+      }
+      if (identityChanged && !localPublished) {
+        setReport(null);
+        setStale(false);
+      }
+      const plan = compareRemotePlan(config, requestedFilter);
+      if (!plan.resetToLocal) setRemoteDegraded(plan.degraded);
+      const specific =
+        requestedFilter !== "all" && requestedFilter !== "local";
+      let forceLocal = false;
+      if (specific && plan.useRemote) {
+        // 手选具体设备先确认它在当前同步身份的可用列表；缺失/失败/超时回落本机，
+        // 不向服务发旧设备查询，页面也不保留上一身份结果。all/local 不等列表。
+        const devices = await deviceListPromise;
+        if (reqId !== loadReqId.current) return null;
+        if (
+          !remoteDeviceOptionAvailable(
+            devices,
+            config?.device_id,
+            requestedFilter
+          )
+        ) {
+          forceLocal = true;
+        }
+      }
+      const remoteOptions = (source: string) =>
+        requestedFilter === "all"
+          ? { excludeDevice: config?.device_id ?? "", source }
+          : { devices: requestedFilter, source };
+      /** 有远端同步来源的 agent 统一走这里（source 字符串取自注册表）。 */
+      const remoteUsageFor = (
+        id: "zai" | "codex" | "claude" | "kimi" | "dsh" | "opencodego" | "minimax"
+      ) =>
+        agentVisibility[id]
+          ? safe(() =>
+              remoteUsage(fromMs, toMs, bucket, {
+                ...remoteOptions(REPORT_SOURCE_REGISTRY[id].remoteSource),
+              })
+            )
+          : Promise.resolve(null);
+      const remotePromise = plan.useRemote && !forceLocal
+        ? Promise.all([
+            remoteUsageFor("zai"),
+            remoteUsageFor("codex"),
+            remoteUsageFor("claude"),
+            remoteUsageFor("kimi"),
+            remoteUsageFor("dsh"),
+            remoteUsageFor("opencodego"),
+            remoteUsageFor("minimax"),
+          ] as const)
+        : null;
+      return { config, plan, remotePromise, forceLocal };
+    })();
+
+    try {
+      const localOutcome = await localTask;
+      if (!localOutcome) return;
+      const configOutcome = await configTask;
+      if (!configOutcome) return;
+      const { plan, forceLocal } = configOutcome;
+      if (plan.resetToLocal || forceLocal) {
+        // 同步不可用时具体设备筛选恢复本机，避免用旧口径写空/错结果。
+        setReport(null);
+        setStale(false);
+        setRemoteDegraded(false);
+        setLocalLoading(true);
+        setSyncing(true);
+        handoff = true;
+        setDeviceFilter("local");
+        return;
+      }
+      const wantRemote = plan.useRemote;
+      setRemoteDegraded(plan.degraded);
+      if (!wantRemote) {
+        // 本地阶段即终态：miss ID 的 all 仅本机，并展示既有弱提示。
+        if (!localPublished) {
+          setReport(localOutcome.built.data);
+          setStale(false);
+        }
         setLocalLoading(false);
         setSyncing(false);
+        return;
       }
-      return;
-    }
-    if (!wantRemote) return;
-
-    // —— 远端阶段：独立异步，返回后合并进状态（不阻塞本地首屏）——
-    try {
-      const [rz, rc, rcl, rk, rd, ro, rm] = await Promise.all([
-        remoteZaiPromise,
-        remoteCodexPromise,
-        remoteClaudePromise,
-        remoteKimiPromise,
-        remoteDshPromise,
-        remoteOpencodePromise,
-        remoteMinimaxPromise,
-      ]);
-      if (reqId !== loadReqId.current || !localResults) return;
+      setSyncing(true);
+      const [rz, rc, rcl, rk, rd, ro, rm] = await (configOutcome.remotePromise ??
+        Promise.resolve([null, null, null, null, null, null, null] as const));
+      if (reqId !== loadReqId.current) return;
       const built = assembleReport({
         fromMs,
         toMs,
@@ -1252,7 +1416,7 @@ export function ReportContent({
         agentVisibility,
         pricing,
         t,
-        local: localResults,
+        local: localOutcome.localResults,
         remote: {
           zai: rz,
           codex: rc,
@@ -1265,34 +1429,33 @@ export function ReportContent({
       });
       setReport(built.data);
       setStale(false);
-      writeReportCache(REPORT_CACHE_SCOPE, {
-        ...built.cache,
-        from_ms: fromMs,
-        to_ms: toMs,
-        bucket,
-        fxRate: localResults.fxRate,
-        ts: Date.now(),
-      });
     } catch (e) {
-      // 远端失败不推翻已渲染的本地数据，仅在本地阶段也没有内容时提示
-      if (reqId === loadReqId.current && !localRendered) {
+      // 远端装配失败不推翻已渲染的本地数据，仅在本地无内容时提示
+      if (reqId === loadReqId.current && !localPublished) {
         setError(shortError(e));
       }
+      if (reqId === loadReqId.current) {
+        setLocalLoading(false);
+        setSyncing(false);
+      }
     } finally {
-      if (reqId === loadReqId.current) setSyncing(false);
+      if (!handoff && reqId === loadReqId.current) {
+        setSyncing(false);
+        setLocalLoading(false);
+      }
     }
-  }, [agentVisibility, deviceFilter, pricing, syncConfig, syncEnabled, t]);
+  }, [agentVisibility, deviceFilter, pricing, t]);
 
   useEffect(() => {
     // Pricing and sync settings arrive independently. Start one 90-day import
-    // after both local reads settle, without waiting for any remote devices.
-    if (loadedPricing == null || syncConfig === undefined) return;
+    // after local pricing is ready; each load re-reads sync config itself.
+    if (loadedPricing == null) return;
     void load();
     return () => { loadReqId.current++; };
-  }, [load, loadedPricing, syncConfig]);
+  }, [load, loadedPricing]);
 
   useLoginChange(() => {
-    if (loadedPricing == null || syncConfig === undefined) return;
+    if (loadedPricing == null) return;
     setShareOpen(false);
     void load();
   }, !!agentVisibility.cursor && (deviceFilter === "all" || deviceFilter === "local"), "cursor");
@@ -1819,7 +1982,15 @@ export function ReportContent({
                 })),
               ]}
               value={deviceFilter}
-              onChange={setDeviceFilter}
+              onChange={(next) => {
+                if (next !== deviceFilter) {
+                  // 立即移除上一范围的展示，等新范围加载完成再替换。
+                  setReport(null);
+                  setStale(false);
+                  setRemoteDegraded(false);
+                }
+                setDeviceFilter(next);
+              }}
             />
           ) : (
             <span />
@@ -1876,6 +2047,11 @@ export function ReportContent({
               {report.warnings.join(locale === "zh" ? "；" : "; ")}
             </AlertBanner>
           ) : null}
+        </div>
+      )}
+      {remoteDegraded && !error && (
+        <div className="px-3 pt-2">
+          <div className="db-hintbar">{t("dashboard.compare.remoteDegraded")}</div>
         </div>
       )}
 

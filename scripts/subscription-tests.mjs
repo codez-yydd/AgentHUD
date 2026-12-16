@@ -640,7 +640,56 @@ try {
 
   // Cursor events are daily. They must work without a plan or any other agent,
   // and must never be restored from an old account's persisted report.
-  const { assembleReport, rangeModelRows } = await server.ssrLoadModule("/src/ReportPanel.tsx");
+  const {
+    assembleReport,
+    rangeModelRows,
+    REPORT_CACHE_KEY,
+    reportCacheWritable,
+    remoteDeviceOptionAvailable,
+    getOrStartDeviceListRequest,
+  } = await server.ssrLoadModule("/src/ReportPanel.tsx");
+  assert.equal(REPORT_CACHE_KEY, "zbar-report-cache-v7");
+  assert.equal(reportCacheWritable("all"), true);
+  assert.equal(reportCacheWritable("local"), true);
+  assert.equal(reportCacheWritable("dev-2"), false);
+  const remoteList = [
+    { device_id: "self", device_name: "Self", record_count: 5 },
+    { device_id: "dev-2", device_name: "Other", record_count: 3 },
+    { device_id: "empty-device", device_name: "Empty", record_count: 0 },
+  ];
+  assert.equal(remoteDeviceOptionAvailable(remoteList, "self", "dev-2"), true);
+  assert.equal(remoteDeviceOptionAvailable(remoteList, "self", "self"), false);
+  assert.equal(remoteDeviceOptionAvailable(remoteList, "self", "empty-device"), false);
+  assert.equal(remoteDeviceOptionAvailable(remoteList, "self", "missing"), false);
+  assert.equal(remoteDeviceOptionAvailable([], "self", "dev-2"), false);
+  assert.equal(remoteDeviceOptionAvailable(null, "self", "dev-2"), false);
+  {
+    const deviceListRequests = new Map();
+    let starts = 0;
+    let release;
+    const pending = new Promise((resolve) => { release = resolve; });
+    const start = () => { starts++; return pending; };
+    const first = getOrStartDeviceListRequest(deviceListRequests, "sync-a", start);
+    const second = getOrStartDeviceListRequest(deviceListRequests, "sync-a", start);
+    assert.equal(first, second);
+    assert.equal(starts, 1);
+    const other = getOrStartDeviceListRequest(
+      deviceListRequests,
+      "sync-b",
+      () => { starts++; return Promise.resolve([]); }
+    );
+    assert.notEqual(first, other);
+    assert.equal(starts, 2);
+    deviceListRequests.delete("sync-a");
+    const retried = getOrStartDeviceListRequest(
+      deviceListRequests,
+      "sync-a",
+      () => { starts++; return Promise.resolve([]); }
+    );
+    assert.notEqual(first, retried);
+    assert.equal(starts, 3);
+    release([]);
+  }
   const cursorModel = {
     model: "test-model", requests: 1, total_tokens: 42, input_tokens: 30, output_tokens: 10,
     cache_read_tokens: 2, cost_usd: 1.25,
@@ -687,6 +736,67 @@ try {
   assert.equal(cursorReport(cursorUsage, false).data.agents.length, 0);
   assert.equal(cursorReport({ ...cursorUsage, daily: [] }).data.agents.length, 0);
   assert.equal(cursorReport({ ...cursorUsage, daily: [{ ...cursorUsage.daily[0], date: "11-01" }] }).data.agents.length, 0);
+  {
+    // Remote merged usage is display-only: cache payload must stay local-stage.
+    const fromMs = new Date(2026, 0, 1).getTime();
+    const toMs = new Date(2026, 0, 2).getTime();
+    const overall = {
+      requests: 1, input_tokens: 11, output_tokens: 0,
+      cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0,
+      total_tokens: 11,
+    };
+    const localZai = {
+      stats: { from_ms: fromMs, to_ms: toMs, overall, by_model: [], earliest_ms: null, latest_ms: null },
+      trend: [{ label: "01-01", total_tokens: 11, requests: 1, cost_usd: 0, cost_cny: 0, by_model: [] }],
+    };
+    const remoteZai = {
+      from_ms: fromMs, to_ms: toMs,
+      overall: { requests: 1, total_tokens: 42 },
+      by_model: [],
+      trend: [{
+        label: "01-01", total_tokens: 42, requests: 1,
+        by_model: [{
+          provider_id: "zcode", model_id: "glm", requests: 1,
+          input_tokens: 42, output_tokens: 0, cache_read_tokens: 0,
+          cache_write_tokens: 0, reasoning_tokens: 0, total_tokens: 42,
+          source: "zcode",
+        }],
+      }],
+    };
+    const assembled = assembleReport({
+      fromMs, toMs, bucket: "day",
+      agentVisibility: { zai: true },
+      pricing: { usd: {} },
+      t: k => zh[k],
+      local: {
+        zai: localZai, codex: null, claude: null, kimi: null, dsh: null,
+        opencodego: null, minimax: null, cursor: null, fxRate: 7,
+      },
+      remote: {
+        zai: remoteZai, codex: null, claude: null, kimi: null,
+        dsh: null, opencodego: null, minimax: null,
+      },
+    });
+    const zaiAgent = assembled.data.agents.find((agent) => agent.id === "zai");
+    assert.equal(zaiAgent.total_tokens, 53);
+    assert.equal(assembled.cache.sources.zai.stats.overall.total_tokens, 11);
+    assert.equal(assembled.cache.sources.zai.trend[0].total_tokens, 11);
+    const remoteOnly = assembleReport({
+      fromMs, toMs, bucket: "day",
+      agentVisibility: { zai: true },
+      pricing: { usd: {} },
+      t: k => zh[k],
+      local: {
+        zai: null, codex: null, claude: null, kimi: null, dsh: null,
+        opencodego: null, minimax: null, cursor: null, fxRate: 7,
+      },
+      remote: {
+        zai: remoteZai, codex: null, claude: null, kimi: null,
+        dsh: null, opencodego: null, minimax: null,
+      },
+    });
+    assert.deepEqual(remoteOnly.cache.sources, {});
+  }
 
   // Exercise the real overview and IPC wrappers. Cursor events still require its online API.
   const previousWindow = globalThis.window;
