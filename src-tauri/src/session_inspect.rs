@@ -90,6 +90,12 @@ impl TaskCostBreakdown {
         }
     }
 
+    fn from_parts(parts: crate::pricing::PriceCostParts, fx: f64) -> Self {
+        let mut breakdown = Self::default();
+        breakdown.add(parts);
+        breakdown.apply_fx(fx);
+        breakdown
+    }
 }
 
 /// Full-window totals, calculated before the 100-row preview limit. Retry
@@ -329,7 +335,7 @@ fn aggregate(
         let unpriced = i64::from(tokens > 0 && cost.is_none());
         let cost_usd = cost.unwrap_or_default();
         if task && index >= recent_start {
-            recent_requests.push(lineage::task_request(row, prompt, cost, fx));
+            recent_requests.push(lineage::task_request(row, prompt, cost, fx, None));
         }
         if task {
             if let Some(usd) = cost {
@@ -341,10 +347,11 @@ fn aggregate(
                             .last()
                             .map_or(true, |(worst, _, _)| usd > *worst))
                 {
+                    let breakdown = parts.map(|parts| TaskCostBreakdown::from_parts(parts, fx));
                     top_requests.push((
                         usd,
                         index,
-                        lineage::task_request(row, prompt, Some(usd), fx),
+                        lineage::task_request(row, prompt, Some(usd), fx, breakdown),
                     ));
                     top_requests.sort_by(|a, b| {
                         b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
@@ -895,6 +902,7 @@ mod tests {
         close(requests[4]["cost_cny"].as_f64().unwrap(), 0.0000075);
         assert_eq!(requests[99]["ts"], 3);
         assert_eq!(requests[99]["status"], "cancelled");
+        assert!(requests.iter().all(|row| row.get("cost_breakdown").is_none()));
 
         assert_eq!(session.requests, 102);
         assert_eq!(session.recent_requests.len(), 100);
@@ -910,6 +918,10 @@ mod tests {
             rows[index].output_tokens = output;
             rows[index].total_tokens = output;
         }
+        rows[0].input_tokens = 950;
+        rows[0].cache_read_tokens = 800;
+        rows[0].cache_write_tokens = 50;
+        rows[0].total_tokens = 950 + 1090;
         rows[99].model_id = "unknown".into();
         rows[99].output_tokens = 500_000;
         rows[99].total_tokens = 500_000;
@@ -966,12 +978,46 @@ mod tests {
             [1, 2, 3],
             "raw cost order wins over equal displayed rounding; the 4th is out"
         );
-        close(top[0]["cost_usd"].as_f64().unwrap(), 0.0109);
+        close(top[0]["cost_usd"].as_f64().unwrap(), 0.0116);
         close(top[1]["cost_usd"].as_f64().unwrap(), 0.01081);
         close(top[2]["cost_usd"].as_f64().unwrap(), 0.0108);
-        close(top[0]["cost_cny"].as_f64().unwrap(), 0.0109 * 7.5);
+        close(top[0]["cost_cny"].as_f64().unwrap(), 0.0116 * 7.5);
         assert_eq!(top[0]["row_key"], "codex|1");
         assert_eq!(top[0]["model_id"], "claude-sonnet");
+        let breakdown = &top[0]["cost_breakdown"];
+        close(
+            breakdown["non_cache_input"]["usd"].as_f64().unwrap(),
+            100.0 * 2.0 / 1_000_000.0,
+        );
+        close(
+            breakdown["cache_read"]["usd"].as_f64().unwrap(),
+            800.0 * 0.5 / 1_000_000.0,
+        );
+        close(
+            breakdown["cache_write"]["usd"].as_f64().unwrap(),
+            50.0 * 2.0 / 1_000_000.0,
+        );
+        close(
+            breakdown["output"]["usd"].as_f64().unwrap(),
+            1090.0 * 10.0 / 1_000_000.0,
+        );
+        close(
+            breakdown["non_cache_input"]["cny"].as_f64().unwrap(),
+            100.0 * 2.0 / 1_000_000.0 * 7.5,
+        );
+        close(
+            breakdown["cache_read"]["cny"].as_f64().unwrap(),
+            800.0 * 0.5 / 1_000_000.0 * 7.5,
+        );
+        close(
+            breakdown["cache_write"]["cny"].as_f64().unwrap(),
+            50.0 * 2.0 / 1_000_000.0 * 7.5,
+        );
+        close(
+            breakdown["output"]["cny"].as_f64().unwrap(),
+            1090.0 * 10.0 / 1_000_000.0 * 7.5,
+        );
+        assert!(top.iter().all(|row| row.get("cost_breakdown").is_some()));
         assert!(top.iter().all(|row| !matches!(
             row["model_id"].as_str(),
             Some("unknown" | "free" | "negative" | "nan")
@@ -981,6 +1027,7 @@ mod tests {
         assert_eq!(recent.len(), 100);
         assert_eq!(recent[0]["ts"], 104);
         assert_eq!(recent[99]["ts"], 5, "the oldest top rows are outside recent 100");
+        assert!(recent.iter().all(|row| row.get("cost_breakdown").is_none()));
         assert_eq!(session.unpriced_requests, 1);
         assert_eq!(session.requests, 104);
     }
@@ -1015,6 +1062,10 @@ mod tests {
             [1, 2, 3]
         );
         assert!(top.iter().all(|row| row["cost_usd"].as_f64() == Some(0.001)));
+        assert!(top.iter().all(|row| {
+            row["cost_breakdown"]["output"]["usd"].as_f64() == Some(0.001)
+                && row["cost_breakdown"]["output"]["cny"].as_f64() == Some(0.007)
+        }));
     }
 
     fn aggregate_rows(source: &str, rows: Vec<RequestLogRow>) -> LiveSession {

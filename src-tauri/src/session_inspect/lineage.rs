@@ -1,6 +1,6 @@
 //! Optional local task view. Never infer a relationship from timing, project,
 //! fork history, titles or shared context. Keep the accounting rows independent.
-use super::LiveSession;
+use super::{LiveSession, TaskCostBreakdown};
 use crate::request_logs::RequestLogRow;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -18,6 +18,8 @@ pub struct TaskRequest {
     retry_count: i64,
     cost_usd: Option<f64>,
     cost_cny: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cost_breakdown: Option<TaskCostBreakdown>,
     status: Option<String>,
 }
 
@@ -29,6 +31,7 @@ pub(super) fn task_request(
     input: i64,
     cost_usd: Option<f64>,
     fx: f64,
+    cost_breakdown: Option<TaskCostBreakdown>,
 ) -> TaskRequest {
     TaskRequest {
         row_key: row.row_key.clone(),
@@ -40,6 +43,7 @@ pub(super) fn task_request(
         retry_count: row.retry_count.max(0),
         cost_usd,
         cost_cny: cost_usd.map(|usd| usd * fx),
+        cost_breakdown,
         status: row.status.clone(),
     }
 }

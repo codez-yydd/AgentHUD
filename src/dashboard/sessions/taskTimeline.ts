@@ -181,16 +181,46 @@ function closeAmount(actual: number, expected: number): boolean {
   return Math.abs(actual - expected) <= 1e-9 * scale;
 }
 
-function rowBreakdown(model: TaskModel): TaskCostBreakdown | null {
-  if (!usableBreakdown(model.cost_breakdown)) return null;
-  const breakdown = model.cost_breakdown;
+function breakdownSums(breakdown: TaskCostBreakdown) {
   let usd = 0;
   let cny = 0;
   for (const key of COST_BREAKDOWN_KEYS) {
     usd += breakdown[key].usd;
     cny += breakdown[key].cny;
   }
-  return closeAmount(usd, model.cost_usd) && closeAmount(cny, model.cost_cny)
+  return { usd, cny };
+}
+
+function rowBreakdown(model: TaskModel): TaskCostBreakdown | null {
+  if (!usableBreakdown(model.cost_breakdown)) return null;
+  const breakdown = model.cost_breakdown;
+  const sums = breakdownSums(breakdown);
+  return closeAmount(sums.usd, model.cost_usd) && closeAmount(sums.cny, model.cost_cny)
+    ? breakdown
+    : null;
+}
+
+/** Validate an optional top-request split against its own unrounded cost.
+ * Older IPC, missing, negative, non-finite or inconsistent parts hide only
+ * the expand control; the ranked request itself stays visible. */
+export function requestBreakdown(
+  request: Pick<TaskRequest, "cost_usd" | "cost_cny" | "cost_breakdown">,
+): TaskCostBreakdown | null {
+  const usd = request.cost_usd;
+  const cny = request.cost_cny;
+  if (
+    typeof usd !== "number" || !Number.isFinite(usd) || usd <= 0 ||
+    typeof cny !== "number" || !Number.isFinite(cny) || cny <= 0 ||
+    !usableBreakdown(request.cost_breakdown)
+  ) {
+    return null;
+  }
+  const breakdown = request.cost_breakdown;
+  if (COST_BREAKDOWN_KEYS.some(key => breakdown[key].usd < 0 || breakdown[key].cny < 0)) {
+    return null;
+  }
+  const sums = breakdownSums(breakdown);
+  return closeAmount(sums.usd, usd) && closeAmount(sums.cny, cny)
     ? breakdown
     : null;
 }

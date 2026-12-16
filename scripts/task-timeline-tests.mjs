@@ -10,7 +10,7 @@ try {
   const {
     groupTasks, trackPosition, targetName, toolTracks, locateReminder, reminderWindow,
     isTaskReminder, taskCosts, estimatedCost, taskRequestCost, taskRequestCount,
-    taskTopRequests, resolveTaskSession, stamp,
+    taskTopRequests, requestBreakdown, resolveTaskSession, stamp,
   } = await server.ssrLoadModule(
     "/src/dashboard/sessions/taskTimeline.ts"
   );
@@ -409,9 +409,10 @@ try {
 
   // Highest-cost requests: merge member candidates, rank raw USD, keep ties
   // stable and never collide cross-session row keys.
-  const topRow = (row_key, ts, model_id, usd, cny) => ({
+  const topRow = (row_key, ts, model_id, usd, cny, cost_breakdown) => ({
     row_key, ts, model_id, input: 1, output: 1, cache_read: 0, retry_count: 0,
     cost_usd: usd, cost_cny: cny, status: "completed",
+    ...(cost_breakdown ? { cost_breakdown } : {}),
   });
   const topSession = (session_id, top_requests, unpriced_requests = 0) => ({
     source: "codex", session_id, top_requests, unpriced_requests,
@@ -493,6 +494,21 @@ try {
   assert.equal(taskTopRequests([
     { session: { source: "codex", session_id: "old", unpriced_requests: 0 }, depth: 0 },
   ]).items.length, 0);
+  assert.ok(requestBreakdown({
+    cost_usd: 0.09,
+    cost_cny: 0.63,
+    cost_breakdown: parts(0.019999, 0.03, 0.000001, 0.04),
+  }));
+  assert.equal(requestBreakdown({ cost_usd: 0.09, cost_cny: 0.63 }), null);
+  const badBreakdowns = [
+    parts(-0.01, 0.04, 0.01, 0.05),
+    parts(0.02, 0.03, 0.01, 0.03),
+    parts(0.02, 0.03, 0.01, 0.02),
+  ];
+  badBreakdowns[1].output.cny = NaN;
+  for (const broken of badBreakdowns) {
+    assert.equal(requestBreakdown({ cost_usd: 0.09, cost_cny: 0.63, cost_breakdown: broken }), null);
+  }
 
   // A top-row click selects the owning session, including after a reminder
   // linked the task to a different session.
@@ -515,14 +531,18 @@ try {
     session.top_requests = [];
   }
   root.top_requests = [
-    topRow("oldest-high", 50, "old-model", 0.09, 0.63),
-    topRow("root-low", 1005, "root-low", 0.01, 0.07),
+    topRow("oldest-high", 50, "old-model", 0.09, 0.63, parts(0.019999, 0.03, 0.000001, 0.04)),
+    topRow("root-low", 1005, "root-low", 0.01, 0.07, parts(0.01, 0, 0, 0)),
   ];
-  nested.top_requests = [topRow("sub-high", 140, "sub-model", 0.07, 0.49)];
-  first.top_requests = [topRow("first-high", 130, "first-model", 0.04, 0.28)];
+  nested.top_requests = [topRow("sub-high", 140, "sub-model", 0.07, 0.49, parts(0.01, 0.02, 0.01, 0.03))];
+  first.top_requests = [topRow("first-high", 130, "first-model", 0.04, 0.28, parts(0.01, 0.01, 0.01, 0.01))];
   const topItems = markup =>
     [...markup.matchAll(/class="db-task-cost__top-item"[^>]*>([\s\S]*?)<\/button>/g)]
       .map(match => match[1]);
+  const topEntries = markup =>
+    [...markup.matchAll(/<li><button[^>]*class="db-task-cost__top-item"[^>]*>[\s\S]*?<\/button>([\s\S]*?)<\/li>/g)]
+      .map(match => match[1]);
+  const topDetails = markup => markup.match(/<details class="db-task-cost__top-details">/g) ?? [];
   const renderTop = (currency, locale, reminder) => renderWithLocale(locale, createElement(TaskTimeline, {
     sessions: [root, first, parallel, nested],
     currency,
@@ -551,6 +571,21 @@ try {
   assert.ok(!usdTop.some(item => item.includes("root-low")));
   assert.ok(root.recent_requests.every(row => row.row_key !== "oldest-high"));
   assert.ok(requestRows(topMarkup).every(row => !row.includes("old-model")));
+  assert.equal(topDetails(topMarkup).length, 3);
+  const usdEntries = topEntries(topMarkup);
+  assert.equal(usdEntries.length, 3);
+  for (const entry of usdEntries) {
+    assert.match(entry, /^<details class="db-task-cost__top-details">/);
+    assert.ok(!entry.includes("<button"));
+    assert.ok(entry.includes("单条费用明细"));
+    for (const label of ["非缓存输入", "缓存读取", "缓存写入", "输出"]) {
+      assert.ok(entry.includes(label));
+    }
+    for (const key of ["non_cache_input", "cache_read", "cache_write", "output"]) {
+      assert.ok(entry.includes(`data-cost-part="${key}"`));
+    }
+  }
+  assert.ok(usdEntries[0].includes("&lt;$0.0001"));
 
   const topCnyMarkup = renderTop("cny", "en");
   const cnyTop = topItems(topCnyMarkup);
@@ -561,6 +596,37 @@ try {
   assert.ok(cnyTop[1].includes("¥0.49"));
   assert.ok(cnyTop[2].includes("¥0.28"));
   assert.ok(!cnyTop.some(item => item.includes("$0.09")));
+  const cnyEntries = topEntries(topCnyMarkup);
+  assert.equal(cnyEntries.length, 3);
+  for (const entry of cnyEntries) {
+    assert.ok(entry.includes("Request breakdown"));
+    for (const label of ["Uncached input", "Cache read", "Cache write", "Output"]) {
+      assert.ok(entry.includes(label));
+    }
+  }
+  assert.ok(cnyEntries[0].includes("¥0.14"));
+  assert.ok(cnyEntries[0].includes("¥0.21"));
+  assert.ok(cnyEntries[0].includes("¥0.28"));
+  assert.ok(cnyEntries[0].includes("&lt;¥0.0001"));
+
+  // Invalid or missing splits hide only that row's expand control; every
+  // ranked row and its session-selection button remain intact.
+  const rootTop = root.top_requests;
+  for (const bad of badBreakdowns) {
+    root.top_requests = [{ ...rootTop[0], cost_breakdown: bad }, rootTop[1]];
+    const invalidRowMarkup = renderTop("usd", "zh");
+    assert.equal(topItems(invalidRowMarkup).length, 3);
+    assert.equal(topDetails(invalidRowMarkup).length, 2);
+    assert.ok(!topEntries(invalidRowMarkup)[0].includes("<details"));
+    assert.ok(topEntries(invalidRowMarkup)[1].includes("<details"));
+  }
+  const { cost_breakdown: _oldBreakdown, ...oldRoot } = rootTop[0];
+  root.top_requests = [oldRoot, rootTop[1]];
+  const oldSplitMarkup = renderTop("usd", "zh");
+  assert.equal(topItems(oldSplitMarkup).length, 3);
+  assert.equal(topDetails(oldSplitMarkup).length, 2);
+  assert.ok(!topEntries(oldSplitMarkup)[0].includes("<details"));
+  root.top_requests = rootTop;
 
   root.unpriced_requests = 2;
   const knownOnlyMarkup = renderTop("usd", "zh");

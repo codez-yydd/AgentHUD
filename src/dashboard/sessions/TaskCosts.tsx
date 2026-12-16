@@ -1,11 +1,12 @@
 import { formatTokensLocale } from "../../format";
 import { useI18n } from "../../i18n";
-import type { Currency, LiveSession } from "../../types";
+import type { Currency, LiveSession, TaskCostBreakdown } from "../../types";
 import { costOf } from "../overview/derive";
 import type { TaskGroup } from "./taskTimeline";
 import {
   estimatedCost,
   formatTaskCost,
+  requestBreakdown,
   stamp,
   TINY_COST_DISPLAY_LIMIT,
   taskCosts,
@@ -21,6 +22,28 @@ const BREAKDOWN_PARTS = [
   { key: "cache_write", labelKey: "dashboard.sessions.cost.cacheWrite" },
   { key: "output", labelKey: "dashboard.sessions.cost.output" },
 ] as const;
+
+function BreakdownParts({ breakdown, currency }: {
+  breakdown: TaskCostBreakdown;
+  currency: Currency;
+}) {
+  const { t } = useI18n();
+  return (
+    <>
+      {BREAKDOWN_PARTS.map(({ key, labelKey }) => {
+        const part = breakdown[key];
+        return (
+          <span key={key} className="db-task-cost__part" data-cost-part={key}>
+            <span>{t(labelKey)}</span>
+            <span className="num">
+              {formatTaskCost(costOf(part.usd, part.cny, currency), currency)}
+            </span>
+          </span>
+        );
+      })}
+    </>
+  );
+}
 
 export function TaskCosts({ costs, currency, missing, taskMembers, onPickSession }: {
   costs: Breakdown;
@@ -69,17 +92,7 @@ export function TaskCosts({ costs, currency, missing, taskMembers, onPickSession
               {t("dashboard.sessions.cost.knownSubtotal")}
             </span>
           )}
-          {BREAKDOWN_PARTS.map(({ key, labelKey }) => {
-            const part = breakdown[key];
-            return (
-              <span key={key} className="db-task-cost__part" data-cost-part={key}>
-                <span>{t(labelKey)}</span>
-                <span className="num">
-                  {formatTaskCost(costOf(part.usd, part.cny, currency), currency)}
-                </span>
-              </span>
-            );
-          })}
+          <BreakdownParts breakdown={breakdown} currency={currency} />
         </div>
       )}
       {top?.items.length ? (
@@ -103,6 +116,7 @@ export function TaskCosts({ costs, currency, missing, taskMembers, onPickSession
                 item.request.cost_cny as number,
                 currency,
               );
+              const breakdown = requestBreakdown(item.request);
               return (
                 <li key={item.key}>
                   <button
@@ -121,6 +135,20 @@ export function TaskCosts({ costs, currency, missing, taskMembers, onPickSession
                       {formatTaskCost(amount, currency)}
                     </span>
                   </button>
+                  {breakdown && (
+                    <details className="db-task-cost__top-details">
+                      <summary className="db-task-cost__top-toggle">
+                        {t("dashboard.sessions.cost.topDetails")}
+                      </summary>
+                      <div
+                        className="db-task-cost__breakdown db-task-cost__top-breakdown"
+                        role="group"
+                        aria-label={t("dashboard.sessions.cost.topDetails")}
+                      >
+                        <BreakdownParts breakdown={breakdown} currency={currency} />
+                      </div>
+                    </details>
+                  )}
                 </li>
               );
             })}

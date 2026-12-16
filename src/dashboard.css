@@ -10555,23 +10555,23 @@ body.card-resizing * {
   padding: 8px 10px;
 }
 
-.db-task-cost summary {
+.db-task-cost > summary {
   cursor: pointer;
   line-height: 1.65;
 }
 
-.db-task-cost summary span {
+.db-task-cost > summary span {
   display: inline-block;
   margin-right: 12px;
 }
 
-.db-task-cost summary span:first-child {
+.db-task-cost > summary span:first-child {
   font-weight: 600;
   color: var(--db-text);
 }
 
 .db-task-cost__share { color: var(--db-accent); }
-.db-task-cost[open] summary { margin-bottom: 8px; }
+.db-task-cost[open] > summary { margin-bottom: 8px; }
 .db-task-cost .db-sessions__note { margin-top: 6px; }
 .db-task-cost__breakdown {
   display: flex;
@@ -10659,6 +10659,31 @@ body.card-resizing * {
   white-space: nowrap;
   color: var(--db-text);
   font-weight: 600;
+}
+
+.db-task-cost__top-details {
+  margin: 1px 4px 4px;
+}
+
+.db-task-cost__top-toggle {
+  display: list-item;
+  width: fit-content;
+  list-style-position: inside;
+  padding: 1px 4px;
+  border-radius: 4px;
+  color: var(--db-text-dim);
+  font-size: 10px;
+  line-height: 1.45;
+  cursor: pointer;
+}
+
+.db-task-cost__top-toggle:hover { color: var(--db-text); }
+.db-task-cost__top-toggle:focus-visible { outline: 2px solid var(--db-accent); outline-offset: 1px; }
+
+.db-task-cost__top-breakdown {
+  margin: 3px 0 2px;
+  padding: 5px 7px;
+  font-size: 10px;
 }
 
 .db-task-cost__top-note {

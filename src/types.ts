@@ -1764,6 +1764,8 @@ export interface TaskRequest {
   retry_count?: number;
   cost_usd?: number | null;
   cost_cny?: number | null;
+  /** Present only on top_requests when a valid per-request split is available. */
+  cost_breakdown?: TaskCostBreakdown;
   status: "completed" | "error" | "cancelled" | null;
 }
 
