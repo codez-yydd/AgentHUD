@@ -1745,25 +1745,26 @@ pub struct RemoteUsageRequest {
 /// - 否则 exclude_device 非空：排除本机，拿其他设备（与本机合并）
 /// - 都空：查全部
 pub fn fetch_remote_usage(req: RemoteUsageRequest) -> Result<RemoteUsage, String> {
+    fetch_remote_usage_inner(req, false)
+}
+
+/// HUD 滚动 24h 专用：仅小时请求显式 opt in clip_trend=1，要求服务端
+/// 精确裁剪 [from_ms, to_ms)；今日 day 查询和普通入口不带该参数。
+pub(crate) fn fetch_hud_remote_usage(req: RemoteUsageRequest) -> Result<RemoteUsage, String> {
+    fetch_remote_usage_inner(req, true)
+}
+
+fn fetch_remote_usage_inner(
+    req: RemoteUsageRequest,
+    allow_clip_trend: bool,
+) -> Result<RemoteUsage, String> {
     let cfg = load_sync_config()?;
     if !cfg.enabled || cfg.device_token.is_empty() {
         return Err("同步未启用或未注册设备".into());
     }
     let base = &cfg.server_url;
     let token = &cfg.device_token;
-
-    let mut url = format!(
-        "{base}/usage?from_ms={}&to_ms={}&bucket={}",
-        req.from_ms, req.to_ms, req.bucket
-    );
-    if !req.source.is_empty() {
-        url.push_str(&format!("&source={}", req.source));
-    }
-    if !req.devices.is_empty() {
-        url.push_str(&format!("&devices={}", req.devices));
-    } else if !req.exclude_device.is_empty() {
-        url.push_str(&format!("&exclude_device={}", req.exclude_device));
-    }
+    let url = remote_usage_url(base, &req, allow_clip_trend);
 
     let resp: RemoteUsage = agent_with_timeouts(2, 5)
         .get(&url)
@@ -1773,6 +1774,31 @@ pub fn fetch_remote_usage(req: RemoteUsageRequest) -> Result<RemoteUsage, String
         .into_json()
         .map_err(|e| format!("解析远端数据失败: {e}"))?;
     Ok(resp)
+}
+
+fn remote_usage_url(
+    base: &str,
+    req: &RemoteUsageRequest,
+    allow_clip_trend: bool,
+) -> String {
+    let mut url = format!(
+        "{base}/usage?from_ms={}&to_ms={}&bucket={}",
+        req.from_ms, req.to_ms, req.bucket
+    );
+    // 旧服务端忽略未知参数时仍按旧整桶查询；仅 HUD 小时请求启用，
+    // 公共入口/今日 day 查询不改变请求协议。
+    if allow_clip_trend && req.bucket == "hour" {
+        url.push_str("&clip_trend=1");
+    }
+    if !req.source.is_empty() {
+        url.push_str(&format!("&source={}", req.source));
+    }
+    if !req.devices.is_empty() {
+        url.push_str(&format!("&devices={}", req.devices));
+    } else if !req.exclude_device.is_empty() {
+        url.push_str(&format!("&exclude_device={}", req.exclude_device));
+    }
+    url
 }
 
 // ===== 远端逐条请求明细（请求日志页「全部设备」口径）=====
@@ -3571,5 +3597,32 @@ mod tests {
         assert!(archive_corrupt_sync_config(&path).is_err());
         assert!(path.is_dir());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn remote_usage_url_only_clips_explicit_hud_hour_requests() {
+        let request = |bucket: &str| RemoteUsageRequest {
+            from_ms: 10,
+            to_ms: 20,
+            bucket: bucket.into(),
+            exclude_device: "dev-1".into(),
+            devices: String::new(),
+            source: "codex".into(),
+        };
+        assert_eq!(
+            remote_usage_url("https://sync.test", &request("hour"), false),
+            "https://sync.test/usage?from_ms=10&to_ms=20&bucket=hour\
+             &source=codex&exclude_device=dev-1"
+        );
+        assert_eq!(
+            remote_usage_url("https://sync.test", &request("hour"), true),
+            "https://sync.test/usage?from_ms=10&to_ms=20&bucket=hour\
+             &clip_trend=1&source=codex&exclude_device=dev-1"
+        );
+        assert_eq!(
+            remote_usage_url("https://sync.test", &request("day"), true),
+            "https://sync.test/usage?from_ms=10&to_ms=20&bucket=day\
+             &source=codex&exclude_device=dev-1"
+        );
     }
 }

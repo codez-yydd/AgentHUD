@@ -959,7 +959,7 @@ fn fetch_hud_remote_tokens(
         today_start,
         now,
         sync::load_sync_config,
-        sync::fetch_remote_usage,
+        sync::fetch_hud_remote_usage,
         sync::fetch_remote_usage_records,
     )
 }

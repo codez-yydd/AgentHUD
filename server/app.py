@@ -710,6 +710,9 @@ def usage():
         return jsonify(
             {"error": "趋势桶数超上限 3000，请改用 day 桶或收窄时间窗口"}
         ), 400
+    # HUD 滚动 24h 的本地小时趋势需要精确 [from_ms, to_ms)；
+    # 仅显式 clip_trend=1 且 bucket=hour 时启用，默认/日桶保持旧行为。
+    clip_trend = request.args.get("clip_trend") == "1" and bucket == "hour"
 
     # 取所有 device_id 作为筛选池
     all_devices = db.list_devices()
@@ -720,7 +723,10 @@ def usage():
     if has_filter_param and not filter_ids:
         return jsonify(db.empty_usage_result(from_ms, to_ms))
 
-    result = db.query_usage(from_ms, to_ms, bucket, filter_ids, source=source or None)
+    result = db.query_usage(
+        from_ms, to_ms, bucket, filter_ids, source=source or None,
+        clip_trend=clip_trend,
+    )
     return jsonify(result)
 
 

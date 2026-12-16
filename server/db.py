@@ -956,7 +956,8 @@ def _align_bucket_start_utc(ms, bucket):
     return (ms // width) * width
 
 
-def _query_trend(conn, from_ms, to_ms, bucket, device_ids, source=None):
+def _query_trend(conn, from_ms, to_ms, bucket, device_ids, source=None,
+                 clip_trend=False):
     """查询分桶趋势（单条聚合 SQL，空桶补齐）。
 
     原实现按桶循环：每个桶单独发一条 GROUP BY 查询，90 天 hour 请求 =
@@ -983,11 +984,19 @@ def _query_trend(conn, from_ms, to_ms, bucket, device_ids, source=None):
 
     label 返回桶起始 ms 字符串，前端按本地时区格式化 + 按 ms 合并。
     source 非空时只统计该来源。
+
+    clip_trend=True 且 bucket='hour' 时（HUD 专用 opt-in），趋势 SQL 与
+    桶内 Codex 模式 SQL 的范围严格裁到 [from_ms, to_ms)，空/反向返回 []；
+    其余情况保持原有对齐整桶行为。
     """
     width = 3_600_000 if bucket == "hour" else 86_400_000
     start = _align_bucket_start_utc(from_ms, bucket)
     dev_frag, dev_params = _build_device_filter(device_ids)
     src_frag, src_params = _build_source_filter(source)
+    clip_hour = bool(clip_trend) and bucket == "hour"
+
+    if clip_hour and to_ms <= from_ms:
+        return []
 
     # 与旧 while start < to_ms 循环相同的桶序列：to_ms 不超过对齐起点时
     # 循环不执行，直接返回空数组
@@ -997,7 +1006,10 @@ def _query_trend(conn, from_ms, to_ms, bucket, device_ids, source=None):
     # 旧循环最后一次迭代 start + (N-1)*width < to_ms，桶序列并集的右边界
     bucket_count = (to_ms - start + width - 1) // width
     range_end = start + bucket_count * width
-    codex_modes = _query_codex_modes(conn, start, range_end, device_ids, source, width)
+    query_from, query_to = (from_ms, to_ms) if clip_hour else (start, range_end)
+    codex_modes = _query_codex_modes(
+        conn, query_from, query_to, device_ids, source, width
+    )
 
     rows = conn.execute(
         f"""
@@ -1011,7 +1023,7 @@ def _query_trend(conn, from_ms, to_ms, bucket, device_ids, source=None):
         GROUP BY bucket_ms, source, provider_id, model_id
         ORDER BY bucket_ms
         """,
-        [start, range_end] + dev_params + src_params,
+        [query_from, query_to] + dev_params + src_params,
     ).fetchall()
 
     # SQL 结果按桶起点归类（SQLite 整数除法结果即桶起点，与循环步进值相等）
@@ -1048,7 +1060,8 @@ def _query_trend(conn, from_ms, to_ms, bucket, device_ids, source=None):
     return out
 
 
-def query_usage(from_ms, to_ms, bucket, device_ids, source=None):
+def query_usage(from_ms, to_ms, bucket, device_ids, source=None,
+                clip_trend=False):
     """/usage 完整查询：返回 overall + by_model + trend。
     device_ids 为空 = 查全部；非空 = 仅这些设备。
     source 为空 = 全部来源；非空 = 仅该来源。
@@ -1056,7 +1069,10 @@ def query_usage(from_ms, to_ms, bucket, device_ids, source=None):
     conn = get_conn()
     try:
         overall, by_model = _query_overall_and_models(conn, from_ms, to_ms, device_ids, source)
-        trend = _query_trend(conn, from_ms, to_ms, bucket, device_ids, source)
+        trend = _query_trend(
+            conn, from_ms, to_ms, bucket, device_ids, source,
+            clip_trend=clip_trend,
+        )
         return {
             "from_ms": from_ms,
             "to_ms": to_ms,
