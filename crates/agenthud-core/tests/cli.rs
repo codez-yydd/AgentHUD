@@ -233,6 +233,220 @@ fn insert_usage_rows(conn: &Connection, rows: &[UsageFixtureRow]) {
     }
 }
 
+fn create_real_usage_table(conn: &Connection, source: &str) {
+    let ddl = match source {
+        "codex" => {
+            "CREATE TABLE model_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                event_seq INTEGER NOT NULL,
+                started_at INTEGER NOT NULL,
+                model_id TEXT NOT NULL DEFAULT '',
+                provider_id TEXT NOT NULL DEFAULT 'codex',
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_read_input_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_creation_input_tokens INTEGER NOT NULL DEFAULT 0,
+                reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                computed_total_tokens INTEGER NOT NULL DEFAULT 0,
+                model_revision_at INTEGER NOT NULL DEFAULT 0,
+                duration_ms REAL,
+                request_started_at INTEGER,
+                first_token_at INTEGER,
+                completed_at INTEGER,
+                time_to_first_token_ms REAL,
+                timing_estimated INTEGER,
+                status TEXT,
+                error_code TEXT,
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                service_tier TEXT,
+                quota_account_scope TEXT,
+                quota_pool_id TEXT,
+                UNIQUE(session_id, event_seq)
+             );
+             CREATE INDEX idx_codex_model_usage_started ON model_usage(started_at);
+             CREATE INDEX idx_codex_mu_session ON model_usage(session_id);"
+        }
+        "claude" => {
+            "CREATE TABLE model_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                dedupe_key TEXT NOT NULL,
+                started_at INTEGER NOT NULL,
+                model_id TEXT NOT NULL DEFAULT '',
+                provider_id TEXT NOT NULL DEFAULT 'claude',
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_read_input_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_creation_input_tokens INTEGER NOT NULL DEFAULT 0,
+                reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                computed_total_tokens INTEGER NOT NULL DEFAULT 0,
+                duration_ms REAL,
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                cwd TEXT,
+                project_key TEXT,
+                request_started_at INTEGER,
+                first_token_at INTEGER,
+                completed_at INTEGER,
+                time_to_first_token_ms REAL,
+                timing_estimated INTEGER,
+                status TEXT,
+                error_code TEXT,
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(dedupe_key)
+             );
+             CREATE INDEX idx_claude_model_usage_started ON model_usage(started_at);
+             CREATE INDEX idx_claude_model_usage_updated ON model_usage(updated_at);
+             CREATE INDEX idx_claude_mu_session ON model_usage(session_id);"
+        }
+        "dsh" => {
+            "CREATE TABLE model_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                dedupe_key TEXT NOT NULL,
+                started_at INTEGER NOT NULL,
+                model_id TEXT NOT NULL DEFAULT '',
+                provider_id TEXT NOT NULL DEFAULT 'dsh',
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_read_input_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_creation_input_tokens INTEGER NOT NULL DEFAULT 0,
+                reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                computed_total_tokens INTEGER NOT NULL DEFAULT 0,
+                duration_ms REAL,
+                time_to_first_token_ms INTEGER,
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                cwd TEXT,
+                project_key TEXT,
+                delegation_depth INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(dedupe_key)
+             );
+             CREATE INDEX idx_dsh_mu_started ON model_usage(started_at);
+             CREATE INDEX idx_dsh_mu_updated ON model_usage(updated_at);
+             CREATE INDEX idx_dsh_mu_session ON model_usage(session_id);"
+        }
+        "opencode" => {
+            "CREATE TABLE model_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                dedupe_key TEXT NOT NULL,
+                started_at INTEGER NOT NULL,
+                model_id TEXT NOT NULL DEFAULT '',
+                provider_id TEXT NOT NULL DEFAULT '',
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_read_input_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_creation_input_tokens INTEGER NOT NULL DEFAULT 0,
+                reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                computed_total_tokens INTEGER NOT NULL DEFAULT 0,
+                duration_ms REAL,
+                time_to_first_token_ms INTEGER,
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                cwd TEXT,
+                project_key TEXT,
+                delegation_depth INTEGER NOT NULL DEFAULT 0,
+                reported_cost_usd REAL,
+                UNIQUE(dedupe_key)
+             );
+             CREATE INDEX idx_opencode_mu_started ON model_usage(started_at);
+             CREATE INDEX idx_opencode_mu_updated ON model_usage(updated_at);
+             CREATE INDEX idx_opencode_mu_session ON model_usage(session_id);"
+        }
+        other => panic!("unknown real schema fixture source {other}"),
+    };
+    conn.execute_batch(ddl).expect("create real desktop DDL");
+}
+
+fn insert_real_usage_row(
+    conn: &Connection,
+    source: &str,
+    ordinal: i64,
+    row: &UsageFixtureRow,
+    reported_cost_usd: Option<f64>,
+) {
+    match source {
+        "codex" => {
+            conn.execute(
+                "INSERT INTO model_usage (
+                    session_id, event_seq, started_at, model_id, input_tokens, output_tokens,
+                    cache_read_input_tokens, cache_creation_input_tokens, computed_total_tokens
+                 ) VALUES ('fixture-session', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                rusqlite::params![
+                    ordinal,
+                    row.started_at,
+                    row.model_id,
+                    row.input_tokens,
+                    row.output_tokens,
+                    row.cache_read_tokens,
+                    row.cache_write_tokens,
+                    row.total_tokens,
+                ],
+            )
+            .expect("insert real codex row");
+        }
+        "claude" | "dsh" => {
+            conn.execute(
+                "INSERT INTO model_usage (
+                    session_id, dedupe_key, started_at, model_id, input_tokens, output_tokens,
+                    cache_read_input_tokens, cache_creation_input_tokens, computed_total_tokens
+                 ) VALUES ('fixture-session', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                rusqlite::params![
+                    format!("fixture|{ordinal}"),
+                    row.started_at,
+                    row.model_id,
+                    row.input_tokens,
+                    row.output_tokens,
+                    row.cache_read_tokens,
+                    row.cache_write_tokens,
+                    row.total_tokens,
+                ],
+            )
+            .expect("insert real claude/dsh row");
+        }
+        "opencode" => {
+            conn.execute(
+                "INSERT INTO model_usage (
+                    session_id, dedupe_key, started_at, model_id, input_tokens, output_tokens,
+                    cache_read_input_tokens, cache_creation_input_tokens, computed_total_tokens,
+                    reported_cost_usd
+                 ) VALUES ('fixture-session', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                rusqlite::params![
+                    format!("fixture|{ordinal}"),
+                    row.started_at,
+                    row.model_id,
+                    row.input_tokens,
+                    row.output_tokens,
+                    row.cache_read_tokens,
+                    row.cache_write_tokens,
+                    row.total_tokens,
+                    reported_cost_usd,
+                ],
+            )
+            .expect("insert real opencode row");
+        }
+        other => panic!("unknown real schema fixture source {other}"),
+    }
+}
+
+fn assert_failed_clean(output: &Output, needles: &[&str]) {
+    assert!(!output.status.success(), "command must fail");
+    assert!(
+        output.stdout.is_empty(),
+        "failed command must not emit partial JSON"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("panicked"),
+        "failure must not panic: {stderr}"
+    );
+    for needle in needles {
+        assert!(
+            stderr.contains(needle),
+            "stderr missing {needle:?}: {stderr}"
+        );
+    }
+}
+
 #[test]
 fn help_is_available_for_root_and_cost() {
     let root = run(&["--help"], None);
@@ -640,7 +854,7 @@ fn usage_help_documents_read_only_contract() {
     assert!(output.status.success());
     let text = String::from_utf8_lossy(&output.stdout);
     for phrase in [
-        "--source codex|claude",
+        "--source codex|claude|dsh|opencode",
         "--db PATH",
         "--from-ms",
         "--to-ms",
@@ -661,6 +875,9 @@ fn usage_help_documents_read_only_contract() {
         "YYYY-MM-DD",
         "no day/model matrix",
         "negative epoch milliseconds",
+        "dedupe_key is shared",
+        "reported_cost_usd",
+        "unmarked DSH/OpenCode",
     ] {
         assert!(text.contains(phrase), "usage help missing {phrase:?}");
     }
@@ -1205,6 +1422,620 @@ fn usage_schema_evidence_rejects_mismatched_source_but_legacy_uses_explicit_sour
     assert!(String::from_utf8_lossy(&output.stderr).contains("ambiguous"));
 
     std::fs::remove_dir_all(&dir).expect("remove schema dir");
+}
+
+#[test]
+fn usage_real_four_source_markers_are_exclusive_and_reject_conflicts_and_other_sources() {
+    let usage_fixture = load_usage_fixture();
+    let dir = temp_test_dir("usage-real-markers");
+    let sources = ["codex", "claude", "dsh", "opencode"];
+    let row = usage_fixture.cases[0].rows[0].clone();
+
+    for source in sources {
+        let db = dir.join(format!("real-{source}.sqlite"));
+        let conn = Connection::open(&db).expect("create real-source SQLite");
+        create_real_usage_table(&conn, source);
+        insert_real_usage_row(&conn, source, 1, &row, Some(999.99));
+        drop(conn);
+        let db_arg = db.to_string_lossy().into_owned();
+        for requested in sources {
+            let output = run(&["usage", "--source", requested, "--db", &db_arg], None);
+            if requested == source {
+                let json = stdout_json(&output);
+                assert_eq!(json["source"], source);
+                assert_eq!(json["records"], 1);
+            } else {
+                assert_failed_clean(&output, &[source, requested]);
+            }
+        }
+    }
+
+    let conflict = dir.join("conflicting-indexes.sqlite");
+    let conn = Connection::open(&conflict).expect("create conflicting SQLite");
+    create_real_usage_table(&conn, "opencode");
+    conn.execute_batch("CREATE INDEX idx_dsh_mu_session ON model_usage(session_id);")
+        .expect("add conflicting dsh marker");
+    drop(conn);
+    let conflict_arg = conflict.to_string_lossy().into_owned();
+    for requested in sources {
+        let output = run(
+            &["usage", "--source", requested, "--db", &conflict_arg],
+            None,
+        );
+        assert_failed_clean(&output, &["ambiguous", "conflicting source index markers"]);
+    }
+
+    for (source, index_name, extra_columns) in [
+        (
+            "kimi",
+            "idx_kimi_mu_session",
+            "dedupe_key TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "minimaxcode",
+            "idx_minimaxcode_mu_started",
+            "dedupe_key TEXT NOT NULL DEFAULT '', reported_cost_usd REAL, delegation_depth INTEGER",
+        ),
+    ] {
+        let db = dir.join(format!("foreign-{source}.sqlite"));
+        let conn = Connection::open(&db).expect("create foreign-source SQLite");
+        conn.execute_batch(&format!(
+            "CREATE TABLE model_usage (
+                started_at INTEGER NOT NULL,
+                model_id TEXT,
+                {extra_columns},
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                cache_read_input_tokens INTEGER,
+                cache_creation_input_tokens INTEGER,
+                computed_total_tokens INTEGER
+            );
+            CREATE INDEX {index_name} ON model_usage(started_at);"
+        ))
+        .expect("create foreign-source schema");
+        drop(conn);
+        let db_arg = db.to_string_lossy().into_owned();
+        for requested in sources {
+            let output = run(&["usage", "--source", requested, "--db", &db_arg], None);
+            assert_failed_clean(&output, &[source]);
+        }
+    }
+
+    let zcode_sessions = dir.join("foreign-zcode-sessions.sqlite");
+    let conn = Connection::open(&zcode_sessions).expect("create zcode-sessions SQLite");
+    conn.execute_batch(
+        "CREATE TABLE model_usage (
+            session_id TEXT,
+            seq INTEGER,
+            started_at INTEGER,
+            model_id TEXT,
+            input_tokens INTEGER,
+            output_tokens INTEGER,
+            cache_read_tokens INTEGER,
+            cache_write_tokens INTEGER,
+            reasoning_tokens INTEGER,
+            computed_total_tokens INTEGER,
+            PRIMARY KEY(session_id, seq)
+        );
+        CREATE INDEX idx_zs_mu_time ON model_usage(started_at);",
+    )
+    .expect("create zcode-sessions foreign schema");
+    drop(conn);
+    let zcode_arg = zcode_sessions.to_string_lossy().into_owned();
+    for requested in sources {
+        let output = run(&["usage", "--source", requested, "--db", &zcode_arg], None);
+        assert_failed_clean(&output, &["zcode_sessions", "source index marker"]);
+    }
+
+    let ambiguous_columns = dir.join("ambiguous-other-columns.sqlite");
+    let conn = Connection::open(&ambiguous_columns).expect("create ambiguous columns SQLite");
+    conn.execute_batch(
+        "CREATE TABLE model_usage (
+            started_at INTEGER NOT NULL,
+            model_id TEXT,
+            dedupe_key TEXT NOT NULL DEFAULT '',
+            reported_cost_usd REAL,
+            input_tokens INTEGER,
+            output_tokens INTEGER,
+            cache_read_input_tokens INTEGER,
+            cache_creation_input_tokens INTEGER,
+            computed_total_tokens INTEGER
+        );",
+    )
+    .expect("create ambiguous column schema");
+    drop(conn);
+    let ambiguous_arg = ambiguous_columns.to_string_lossy().into_owned();
+    for requested in sources {
+        let output = run(
+            &["usage", "--source", requested, "--db", &ambiguous_arg],
+            None,
+        );
+        assert_failed_clean(&output, &["cannot distinguish opencode/dsh"]);
+    }
+
+    std::fs::remove_dir_all(&dir).expect("remove marker dir");
+}
+
+#[test]
+fn usage_empty_foreign_marked_and_old_minimal_opencode_dsh_databases() {
+    let pricing = fixture("pricing.json");
+    let dir = temp_test_dir("usage-empty-and-old");
+    for source in ["opencode", "dsh"] {
+        let db = dir.join(format!("empty-{source}.sqlite"));
+        let conn = Connection::open(&db).expect("create empty real-source SQLite");
+        create_real_usage_table(&conn, source);
+        drop(conn);
+        let db_arg = db.to_string_lossy().into_owned();
+        let output = run(
+            &[
+                "usage",
+                "--source",
+                source,
+                "--db",
+                &db_arg,
+                "--pricing",
+                &pricing,
+                "--fx",
+                "7.2",
+                "--by-model",
+                "--by-day",
+            ],
+            None,
+        );
+        let json = stdout_json(&output);
+        assert_eq!(json["source"], source);
+        assert_eq!(json["records"], 0);
+        assert_eq!(json["priced_records"], 0);
+        assert_eq!(json["unpriced_records"], 0);
+        assert_eq!(json["total_tokens"], 0);
+        assert_eq!(json["input_tokens"], 0);
+        assert_eq!(json["total"], Value::Null);
+        assert_eq!(json["parts"], Value::Null);
+        assert_eq!(json["cny"]["total"], Value::Null);
+        assert_eq!(json["cny"]["parts"], Value::Null);
+        assert_eq!(json["models"], serde_json::json!([]));
+        assert_eq!(json["days"], serde_json::json!([]));
+    }
+
+    for (source, index_name) in [
+        ("opencode", "idx_opencode_mu_started"),
+        ("dsh", "idx_dsh_mu_started"),
+    ] {
+        let db = dir.join(format!("old-minimal-{source}.sqlite"));
+        let conn = Connection::open(&db).expect("create old minimal SQLite");
+        conn.execute_batch(&format!(
+            "CREATE TABLE model_usage (
+                started_at INTEGER NOT NULL,
+                model_id TEXT,
+                dedupe_key TEXT NOT NULL DEFAULT '',
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                cache_read_input_tokens INTEGER,
+                cache_creation_input_tokens INTEGER,
+                computed_total_tokens INTEGER
+            );
+            CREATE INDEX {index_name} ON model_usage(started_at);"
+        ))
+        .expect("create old minimal schema");
+        conn.execute(
+            "INSERT INTO model_usage VALUES
+             (1710072000000, 'free-synthetic', 'session|1', 200, 20, 50, 10, 0)",
+            [],
+        )
+        .expect("insert old minimal row");
+        drop(conn);
+        let db_arg = db.to_string_lossy().into_owned();
+        let output = run(
+            &[
+                "usage",
+                "--source",
+                source,
+                "--db",
+                &db_arg,
+                "--pricing",
+                &pricing,
+            ],
+            None,
+        );
+        let json = stdout_json(&output);
+        assert_eq!(json["source"], source);
+        assert_eq!(json["records"], 1);
+        assert_eq!(json["priced_records"], 1);
+        assert_eq!(json["unpriced_records"], 0);
+        // Both are included sources with old optional columns absent.
+        assert_eq!(json["input_tokens"], 210);
+        assert_eq!(json["output_tokens"], 20);
+        assert_eq!(json["cache_read_tokens"], 50);
+        assert_eq!(json["cache_write_tokens"], 10);
+        assert_eq!(json["total_tokens"], 230);
+        assert_eq!(json["total"], 0.0);
+        assert_eq!(json["parts"]["non_cache_input"], 0.0);
+    }
+
+    let legacy = dir.join("unmarked-legacy.sqlite");
+    let conn = Connection::open(&legacy).expect("create unmarked legacy SQLite");
+    conn.execute_batch(
+        "CREATE TABLE model_usage (
+            started_at INTEGER NOT NULL, model_id TEXT, provider_id TEXT,
+            input_tokens INTEGER, output_tokens INTEGER,
+            cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER,
+            reasoning_tokens INTEGER, computed_total_tokens INTEGER
+        );
+        INSERT INTO model_usage VALUES
+            (1000, 'gpt-codex', 'legacy', 100, 10, 0, 0, 0, 110);",
+    )
+    .expect("create unmarked legacy schema");
+    drop(conn);
+    let legacy_arg = legacy.to_string_lossy().into_owned();
+    for source in ["codex", "claude"] {
+        let json = stdout_json(&run(
+            &["usage", "--source", source, "--db", &legacy_arg],
+            None,
+        ));
+        assert_eq!(json["records"], 1);
+    }
+    for source in ["dsh", "opencode"] {
+        let output = run(&["usage", "--source", source, "--db", &legacy_arg], None);
+        assert_failed_clean(&output, &["no recognized source index marker", source]);
+    }
+
+    std::fs::remove_dir_all(&dir).expect("remove empty/old dir");
+}
+
+#[cfg(unix)]
+#[test]
+fn usage_opencode_and_dsh_real_schemas_tokens_pricing_groups_and_reported_cost() {
+    let pricing = fixture("pricing.json");
+    let dir = temp_test_dir("usage-opencode-dsh-groups");
+    let fx = "7.2";
+
+    let opencode = dir.join("opencode.sqlite");
+    let conn = Connection::open(&opencode).expect("create opencode SQLite");
+    create_real_usage_table(&conn, "opencode");
+    let opencode_rows = [
+        UsageFixtureRow {
+            started_at: 1710072000000,
+            model_id: "stealth/ox-alpha".into(),
+            input_tokens: 1000,
+            output_tokens: 200,
+            cache_read_tokens: 300,
+            cache_write_tokens: 100,
+            total_tokens: 1200,
+            retry_count: 4,
+        },
+        UsageFixtureRow {
+            started_at: 1710158400000,
+            model_id: "free-synthetic".into(),
+            input_tokens: 200,
+            output_tokens: 20,
+            cache_read_tokens: 50,
+            cache_write_tokens: 10,
+            total_tokens: 999,
+            retry_count: 0,
+        },
+    ];
+    insert_real_usage_row(&conn, "opencode", 1, &opencode_rows[0], Some(999.99));
+    insert_real_usage_row(&conn, "opencode", 2, &opencode_rows[1], Some(55.25));
+    drop(conn);
+    let opencode_arg = opencode.to_string_lossy().into_owned();
+    let opencode_out = stdout_json(&run_with_env(
+        &[
+            "usage",
+            "--source",
+            "opencode",
+            "--db",
+            &opencode_arg,
+            "--pricing",
+            &pricing,
+            "--fx",
+            fx,
+            "--by-model",
+            "--by-day",
+        ],
+        &[("TZ", "UTC")],
+    ));
+    let opencode_parts = serde_json::json!({
+        "non_cache_input": 0.0006,
+        "cache_read": 0.00003,
+        "cache_write": 0.0001,
+        "output": 0.0004
+    });
+    let opencode_cny_parts = serde_json::json!({
+        "non_cache_input": 0.00432,
+        "cache_read": 0.000216,
+        "cache_write": 0.00072,
+        "output": 0.00288
+    });
+    assert_value_close(
+        &opencode_out,
+        &serde_json::json!({
+            "source": "opencode",
+            "currency": "USD",
+            "records": 2,
+            "priced_records": 2,
+            "unpriced_records": 0,
+            "total_tokens": 1530,
+            "input_tokens": 1310,
+            "output_tokens": 220,
+            "cache_read_tokens": 350,
+            "cache_write_tokens": 110,
+            "total": 0.00113,
+            "parts": opencode_parts,
+            "fx_rate": 7.2,
+            "cny": {
+                "currency": "CNY",
+                "total": 0.008136,
+                "parts": opencode_cny_parts
+            },
+            "models": [
+                {
+                    "model_id": "stealth/ox-alpha",
+                    "records": 1,
+                    "priced_records": 1,
+                    "unpriced_records": 0,
+                    "total_tokens": 1300,
+                    "input_tokens": 1100,
+                    "output_tokens": 200,
+                    "cache_read_tokens": 300,
+                    "cache_write_tokens": 100,
+                    "total": 0.00113,
+                    "parts": opencode_parts,
+                    "cny": {
+                        "currency": "CNY",
+                        "total": 0.008136,
+                        "parts": opencode_cny_parts
+                    },
+                    "cost_share": 1.0
+                },
+                {
+                    "model_id": "free-synthetic",
+                    "records": 1,
+                    "priced_records": 1,
+                    "unpriced_records": 0,
+                    "total_tokens": 230,
+                    "input_tokens": 210,
+                    "output_tokens": 20,
+                    "cache_read_tokens": 50,
+                    "cache_write_tokens": 10,
+                    "total": 0.0,
+                    "parts": {
+                        "non_cache_input": 0.0,
+                        "cache_read": 0.0,
+                        "cache_write": 0.0,
+                        "output": 0.0
+                    },
+                    "cny": {
+                        "currency": "CNY",
+                        "total": 0.0,
+                        "parts": {
+                            "non_cache_input": 0.0,
+                            "cache_read": 0.0,
+                            "cache_write": 0.0,
+                            "output": 0.0
+                        }
+                    },
+                    "cost_share": 0.0
+                }
+            ],
+            "days": [
+                {
+                    "date": "2024-03-10",
+                    "records": 1,
+                    "priced_records": 1,
+                    "unpriced_records": 0,
+                    "total_tokens": 1300,
+                    "input_tokens": 1100,
+                    "output_tokens": 200,
+                    "cache_read_tokens": 300,
+                    "cache_write_tokens": 100,
+                    "total": 0.00113,
+                    "parts": opencode_parts,
+                    "cny": {
+                        "currency": "CNY",
+                        "total": 0.008136,
+                        "parts": opencode_cny_parts
+                    }
+                },
+                {
+                    "date": "2024-03-11",
+                    "records": 1,
+                    "priced_records": 1,
+                    "unpriced_records": 0,
+                    "total_tokens": 230,
+                    "input_tokens": 210,
+                    "output_tokens": 20,
+                    "cache_read_tokens": 50,
+                    "cache_write_tokens": 10,
+                    "total": 0.0,
+                    "parts": {
+                        "non_cache_input": 0.0,
+                        "cache_read": 0.0,
+                        "cache_write": 0.0,
+                        "output": 0.0
+                    },
+                    "cny": {
+                        "currency": "CNY",
+                        "total": 0.0,
+                        "parts": {
+                            "non_cache_input": 0.0,
+                            "cache_read": 0.0,
+                            "cache_write": 0.0,
+                            "output": 0.0
+                        }
+                    }
+                }
+            ]
+        }),
+    );
+    let no_pricing = stdout_json(&run(
+        &["usage", "--source", "opencode", "--db", &opencode_arg],
+        None,
+    ));
+    assert_eq!(no_pricing["priced_records"], 0);
+    assert_eq!(no_pricing["unpriced_records"], 2);
+    assert_eq!(no_pricing["total"], Value::Null);
+    assert_eq!(no_pricing["parts"], Value::Null);
+
+    let dsh = dir.join("dsh.sqlite");
+    let conn = Connection::open(&dsh).expect("create dsh SQLite");
+    create_real_usage_table(&conn, "dsh");
+    let dsh_rows = [
+        UsageFixtureRow {
+            started_at: 1710072000000,
+            model_id: "GLM-5.3-Flash".into(),
+            input_tokens: 1000,
+            output_tokens: 200,
+            cache_read_tokens: 300,
+            cache_write_tokens: 100,
+            total_tokens: 1777,
+            retry_count: 0,
+        },
+        UsageFixtureRow {
+            started_at: 1710158400000,
+            model_id: "unknown-model".into(),
+            input_tokens: 500,
+            output_tokens: 50,
+            cache_read_tokens: 50,
+            cache_write_tokens: 20,
+            total_tokens: 0,
+            retry_count: 2,
+        },
+    ];
+    insert_real_usage_row(&conn, "dsh", 1, &dsh_rows[0], None);
+    insert_real_usage_row(&conn, "dsh", 2, &dsh_rows[1], None);
+    drop(conn);
+    let dsh_arg = dsh.to_string_lossy().into_owned();
+    let dsh_out = stdout_json(&run_with_env(
+        &[
+            "usage",
+            "--source",
+            "dsh",
+            "--db",
+            &dsh_arg,
+            "--pricing",
+            &pricing,
+            "--fx",
+            fx,
+            "--by-model",
+            "--by-day",
+        ],
+        &[("TZ", "UTC")],
+    ));
+    let dsh_parts = serde_json::json!({
+        "non_cache_input": 0.00036,
+        "cache_read": 0.000033,
+        "cache_write": 0.00008,
+        "output": 0.00044
+    });
+    let dsh_cny_parts = serde_json::json!({
+        "non_cache_input": 0.002592,
+        "cache_read": 0.0002376,
+        "cache_write": 0.000576,
+        "output": 0.003168
+    });
+    assert_value_close(
+        &dsh_out,
+        &serde_json::json!({
+            "source": "dsh",
+            "currency": "USD",
+            "records": 2,
+            "priced_records": 1,
+            "unpriced_records": 1,
+            "total_tokens": 2347,
+            "input_tokens": 1620,
+            "output_tokens": 250,
+            "cache_read_tokens": 350,
+            "cache_write_tokens": 120,
+            "total": 0.000913,
+            "parts": dsh_parts,
+            "fx_rate": 7.2,
+            "cny": {
+                "currency": "CNY",
+                "total": 0.0065736,
+                "parts": dsh_cny_parts
+            },
+            "models": [
+                {
+                    "model_id": "GLM-5.3-Flash",
+                    "records": 1,
+                    "priced_records": 1,
+                    "unpriced_records": 0,
+                    "total_tokens": 1777,
+                    "input_tokens": 1100,
+                    "output_tokens": 200,
+                    "cache_read_tokens": 300,
+                    "cache_write_tokens": 100,
+                    "total": 0.000913,
+                    "parts": dsh_parts,
+                    "cny": {
+                        "currency": "CNY",
+                        "total": 0.0065736,
+                        "parts": dsh_cny_parts
+                    },
+                    "cost_share": 1.0
+                },
+                {
+                    "model_id": "unknown-model",
+                    "records": 1,
+                    "priced_records": 0,
+                    "unpriced_records": 1,
+                    "total_tokens": 570,
+                    "input_tokens": 520,
+                    "output_tokens": 50,
+                    "cache_read_tokens": 50,
+                    "cache_write_tokens": 20,
+                    "total": null,
+                    "parts": null,
+                    "cny": {
+                        "currency": "CNY",
+                        "total": null,
+                        "parts": null
+                    },
+                    "cost_share": null
+                }
+            ],
+            "days": [
+                {
+                    "date": "2024-03-10",
+                    "records": 1,
+                    "priced_records": 1,
+                    "unpriced_records": 0,
+                    "total_tokens": 1777,
+                    "input_tokens": 1100,
+                    "output_tokens": 200,
+                    "cache_read_tokens": 300,
+                    "cache_write_tokens": 100,
+                    "total": 0.000913,
+                    "parts": dsh_parts,
+                    "cny": {
+                        "currency": "CNY",
+                        "total": 0.0065736,
+                        "parts": dsh_cny_parts
+                    }
+                },
+                {
+                    "date": "2024-03-11",
+                    "records": 1,
+                    "priced_records": 0,
+                    "unpriced_records": 1,
+                    "total_tokens": 570,
+                    "input_tokens": 520,
+                    "output_tokens": 50,
+                    "cache_read_tokens": 50,
+                    "cache_write_tokens": 20,
+                    "total": null,
+                    "parts": null,
+                    "cny": {
+                        "currency": "CNY",
+                        "total": null,
+                        "parts": null
+                    }
+                }
+            ]
+        }),
+    );
+
+    std::fs::remove_dir_all(&dir).expect("remove opencode/dsh dir");
 }
 
 #[test]
