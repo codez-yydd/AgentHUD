@@ -1,8 +1,8 @@
 /**
  * 速度折叠契约常驻测试（npm run test:speed；无测试框架，断言失败抛错 →
  * node 非零退出 → npm script 失败）。被测模块：src/modelName.ts（fold）
- * 与 src/merge.ts（mergeStats）。经 scripts/tsconfig.speed.json 以
- * CommonJS 编译到 .tmp-speed-test/ 后由 run-speed-tests.mjs 加载执行。
+ * 与 src/merge.ts（mergeStats）。由 scripts/speed-regression-tests.mjs 经
+ * scripts/tsconfig.speed.json 以 CommonJS 编译到唯一临时目录后加载执行。
  *
  * 覆盖的四个反例/回归：
  * 1. 本机速度权重快照：claude/kimi request_average 行折叠按本机输出

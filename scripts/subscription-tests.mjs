@@ -4,13 +4,9 @@ import { readFileSync } from "node:fs";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
+import { desktopSsrServerConfig } from "./desktop-ssr-loader.mjs";
 
-const server = await createServer({
-  configFile: false,
-  esbuild: { jsx: "automatic" },
-  server: { middlewareMode: true, hmr: false, watch: null },
-  optimizeDeps: { noDiscovery: true },
-});
+const server = await createServer(desktopSsrServerConfig);
 try {
   const [agents, model, { zh }, { en }, { isCredResettableError }] = await Promise.all(
     ["agentVisibility", "dashboard/quota/model", "i18n/zh", "i18n/en", "api"].map(

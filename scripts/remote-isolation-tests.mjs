@@ -3,13 +3,9 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createServer } from "vite";
+import { desktopSsrServerConfig } from "./desktop-ssr-loader.mjs";
 
-const server = await createServer({
-  configFile: false,
-  esbuild: { jsx: "automatic" },
-  server: { middlewareMode: true, hmr: false, watch: null },
-  optimizeDeps: { noDiscovery: true },
-});
+const server = await createServer(desktopSsrServerConfig);
 
 try {
   const {

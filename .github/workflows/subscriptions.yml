@@ -20,6 +20,11 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - run: npm run test:speed
+      - run: npm run test:layout
+      - run: npm run test:font
+      - run: npm run test:notify
+      - run: npm run test:remote-isolation
       - run: npm run test:subscriptions
       - run: npm run test:tasks
       - run: npm run build
