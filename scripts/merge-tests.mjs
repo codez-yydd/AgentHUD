@@ -247,6 +247,127 @@ function testSummaryAndStats() {
   assert.equal(mergedStats.overall.avg_tps, 6);
 }
 
+function testRemoteUsageWindowPreference() {
+  const from = Date.UTC(2026, 11, 16, 10, 0, 0, 0);
+  const to = from + 2 * 3_600_000;
+  const trend = [
+    trendBucket(String(from), 10, 1),
+    trendBucket(String(to - 3_600_000), 20, 3),
+  ];
+  const exactRemote = (overall) => ({
+    ...usage(trend),
+    from_ms: from,
+    to_ms: to,
+    overall: { ...EMPTY_OVERALL, ...overall },
+  });
+  const trendSum = { tokens: 30, requests: 4 };
+  const sumAt = (remote, queryFrom = from, queryTo = to) =>
+    compareModel.sumRemoteUsageIn(remote, queryFrom, queryTo);
+
+  assert.deepEqual(
+    sumAt(exactRemote({ total_tokens: 15, requests: 2 })),
+    { tokens: 15, requests: 2 },
+    "同窗口 overall 优先，不能沿用旧整小时桶的 30/4"
+  );
+  assert.deepEqual(
+    sumAt(exactRemote({ total_tokens: 0, requests: 0 })),
+    { tokens: 0, requests: 0 },
+    "合法 0 overall 必须优先于非空趋势桶"
+  );
+  assert.deepEqual(
+    sumAt(exactRemote({ total_tokens: 0, requests: 5 })),
+    { tokens: 0, requests: 5 }
+  );
+  for (const overall of [
+    { total_tokens: 15, requests: 0, incomplete: true },
+    { total_tokens: 0, requests: 2, incomplete: true },
+    { total_tokens: 0, requests: 0, incomplete: true },
+    { total_tokens: 15, requests: 2, incomplete: true },
+  ]) {
+    assert.deepEqual(
+      sumAt(exactRemote(overall)),
+      trendSum,
+      "Rust 标记 overall 不完整时必须整组回退趋势切片"
+    );
+  }
+
+  for (const overall of [
+    { total_tokens: undefined, requests: 2 },
+    { total_tokens: 15, requests: undefined },
+    { total_tokens: -1, requests: 2 },
+    { total_tokens: 15, requests: -1 },
+    { total_tokens: 1.5, requests: 2 },
+    { total_tokens: 15, requests: 2.5 },
+    { total_tokens: Number.MAX_SAFE_INTEGER + 1, requests: 2 },
+    { total_tokens: 15, requests: Number.MAX_SAFE_INTEGER + 1 },
+    { total_tokens: Number.NaN, requests: 2 },
+    { total_tokens: 15, requests: Infinity },
+    { total_tokens: "15", requests: 2 },
+    { total_tokens: 15, requests: null },
+  ]) {
+    assert.deepEqual(
+      sumAt(exactRemote(overall)),
+      trendSum,
+      `异常 overall 必须整组回退趋势切片: ${JSON.stringify(overall)}`
+    );
+  }
+  const missingOverall = {
+    ...usage(trend),
+    from_ms: from,
+    to_ms: to,
+  };
+  delete missingOverall.overall;
+  assert.deepEqual(sumAt(missingOverall), trendSum);
+  const nullOverall = {
+    ...usage(trend),
+    from_ms: from,
+    to_ms: to,
+    overall: null,
+  };
+  assert.deepEqual(sumAt(nullOverall), trendSum);
+
+  const valid = exactRemote({ total_tokens: 15, requests: 2 });
+  assert.deepEqual(
+    sumAt(valid, from, from + 3_600_000),
+    { tokens: 10, requests: 1 },
+    "子窗口保持旧重叠切片，不能取整窗 overall"
+  );
+  assert.deepEqual(sumAt(valid, from + 1, to), trendSum);
+  assert.deepEqual(sumAt(valid, from, to - 1), trendSum);
+  assert.deepEqual(sumAt(valid, from - 3_600_000, to), trendSum);
+  assert.deepEqual(sumAt(valid, from + 0.5, to), trendSum);
+  assert.deepEqual(sumAt(valid, from, to + 0.5), trendSum);
+  for (const patched of [
+    { ...valid, from_ms: from - 1 },
+    { ...valid, to_ms: to + 1 },
+    { ...valid, from_ms: undefined },
+    { ...valid, to_ms: undefined },
+  ]) {
+    assert.deepEqual(sumAt(patched), trendSum, "远端窗口不吻合时回退趋势切片");
+  }
+
+  const zero = { tokens: 0, requests: 0 };
+  for (const [queryFrom, queryTo] of [
+    [from, from],
+    [to, from],
+    [Number.NaN, to],
+    [from, Number.NaN],
+    [Infinity, to],
+    [from, -Infinity],
+  ]) {
+    assert.deepEqual(sumAt(valid, queryFrom, queryTo), zero);
+    assert.deepEqual(
+      sumAt(exactRemote({ total_tokens: 0, requests: 0 }), queryFrom, queryTo),
+      zero
+    );
+  }
+  assert.deepEqual(
+    sumAt(exactRemote({ total_tokens: 0, requests: 0 }), from + 1, to),
+    trendSum,
+    "同窗口合法 0 也只在整窗等同时使用"
+  );
+}
+
 function testRemoteHours(zone) {
   const expectedUtcStart = {
     "Asia/Shanghai": [8, 0],
@@ -812,6 +933,7 @@ if (process.argv.includes("--range-tests")) {
   testMergeBasics();
   testPricingAndModels();
   testSummaryAndStats();
+  testRemoteUsageWindowPreference();
   for (const tz of Object.keys(ZONE_FIXTURES)) {
     const result = spawnSync(process.execPath, [script, "--zone"], {
       cwd: root,

@@ -20,6 +20,7 @@ import type {
   QuotaSnapshot,
   RemoteSnapshot,
   RemoteUsage,
+  SyncConfig,
   WeeklyTokenBucket,
 } from "../../types";
 import type { AgentId } from "../../agentVisibility";
@@ -536,15 +537,27 @@ export function bucketTotalsByWindow(
 /** 远端逐小时桶宽度（远端取数固定用 hour 桶）：切片求和时判定区间重叠 */
 const REMOTE_BUCKET_MS = 3_600_000;
 
+function isNonNegativeSafeInteger(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value >= 0
+  );
+}
+
 /**
- * 远端用量里与 UI 窗口 [fromMs, toMs) 相交的桶求和（范围切换的视图切片）。
+ * 远端用量在 UI 窗口 [fromMs, toMs) 的合计。
  *
- * 判定用「桶区间与范围重叠」而不是「桶起点落在范围内」：服务端把起点按桶宽
- * 向下对齐（_align_bucket_start_utc），首个桶可能跨越范围起点、末个桶可能
- * 跨越范围终点——相交的首末非整点桶仍保留；终点是半开区间，起点等于
- * toMs 的桶属于下一窗口，必须排除。空、反向或非有限的 UI 区间直接返回零。
- * 时间戳/旧版 HH:00 统一走 resolveRemoteHourBuckets（使用远端自身窗口与
- * 有序 trend 还原）；无效或无法定位的标签安全跳过，不再误计入每个窗口。
+ * 优先使用远端 `overall`（与窗口同口径的精确合计）：仅当请求窗口非空正序、
+ * 两端都是安全整数毫秒且恰等于 remote.from_ms/to_ms，同时 overall 未被标记
+ * `incomplete` 且 total_tokens 与 requests 都是非负安全整数（合法 0 优先）时，
+ * 直接返回这两项，不混用 overall 与趋势桶字段。
+ *
+ * 其余情况（字段缺失/异常、窗口不吻合或只是子窗口）回退旧的桶重叠切片：
+ * 判定用「桶区间与范围重叠」而不是「桶起点落在范围内」——服务端旧整小时
+ * 桶可能跨越范围首尾，相交的桶保留；终点是半开区间，起点等于 toMs 的桶
+ * 属于下一窗口，必须排除。空、反向或非有限的 UI 区间直接返回零。时间戳/
+ * 旧版 HH:00 统一走 resolveRemoteHourBuckets；无效或无法定位的标签安全跳过。
  */
 export function sumRemoteUsageIn(
   remote: RemoteUsage,
@@ -558,9 +571,28 @@ export function sumRemoteUsageIn(
   ) {
     return { tokens: 0, requests: 0 };
   }
+  const overall = remote.overall;
+  const incomplete =
+    !!overall?.incomplete ||
+    !!(remote as { incomplete?: unknown }).incomplete;
+  if (
+    Number.isSafeInteger(fromMs) &&
+    Number.isSafeInteger(toMs) &&
+    remote.from_ms === fromMs &&
+    remote.to_ms === toMs &&
+    overall &&
+    !incomplete &&
+    isNonNegativeSafeInteger(overall.total_tokens) &&
+    isNonNegativeSafeInteger(overall.requests)
+  ) {
+    return { tokens: overall.total_tokens, requests: overall.requests };
+  }
   let tokens = 0;
   let requests = 0;
-  for (const { bucket, startMs } of resolveRemoteHourBuckets(remote)) {
+  const resolvedBuckets = Array.isArray(remote.trend)
+    ? resolveRemoteHourBuckets(remote)
+    : [];
+  for (const { bucket, startMs } of resolvedBuckets) {
     if (startMs + REMOTE_BUCKET_MS <= fromMs || startMs >= toMs) {
       continue;
     }
@@ -573,6 +605,58 @@ export function sumRemoteUsageIn(
 /** 远端来源名（AGENT_META.remoteSource）：无来源的 Agent 只按本机口径对比。 */
 export function remoteSourceOf(agent: CompareAgent): string | undefined {
   return AGENT_META[agent].remoteSource;
+}
+
+/** 同步基础可用（已启用且有设备 token）；具体设备筛选不依赖本机 device_id。 */
+export function isRemoteSyncUsable(
+  config: SyncConfig | null | undefined
+): boolean {
+  return !!config?.enabled && !!config.device_token;
+}
+
+/** 与 Rust today_usage::remote_usage_exclusion 同口径：本机 device_id 非空白
+ *  且同步基础可用时，all 汇总才能可靠排除本机、避免重复计入。 */
+export function canExcludeLocalDevice(
+  config: SyncConfig | null | undefined
+): boolean {
+  return (
+    isRemoteSyncUsable(config) &&
+    typeof config?.device_id === "string" &&
+    config.device_id.trim().length > 0
+  );
+}
+
+export interface CompareRemotePlan {
+  /** 同步不可用时具体设备筛选需安全回落本机（重跑本机代际） */
+  resetToLocal: boolean;
+  /** 当前筛选是否应该发远端请求 */
+  useRemote: boolean;
+  /** all 无法可靠排除本机时：仅本机 + 现有弱提示 */
+  degraded: boolean;
+}
+
+/** 对比页远端可用性计划：all 需可靠排除本机；具体设备只需基础同步可用；
+ *  local 永不查远端。同步不可用时具体设备筛选由调用方重置为 local。 */
+export function compareRemotePlan(
+  config: SyncConfig | null | undefined,
+  deviceFilter: string
+): CompareRemotePlan {
+  const specific = deviceFilter !== "all" && deviceFilter !== "local";
+  if (!isRemoteSyncUsable(config)) {
+    return { resetToLocal: specific, useRemote: false, degraded: false };
+  }
+  if (deviceFilter === "local") {
+    return { resetToLocal: false, useRemote: false, degraded: false };
+  }
+  if (deviceFilter === "all") {
+    const canExclude = canExcludeLocalDevice(config);
+    return {
+      resetToLocal: false,
+      useRemote: canExclude,
+      degraded: !canExclude,
+    };
+  }
+  return { resetToLocal: false, useRemote: true, degraded: false };
 }
 
 export function agentLabelOf(agent: CompareAgent): string {

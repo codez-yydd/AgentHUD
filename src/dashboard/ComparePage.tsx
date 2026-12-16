@@ -33,7 +33,9 @@ import { TokensCompareCard } from "./compare/TokensCompareCard";
 import {
   COMPARE_HISTORY_DAYS,
   buildQuotaMatrix,
+  compareRemotePlan,
   historyStartMs,
+  isRemoteSyncUsable,
   rangeStartMs,
   type ComparePresetRange,
 } from "./compare/model";
@@ -75,7 +77,7 @@ export function ComparePage({ agentVisibility }: { agentVisibility: AgentVisibil
     reload,
   } = useCompareData(range, customRange, agentVisibility);
 
-  const syncEnabled = !!syncConfig?.enabled && !!syncConfig.device_token;
+  const syncEnabled = isRemoteSyncUsable(syncConfig);
   // 设备筛选项：全部 + 本机（带设备名）+ 其他设备（名称 + 指纹前 6 位）。
   // 文案沿用原原生 select 的 i18n 生成逻辑，仅换承载组件（同步未启用时
   // 整个筛选不渲染，与改动前一致）
@@ -150,7 +152,7 @@ export function ComparePage({ agentVisibility }: { agentVisibility: AgentVisibil
   const rangeLabel = customRange
     ? formatRangeSummary(customRange.fromMs, customRange.toMs, locale)
     : t(RANGES.find((item) => item.range === range)!.labelKey);
-  const hasRemote = syncEnabled && deviceFilter !== "local";
+  const hasRemote = compareRemotePlan(syncConfig, deviceFilter).useRemote;
   // 空态：额度与 Token 都没有可展示的数据（未启用任何 Agent / 从未采样）——
   // 必须在三张卡都就绪（非骨架态）之后才判定，否则会把「还在加载」说成空
   const isEmpty =

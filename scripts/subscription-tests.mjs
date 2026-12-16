@@ -3296,6 +3296,50 @@ try {
   assert.equal(logs.sourceLabel("gemini"), "Gemini CLI");
   assert.equal(compare.LOCAL_COMPARE_SOURCE.gemini, "gemini");
   assert.equal(compare.remoteSourceOf("gemini"), undefined);
+  const syncCfg = (overrides = {}) => ({
+    enabled: true, device_token: "token", device_id: "dev-1", ...overrides,
+  });
+  assert.equal(compare.isRemoteSyncUsable(syncCfg()), true);
+  assert.equal(compare.isRemoteSyncUsable(syncCfg({ enabled: false })), false);
+  assert.equal(compare.isRemoteSyncUsable(syncCfg({ device_token: "" })), false);
+  assert.equal(compare.isRemoteSyncUsable(syncCfg({ device_id: "" })), true);
+  assert.equal(compare.canExcludeLocalDevice(syncCfg()), true);
+  assert.equal(compare.canExcludeLocalDevice(syncCfg({ device_id: " dev-1 " })), true);
+  assert.deepEqual(compare.compareRemotePlan(syncCfg(), "all"), {
+    resetToLocal: false, useRemote: true, degraded: false,
+  });
+  assert.deepEqual(compare.compareRemotePlan(syncCfg(), "dev-2"), {
+    resetToLocal: false, useRemote: true, degraded: false,
+  });
+  for (const invalidLocal of [
+    syncCfg({ device_id: "" }),
+    syncCfg({ device_id: " \t\n " }),
+    syncCfg({ device_id: undefined }),
+    { enabled: true, device_token: "token" },
+  ]) {
+    assert.equal(compare.canExcludeLocalDevice(invalidLocal), false);
+    assert.deepEqual(compare.compareRemotePlan(invalidLocal, "all"), {
+      resetToLocal: false, useRemote: false, degraded: true,
+    });
+    assert.deepEqual(compare.compareRemotePlan(invalidLocal, "dev-2"), {
+      resetToLocal: false, useRemote: true, degraded: false,
+    });
+  }
+  for (const unavailable of [
+    null,
+    syncCfg({ enabled: false }),
+    syncCfg({ device_token: "" }),
+  ]) {
+    assert.deepEqual(compare.compareRemotePlan(unavailable, "all"), {
+      resetToLocal: false, useRemote: false, degraded: false,
+    });
+    assert.deepEqual(compare.compareRemotePlan(unavailable, "local"), {
+      resetToLocal: false, useRemote: false, degraded: false,
+    });
+    assert.deepEqual(compare.compareRemotePlan(unavailable, "dev-2"), {
+      resetToLocal: true, useRemote: false, degraded: false,
+    });
+  }
   for (const lang of [zh, en]) {
     assert(lang["settings.agentGeminiDesc"]);
     assert(lang["stats.geminiHint"]);

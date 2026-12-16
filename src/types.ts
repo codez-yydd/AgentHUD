@@ -280,6 +280,9 @@ export interface RemoteOverall {
   cache_write_tokens: number;
   reasoning_tokens: number;
   total_tokens: number;
+  /** Rust 反序列化发现 total_tokens 或 requests 缺失时下发；
+   *  完整响应省略该字段。前端据此回退旧趋势切片。 */
+  incomplete?: boolean;
 }
 
 /** 远端模型分组（与本地 ModelStat 字段一致） */

@@ -59,8 +59,10 @@ import {
   agentLabelOf,
   bucketTotalsByWindow,
   buildQuotaTimelines,
+  compareRemotePlan,
   compareWindows,
   historyStartMs,
+  isRemoteSyncUsable,
   mergeQuotaSnapshots,
   selectedWindow,
   remoteSourceOf,
@@ -147,7 +149,7 @@ interface Generation {
     CompareAgent,
     Map<string, { tokens: number; requests: number }>
   >;
-  /** 远端 usage 缓存：`${agent}|${窗口键}` → 桶数据（懒取，已有窗口不重取） */
+  /** 远端 usage 缓存：`${agent}|${窗口键}` → 响应（overall 精确合计 + 桶，懒取不重取） */
   remoteUsage: Map<string, RemoteUsage>;
   /** 在途的远端窗口请求（去重，避免同一窗口并发重复请求） */
   remoteInflight: Set<string>;
@@ -265,7 +267,8 @@ export function useCompareData(
       );
 
       // Token 口径沿用「按 Agent 实际用量」：本机按来源名聚合窗口，
-      // 远端按桶与窗口的区间重叠求和；两者相加即合并结果。
+      // 远端同窗口优先取 overall 精确合计，不吻合/子窗口回退桶重叠求和；
+      // 两者相加即合并结果。
       // 窗口集合 = 预设档 + 当前自定义区间（自定义档只在其生效的代际里出现）
       const tokensByRange: Partial<Record<CompareRange, TokenComparison[]>> = {};
       for (const { key, win } of g.windows) {
@@ -408,6 +411,7 @@ export function useCompareData(
       setLastUpdatedAt(null);
       setDevices([]);
       setSyncConfig(null);
+      setRemotePending(false);
       setLoading(true);
       setError(null);
       setRemoteDegraded(false);
@@ -430,7 +434,7 @@ export function useCompareData(
         if (syncTimer != null) window.clearTimeout(syncTimer);
         if (!isCurrent()) return;
         setSyncConfig(config);
-        if (config?.enabled && config.device_token) {
+        if (isRemoteSyncUsable(config)) {
           listRemoteDevices()
             .then((list) => {
               if (isCurrent()) setDevices(list);
@@ -513,18 +517,29 @@ export function useCompareData(
       const config = await syncPromise;
       g.cleanup = null;
       if (!isCurrent()) return;
-      const syncEnabled = !!config?.enabled && !!config.device_token;
-      if (!syncEnabled || deviceFilter === "local") {
+      const remotePlan = compareRemotePlan(config, deviceFilter);
+      if (remotePlan.resetToLocal) {
+        // 同步不可用（禁用/读取失败/超时）：具体设备筛选不能按空的本机口径
+        // 继续发布，也不能把其他设备结果冒充所选设备，安全切回本机重跑。
+        setDeviceFilter("local");
+        return;
+      }
+      if (!remotePlan.useRemote) {
+        if (remotePlan.degraded) {
+          g.degraded = true;
+          setRemoteDegraded(true);
+        }
         setQuotaPending(false);
         setTokensPending(false);
         setRemotePending(false);
         return;
       }
+      if (!config) return;
       g.syncConfig = config;
       g.remoteWanted = true;
       const snapshotOpts =
         deviceFilter === "all"
-          ? { excludeDevice: config?.device_id }
+          ? { excludeDevice: config.device_id }
           : { devices: deviceFilter };
 
       setRemotePending(true);

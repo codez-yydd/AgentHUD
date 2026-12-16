@@ -382,22 +382,73 @@ pub struct RemoteUsage {
     pub codex_modes: Option<std::collections::BTreeMap<String, crate::codex::ModeUsage>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
 pub struct RemoteOverall {
-    #[serde(default)]
     pub requests: i64,
-    #[serde(default)]
     pub input_tokens: i64,
-    #[serde(default)]
     pub output_tokens: i64,
-    #[serde(default)]
     pub cache_read_tokens: i64,
-    #[serde(default)]
     pub cache_write_tokens: i64,
-    #[serde(default)]
     pub reasoning_tokens: i64,
-    #[serde(default)]
     pub total_tokens: i64,
+    /// 解包证据：requests 或 total_tokens 在远端 JSON 中缺失时为 true
+    /// （对应数值仍按旧口径落 0）。仅不完整时序列化给前端，完整响应形状不变。
+    #[serde(skip_serializing_if = "is_false")]
+    pub(crate) incomplete: bool,
+}
+
+#[derive(Default)]
+struct PresentCount(Option<i64>);
+
+impl<'de> Deserialize<'de> for PresentCount {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        i64::deserialize(deserializer).map(|value| Self(Some(value)))
+    }
+}
+
+#[derive(Deserialize)]
+struct RemoteOverallWire {
+    #[serde(default)]
+    requests: PresentCount,
+    #[serde(default)]
+    input_tokens: i64,
+    #[serde(default)]
+    output_tokens: i64,
+    #[serde(default)]
+    cache_read_tokens: i64,
+    #[serde(default)]
+    cache_write_tokens: i64,
+    #[serde(default)]
+    reasoning_tokens: i64,
+    #[serde(default)]
+    total_tokens: PresentCount,
+}
+
+impl<'de> Deserialize<'de> for RemoteOverall {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = RemoteOverallWire::deserialize(deserializer)?;
+        let incomplete = wire.requests.0.is_none() || wire.total_tokens.0.is_none();
+        Ok(Self {
+            requests: wire.requests.0.unwrap_or(0),
+            input_tokens: wire.input_tokens,
+            output_tokens: wire.output_tokens,
+            cache_read_tokens: wire.cache_read_tokens,
+            cache_write_tokens: wire.cache_write_tokens,
+            reasoning_tokens: wire.reasoning_tokens,
+            total_tokens: wire.total_tokens.0.unwrap_or(0),
+            incomplete,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3624,5 +3675,128 @@ mod tests {
             "https://sync.test/usage?from_ms=10&to_ms=20&bucket=day\
              &source=codex&exclude_device=dev-1"
         );
+    }
+
+    #[test]
+    fn remote_usage_overall_presence_marks_only_incomplete_wire_responses() {
+        let full_overall = serde_json::json!({
+            "requests": 3,
+            "input_tokens": 4,
+            "output_tokens": 5,
+            "cache_read_tokens": 6,
+            "cache_write_tokens": 7,
+            "reasoning_tokens": 8,
+            "total_tokens": 9
+        });
+        let full_wire = serde_json::json!({
+            "from_ms": 10,
+            "to_ms": 20,
+            "overall": full_overall,
+            "by_model": [],
+            "trend": [{"label": "10", "total_tokens": 15, "requests": 2, "by_model": []}]
+        });
+        let full: RemoteUsage = serde_json::from_value(full_wire.clone()).unwrap();
+        assert!(!full.overall.incomplete);
+        assert_eq!(full.overall.requests, 3);
+        assert_eq!(full.overall.total_tokens, 9);
+        let full_out = serde_json::to_value(&full).unwrap();
+        assert_eq!(full_out, full_wire, "完整响应 JSON 形状必须保持不变");
+        assert!(full_out["overall"].get("incomplete").is_none());
+
+        let zeros = serde_json::json!({
+            "requests": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
+            "reasoning_tokens": 0,
+            "total_tokens": 0
+        });
+        let zero_usage: RemoteUsage = serde_json::from_value(serde_json::json!({
+            "from_ms": 10,
+            "to_ms": 20,
+            "overall": zeros,
+            "by_model": [],
+            "trend": []
+        }))
+        .unwrap();
+        assert!(!zero_usage.overall.incomplete, "显式 0/0 是完整计数");
+        assert_eq!(
+            serde_json::to_value(&zero_usage).unwrap()["overall"],
+            zeros,
+            "完整 0/0 不得带 incomplete 标志"
+        );
+
+        let parse = |overall: serde_json::Value| -> RemoteUsage {
+            serde_json::from_value(serde_json::json!({
+                "from_ms": 10,
+                "to_ms": 20,
+                "overall": overall,
+                "by_model": [],
+                "trend": [{"label": "10", "total_tokens": 15, "requests": 2, "by_model": []}]
+            }))
+            .unwrap()
+        };
+        for (wire, total, requests) in [
+            (serde_json::json!({"total_tokens": 15}), 15, 0),
+            (serde_json::json!({"requests": 2}), 0, 2),
+            (serde_json::json!({}), 0, 0),
+        ] {
+            let usage = parse(wire);
+            assert!(usage.overall.incomplete, "缺任一计数必须标记不完整");
+            assert_eq!(
+                (usage.overall.total_tokens, usage.overall.requests),
+                (total, requests),
+                "Rust 数值仍保持旧口径（缺省为 0）"
+            );
+            let out = serde_json::to_value(&usage).unwrap();
+            assert_eq!(out["overall"]["incomplete"], true);
+            assert_eq!(
+                (out["overall"]["total_tokens"].clone(), out["overall"]["requests"].clone()),
+                (serde_json::json!(total), serde_json::json!(requests))
+            );
+            assert_eq!(out["trend"][0]["total_tokens"], 15);
+            assert_eq!(out["trend"][0]["requests"], 2);
+            assert!(out.get("incomplete").is_none());
+        }
+
+        // 远端伪造 incomplete 不可信：证据只由两个计数是否真的出现决定。
+        let forged_false = parse(serde_json::json!({
+            "requests": 2, "total_tokens": 15, "incomplete": false
+        }));
+        assert!(!forged_false.overall.incomplete);
+        assert!(serde_json::to_value(&forged_false).unwrap()["overall"]
+            .get("incomplete")
+            .is_none());
+        let forged_true = parse(serde_json::json!({
+            "requests": 2, "total_tokens": 15, "incomplete": true
+        }));
+        assert!(!forged_true.overall.incomplete);
+        assert!(serde_json::to_value(&forged_true).unwrap()["overall"]
+            .get("incomplete")
+            .is_none());
+
+        let extremes = parse(serde_json::json!({
+            "requests": i64::MAX,
+            "input_tokens": i64::MIN,
+            "output_tokens": i64::MAX,
+            "cache_read_tokens": i64::MIN,
+            "cache_write_tokens": i64::MAX,
+            "reasoning_tokens": i64::MIN,
+            "total_tokens": i64::MAX
+        }));
+        assert!(!extremes.overall.incomplete);
+        assert_eq!(
+            (extremes.overall.requests, extremes.overall.total_tokens),
+            (i64::MAX, i64::MAX)
+        );
+        assert_eq!(
+            serde_json::to_value(&extremes).unwrap()["overall"]["input_tokens"],
+            i64::MIN
+        );
+        assert!(serde_json::from_value::<RemoteOverall>(serde_json::json!({
+            "requests": null, "total_tokens": 15
+        }))
+        .is_err());
     }
 }
