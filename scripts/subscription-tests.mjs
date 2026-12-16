@@ -644,6 +644,9 @@ try {
       clearSyncConfigCache,
       peekSyncConfigCached,
       readSyncConfigCached,
+      subscribeSyncConfigCache,
+      getSyncConfigClearGeneration,
+      isSyncConfigReadInFlight,
     } = await server.ssrLoadModule("/src/dashboard/syncConfig.ts");
     const previousWindow = globalThis.window;
     const requests = [];
@@ -808,6 +811,78 @@ try {
       await flush();
       assert.deepEqual(await pMissRetry, cfgC);
       assert.deepEqual(peekSyncConfigCached(), cfgC);
+
+      // 订阅事件：clear 立即通知 pending 且递增清空代数；成功/无缓存失败
+      // 分别通知 ready/failed；已有有效缓存时的刷新失败不降级通知。
+      const events = [];
+      const unsubscribe = subscribeSyncConfigCache((event) => {
+        events.push({ status: event.status, device: event.config?.device_id ?? null });
+      });
+      const generationBefore = getSyncConfigClearGeneration();
+      events.length = 0;
+      clearSyncConfigCache();
+      assert.equal(getSyncConfigClearGeneration(), generationBefore + 1);
+      assert.deepEqual(events, [{ status: "pending", device: null }]);
+      const pEventReady = readSyncConfigCached({ refresh: true });
+      lastRequest().resolve(cfgA);
+      await flush();
+      assert.deepEqual(await pEventReady, cfgA);
+      assert.deepEqual(events.at(-1), { status: "ready", device: "dev-A" });
+
+      clearSyncConfigCache();
+      events.length = 0;
+      const pEventFailed = readSyncConfigCached({ refresh: true });
+      lastRequest().reject(new Error("offline"));
+      await flush();
+      assert.equal(await pEventFailed, null);
+      assert.deepEqual(events, [{ status: "failed", device: null }]);
+
+      const pEventSeed = readSyncConfigCached({ refresh: true });
+      lastRequest().resolve(cfgA);
+      await pEventSeed;
+      events.length = 0;
+      const pEventFailureKeepsCache = readSyncConfigCached({ refresh: true });
+      lastRequest().reject(new Error("offline"));
+      await flush();
+      assert.equal(await pEventFailureKeepsCache, null);
+      assert.deepEqual(events, []);
+      assert.deepEqual(peekSyncConfigCached(), cfgA);
+      unsubscribe();
+      clearSyncConfigCache();
+      assert.deepEqual(events, []);
+
+      // clear 先结清清空前在途，再通知订阅方；pending 回调里立即发起的新读取
+      // 不能被这次 clear 末尾的 invalidators 误取消。
+      clearSyncConfigCache();
+      const pPreClear = readSyncConfigCached({ refresh: true });
+      const reqPreClear = lastRequest();
+      let pendingNotified = 0;
+      let pReplacement = null;
+      let reqReplacement = null;
+      const unsubscribeReplacement = subscribeSyncConfigCache((event) => {
+        if (event.status !== "pending") return;
+        pendingNotified++;
+        assert.equal(
+          isSyncConfigReadInFlight(),
+          false,
+          "pre-clear reads must be settled before pending listeners run"
+        );
+        pReplacement = readSyncConfigCached({ refresh: true });
+        assert.equal(isSyncConfigReadInFlight(), true);
+        reqReplacement = lastRequest();
+      });
+      clearSyncConfigCache();
+      assert.equal(pendingNotified, 1);
+      assert.equal(await pPreClear, null);
+      assert.ok(pReplacement && reqReplacement);
+      reqPreClear.resolve(cfgA);
+      await flush();
+      assert.equal(peekSyncConfigCached(), null);
+      reqReplacement.resolve(cfgB);
+      await flush();
+      assert.deepEqual(await pReplacement, cfgB);
+      assert.deepEqual(peekSyncConfigCached(), cfgB);
+      unsubscribeReplacement();
     } finally {
       clearSyncConfigCache();
       if (previousWindow === undefined) delete globalThis.window;
@@ -826,6 +901,119 @@ try {
       "a successful config write must retire the earlier refresh read"
     );
     assert.equal(isCurrentConfigRead(1, 2, 2, 3), false);
+  }
+  {
+    const {
+      LOGS_DEVICE_LIST_FRESH_MS,
+      LOGS_DEVICE_LIST_TIMEOUT_MS,
+      clearLogsDeviceListCache,
+      logsDeviceListIdentity,
+      cachedLogsDeviceList,
+      storeLogsDeviceList,
+      resolveLogsDeviceScope,
+    } = await server.ssrLoadModule("/src/dashboard/logs/deviceList.ts");
+    assert.equal(LOGS_DEVICE_LIST_FRESH_MS, 60_000);
+    assert.equal(LOGS_DEVICE_LIST_TIMEOUT_MS, 5_000);
+    const cfg = {
+      ...validSync,
+      server_url: "https://sync.example",
+      device_token: "token-account-a",
+      device_id: "self-device",
+    };
+    const identity = logsDeviceListIdentity(cfg);
+    assert.ok(identity);
+    assert.equal(identity.includes("token-account-a"), false, "token must not be stored raw");
+    assert.notEqual(
+      logsDeviceListIdentity({ ...cfg, device_token: "token-account-b" }),
+      identity
+    );
+    assert.notEqual(
+      logsDeviceListIdentity({ ...cfg, server_url: "https://other.example" }),
+      identity
+    );
+    assert.notEqual(
+      logsDeviceListIdentity({ ...cfg, device_id: "other-self" }),
+      identity
+    );
+    assert.equal(logsDeviceListIdentity({ ...cfg, enabled: false }), null);
+    assert.equal(logsDeviceListIdentity({ ...cfg, device_token: "" }), null);
+    assert.ok(
+      logsDeviceListIdentity({ ...cfg, device_id: "" }),
+      "missing local device id still supports explicit remote devices"
+    );
+
+    clearLogsDeviceListCache();
+    const listA = [
+      { device_id: "previous", device_name: "PreviousLaptop", created_at: 1, record_count: 3 },
+    ];
+    storeLogsDeviceList(identity, listA, 1000);
+    assert.equal(cachedLogsDeviceList(identity, 1000), listA);
+    assert.equal(
+      cachedLogsDeviceList(
+        logsDeviceListIdentity({ ...cfg, device_token: "token-account-b" }),
+        1000
+      ),
+      null,
+      "another account identity must not reuse the cached device list"
+    );
+    assert.equal(cachedLogsDeviceList(identity, 1000 + 59_999), listA);
+    assert.equal(cachedLogsDeviceList(identity, 1000 + 60_000), null);
+
+    const devices = [
+      { device_id: "self-device", device_name: "Self", created_at: 1, record_count: 5 },
+      { device_id: "previous", device_name: "PreviousLaptop", created_at: 1, record_count: 2 },
+      { device_id: "empty-device", device_name: "Empty", created_at: 1, record_count: 0 },
+    ];
+    const scope = (config, preference, status, list = devices) =>
+      resolveLogsDeviceScope(config, preference, status, list);
+    assert.deepEqual(
+      [scope({ ...cfg, enabled: false }, "previous", "ready").effectiveDevice,
+        scope({ ...cfg, enabled: false }, "previous", "ready").waitingForDeviceList],
+      ["local", false]
+    );
+    for (const preference of ["all", "local"]) {
+      const plan = scope(cfg, preference, "loading");
+      assert.equal(plan.effectiveDevice, preference);
+      assert.equal(plan.waitingForDeviceList, false, "all/local must not wait for device list");
+    }
+    const waiting = scope(cfg, "previous", "loading");
+    assert.deepEqual(
+      [waiting.effectiveDevice, waiting.selectedDevice, waiting.waitingForDeviceList],
+      ["local", null, true]
+    );
+    const failed = scope(cfg, "previous", "failed");
+    assert.deepEqual(
+      [failed.effectiveDevice, failed.selectedDevice, failed.scope, failed.waitingForDeviceList, failed.fallbackToAll],
+      ["local", null, "local", false, false]
+    );
+    const validPlan = scope(cfg, "previous", "ready");
+    assert.deepEqual(
+      [validPlan.effectiveDevice, validPlan.selectedDevice, validPlan.scope, validPlan.waitingForDeviceList, validPlan.validatedDevice, validPlan.fallbackToAll],
+      ["previous", "previous", "all", false, true, false]
+    );
+    const missingPlan = scope(cfg, "deleted-device", "ready");
+    assert.deepEqual(
+      [missingPlan.effectiveDevice, missingPlan.selectedDevice, missingPlan.fallbackToAll],
+      ["all", null, true]
+    );
+    for (const invalid of ["self-device", "empty-device"]) {
+      const plan = scope(cfg, invalid, "ready");
+      assert.deepEqual(
+        [plan.effectiveDevice, plan.selectedDevice, plan.fallbackToAll],
+        ["all", null, true],
+        `${invalid} is not selectable and must fall back`
+      );
+    }
+    const missingLocalIdPlan = scope(
+      { ...cfg, device_id: "" },
+      "previous",
+      "ready",
+      [{ device_id: "previous", device_name: "PreviousLaptop", created_at: 1, record_count: 2 }]
+    );
+    assert.deepEqual(
+      [missingLocalIdPlan.effectiveDevice, missingLocalIdPlan.selectedDevice, missingLocalIdPlan.validatedDevice],
+      ["previous", "previous", true]
+    );
   }
 
   // Cursor events are daily. They must work without a plan or any other agent,

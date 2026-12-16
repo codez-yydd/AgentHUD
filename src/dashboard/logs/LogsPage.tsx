@@ -49,7 +49,7 @@
  *    纯本机口径（failed_sources 里给 "remote"），有数据才用一行 .db-hintbar
  *    弱提示，不清空表格、不打断。
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useI18n, type MessageKey } from "../../i18n";
 import { EmptyState } from "../../layout";
 import { DropdownMenu, type DropdownOption } from "../../DropdownMenu";
@@ -72,8 +72,11 @@ import {
 import { costOf } from "../overview/derive";
 import { useCurrencyPref } from "../settings/currencyPref";
 import {
+  getSyncConfigClearGeneration,
+  isSyncConfigReadInFlight,
   peekSyncConfigCached,
   readSyncConfigCached,
+  subscribeSyncConfigCache,
 } from "../syncConfig";
 import type {
   Currency,
@@ -87,6 +90,14 @@ import { getRequestLogs, saveReport } from "../../api";
 import { LogTable, LogTableSkeleton } from "./LogTable";
 import { RequestDetailDrawer } from "./RequestDetailDrawer";
 import { useLogsData } from "./useLogsData";
+import {
+  LOGS_DEVICE_LIST_TIMEOUT_MS,
+  cachedLogsDeviceList,
+  logsDeviceListIdentity,
+  resolveLogsDeviceScope,
+  storeLogsDeviceList,
+  type LogsDeviceListStatus,
+} from "./deviceList";
 import {
   LOG_PAGE_SIZE,
   LOG_SOURCES,
@@ -225,11 +236,6 @@ function saveLogsDevice(value: string): void {
     /* 忽略：QuotaExceededError、隐私模式等 */
   }
 }
-
-/** 远端设备清单的模块级缓存（复用对比页 useCompareData 的做法：切页重进
- *  不重复请求，新鲜期内直接命中；只存在本窗口内存，不落盘） */
-let deviceListCache: { list: DeviceInfo[]; at: number } | null = null;
-const DEVICE_LIST_FRESH_MS = 60_000;
 
 /** 恢复可见补刷的最小间隔（毫秒）：距上次成功取数不足该值时不补刷——
  *  刚刷过的数据没必要因一次窗口切换再取一轮 */
@@ -384,7 +390,131 @@ function LogsMetrics({
   );
 }
 
+interface SharedSyncState {
+  config: SyncConfig | null;
+  ready: boolean;
+  epoch: number;
+}
+
+/**
+ * 日志页外壳：订阅共享同步配置的 clear / 更新，按身份/失效代数重挂载内容页。
+ * 清空时先收起旧身份内容（行、详情、标签、在途导出一并失效），配置真正
+ * 更新后重建；不轮询、不为订阅额外发起 IPC。同身份刷新不重挂载，避免
+ * 其它页面的正常读取造成重复查询或循环。
+ */
 export function LogsPage() {
+  const [shared, setShared] = useState<SharedSyncState>(() => {
+    const cfg = peekSyncConfigCached();
+    return {
+      config: cfg,
+      ready: cfg != null,
+      epoch: getSyncConfigClearGeneration(),
+    };
+  });
+  const pendingEpochRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const unsubscribe = subscribeSyncConfigCache((event) => {
+      setShared((prev) => {
+        if (event.clearGeneration < prev.epoch) return prev;
+        if (event.status === "ready" && event.config != null) {
+          if (
+            prev.ready &&
+            prev.config === event.config &&
+            prev.epoch === event.clearGeneration
+          ) {
+            return prev;
+          }
+          return {
+            config: event.config,
+            ready: true,
+            epoch: event.clearGeneration,
+          };
+        }
+        if (event.status === "pending") {
+          return {
+            config: null,
+            ready: false,
+            epoch: event.clearGeneration,
+          };
+        }
+        // failed：无有效缓存时按未启用同步降级本机；已有有效缓存的失败
+        // 不会走到该事件，保持当前有效配置。
+        if (prev.ready) return prev;
+        return {
+          config: null,
+          ready: true,
+          epoch: event.clearGeneration,
+        };
+      });
+    });
+    // 补查订阅安装期间的共享缓存变化，避免错过挂载/订阅之间的 clear 或更新。
+    const currentConfig = peekSyncConfigCached();
+    const currentEpoch = getSyncConfigClearGeneration();
+    setShared((prev) => {
+      if (currentConfig != null) {
+        if (
+          prev.ready &&
+          prev.config === currentConfig &&
+          prev.epoch === currentEpoch
+        ) {
+          return prev;
+        }
+        return { config: currentConfig, ready: true, epoch: currentEpoch };
+      }
+      if (currentEpoch !== prev.epoch) {
+        return { config: null, ready: false, epoch: currentEpoch };
+      }
+      return prev;
+    });
+    return unsubscribe;
+  }, []);
+
+  pendingEpochRef.current = shared.ready ? null : shared.epoch;
+  // clear 后若没有别的调用方立即接手读取，则自动发起一轮恢复读取
+  // （仅当仍处于同一 pending 代数且无在途读取时执行一次，不轮询、不重复 IPC）。
+  useEffect(() => {
+    if (shared.ready) return;
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (cancelled) return;
+      if (pendingEpochRef.current !== shared.epoch) return;
+      if (peekSyncConfigCached() != null) return;
+      if (isSyncConfigReadInFlight()) return;
+      void readSyncConfigCached();
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [shared.ready, shared.epoch]);
+
+  const identity = shared.ready ? logsDeviceListIdentity(shared.config) : null;
+  const contentKey = shared.ready
+    ? `${shared.epoch}:${identity ?? "local"}`
+    : `${shared.epoch}:pending`;
+  const retrySyncConfig = () => {
+    if (isSyncConfigReadInFlight() || peekSyncConfigCached() != null) return;
+    void readSyncConfigCached();
+  };
+  return (
+    <LogsPageContent
+      key={contentKey}
+      syncConfig={shared.config}
+      syncReady={shared.ready}
+      onRetryConfig={retrySyncConfig}
+    />
+  );
+}
+
+function LogsPageContent({
+  syncConfig,
+  syncReady,
+  onRetryConfig,
+}: {
+  syncConfig: SyncConfig | null;
+  syncReady: boolean;
+  onRetryConfig: () => void;
+}) {
   const { locale, t } = useI18n();
   const [range, setRange] = useState<LogsRange>("today");
   /** 自定义区间（非空 = 自定义模式，与四档预设互斥：预设档选中时清空） */
@@ -396,27 +526,19 @@ export function LogsPage() {
   /** 设备筛选（all = 全部设备合并 / local = 仅本机 / 具体 id = 只查该远端
    *  设备）：独立偏好（zbar-logs-device），懒初始化只读一次、变更即时写入 */
   const [device, setDevice] = useState<string>(() => loadLogsDevice());
-  /** 远端设备清单（同步启用后拉取；初值取模块缓存，命中时下拉首帧即就绪）。
-   *  加载失败保持空：下拉只留「全部设备 / 本机」两项，不阻塞页面 */
-  const [devices, setDevices] = useState<DeviceInfo[]>(
-    () => deviceListCache?.list ?? []
-  );
-  /** 清单是否成功取到（存量未知设备 id 的回退校正只在成功后判定——
-   *  失败时无从区分「已删除」与「没读到」，保持原选择不误伤） */
-  const [devicesReady, setDevicesReady] = useState(deviceListCache != null);
-  /** 同步配置（null = 尚未读到；读到前范围控件短暂禁用，与总览页同款）。
-   *  初值取两页共享的模块级缓存：总览页已读过时本页首帧即为就绪态，
-   *  不再多等一次 IPC */
-  const [syncConfig, setSyncConfig] = useState<SyncConfig | null>(
-    () => peekSyncConfigCached()
-  );
-  /** 同步配置是否已读毕（成功或失败）：首发射数挂起在它之后——scope 偏好
-   *  可能是「全部设备」（缺省即 all），配置到位前按本机先查一遍再全量重取
-   *  会双取 + 闪数据（总览页 useOverviewData 的反 pattern 注记，同样采用
-   *  「配置与取数并行」规避）。共享缓存命中时初值即为 true（不发 IPC） */
-  const [syncReady, setSyncReady] = useState(
-    () => peekSyncConfigCached() != null
-  );
+  /** 身份隔离的远端设备清单状态（当前身份 + 成功/加载/失败） */
+  const [deviceListState, setDeviceListState] = useState<{
+    identity: string;
+    list: DeviceInfo[];
+    status: "ready" | "loading" | "failed";
+  } | null>(() => {
+    const identity = logsDeviceListIdentity(syncConfig);
+    const list = identity ? cachedLogsDeviceList(identity) : null;
+    return identity && list
+      ? { identity, list, status: "ready" }
+      : null;
+  });
+  const [deviceListRetry, setDeviceListRetry] = useState(0);
   /** 请求页码（1 基，页面语义） */
   const [page, setPage] = useState(1);
   /** 详情抽屉当前行（null = 关闭） */
@@ -427,75 +549,130 @@ export function LogsPage() {
   const [exporting, setExporting] = useState<"csv" | "json" | null>(null);
   /** 导出结果提示（写盘路径 / 失败原因 / 截断说明；null = 不显示） */
   const [exportStatus, setExportStatus] = useState<string | null>(null);
+  const deviceListReqRef = useRef(0);
+  const mountedRef = useRef(true);
+  const exportRunRef = useRef(0);
+  const exportOwnerRef = useRef(0);
+  const exportContextKeyRef = useRef("");
 
-  // 同步配置读一次（走两页共享缓存：总览页已读过则立即 resolve、不发 IPC；
-  // 未命中发 IPC，失败 / 超时按未启用处理并置 ready——口径固定本机，不卡
-  // 骨架）。本页不订阅同步面板的实时变化：开关同步后重进本页，命中缓存时
-  // 按上次配置渲染，下一次总览页取数（refresh 读取）会刷新共享缓存
-  useEffect(() => {
-    let cancelled = false;
-    readSyncConfigCached().then((config) => {
-      if (!cancelled) {
-        setSyncConfig(config);
-        setSyncReady(true);
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
   const syncEnabled = !!syncConfig?.enabled && !!syncConfig.device_token;
-  // 同步未启用时只能看本机口径（远端无从取数）：偏好仍保留，下拉禁用并提示
-  const effectiveDevice = syncEnabled ? device : "local";
-  /** 具体远端设备筛选（null = 全部设备 / 本机口径）；device 参数只在选了
-   *  具体设备时下发——后端该口径下跳过本机拉取、只查该设备 */
-  const selectedDevice =
-    effectiveDevice !== "all" && effectiveDevice !== "local"
-      ? effectiveDevice
+  const deviceListIdentity = logsDeviceListIdentity(syncConfig);
+  const deviceListIdentityRef = useRef(deviceListIdentity);
+  deviceListIdentityRef.current = deviceListIdentity;
+  const currentDeviceListState =
+    syncEnabled && deviceListState?.identity === deviceListIdentity
+      ? deviceListState
       : null;
-  const scope: RequestLogScope =
-    selectedDevice != null || effectiveDevice === "all" ? "all" : "local";
+  const deviceListStatus: LogsDeviceListStatus = syncEnabled
+    ? (currentDeviceListState?.status ?? "idle")
+    : "idle";
+  const devices = currentDeviceListState?.list ?? [];
+  const deviceScope = resolveLogsDeviceScope(
+    syncConfig,
+    device,
+    deviceListStatus,
+    devices
+  );
+  const effectiveDevice = deviceScope.effectiveDevice;
+  /** 具体远端设备筛选（仅当前身份列表验证通过后非空） */
+  const selectedDevice = deviceScope.selectedDevice;
+  const scope: RequestLogScope = deviceScope.scope;
+  /** 具体设备偏好等待列表验证期间挂起所有取数，不先用旧口径查一次 */
+  const dataReady = syncReady && !deviceScope.waitingForDeviceList;
+  const exportContextKey = JSON.stringify([
+    deviceListIdentity,
+    effectiveDevice,
+    selectedDevice,
+    scope,
+    range,
+    customRange?.fromMs ?? null,
+    customRange?.toMs ?? null,
+    source,
+    model,
+    dataReady,
+  ]);
+  exportContextKeyRef.current = exportContextKey;
 
-  // 远端设备清单：同步启用后取一次（模块缓存新鲜期内直接命中、不发请求；
-  // 失败静默不置 ready——下拉只留前两项，也不触发未知 id 回退）。本页不
-  // 订阅实时变化，60 秒新鲜期后重进页面会自动重取
+  // 远端设备清单：按同步身份隔离缓存，60 秒新鲜期内命中复用；失败/超时
+  // 安全降级为无清单（具体设备偏好回本机），手动刷新可重试。
   useEffect(() => {
-    if (!syncEnabled) return;
-    if (
-      deviceListCache &&
-      Date.now() - deviceListCache.at < DEVICE_LIST_FRESH_MS
-    ) {
-      setDevices(deviceListCache.list);
-      setDevicesReady(true);
+    if (!deviceListIdentity) return;
+    const cached = cachedLogsDeviceList(deviceListIdentity);
+    if (cached) {
+      setDeviceListState((previous) =>
+        previous &&
+        previous.identity === deviceListIdentity &&
+        previous.status === "ready" &&
+        previous.list === cached
+          ? previous
+          : { identity: deviceListIdentity, list: cached, status: "ready" }
+      );
       return;
     }
+    const reqId = ++deviceListReqRef.current;
     let cancelled = false;
+    setDeviceListState({
+      identity: deviceListIdentity,
+      list: [],
+      status: "loading",
+    });
+    const timer = window.setTimeout(() => {
+      if (
+        cancelled ||
+        reqId !== deviceListReqRef.current ||
+        deviceListIdentityRef.current !== deviceListIdentity
+      ) {
+        return;
+      }
+      deviceListReqRef.current++;
+      setDeviceListState({
+        identity: deviceListIdentity,
+        list: [],
+        status: "failed",
+      });
+    }, LOGS_DEVICE_LIST_TIMEOUT_MS);
     listRemoteDevices()
       .then((list) => {
-        if (cancelled) return;
-        deviceListCache = { list, at: Date.now() };
-        setDevices(list);
-        setDevicesReady(true);
+        if (
+          cancelled ||
+          reqId !== deviceListReqRef.current ||
+          deviceListIdentityRef.current !== deviceListIdentity
+        ) {
+          return;
+        }
+        window.clearTimeout(timer);
+        storeLogsDeviceList(deviceListIdentity, list);
+        setDeviceListState({ identity: deviceListIdentity, list, status: "ready" });
       })
       .catch(() => {
-        /* 静默：清单读不到不阻塞页面（下拉只留 全部设备 / 本机 两项） */
+        if (
+          cancelled ||
+          reqId !== deviceListReqRef.current ||
+          deviceListIdentityRef.current !== deviceListIdentity
+        ) {
+          return;
+        }
+        window.clearTimeout(timer);
+        setDeviceListState({
+          identity: deviceListIdentity,
+          list: [],
+          status: "failed",
+        });
       });
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
+      deviceListReqRef.current++;
     };
-  }, [syncEnabled]);
+  }, [deviceListIdentity, deviceListRetry]);
 
   // 存量偏好里的设备 id 已不在服务端（设备被删除 / 服务器重置）：回退
-  // 「全部设备」，避免停在永远查不到数据的选项上；清单未成功取到时不校正
-  // （选择保持原样，下拉触发器用 id 前 8 位兜底显示）
+  // 「全部设备」，仅当前身份清单成功确认不存在时触发；失败/超时保留偏好。
   useEffect(() => {
-    if (!devicesReady) return;
-    if (device === "all" || device === "local") return;
-    if (!devices.some((item) => item.device_id === device)) {
-      setDevice("all");
-      saveLogsDevice("all");
-    }
-  }, [devicesReady, devices, device]);
+    if (!deviceScope.fallbackToAll || device === "all") return;
+    setDevice("all");
+    saveLogsDevice("all");
+  }, [deviceScope.fallbackToAll, device]);
 
   const {
     rows,
@@ -516,7 +693,7 @@ export function LogsPage() {
     model,
     scope,
     device: selectedDevice ?? "",
-    ready: syncReady,
+    ready: dataReady,
     page,
   });
 
@@ -552,9 +729,38 @@ export function LogsPage() {
   }
   /** 切换设备筛选：独立偏好（即时持久化），并回第 1 页 */
   function changeDevice(next: string) {
+    if (next !== "all" && next !== "local") {
+      if (
+        !syncEnabled ||
+        !selectableRemoteDevices(devices, syncConfig?.device_id).some(
+          (item) => item.device_id === next
+        )
+      ) {
+        return;
+      }
+    }
     setDevice(next);
     saveLogsDevice(next);
     setPage(1);
+  }
+  /** 手动刷新：设备清单失败/超时后顺带重试清单；正常 all/local 不受影响 */
+  function handleManualRefresh() {
+    if (syncReady && syncConfig == null) onRetryConfig();
+    if (
+      syncEnabled &&
+      deviceListStatus !== "ready" &&
+      deviceListStatus !== "loading"
+    ) {
+      if (deviceListIdentity) {
+        setDeviceListState({
+          identity: deviceListIdentity,
+          list: [],
+          status: "loading",
+        });
+      }
+      setDeviceListRetry((n) => n + 1);
+    }
+    reload();
   }
   function clearModel() {
     setModel("");
@@ -577,9 +783,21 @@ export function LogsPage() {
    * 写盘复用 save_report：落到 ~/.agenthud/reports/ 并打开所在目录。
    */
   async function handleExport(format: "csv" | "json") {
-    if (exporting) return;
+    if (exporting || !dataReady) return;
+    const runId = ++exportRunRef.current;
+    const exportIdentity = deviceListIdentity;
+    const exportKey = exportContextKey;
+    const exportClearGeneration = getSyncConfigClearGeneration();
+    exportOwnerRef.current = runId;
     setExporting(format);
     setExportStatus(null);
+    const isCurrentExport = () =>
+      mountedRef.current &&
+      exportRunRef.current === runId &&
+      exportContextKeyRef.current === exportKey &&
+      deviceListIdentityRef.current === exportIdentity &&
+      getSyncConfigClearGeneration() === exportClearGeneration &&
+      logsDeviceListIdentity(peekSyncConfigCached()) === exportIdentity;
     try {
       const { fromMs, toMs } = customRange ?? rangeWindow(range, Date.now());
       const collected: RequestLogRow[] = [];
@@ -589,6 +807,7 @@ export function LogsPage() {
         collected.length < EXPORT_MAX_ROWS;
         index += 1
       ) {
+        if (!isCurrentExport()) return;
         const result = await getRequestLogs(
           fromMs,
           toMs,
@@ -601,6 +820,7 @@ export function LogsPage() {
             device: selectedDevice ?? "",
           }
         );
+        if (!isCurrentExport()) return;
         totalRows = result.total;
         collected.push(...result.rows);
         if (result.rows.length < EXPORT_PAGE_SIZE) break;
@@ -630,7 +850,9 @@ export function LogsPage() {
               null,
               2
             );
+      if (!isCurrentExport()) return;
       const path = await saveReport(content, `请求日志-${stamp}.${format}`);
+      if (!isCurrentExport()) return;
       const base = t("dashboard.logs.exported", { path });
       setExportStatus(
         truncated
@@ -640,11 +862,31 @@ export function LogsPage() {
           : base
       );
     } catch (e) {
+      if (!isCurrentExport()) return;
       setExportStatus(t("dashboard.logs.exportFailed", { msg: String(e) }));
     } finally {
-      setExporting(null);
+      if (mountedRef.current && exportOwnerRef.current === runId) {
+        exportOwnerRef.current = 0;
+        setExporting(null);
+      }
     }
   }
+
+  // 卸载即作废在途导出；筛选/设备/身份/就绪态变化同样中止旧分页循环，
+  // 不让旧设备继续翻页或把旧口径结果写盘。
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      exportRunRef.current++;
+      exportOwnerRef.current = 0;
+    };
+  }, []);
+  useEffect(() => {
+    exportRunRef.current++;
+    exportOwnerRef.current = 0;
+    setExporting(null);
+  }, [exportContextKey]);
 
   // 页码越界回收：数据变少（刷新 / 清筛选后总条数下降）时把页码收进范围。
   // 判定基于「已生效页码」与已到手的 total，避免用待请求的页码做递归。
@@ -729,12 +971,11 @@ export function LogsPage() {
     [syncConfig, devices, t]
   );
 
-  // 设备下拉：全部设备 / 本机（带设备名）/ 各远端设备（排除本机与零记录
-  // 设备——过滤口径与统计 / 对比 / 报表页的筛选下拉一致，见
-  // selectableRemoteDevices）。选中的具体设备若尚未进清单（清单在取 / 已被
-  // 删除但清单未刷新），先补进选项保证触发器不显示空串（与模型下拉同款先例）
+  // 设备下拉：全部设备 / 本机（带设备名）/ 当前同步身份已验证的远端设备
+  // （排除本机与零记录，见 selectableRemoteDevices）。未验证的旧偏好不补进
+  // 选项，避免显示上一身份的旧设备名/ID。
   const deviceOptions: DropdownOption[] = useMemo(() => {
-    const options: DropdownOption[] = [
+    return [
       { value: "all", label: t("dashboard.overview.scope.all") },
       {
         value: "local",
@@ -749,15 +990,7 @@ export function LogsPage() {
         })
       ),
     ];
-    if (
-      device !== "all" &&
-      device !== "local" &&
-      !options.some((option) => option.value === device)
-    ) {
-      options.push({ value: device, label: deviceLabel(device) });
-    }
-    return options;
-  }, [devices, device, syncConfig, deviceLabel, t]);
+  }, [devices, syncConfig, deviceLabel, t]);
 
   // 来源下拉：全部 + 各来源（显示名与总览页 agentLabel 同一份品牌元数据）
   const sourceOptions: DropdownOption[] = useMemo(
@@ -940,7 +1173,7 @@ export function LogsPage() {
             <button
               type="button"
               className="db-btn"
-              onClick={() => reload()}
+              onClick={handleManualRefresh}
               disabled={loading}
               title={
                 lastUpdatedAt != null
@@ -1001,7 +1234,7 @@ export function LogsPage() {
             ]}
             value=""
             onChange={(next) => void handleExport(next === "json" ? "json" : "csv")}
-            disabled={exporting != null}
+            disabled={exporting != null || !dataReady}
           />
         </div>
       </header>
@@ -1064,7 +1297,7 @@ export function LogsPage() {
             <button
               type="button"
               className="db-btn"
-              onClick={() => reload()}
+              onClick={handleManualRefresh}
               disabled={loading}
             >
               <RefreshIcon className={`h-3.5 w-3.5 ${loading ? "db-spin" : ""}`} />
@@ -1127,7 +1360,7 @@ export function LogsPage() {
               <button
                 type="button"
                 className="db-btn mt-1"
-                onClick={() => reload()}
+                onClick={handleManualRefresh}
               >
                 {t("dashboard.logs.retry")}
               </button>
