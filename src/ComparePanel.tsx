@@ -17,7 +17,6 @@ import {
   getAgentQuotaHistory,
   getCompareTokensForAgent,
   getQuotaHistory,
-  getSyncConfig,
   listAccounts,
   listRemoteDevices,
   remoteSnapshots,
@@ -39,6 +38,12 @@ import { useI18n } from "./i18n";
 import { mergeAgentQuotaSnapshots } from "./agentQuota";
 import { resolveRemoteHourBuckets } from "./merge";
 import { loadCache, saveCache } from "./cache";
+import {
+  canExcludeLocalDevice,
+  compareRemotePlan,
+  isRemoteSyncUsable,
+} from "./dashboard/remoteScope";
+import { readSyncConfigCached } from "./dashboard/syncConfig";
 import { DropdownMenu } from "./DropdownMenu";
 
 interface Props {
@@ -234,6 +239,41 @@ function readCompareCache(scope: string): CompareCacheEntry | null {
   return entry;
 }
 
+/** 只存同步配置的不可逆短指纹，避免把设备令牌写入缓存键/值。 */
+function tokenFingerprint(token: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < token.length; i++) {
+    hash ^= token.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+/** 同一同步服务 + 账号令牌身份；不含本机 device_id，便于保留有效设备缓存。 */
+function syncBaseIdentity(config: SyncConfig | null | undefined): string | null {
+  if (!isRemoteSyncUsable(config)) return null;
+  return `sync|${encodeURIComponent((config?.server_url ?? "").trim())}|${tokenFingerprint(
+    config?.device_token ?? ""
+  )}`;
+}
+
+/** all 缓存还依赖本机 device_id（排除本机口径），缺失/空白时不可用。 */
+function compareAllCacheKey(config: SyncConfig | null | undefined): string | null {
+  if (!canExcludeLocalDevice(config)) return null;
+  const base = syncBaseIdentity(config);
+  if (!base) return null;
+  return `${base}|all|${encodeURIComponent(config?.device_id ?? "")}`;
+}
+
+function compareDeviceCacheKey(
+  config: SyncConfig | null | undefined,
+  deviceId: string
+): string | null {
+  if (deviceId === "all" || deviceId === "local") return null;
+  const base = syncBaseIdentity(config);
+  return base ? `${base}|dev|${encodeURIComponent(deviceId)}` : null;
+}
+
 function writeCompareCache(scope: string, entry: CompareCacheEntry): void {
   const store = loadCache<CompareCacheStore>(COMPARE_CACHE_KEY) ?? {};
   const next = { ...store, [scope]: entry };
@@ -245,6 +285,27 @@ function writeCompareCache(scope: string, entry: CompareCacheEntry): void {
       .forEach((key) => delete next[key]);
   }
   saveCache(COMPARE_CACHE_KEY, next);
+}
+
+function pruneCompareCaches(
+  baseIdentity: string | null,
+  currentAllKey: string | null
+): void {
+  const store = loadCache<CompareCacheStore>(COMPARE_CACHE_KEY);
+  if (!store) return;
+  let changed = false;
+  for (const key of Object.keys(store)) {
+    if (key === "local") continue;
+    const keep =
+      !!baseIdentity &&
+      ((!!currentAllKey && key === currentAllKey) ||
+        key.startsWith(`${baseIdentity}|dev|`));
+    if (!keep) {
+      delete store[key];
+      changed = true;
+    }
+  }
+  if (changed) saveCache(COMPARE_CACHE_KEY, store);
 }
 
 /** 返回 ms 所在自然周（本地时区）的周一 0 点。 */
@@ -335,8 +396,9 @@ export function CompareContent({ agentVisibility }: Props) {
   const [tokensByAgent, setTokensByAgent] = useState<
     Partial<Record<AgentId, WeeklyTokenBucket[]>>
   >({});
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [remoteDegraded, setRemoteDegraded] = useState(false);
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
 
   // 请求序号守卫：load 会被 60s 定时器/筛选变化/手动刷新并发触发，
@@ -347,8 +409,15 @@ export function CompareContent({ agentVisibility }: Props) {
   const [syncConfig, setSyncConfig] = useState<SyncConfig | null>(null);
   const [remoteDevices, setRemoteDevices] = useState<DeviceInfo[]>([]);
   const [deviceFilter, setDeviceFilter] = useState<string>("all");
-  const syncEnabled = !!syncConfig?.enabled && !!syncConfig.device_token;
-  const compareCacheScope = deviceFilter;
+  const syncEnabled = isRemoteSyncUsable(syncConfig);
+  const deviceFilterRef = useRef(deviceFilter);
+  deviceFilterRef.current = deviceFilter;
+  const appliedScopeRef = useRef<string | null>(null);
+  const displayedUseRemoteRef = useRef(false);
+  const devicesKeyRef = useRef("");
+  const devicesBaseRef = useRef<string | null | undefined>(undefined);
+  const deviceReqIdRef = useRef(0);
+  const syncScopeRef = useRef<string | undefined>(undefined);
 
   const hasData =
     series.length > 0 ||
@@ -376,14 +445,7 @@ export function CompareContent({ agentVisibility }: Props) {
     );
   }, []);
 
-  // 页面切换回来或设备筛选变化时先读本地缓存，后台刷新完成后再替换。
-  useEffect(() => {
-    const cached = readCompareCache(compareCacheScope);
-    if (cached) {
-      applyCompareCache(cached);
-      setError(null);
-      return;
-    }
+  const clearCompareData = useCallback(() => {
     setWeekSlots([]);
     setSeries([]);
     setPeaks({});
@@ -391,39 +453,121 @@ export function CompareContent({ agentVisibility }: Props) {
     setTokens([]);
     setTokensByAgent({});
     setSelectedIdx(null);
-  }, [applyCompareCache, compareCacheScope]);
-
-  // 初始读同步配置 + 设备列表
-  useEffect(() => {
-    getSyncConfig()
-      .then((cfg) => {
-        setSyncConfig(cfg);
-        if (cfg.enabled && cfg.device_token) {
-          listRemoteDevices()
-            .then(setRemoteDevices)
-            .catch(() => {});
-        }
-      })
-      .catch(() => {});
   }, []);
 
   const load = useCallback(async () => {
     const reqId = ++loadReqId.current;
     setLoading(true);
     setError(null);
+    let handoff = false;
     try {
-      // 数据来源：all=本地+远端(排除本机)；local=仅本地；具体id=仅远端该设备。
-      // 同步未启用时设备下拉不展示，但 deviceFilter 可能残留具体设备 id，
-      // 强制回退本地数据，避免什么都拉不到。
-      const wantLocal =
-        !syncEnabled || deviceFilter === "all" || deviceFilter === "local";
-      const wantRemote = syncEnabled && deviceFilter !== "local";
+      // 每次加载/刷新都复核同步配置，避免沿用过期的启用状态。
+      const config = await readSyncConfigCached({ refresh: true });
+      if (reqId !== loadReqId.current) return;
+      setSyncConfig(config);
 
+      const baseIdentity = syncBaseIdentity(config);
+      const allKey = compareAllCacheKey(config);
+      const syncScope = `${baseIdentity ?? ""}\0${allKey ?? ""}`;
+      if (syncScopeRef.current !== syncScope) {
+        syncScopeRef.current = syncScope;
+        pruneCompareCaches(baseIdentity, allKey);
+      }
+
+      if (devicesBaseRef.current !== baseIdentity) {
+        devicesBaseRef.current = baseIdentity;
+        deviceReqIdRef.current++;
+        devicesKeyRef.current = "";
+        setRemoteDevices([]);
+      }
+
+      if (baseIdentity && devicesKeyRef.current !== baseIdentity) {
+        const devReqId = ++deviceReqIdRef.current;
+        devicesKeyRef.current = baseIdentity;
+        listRemoteDevices()
+          .then((list) => {
+            if (deviceReqIdRef.current !== devReqId) return;
+            if (devicesBaseRef.current !== baseIdentity) return;
+            setRemoteDevices(list);
+            const activeFilter = deviceFilterRef.current;
+            if (
+              activeFilter !== "all" &&
+              activeFilter !== "local" &&
+              !selectableRemoteDevices(list, config?.device_id).some(
+                (device) => device.device_id === activeFilter
+              )
+            ) {
+              // 新服务没有该手选设备时才回落本机，不能继续套用旧服务选项。
+              loadReqId.current++;
+              clearCompareData();
+              displayedUseRemoteRef.current = false;
+              setRemoteDegraded(false);
+              setLoading(true);
+              setDeviceFilter("local");
+            }
+          })
+          .catch(() => {
+            if (
+              deviceReqIdRef.current === devReqId &&
+              devicesKeyRef.current === baseIdentity
+            ) {
+              // 失败后清掉已加载标记，下一次刷新/定时器会重试。
+              devicesKeyRef.current = "";
+            }
+          });
+      }
+
+      const remotePlan = compareRemotePlan(config, deviceFilter);
+      if (remotePlan.resetToLocal) {
+        // 同步不可用时具体设备筛选安全回落本机。
+        clearCompareData();
+        displayedUseRemoteRef.current = false;
+        setRemoteDegraded(false);
+        setLoading(true);
+        handoff = true;
+        setDeviceFilter("local");
+        return;
+      }
+      const syncUsable = isRemoteSyncUsable(config);
+      const cacheKey =
+        deviceFilter === "local"
+          ? "local"
+          : deviceFilter === "all"
+            ? remotePlan.useRemote
+              ? allKey
+              : null
+            : compareDeviceCacheKey(config, deviceFilter);
+      const cacheSafe = cacheKey !== null;
+      const scopeToken = cacheKey ?? `${baseIdentity ?? ""}\0${deviceFilter}`;
+      if (appliedScopeRef.current !== scopeToken) {
+        appliedScopeRef.current = scopeToken;
+        const cached = cacheKey ? readCompareCache(cacheKey) : null;
+        if (cached) {
+          applyCompareCache(cached);
+          setError(null);
+          displayedUseRemoteRef.current =
+            deviceFilter !== "local" && remotePlan.useRemote;
+        } else {
+          clearCompareData();
+          displayedUseRemoteRef.current = false;
+        }
+      } else if (!cacheSafe && displayedUseRemoteRef.current) {
+        clearCompareData();
+        displayedUseRemoteRef.current = false;
+      }
+
+      // 数据来源：all=本地+远端(排除本机)；local=仅本地；具体id=仅远端该设备。
+      // 同步不可用/无法排除本机时 safe fallback 本机；具体设备由 plan 放行。
+      const wantLocal =
+        !syncUsable || deviceFilter === "all" || deviceFilter === "local";
+      const wantRemote = remotePlan.useRemote;
+      setRemoteDegraded(remotePlan.degraded);
       const snapshotOpts =
-        syncConfig &&
-        (deviceFilter === "all"
-          ? { excludeDevice: syncConfig.device_id }
-          : { devices: deviceFilter });
+        wantRemote && config
+          ? deviceFilter === "all"
+            ? { excludeDevice: config.device_id }
+            : { devices: deviceFilter }
+          : null;
       const enabledAgents = COMPARE_AGENTS.filter(
         (agent) => agentVisibility[agent]
       );
@@ -445,7 +589,7 @@ export function CompareContent({ agentVisibility }: Props) {
           getQuotaHistory(true, fromMs).then((history) => (localHistory = history))
         );
       }
-      if (wantRemote && syncConfig && snapshotOpts) {
+      if (wantRemote && config && snapshotOpts) {
         historyTasks.push(
           remoteSnapshots(fromMs, nowMs, snapshotOpts)
             .then((history) => (remoteHistory = history))
@@ -538,13 +682,13 @@ export function CompareContent({ agentVisibility }: Props) {
         }
       }
 
-      if (wantRemote && syncConfig) {
+      if (wantRemote && config) {
         for (const agent of enabledAgents) {
           const source = AGENT_META[agent].remoteSource;
           if (!source) continue; // 前端未登记远端来源的 agent（Cursor）只按本机口径对比
           const usageOpts =
             deviceFilter === "all"
-              ? { excludeDevice: syncConfig.device_id, source }
+              ? { excludeDevice: config.device_id, source }
               : { devices: deviceFilter, source };
           tasks.push(
             remoteUsage(
@@ -605,18 +749,22 @@ export function CompareContent({ agentVisibility }: Props) {
       setSampleCounts(seriesSampleCounts);
       setTokens(mergedTokens);
       setTokensByAgent(mergedByAgent);
-      writeCompareCache(compareCacheScope, {
-        weeks: slots.map((slot) => ({
-          startMs: slot.startMs,
-          isCurrent: slot.isCurrent,
-        })),
-        series: seriesData.series,
-        peaks: seriesPeaks,
-        sampleCounts: seriesSampleCounts,
-        tokens: mergedTokens,
-        tokensByAgent: mergedByAgent,
-        ts: Date.now(),
-      });
+      displayedUseRemoteRef.current = wantRemote;
+      setRemoteDegraded(remotePlan.degraded);
+      if (cacheKey) {
+        writeCompareCache(cacheKey, {
+          weeks: slots.map((slot) => ({
+            startMs: slot.startMs,
+            isCurrent: slot.isCurrent,
+          })),
+          series: seriesData.series,
+          peaks: seriesPeaks,
+          sampleCounts: seriesSampleCounts,
+          tokens: mergedTokens,
+          tokensByAgent: mergedByAgent,
+          ts: Date.now(),
+        });
+      }
 
       // 仅在用户未选中或选中索引超出新周范围时才落到本周，
       // 否则保持用户选择：60s 自动刷新不应把用户点选的历史周静默跳回
@@ -629,20 +777,29 @@ export function CompareContent({ agentVisibility }: Props) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       // 只有最新请求才允许结束 loading，避免旧请求把新请求的加载态清掉
-      if (reqId === loadReqId.current) setLoading(false);
+      if (!handoff && reqId === loadReqId.current) setLoading(false);
     }
   }, [
     agentVisibility,
-    compareCacheScope,
+    clearCompareData,
     deviceFilter,
-    syncConfig,
-    syncEnabled,
     t,
   ]);
 
   useEffect(() => {
     load();
+    return () => {
+      // 卸载 / 口径切换立即让在途请求失效，禁止 await 后再写状态或缓存。
+      loadReqId.current++;
+    };
   }, [load]);
+
+  useEffect(() => {
+    return () => {
+      deviceReqIdRef.current++;
+      devicesKeyRef.current = "";
+    };
+  }, []);
 
   // 自动刷新 60s（对比页数据变化慢，频率放低）
   useEffect(() => {
@@ -692,6 +849,11 @@ export function CompareContent({ agentVisibility }: Props) {
       </div>
 
       {error && <div className="px-3 pt-2"><AlertBanner>{error}</AlertBanner></div>}
+      {remoteDegraded && !error && (
+        <div className="px-3 pt-2">
+          <div className="db-hintbar">{t("dashboard.compare.remoteDegraded")}</div>
+        </div>
+      )}
 
       {/* 首次加载（无缓存可用）时显示加载占位，避免整块空白 */}
       {!hasData && loading && !error && <LoadingState />}

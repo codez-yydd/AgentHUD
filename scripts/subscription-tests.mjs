@@ -533,12 +533,17 @@ try {
   const day = (total) => new Map([["12-14", { ...overview.emptyDay(), total }]]);
   const original = {
     perAgent: [{ id: "codex", days: day(5) }, { id: "cursor", days: day(91) }],
-    remotePerAgent: [], merged: day(96), cursorByModelByDay: new Map([["12-14", "previous"]]),
+    remotePerAgent: [{ id: "codex", days: day(10) }], merged: day(96),
+    remoteDegraded: true, cursorByModelByDay: new Map([["12-14", "previous"]]),
     quotas: new Map([["codex", { remainingPct: 99 }], ["cursor", { remainingPct: 66 }]]),
     failures: [],
   };
   const ledger = overviewLedger(original);
   assert.equal(ledger.merged.get("12-14").total, 5);
+  assert.deepEqual(ledger.remotePerAgent, []);
+  assert.equal(ledger.remoteDegraded, false);
+  assert.equal(original.remotePerAgent.length, 1);
+  assert.equal(original.remoteDegraded, true);
   assert.equal(ledger.cursorByModelByDay.size, 0);
   assert.equal(ledger.quotas.size, 0);
   assert.equal(original.quotas.size, 2);
@@ -602,6 +607,7 @@ try {
   const previousWindow = globalThis.window;
   const api = await server.ssrLoadModule("/src/api.ts");
   const requests = new Map();
+  const remoteCalls = [];
   const cli = ["codex", "claude", "kimi"];
   try {
     globalThis.window = { __TAURI_INTERNALS__: { invoke: async (command, args) => {
@@ -625,6 +631,16 @@ try {
       if (command === "load_fx_rate") return 7;
       if (command === "get_trend") return [];
       if (command === "get_cursor_usage" || command === "get_cursor_usage_events") return partial;
+      if (command === "remote_usage") {
+        remoteCalls.push(args?.req);
+        return {
+          from_ms: args.req.from_ms,
+          to_ms: args.req.to_ms,
+          overall: { requests: 0, total_tokens: 0 },
+          by_model: [],
+          trend: [],
+        };
+      }
       if (command === "get_agent_quota_history") return cli.map(source => ({
         source, login_period: "current", ts: 10, windows: [{ key: "weekly", used_pct: 25 }],
       }));
@@ -678,6 +694,41 @@ try {
       await fetch(1, 2, "day", { usageOnly: true });
       assert.equal(requests.get("get_" + id + "_usage").usage_only, true);
     }
+
+    // Overview remote gating: all-device mode must not fetch remote when the
+    // local device id cannot be excluded; explicit config/devices remain intact.
+    const syncConfig = {
+      enabled: true,
+      device_token: "token",
+      device_id: "dev-1",
+      server_url: "",
+      device_name: "This Mac",
+    };
+    const runOverview = async (config) => {
+      let result;
+      await loadOverview(Promise.resolve(config), (payload) => {
+        result = payload.data;
+      }, false, new Set());
+      return result;
+    };
+    remoteCalls.length = 0;
+    const missingLocalId = await runOverview({ ...syncConfig, device_id: "   " });
+    assert.equal(remoteCalls.length, 0);
+    assert.equal(missingLocalId.remoteDegraded, true);
+    assert.deepEqual(missingLocalId.remotePerAgent, []);
+    assert.ok(missingLocalId.perAgent.length > 0);
+    remoteCalls.length = 0;
+    const disabledOverview = await runOverview({ ...syncConfig, enabled: false });
+    assert.equal(remoteCalls.length, 0);
+    assert.equal(disabledOverview.remoteDegraded, false);
+    remoteCalls.length = 0;
+    const usableOverview = await runOverview(syncConfig);
+    assert.equal(remoteCalls.length, 7);
+    assert.equal(
+      remoteCalls.every((req) => req.exclude_device === "dev-1" && req.devices === ""),
+      true
+    );
+    assert.equal(usableOverview.remoteDegraded, false);
   } finally {
     if (previousWindow === undefined) delete globalThis.window;
     else globalThis.window = previousWindow;

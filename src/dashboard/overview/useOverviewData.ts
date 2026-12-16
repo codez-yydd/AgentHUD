@@ -83,6 +83,7 @@ import {
   remoteUsage,
 } from "../../api";
 import { remoteSourceOf } from "../compare/model";
+import { compareRemotePlan, isRemoteSyncUsable } from "../remoteScope";
 import {
   peekSyncConfigCached,
   readSyncConfigCached,
@@ -184,21 +185,22 @@ function loadPersistedOverview(): { data: OverviewRaw; at: number } | null {
 }
 
 /** Recompute the combined heatmap as well. Dropping just the Cursor row would
- * still leave the previous account's totals in the summary and chart. */
+ * still leave the previous account's totals in the summary and chart.
+ * 缓存投影同时剥离远端合并与旧降级态：跨页/磁盘旧缓存只能恢复本机口径。 */
 export function overviewLedger(data: OverviewRaw): OverviewRaw {
   const perAgent = data.perAgent.filter(row => row.id !== "cursor");
   return {
     ...data,
     perAgent,
-    remotePerAgent: data.remotePerAgent.filter(row => row.id !== "cursor"),
+    remotePerAgent: [],
     merged: mergeDayMaps(perAgent.map(row => row.days)),
     cursorByModelByDay: new Map(),
     cursorIncomplete: false,
     quotas: new Map(),
     failures: [],
+    remoteDegraded: false,
   };
 }
-
 
 function savePersistedOverview(data: OverviewRaw, at: number): void {
   try {
@@ -731,9 +733,14 @@ export async function loadOverview(
 
   const remoteTask = (async () => {
     const config = await syncPromise;
-    const syncEnabled = !!config?.enabled && !!config.device_token;
-    if (!syncEnabled) return;
-    const excludeDevice = config?.device_id ?? "";
+    const remotePlan = compareRemotePlan(config, "all");
+    if (!remotePlan.useRemote) {
+      state.remotePerAgent = [];
+      state.remoteDegraded = remotePlan.degraded;
+      return;
+    }
+    if (!config) return;
+    const excludeDevice = config.device_id;
     const remoteResults = await Promise.all(
       USAGE_AGENT_IDS.map(async (id) => ({
         id,
@@ -825,7 +832,7 @@ export function useOverviewData(visibility: AgentVisibility, showQuota: boolean)
   // 手动刷新标记：手动刷新永远强制重取（跳过缓存），并让刷新按钮转圈
   const manualRef = useRef(false);
 
-  const syncEnabled = !!syncConfig?.enabled && !!syncConfig.device_token;
+  const syncEnabled = isRemoteSyncUsable(syncConfig);
 
   // 其他桌面端更新价格表后，后端会写回本地并广播；这里递增 nonce 触发
   // 重新取数（概览的花费/趋势依赖 pricing/fxRate 快照）。
