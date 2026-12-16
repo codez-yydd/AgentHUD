@@ -164,7 +164,7 @@ PORT=8080 python3 app.py
 
 ## proto 5：会话 / 项目维度
 
-`POST /sync` 上传的明细 records 每条新增三个可选字段：`session_id`（会话 ID）、`project_key`（归一化后的项目路径键，如 `/users/chacca/code/my-app`，无法归属时为 null）、`project_display`（原始形态路径）。服务端在 `usage_records` 表幂等补列存储（全部可空，不改主键）。**旧客户端（proto 2/3/4）完全不受影响**：不传新字段即照旧落库为 NULL；客户端探测 `/sync` 响应中的 `proto: 5` 后才会启用新字段上传。项目维度数据当前仅落库存储，服务端暂无聚合查询接口（原 `GET /projects` 已随手机端查看功能下线移除）。
+`POST /sync` 上传的明细 records 每条新增三个可选字段：`session_id`（会话 ID）、`project_key`（归一化后的项目路径键，如 `/users/example/code/my-app`，无法归属时为 null）、`project_display`（原始形态路径）。服务端在 `usage_records` 表幂等补列存储（全部可空，不改主键）。**旧客户端（proto 2/3/4）完全不受影响**：不传新字段即照旧落库为 NULL；客户端探测 `/sync` 响应中的 `proto: 5` 后才会启用新字段上传。项目维度数据当前仅落库存储，服务端暂无聚合查询接口（原 `GET /projects` 已随手机端查看功能下线移除）。
 
 ---
 
