@@ -10,7 +10,7 @@ use agenthud_core::pricing::{
 };
 use agenthud_core::usage::{prompt_tokens_of, total_tokens_of};
 use chrono::{Datelike, Local, TimeZone};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -19,15 +19,23 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_TOKENS: i64 = i64::MAX / 4;
-const USAGE_SOURCES: [&str; 6] = ["codex", "claude", "dsh", "opencode", "kimi", "minimaxcode"];
-const USAGE_SOURCE_LIST: &str = "codex, claude, dsh, opencode, kimi, minimaxcode";
+const USAGE_SOURCES: [&str; 7] = [
+    "codex",
+    "claude",
+    "dsh",
+    "opencode",
+    "kimi",
+    "minimaxcode",
+    "copilot",
+];
+const USAGE_SOURCE_LIST: &str = "codex, claude, dsh, opencode, kimi, minimaxcode, copilot";
 
 const GENERAL_HELP: &str = "\
 agenthud-cli — read-only AgentHUD usage cost calculator
 
 USAGE:
   agenthud-cli cost [FILE] [--file FILE] [--jsonl] [--pricing FILE] [--fx RATE]
-  agenthud-cli usage --source codex|claude|dsh|opencode|kimi|minimaxcode --db PATH [--from-ms N] [--to-ms N] [--pricing FILE] [--fx RATE] [--by-model] [--by-day]
+  agenthud-cli usage --source codex|claude|dsh|opencode|kimi|minimaxcode|copilot --db PATH [--from-ms N] [--to-ms N] [--pricing FILE] [--fx RATE] [--by-model] [--by-day]
   agenthud-cli --help
   agenthud-cli cost --help
   agenthud-cli usage --help
@@ -36,8 +44,8 @@ COMMANDS:
   cost    Read one usage JSON object (or JSONL records with --jsonl) from stdin or FILE
           and print estimated cost JSON.
   usage   Read one explicitly supplied, already-imported AgentHUD SQLite database for
-          codex, claude, dsh, opencode, kimi or minimaxcode and print token totals and
-          known-price estimates.
+          codex, claude, dsh, opencode, kimi, minimaxcode or copilot and print token totals
+          and known-price estimates.
 
 No network, credentials, account scan or desktop process is needed. Token prices
 are supplied manually inline or in a read-only --pricing file as USD per 1,000,000
@@ -124,11 +132,11 @@ const USAGE_HELP: &str = "\
 agenthud-cli usage — read-only token/cost summary from an explicitly supplied AgentHUD SQLite
 
 USAGE:
-  agenthud-cli usage --source codex|claude|dsh|opencode|kimi|minimaxcode --db PATH [--from-ms N] [--to-ms N] [--pricing FILE] [--fx RATE] [--by-model] [--by-day]
+  agenthud-cli usage --source codex|claude|dsh|opencode|kimi|minimaxcode|copilot --db PATH [--from-ms N] [--to-ms N] [--pricing FILE] [--fx RATE] [--by-model] [--by-day]
   agenthud-cli usage --help
 
 REQUIRED:
-  --source codex|claude|dsh|opencode|kimi|minimaxcode
+  --source codex|claude|dsh|opencode|kimi|minimaxcode|copilot
                           Which imported AgentHUD derived schema/row semantics to use.
   --db PATH               Existing AgentHUD-imported SQLite database (for example codex.sqlite
                           or claude.sqlite). PATH is used literally, including spaces or special
@@ -183,11 +191,13 @@ TOKEN SEMANTICS (desktop session_inspect semantics):
   row is one record regardless of retry_count; retry_count is never multiplied into tokens or cost.
   input_tokens in the output is prompt-side: for codex, dsh, opencode and minimaxcode (included
   sources) it is raw input + cache write (raw input already includes cache read); for claude and
-  kimi (separate sources) it is non-cache input + cache read + cache write. output_tokens,
-  cache_read_tokens and cache_write_tokens are the clamped column totals and are also reported
-  separately; do not add them to input_tokens again. opencode and minimaxcode always recompute
-  total_tokens as prompt + output because older totals omitted cache writes; for claude, codex,
-  dsh and kimi a positive computed_total_tokens wins, otherwise prompt + output is used.
+  kimi (separate sources) it is non-cache input + cache read + cache write; for copilot it is
+  simply the stored input because Copilot input already includes both cache read and cache write.
+  output_tokens, cache_read_tokens and cache_write_tokens are the clamped column totals and are
+  also reported separately; do not add them to input_tokens again. opencode and minimaxcode always
+  recompute total_tokens as prompt + output because older totals omitted cache writes; for claude,
+  codex, dsh, kimi and copilot a positive computed_total_tokens wins, otherwise prompt + output
+  is used. Copilot reasoning_tokens is already part of output_tokens and is never added again.
   OpenCode and MiniMaxCode reported_cost_usd columns are never read or mixed into cost: costs are
   only estimates from the supplied --pricing table. A 0-token failed row still counts as a record.
   Negative stored counters are normalized to zero before both token totals and pricing (never
@@ -207,8 +217,15 @@ SOURCE IDENTIFICATION (never guessed from file path or row content):
   rejected even when --source names a supported source. Old bare Codex/Claude tables (and an old
   dedupe_key-only Claude table) keep the explicit --source compatibility fallback. Unmarked DSH,
   OpenCode, Kimi or MiniMaxCode tables, and tables with only ambiguous other-source columns and no
-  fixed source index, cannot be identified and are rejected. File name, path and business content
-  are never evidence.
+  fixed source index, cannot be identified and are rejected. Copilot uses its distinct real
+  events table, known events columns, fixed cp_time / cp_session / cp_identity indexes owned by
+  events, and the known usage_total / model_usage views. Those views must match the canonical
+  AgentHUD copilot.sqlite definitions; arbitrary views are rejected. Copilot rows are deduplicated
+  across the whole database by event_key first (owner file=session_id preferred, otherwise the
+  lexicographically smallest file), then legacy=0 and the time window are applied. The fixed query
+  reads events directly and never executes those views. usage_total includes legacy rows while
+  model_usage and this CLI exclude them. Each deduplicated row counts once; requests is ignored.
+  File name, path and business content are never evidence.
 
 OUTPUT:
   JSON: source, currency (USD), records, priced_records, unpriced_records, total_tokens,
@@ -242,7 +259,8 @@ FAILURES:
   are supported. Schema source markers are validated as described above: real Codex / Claude /
   DSH / OpenCode / Kimi / MiniMaxCode tables reject a mismatched --source, conflicting or
   explicit other-source markers fail, legacy unmarked Codex/Claude follow explicit --source, and
-  unmarked DSH/OpenCode/Kimi/MiniMaxCode are rejected.";
+  unmarked DSH/OpenCode/Kimi/MiniMaxCode are rejected. Copilot requires its known events table,
+  owned cp_* indexes, canonical usage_total/model_usage views, and valid deduplicated event rows.";
 
 #[derive(Debug)]
 struct CliError {
@@ -1519,6 +1537,226 @@ fn validate_usage_source_markers(
     )))
 }
 
+const COPILOT_EVENT_COLUMNS: [(&str, &str); 16] = [
+    ("id", "INTEGER"),
+    ("file", "TEXT"),
+    ("event_key", "TEXT"),
+    ("session_id", "TEXT"),
+    ("started_at", "INTEGER"),
+    ("model_id", "TEXT"),
+    ("input_tokens", "INTEGER"),
+    ("output_tokens", "INTEGER"),
+    ("cache_read_input_tokens", "INTEGER"),
+    ("cache_creation_input_tokens", "INTEGER"),
+    ("reasoning_tokens", "INTEGER"),
+    ("computed_total_tokens", "INTEGER"),
+    ("requests", "INTEGER"),
+    ("legacy", "INTEGER"),
+    ("cwd", "TEXT"),
+    ("project_key", "TEXT"),
+];
+
+const COPILOT_VIEWS: [(&str, &str); 2] = [
+    (
+        "usage_total",
+        "CREATE VIEW usage_total AS SELECT e.*, 'github-copilot' AS provider_id, \
+         NULL AS duration_ms FROM events e WHERE e.id = (SELECT c.id FROM events c \
+         WHERE c.event_key=e.event_key ORDER BY (c.file=c.session_id) DESC, c.file LIMIT 1)",
+    ),
+    (
+        "model_usage",
+        "CREATE VIEW model_usage AS SELECT *,id AS rowid FROM usage_total WHERE legacy=0",
+    ),
+];
+
+const COPILOT_INDEXES: [(&str, &[&str]); 3] = [
+    ("cp_time", &["started_at"]),
+    ("cp_session", &["session_id"]),
+    ("cp_identity", &["event_key", "file"]),
+];
+
+fn copilot_view_sql(sql: &str) -> String {
+    let compact: String = sql
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    compact
+        .trim_end_matches(';')
+        .replacen("createviewifnotexists", "createview", 1)
+}
+
+fn copilot_schema_object(
+    conn: &Connection,
+    name: &str,
+) -> Result<Option<(String, String, String)>, CliError> {
+    conn.query_row(
+        "SELECT type, COALESCE(tbl_name,''), COALESCE(sql,'') FROM sqlite_master WHERE name = ?1",
+        rusqlite::params![name],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .optional()
+    .map_err(|_| CliError::data("could not inspect copilot SQLite schema"))
+}
+
+fn copilot_index_columns(conn: &Connection, index: &str) -> Result<Vec<String>, CliError> {
+    let mut stmt = conn
+        .prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")
+        .map_err(|_| CliError::data("could not inspect copilot events indexes"))?;
+    let rows = stmt
+        .query_map(rusqlite::params![index], |row| {
+            Ok(row.get::<_, Option<String>>(0)?.unwrap_or_default())
+        })
+        .map_err(|_| CliError::data("could not inspect copilot events indexes"))?;
+    let mut columns = Vec::new();
+    for column in rows {
+        columns
+            .push(column.map_err(|_| CliError::data("could not inspect copilot events indexes"))?);
+    }
+    Ok(columns)
+}
+
+fn validate_copilot_usage_schema(conn: &Connection) -> Result<(), CliError> {
+    let Some((kind, _, table_sql)) = copilot_schema_object(conn, "events")? else {
+        return Err(CliError::data(
+            "copilot schema is missing the required real events table",
+        ));
+    };
+    if kind != "table" {
+        return Err(CliError::data(
+            "copilot schema events must be a real table, not a view or virtual table",
+        ));
+    }
+    let table_sql: String = table_sql
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if !table_sql.starts_with("createtable") {
+        return Err(CliError::data(
+            "copilot schema events must be an ordinary table, not a virtual table",
+        ));
+    }
+
+    let mut columns = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(events)")
+            .map_err(|_| CliError::data("could not inspect copilot events schema"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?.to_ascii_uppercase(),
+                    row.get::<_, i64>(5)?,
+                ))
+            })
+            .map_err(|_| CliError::data("could not inspect copilot events schema"))?;
+        for column in rows {
+            columns.push(
+                column.map_err(|_| CliError::data("could not inspect copilot events schema"))?,
+            );
+        }
+    }
+    let actual_columns: Vec<(&str, &str)> = columns
+        .iter()
+        .map(|(name, kind, _)| (name.as_str(), kind.as_str()))
+        .collect();
+    if actual_columns != COPILOT_EVENT_COLUMNS {
+        return Err(CliError::data(
+            "copilot events table does not match the known AgentHUD copilot.sqlite columns",
+        ));
+    }
+    if columns[0].2 != 1 || columns[1..].iter().any(|(_, _, pk)| *pk != 0) {
+        return Err(CliError::data(
+            "copilot events table must have id INTEGER PRIMARY KEY and no other primary key columns",
+        ));
+    }
+
+    let mut index_list = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("PRAGMA index_list(events)")
+            .map_err(|_| CliError::data("could not inspect copilot events indexes"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })
+            .map_err(|_| CliError::data("could not inspect copilot events indexes"))?;
+        for row in rows {
+            index_list
+                .push(row.map_err(|_| CliError::data("could not inspect copilot events indexes"))?);
+        }
+    }
+    let mut unique_identity = false;
+    for (name, unique, partial) in &index_list {
+        if *unique != 0 && *partial == 0 {
+            let columns = copilot_index_columns(conn, name)?;
+            if columns == ["file", "event_key"] {
+                unique_identity = true;
+            }
+        }
+    }
+    if !unique_identity {
+        return Err(CliError::data(
+            "copilot events table is missing its UNIQUE(file,event_key) identity constraint",
+        ));
+    }
+
+    for (name, expected) in COPILOT_INDEXES {
+        let Some((kind, table, _)) = copilot_schema_object(conn, name)? else {
+            return Err(CliError::data(format!(
+                "copilot schema is missing required events index {name}"
+            )));
+        };
+        if kind != "index" || table != "events" {
+            return Err(CliError::data(format!(
+                "copilot index {name} must belong to the events table"
+            )));
+        }
+        let Some((_, _, partial)) = index_list.iter().find(|(index, _, _)| index == name) else {
+            return Err(CliError::data(format!(
+                "copilot index {name} is missing from the events index list"
+            )));
+        };
+        if *partial != 0 {
+            return Err(CliError::data(format!(
+                "copilot index {name} must be a non-partial index on events"
+            )));
+        }
+        let columns = copilot_index_columns(conn, name)?;
+        let actual: Vec<&str> = columns.iter().map(String::as_str).collect();
+        if actual != expected {
+            return Err(CliError::data(format!(
+                "copilot index {name} does not match the known events columns"
+            )));
+        }
+    }
+
+    for (name, expected_sql) in COPILOT_VIEWS {
+        let Some((kind, _, sql)) = copilot_schema_object(conn, name)? else {
+            return Err(CliError::data(format!(
+                "copilot schema is missing required view {name}"
+            )));
+        };
+        if kind != "view" {
+            return Err(CliError::data(format!(
+                "copilot schema object {name} must be a view"
+            )));
+        }
+        if copilot_view_sql(&sql) != copilot_view_sql(expected_sql) {
+            return Err(CliError::data(format!(
+                "copilot view {name} does not match the known AgentHUD copilot.sqlite definition"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn query_usage(
     source: &str,
     db: &Path,
@@ -1533,94 +1771,111 @@ fn query_usage(
     let conn = Connection::open(&snapshot.main)
         .map_err(|_| CliError::data("could not open SQLite database snapshot"))?;
 
-    let table_count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'model_usage'",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|_| {
-            CliError::data(
-                "could not inspect SQLite database (unsupported, corrupt or not a database)",
-            )
-        })?;
-    if table_count == 0 {
-        return Err(CliError::data(
-            format!(
-                "SQLite database has no model_usage table; expected an AgentHUD-imported {USAGE_SOURCE_LIST} database"
-            ),
-        ));
-    }
-
-    let mut columns = BTreeSet::new();
-    {
-        let mut stmt = conn
-            .prepare("PRAGMA table_info(model_usage)")
-            .map_err(|_| CliError::data("could not inspect model_usage schema"))?;
-        let rows = stmt
-            .query_map([], |row| row.get::<_, String>(1))
-            .map_err(|_| CliError::data("could not inspect model_usage schema"))?;
-        for column in rows {
-            columns.insert(
-                column.map_err(|_| CliError::data("could not inspect model_usage schema"))?,
-            );
-        }
-    }
-    let mut index_names = Vec::new();
-    {
-        let mut stmt = conn
-            .prepare(
-                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'model_usage'",
-            )
-            .map_err(|_| CliError::data("could not inspect model_usage indexes"))?;
-        let rows = stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(|_| CliError::data("could not inspect model_usage indexes"))?;
-        for name in rows {
-            index_names
-                .push(name.map_err(|_| CliError::data("could not inspect model_usage indexes"))?);
-        }
-    }
-    validate_usage_source_markers(&columns, &index_names, source)?;
-    let required = [
-        "started_at",
-        "model_id",
-        "input_tokens",
-        "output_tokens",
-        "cache_read_input_tokens",
-        "cache_creation_input_tokens",
-        "computed_total_tokens",
-    ];
-    let missing: Vec<&str> = required
-        .iter()
-        .filter(|column| !columns.contains(**column))
-        .copied()
-        .collect();
-    if !missing.is_empty() {
-        return Err(CliError::data(format!(
-            "SQLite model_usage table is missing required column(s): {}",
-            missing.join(", ")
-        )));
-    }
-
-    let mut sql = String::from(
-        "SELECT COALESCE(input_tokens,0), COALESCE(output_tokens,0), \
-         COALESCE(cache_read_input_tokens,0), COALESCE(cache_creation_input_tokens,0), \
-         COALESCE(computed_total_tokens,0), COALESCE(model_id,''), started_at FROM model_usage",
-    );
-    let mut predicates = Vec::new();
     let mut bounds = Vec::new();
+    let mut sql = if source == "copilot" {
+        validate_copilot_usage_schema(&conn)?;
+        // Fixed SQL reproduces model_usage from events directly. It never
+        // executes the externally stored views. Deduplication happens before
+        // legacy and time filters, matching the desktop view definition.
+        String::from(
+            "SELECT COALESCE(e.input_tokens,0), COALESCE(e.output_tokens,0), \
+             COALESCE(e.cache_read_input_tokens,0), COALESCE(e.cache_creation_input_tokens,0), \
+             COALESCE(e.computed_total_tokens,0), COALESCE(e.model_id,''), e.started_at \
+             FROM events e WHERE e.id = (SELECT c.id FROM events c \
+             WHERE c.event_key = e.event_key \
+             ORDER BY (c.file = c.session_id) DESC, c.file LIMIT 1) AND e.legacy = 0",
+        )
+    } else {
+        let table_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'model_usage'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| {
+                CliError::data(
+                    "could not inspect SQLite database (unsupported, corrupt or not a database)",
+                )
+            })?;
+        if table_count == 0 {
+            return Err(CliError::data(format!(
+                "SQLite database has no model_usage table; expected an AgentHUD-imported {USAGE_SOURCE_LIST} database"
+            )));
+        }
+
+        let mut columns = BTreeSet::new();
+        {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(model_usage)")
+                .map_err(|_| CliError::data("could not inspect model_usage schema"))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|_| CliError::data("could not inspect model_usage schema"))?;
+            for column in rows {
+                columns.insert(
+                    column.map_err(|_| CliError::data("could not inspect model_usage schema"))?,
+                );
+            }
+        }
+        let mut index_names = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'model_usage'",
+                )
+                .map_err(|_| CliError::data("could not inspect model_usage indexes"))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|_| CliError::data("could not inspect model_usage indexes"))?;
+            for name in rows {
+                index_names.push(
+                    name.map_err(|_| CliError::data("could not inspect model_usage indexes"))?,
+                );
+            }
+        }
+        validate_usage_source_markers(&columns, &index_names, source)?;
+        let required = [
+            "started_at",
+            "model_id",
+            "input_tokens",
+            "output_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+            "computed_total_tokens",
+        ];
+        let missing: Vec<&str> = required
+            .iter()
+            .filter(|column| !columns.contains(**column))
+            .copied()
+            .collect();
+        if !missing.is_empty() {
+            return Err(CliError::data(format!(
+                "SQLite model_usage table is missing required column(s): {}",
+                missing.join(", ")
+            )));
+        }
+        String::from(
+            "SELECT COALESCE(input_tokens,0), COALESCE(output_tokens,0), \
+             COALESCE(cache_read_input_tokens,0), COALESCE(cache_creation_input_tokens,0), \
+             COALESCE(computed_total_tokens,0), COALESCE(model_id,''), started_at FROM model_usage",
+        )
+    };
+    let field_prefix = if source == "copilot" { "e." } else { "" };
+    let mut clause = if source == "copilot" {
+        " AND "
+    } else {
+        " WHERE "
+    };
     if let Some(from) = from_ms {
         bounds.push(from);
-        predicates.push("started_at >= ?");
+        sql.push_str(clause);
+        sql.push_str(&format!("{field_prefix}started_at >= ?"));
+        clause = " AND ";
     }
     if let Some(to) = to_ms {
         bounds.push(to);
-        predicates.push("started_at < ?");
-    }
-    if !predicates.is_empty() {
-        sql.push_str(" WHERE ");
-        sql.push_str(&predicates.join(" AND "));
+        sql.push_str(clause);
+        sql.push_str(&format!("{field_prefix}started_at < ?"));
     }
     let mut stmt = conn
         .prepare(&sql)
@@ -1709,7 +1964,7 @@ fn run_usage(args: &[String]) -> Result<UsageRun, CliError> {
                 index += 1;
                 let value = args.get(index).ok_or_else(|| {
                     CliError::usage(
-                        "missing codex|claude|dsh|opencode|kimi|minimaxcode after --source",
+                        "missing codex|claude|dsh|opencode|kimi|minimaxcode|copilot after --source",
                     )
                 })?;
                 source = Some(value.clone());
@@ -1843,7 +2098,7 @@ fn run_usage(args: &[String]) -> Result<UsageRun, CliError> {
     }
 
     let source = source.ok_or_else(|| {
-        CliError::usage("missing --source codex|claude|dsh|opencode|kimi|minimaxcode")
+        CliError::usage("missing --source codex|claude|dsh|opencode|kimi|minimaxcode|copilot")
     })?;
     if !USAGE_SOURCES.contains(&source.as_str()) {
         return Err(CliError::usage(format!(

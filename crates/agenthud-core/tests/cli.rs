@@ -234,6 +234,15 @@ fn insert_usage_rows(conn: &Connection, rows: &[UsageFixtureRow]) {
 }
 
 const REAL_USAGE_SOURCES: [&str; 6] = ["codex", "claude", "dsh", "opencode", "kimi", "minimaxcode"];
+const ALL_USAGE_SOURCES: [&str; 7] = [
+    "codex",
+    "claude",
+    "dsh",
+    "opencode",
+    "kimi",
+    "minimaxcode",
+    "copilot",
+];
 const REAL_USAGE_INDEXES: [(&str, &[&str]); 6] = [
     (
         "codex",
@@ -352,6 +361,89 @@ fn create_real_usage_table(conn: &Connection, source: &str) {
         ddl.push_str(&format!("CREATE INDEX {index} ON model_usage({column});"));
     }
     conn.execute_batch(&ddl).expect("create real desktop DDL");
+}
+
+/// The real Copilot SCHEMA shape: a real events table, cp_* indexes owned by
+/// events, and the two canonical views. Copilot rows are queried from events,
+/// never through these views.
+fn create_real_copilot_usage_table(conn: &Connection) {
+    create_copilot_usage_table_with_events_sql(conn, copilot_events_sql());
+}
+
+fn copilot_events_sql() -> &'static str {
+    "CREATE TABLE IF NOT EXISTS events (
+            id INTEGER PRIMARY KEY, file TEXT NOT NULL, event_key TEXT NOT NULL,
+            session_id TEXT NOT NULL, started_at INTEGER NOT NULL, model_id TEXT NOT NULL,
+            input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL,
+            cache_read_input_tokens INTEGER NOT NULL, cache_creation_input_tokens INTEGER NOT NULL,
+            reasoning_tokens INTEGER NOT NULL, computed_total_tokens INTEGER NOT NULL,
+            requests INTEGER NOT NULL, legacy INTEGER NOT NULL, cwd TEXT, project_key TEXT,
+            UNIQUE(file,event_key)
+        )"
+}
+
+fn create_copilot_usage_table_with_events_sql(conn: &Connection, events_sql: &str) {
+    conn.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS files (
+            file TEXT PRIMARY KEY, size INTEGER NOT NULL, modified INTEGER NOT NULL
+        );
+        {events_sql};
+        CREATE INDEX IF NOT EXISTS cp_time ON events(started_at);
+        CREATE INDEX IF NOT EXISTS cp_session ON events(session_id);
+        CREATE INDEX IF NOT EXISTS cp_identity ON events(event_key, file);
+        CREATE VIEW IF NOT EXISTS usage_total AS
+         SELECT e.*, 'github-copilot' AS provider_id, NULL AS duration_ms
+         FROM events e WHERE e.id = (
+            SELECT c.id FROM events c WHERE c.event_key=e.event_key
+            ORDER BY (c.file=c.session_id) DESC, c.file LIMIT 1
+         );
+        CREATE VIEW IF NOT EXISTS model_usage AS
+         SELECT *,id AS rowid FROM usage_total WHERE legacy=0;",
+    ))
+    .expect("create real Copilot schema");
+}
+
+#[derive(Clone, Copy)]
+struct CopilotRow<'a> {
+    file: &'a str,
+    event_key: &'a str,
+    session_id: &'a str,
+    started_at: i64,
+    model_id: &'a str,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
+    reasoning_tokens: i64,
+    computed_total_tokens: i64,
+    requests: i64,
+    legacy: i64,
+}
+
+fn insert_copilot_row(conn: &Connection, row: &CopilotRow<'_>) {
+    conn.execute(
+        "INSERT INTO events (
+            file, event_key, session_id, started_at, model_id, input_tokens, output_tokens,
+            cache_read_input_tokens, cache_creation_input_tokens, reasoning_tokens,
+            computed_total_tokens, requests, legacy, cwd, project_key
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, NULL)",
+        rusqlite::params![
+            row.file,
+            row.event_key,
+            row.session_id,
+            row.started_at,
+            row.model_id,
+            row.input_tokens,
+            row.output_tokens,
+            row.cache_read_tokens,
+            row.cache_write_tokens,
+            row.reasoning_tokens,
+            row.computed_total_tokens,
+            row.requests,
+            row.legacy,
+        ],
+    )
+    .expect("insert synthetic Copilot event");
 }
 
 fn insert_real_usage_row(
@@ -1008,7 +1100,7 @@ fn usage_help_documents_read_only_contract() {
     assert!(output.status.success());
     let text = String::from_utf8_lossy(&output.stdout);
     for phrase in [
-        "--source codex|claude|dsh|opencode|kimi|minimaxcode",
+        "--source codex|claude|dsh|opencode|kimi|minimaxcode|copilot",
         "--db PATH",
         "--from-ms",
         "--to-ms",
@@ -1030,6 +1122,9 @@ fn usage_help_documents_read_only_contract() {
         "no day/model matrix",
         "negative epoch milliseconds",
         "dedupe_key is shared",
+        "Copilot",
+        "usage_total includes legacy",
+        "event_key",
         "reported_cost_usd",
         "minimaxcode",
         "kimi",
@@ -1268,7 +1363,7 @@ fn usage_time_bounds_defaults_missing_pricing_and_bad_inputs() {
     assert!(!invalid_range.status.success());
     assert!(invalid_range.stdout.is_empty());
     for bad_args in [
-        vec!["usage", "--source", "kimi", "--db", &db_arg],
+        vec!["usage", "--source", "zcode", "--db", &db_arg],
         vec!["usage", "--source", "codex"],
         vec![
             "usage",
@@ -1581,24 +1676,48 @@ fn usage_schema_evidence_rejects_mismatched_source_but_legacy_uses_explicit_sour
 }
 
 #[test]
-fn usage_six_real_source_markers_are_exclusive_and_reject_conflicts_and_foreign_sources() {
+fn usage_seven_real_sources_are_exclusive_and_reject_conflicts_and_foreign_sources() {
     let usage_fixture = load_usage_fixture();
     let dir = temp_test_dir("usage-real-markers");
     let row = usage_fixture.cases[0].rows[0].clone();
 
-    for source in REAL_USAGE_SOURCES {
+    for source in ALL_USAGE_SOURCES {
         let db = dir.join(format!("real-{source}.sqlite"));
         let conn = Connection::open(&db).expect("create real-source SQLite");
-        create_real_usage_table(&conn, source);
-        insert_real_usage_row(&conn, source, 1, &row, Some(999.99));
+        if source == "copilot" {
+            create_real_copilot_usage_table(&conn);
+            insert_copilot_row(
+                &conn,
+                &CopilotRow {
+                    file: "owner",
+                    event_key: "real-copilot-row",
+                    session_id: "owner",
+                    started_at: row.started_at,
+                    model_id: &row.model_id,
+                    input_tokens: row.input_tokens,
+                    output_tokens: row.output_tokens,
+                    cache_read_tokens: row.cache_read_tokens,
+                    cache_write_tokens: row.cache_write_tokens,
+                    reasoning_tokens: 0,
+                    computed_total_tokens: row.total_tokens,
+                    requests: 1,
+                    legacy: 0,
+                },
+            );
+        } else {
+            create_real_usage_table(&conn, source);
+            insert_real_usage_row(&conn, source, 1, &row, Some(999.99));
+        }
         drop(conn);
         let db_arg = db.to_string_lossy().into_owned();
-        for requested in REAL_USAGE_SOURCES {
+        for requested in ALL_USAGE_SOURCES {
             let output = run(&["usage", "--source", requested, "--db", &db_arg], None);
             if requested == source {
                 let json = stdout_json(&output);
                 assert_eq!(json["source"], source);
                 assert_eq!(json["records"], 1);
+            } else if requested == "copilot" {
+                assert_failed_clean(&output, &["copilot", "events"]);
             } else {
                 assert_failed_clean(&output, &[source, requested]);
             }
@@ -1667,10 +1786,14 @@ fn usage_six_real_source_markers_are_exclusive_and_reject_conflicts_and_foreign_
 fn usage_empty_old_minimal_and_unmarked_source_limits() {
     let pricing = fixture("pricing.json");
     let dir = temp_test_dir("usage-empty-and-old");
-    for source in REAL_USAGE_SOURCES {
+    for source in ALL_USAGE_SOURCES {
         let db = dir.join(format!("empty-{source}.sqlite"));
         let conn = Connection::open(&db).expect("create empty real-source SQLite");
-        create_real_usage_table(&conn, source);
+        if source == "copilot" {
+            create_real_copilot_usage_table(&conn);
+        } else {
+            create_real_usage_table(&conn, source);
+        }
         drop(conn);
         let db_arg = db.to_string_lossy().into_owned();
         let json = stdout_json(&run(
@@ -1780,6 +1903,8 @@ fn usage_empty_old_minimal_and_unmarked_source_limits() {
         let output = run(&["usage", "--source", source, "--db", &legacy_arg], None);
         assert_failed_clean(&output, &["no recognized source index marker", source]);
     }
+    let output = run(&["usage", "--source", "copilot", "--db", &legacy_arg], None);
+    assert_failed_clean(&output, &["copilot", "events"]);
 
     std::fs::remove_dir_all(&dir).expect("remove empty/old dir");
 }
@@ -2177,6 +2302,438 @@ fn usage_kimi_minimaxcode_and_prior_sources_groups_bounds_pricing_and_reported_c
     }
 
     std::fs::remove_dir_all(&dir).expect("remove six-group dir");
+}
+
+#[test]
+fn usage_copilot_rejects_forged_or_missing_schema_objects() {
+    let dir = temp_test_dir("usage-copilot-structure");
+    let check = |db: &Path, needles: &[&str]| {
+        let arg = db.to_string_lossy().into_owned();
+        let output = run(&["usage", "--source", "copilot", "--db", &arg], None);
+        assert_failed_clean(&output, needles);
+    };
+
+    let missing_events = dir.join("missing-events.sqlite");
+    Connection::open(&missing_events)
+        .expect("create missing-events SQLite")
+        .execute_batch("CREATE TABLE model_usage (started_at INTEGER)")
+        .expect("create unrelated model_usage table");
+    check(&missing_events, &["copilot", "events"]);
+
+    let events_view = dir.join("events-view.sqlite");
+    Connection::open(&events_view)
+        .expect("create events-view SQLite")
+        .execute_batch(
+            "CREATE TABLE backing (id INTEGER PRIMARY KEY);
+             CREATE VIEW events AS SELECT * FROM backing;",
+        )
+        .expect("create forged events view");
+    check(&events_view, &["copilot", "events", "real table"]);
+
+    let wrong_columns = dir.join("wrong-events-columns.sqlite");
+    Connection::open(&wrong_columns)
+        .expect("create wrong-columns SQLite")
+        .execute_batch(
+            "CREATE TABLE events (id INTEGER PRIMARY KEY, started_at INTEGER, model_id TEXT);",
+        )
+        .expect("create incomplete events table");
+    check(&wrong_columns, &["copilot", "events", "columns"]);
+
+    let no_primary_key = dir.join("events-without-primary-key.sqlite");
+    let conn = Connection::open(&no_primary_key).expect("create no-PK SQLite");
+    let sql = copilot_events_sql().replace("id INTEGER PRIMARY KEY", "id INTEGER");
+    create_copilot_usage_table_with_events_sql(&conn, &sql);
+    drop(conn);
+    check(&no_primary_key, &["copilot", "PRIMARY KEY"]);
+
+    let partial_identity = dir.join("partial-identity.sqlite");
+    let conn = Connection::open(&partial_identity).expect("create partial-identity SQLite");
+    let sql = copilot_events_sql()
+        .replace("UNIQUE(file,event_key)", "")
+        .replace("project_key TEXT,", "project_key TEXT");
+    create_copilot_usage_table_with_events_sql(&conn, &sql);
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX copilot_partial_identity
+         ON events(file,event_key) WHERE legacy=0;",
+    )
+    .expect("create partial unique identity index");
+    drop(conn);
+    check(&partial_identity, &["UNIQUE(file,event_key)"]);
+
+    let partial_cp = dir.join("partial-cp-index.sqlite");
+    let conn = Connection::open(&partial_cp).expect("create partial-cp SQLite");
+    create_real_copilot_usage_table(&conn);
+    conn.execute_batch(
+        "DROP INDEX cp_time;
+         CREATE INDEX cp_time ON events(started_at) WHERE legacy=0;",
+    )
+    .expect("replace cp_time with partial index");
+    drop(conn);
+    check(&partial_cp, &["cp_time", "non-partial"]);
+
+    let wrong_owner = dir.join("wrong-index-owner.sqlite");
+    let conn = Connection::open(&wrong_owner).expect("create index-owner SQLite");
+    create_real_copilot_usage_table(&conn);
+    conn.execute_batch(
+        "DROP INDEX cp_session;
+         CREATE TABLE other (id INTEGER);
+         CREATE INDEX cp_session ON other(id);",
+    )
+    .expect("move cp_session to another table");
+    drop(conn);
+    check(&wrong_owner, &["cp_session", "events"]);
+
+    let wrong_index_columns = dir.join("wrong-index-columns.sqlite");
+    let conn = Connection::open(&wrong_index_columns).expect("create index-columns SQLite");
+    create_real_copilot_usage_table(&conn);
+    conn.execute_batch(
+        "DROP INDEX cp_identity;
+         CREATE INDEX cp_identity ON events(file);",
+    )
+    .expect("replace cp_identity columns");
+    drop(conn);
+    check(&wrong_index_columns, &["cp_identity", "columns"]);
+
+    for (view, mutation) in [
+        ("usage_total", "DROP VIEW usage_total;"),
+        ("model_usage", "DROP VIEW model_usage;"),
+    ] {
+        let db = dir.join(format!("missing-{view}.sqlite"));
+        let conn = Connection::open(&db).expect("create missing-view SQLite");
+        create_real_copilot_usage_table(&conn);
+        conn.execute_batch(mutation)
+            .expect("drop required Copilot view");
+        drop(conn);
+        check(&db, &["copilot", view, "view"]);
+    }
+
+    let forged_model = dir.join("forged-model-view.sqlite");
+    let conn = Connection::open(&forged_model).expect("create forged-model SQLite");
+    create_real_copilot_usage_table(&conn);
+    conn.execute_batch(
+        "DROP VIEW model_usage;
+         CREATE VIEW model_usage AS SELECT * FROM events;",
+    )
+    .expect("replace model_usage with forged view");
+    drop(conn);
+    check(&forged_model, &["copilot", "model_usage", "known"]);
+
+    let forged_usage_total = dir.join("forged-total-view.sqlite");
+    let conn = Connection::open(&forged_usage_total).expect("create forged-total SQLite");
+    create_real_copilot_usage_table(&conn);
+    conn.execute_batch(
+        "DROP VIEW model_usage;
+         DROP VIEW usage_total;
+         CREATE VIEW usage_total AS SELECT * FROM events;
+         CREATE VIEW model_usage AS
+          SELECT *,id AS rowid FROM usage_total WHERE legacy=0;",
+    )
+    .expect("replace usage_total with forged view");
+    drop(conn);
+    check(&forged_usage_total, &["copilot", "usage_total", "known"]);
+
+    let virtual_events = dir.join("virtual-events.sqlite");
+    let conn = Connection::open(&virtual_events).expect("create virtual-events SQLite");
+    let virtual_ok = conn
+        .execute_batch(
+            "CREATE VIRTUAL TABLE events USING fts5(
+                id, file, event_key, session_id, started_at, model_id, input_tokens,
+                output_tokens, cache_read_input_tokens, cache_creation_input_tokens,
+                reasoning_tokens, computed_total_tokens, requests, legacy, cwd, project_key
+             );",
+        )
+        .is_ok();
+    drop(conn);
+    assert!(
+        virtual_ok,
+        "bundled SQLite should provide FTS5 for virtual-table rejection"
+    );
+    check(&virtual_events, &["copilot", "ordinary table"]);
+
+    std::fs::remove_dir_all(&dir).expect("remove Copilot structure dir");
+}
+
+#[test]
+fn usage_copilot_dedupes_owner_and_file_globally_before_legacy_and_time_filters() {
+    let dir = temp_test_dir("usage-copilot-dedupe");
+    let db = dir.join("copilot.sqlite");
+    let conn = Connection::open(&db).expect("create Copilot dedupe SQLite");
+    create_real_copilot_usage_table(&conn);
+    let day1 = 1710072000000_i64;
+    let day2 = 1710158400000_i64;
+    for row in [
+        CopilotRow {
+            file: "z-owner",
+            event_key: "k-owner",
+            session_id: "z-owner",
+            started_at: day1,
+            model_id: "gpt-codex",
+            input_tokens: 100,
+            output_tokens: 10,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            computed_total_tokens: 110,
+            requests: 3,
+            legacy: 0,
+        },
+        CopilotRow {
+            file: "a-copy",
+            event_key: "k-owner",
+            session_id: "other",
+            started_at: day2,
+            model_id: "unknown-model",
+            input_tokens: 999,
+            output_tokens: 999,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            computed_total_tokens: 1998,
+            requests: 99,
+            legacy: 0,
+        },
+        CopilotRow {
+            file: "z-replica",
+            event_key: "k-lex",
+            session_id: "other",
+            started_at: day2,
+            model_id: "gpt-codex",
+            input_tokens: 1000,
+            output_tokens: 100,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            computed_total_tokens: 1100,
+            requests: 4,
+            legacy: 0,
+        },
+        CopilotRow {
+            file: "a-replica",
+            event_key: "k-lex",
+            session_id: "other",
+            started_at: day1,
+            model_id: "gpt-codex",
+            input_tokens: 200,
+            output_tokens: 20,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            computed_total_tokens: 220,
+            requests: 5,
+            legacy: 0,
+        },
+        CopilotRow {
+            file: "legacy-owner",
+            event_key: "k-legacy",
+            session_id: "legacy-owner",
+            started_at: day1,
+            model_id: "gpt-codex",
+            input_tokens: 300,
+            output_tokens: 30,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            computed_total_tokens: 330,
+            requests: 1,
+            legacy: 1,
+        },
+        CopilotRow {
+            file: "a-legacy-copy",
+            event_key: "k-legacy",
+            session_id: "other",
+            started_at: day2,
+            model_id: "gpt-codex",
+            input_tokens: 400,
+            output_tokens: 40,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            computed_total_tokens: 440,
+            requests: 1,
+            legacy: 0,
+        },
+    ] {
+        insert_copilot_row(&conn, &row);
+    }
+    drop(conn);
+    let db_arg = db.to_string_lossy().into_owned();
+
+    let full = stdout_json(&run(
+        &["usage", "--source", "copilot", "--db", &db_arg],
+        None,
+    ));
+    assert_eq!(full["records"], 2, "owner/file dedupe once per event_key");
+    assert_eq!(full["total_tokens"], 330, "legacy owner shadows its copy");
+    assert_eq!(full["input_tokens"], 300);
+    assert_eq!(full["output_tokens"], 30);
+    assert_eq!(full["cache_read_tokens"], 0);
+    assert_eq!(full["cache_write_tokens"], 0);
+    assert_eq!(full["total"], Value::Null);
+
+    let day1_only = stdout_json(&run(
+        &[
+            "usage",
+            "--source",
+            "copilot",
+            "--db",
+            &db_arg,
+            "--from-ms",
+            "1710072000000",
+            "--to-ms",
+            "1710158400000",
+        ],
+        None,
+    ));
+    assert_eq!(day1_only["records"], 2);
+    assert_eq!(day1_only["total_tokens"], 330);
+
+    let day2_only = stdout_json(&run(
+        &[
+            "usage",
+            "--source",
+            "copilot",
+            "--db",
+            &db_arg,
+            "--from-ms",
+            "1710158400000",
+            "--to-ms",
+            "1710244800000",
+            "--by-model",
+            "--by-day",
+        ],
+        None,
+    ));
+    assert_eq!(
+        day2_only["records"], 0,
+        "replicas are not selected after dedupe"
+    );
+    assert_eq!(day2_only["total_tokens"], 0);
+    assert_eq!(day2_only["models"], serde_json::json!([]));
+    assert_eq!(day2_only["days"], serde_json::json!([]));
+
+    std::fs::remove_dir_all(&dir).expect("remove Copilot dedupe dir");
+}
+
+#[cfg(unix)]
+#[test]
+fn usage_copilot_groups_bounds_pricing_parts_and_zero_price() {
+    let pricing = fixture("pricing.json");
+    let dir = temp_test_dir("usage-copilot-groups");
+    let db = dir.join("copilot.sqlite");
+    let conn = Connection::open(&db).expect("create Copilot grouped SQLite");
+    create_real_copilot_usage_table(&conn);
+    insert_copilot_row(
+        &conn,
+        &CopilotRow {
+            file: "owner-a",
+            event_key: "k1",
+            session_id: "owner-a",
+            started_at: 1710072000000,
+            model_id: "gpt-codex",
+            input_tokens: 1000,
+            output_tokens: 200,
+            cache_read_tokens: 300,
+            cache_write_tokens: 100,
+            reasoning_tokens: 50,
+            computed_total_tokens: 1200,
+            requests: 4,
+            legacy: 0,
+        },
+    );
+    insert_copilot_row(
+        &conn,
+        &CopilotRow {
+            file: "replica-a",
+            event_key: "k1",
+            session_id: "other",
+            started_at: 1710158400000,
+            model_id: "unknown-model",
+            input_tokens: 999,
+            output_tokens: 999,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            computed_total_tokens: 1998,
+            requests: 99,
+            legacy: 0,
+        },
+    );
+    insert_copilot_row(
+        &conn,
+        &CopilotRow {
+            file: "owner-b",
+            event_key: "k2",
+            session_id: "owner-b",
+            started_at: 1710158400000,
+            model_id: "free-synthetic",
+            input_tokens: 40,
+            output_tokens: 5,
+            cache_read_tokens: 10,
+            cache_write_tokens: 5,
+            reasoning_tokens: 3,
+            computed_total_tokens: 45,
+            requests: 2,
+            legacy: 0,
+        },
+    );
+    drop(conn);
+    let db_arg = db.to_string_lossy().into_owned();
+    let parts = [0.0012, 0.00015, 0.0002, 0.002];
+    let cny_parts = [0.00864, 0.00108, 0.00144, 0.0144];
+    let first = ScopeExpect {
+        records: 1,
+        priced: 1,
+        unpriced: 0,
+        total_tokens: 1200,
+        input: 1000,
+        output: 200,
+        read: 300,
+        write: 100,
+        total: Some(0.00355),
+        parts,
+        cny_total: Some(0.02556),
+        cny_parts,
+    };
+    let second = ScopeExpect {
+        records: 1,
+        priced: 1,
+        unpriced: 0,
+        total_tokens: 45,
+        input: 40,
+        output: 5,
+        read: 10,
+        write: 5,
+        total: Some(0.0),
+        parts: [0.0; 4],
+        cny_total: Some(0.0),
+        cny_parts: [0.0; 4],
+    };
+    assert_grouped_case(
+        "copilot",
+        &db_arg,
+        &pricing,
+        ScopeExpect {
+            records: 2,
+            priced: 2,
+            unpriced: 0,
+            total_tokens: 1245,
+            input: 1040,
+            output: 205,
+            read: 310,
+            write: 105,
+            total: Some(0.00355),
+            parts,
+            cny_total: Some(0.02556),
+            cny_parts,
+        },
+        &[
+            ("gpt-codex", first, Some(1.0)),
+            ("free-synthetic", second, Some(0.0)),
+        ],
+        &[("2024-03-10", first), ("2024-03-11", second)],
+    );
+
+    std::fs::remove_dir_all(&dir).expect("remove Copilot grouped dir");
 }
 
 #[test]
