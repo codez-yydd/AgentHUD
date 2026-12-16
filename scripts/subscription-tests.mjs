@@ -552,6 +552,91 @@ try {
   const local = new Map([["cursor", day(91)], ["codex", day(5)]]);
   assert.deepEqual([...reusableLocalTotals(local).keys()], ["codex"]);
   assert.equal(local.size, 2);
+  // Cold-start cache projection: old all-device merged entries must never be
+  // restored as local/known-device cache, while local and explicit device
+  // entries stay available.
+  const {
+    withoutAllScopedCacheEntries,
+    waitForSyncConfig,
+    normalizeDeviceFilterForConfig,
+    SYNC_CONFIG_TIMEOUT_MS,
+  } = await server.ssrLoadModule("/src/DataCache.tsx");
+  const persistedCaches = {
+    "all|today": { ts: 1 },
+    "all|custom:2026-01-01~2026-01-02": { ts: 2 },
+    "local|today": { ts: 3 },
+    "dev-2|today": { ts: 4 },
+  };
+  const localCaches = withoutAllScopedCacheEntries(persistedCaches);
+  assert.deepEqual(Object.keys(localCaches).sort(), ["dev-2|today", "local|today"]);
+  assert.equal(Object.keys(persistedCaches).length, 4);
+  assert.equal(withoutAllScopedCacheEntries(localCaches), localCaches);
+  assert.equal(SYNC_CONFIG_TIMEOUT_MS, 5_000);
+  const validSync = {
+    enabled: true, device_token: "token", device_id: "self-device",
+  };
+  assert.equal(normalizeDeviceFilterForConfig(null, "dev2"), "local");
+  assert.equal(
+    normalizeDeviceFilterForConfig({ ...validSync, enabled: false }, "dev2"),
+    "local"
+  );
+  assert.equal(
+    normalizeDeviceFilterForConfig({ ...validSync, device_id: "" }, "dev2"),
+    "dev2",
+    "an explicit remote device must work even when the local device ID is missing"
+  );
+  assert.equal(
+    normalizeDeviceFilterForConfig({ ...validSync, device_id: "   " }, "all"),
+    "all"
+  );
+  assert.equal(normalizeDeviceFilterForConfig(validSync, "dev2"), "dev2");
+  assert.equal(normalizeDeviceFilterForConfig(validSync, "local"), "local");
+  // Pending sync config must fall back to local after the timeout and ignore
+  // late resolution; unmount cancellation must stop the callback.
+  let timeoutCalls = 0;
+  let timeoutResult = "unset";
+  let resolveLateConfig;
+  const lateConfigPromise = new Promise((resolve) => {
+    resolveLateConfig = resolve;
+  });
+  waitForSyncConfig(
+    () => lateConfigPromise,
+    (config) => {
+      timeoutCalls += 1;
+      timeoutResult = config;
+    },
+    10
+  );
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(timeoutCalls, 1);
+  assert.equal(timeoutResult, null);
+  resolveLateConfig(validSync);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(timeoutCalls, 1, "late sync config must be ignored after timeout");
+  assert.equal(timeoutResult, null);
+  let cancelledCalls = 0;
+  const cancelPending = waitForSyncConfig(
+    () => new Promise(() => {}),
+    () => {
+      cancelledCalls += 1;
+    },
+    10
+  );
+  cancelPending();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(cancelledCalls, 0, "unmounted sync config wait must not call back");
+  let failureResult = "unset";
+  const cancelFailed = waitForSyncConfig(
+    () => Promise.reject(new Error("sync config unavailable")),
+    (config) => {
+      failureResult = config;
+    },
+    1000
+  );
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(failureResult, null);
+  cancelFailed();
 
   // Cursor events are daily. They must work without a plan or any other agent,
   // and must never be restored from an old account's persisted report.
