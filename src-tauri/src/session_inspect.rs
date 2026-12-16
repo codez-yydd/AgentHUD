@@ -54,6 +54,44 @@ const MAX_CONTEXT_POINTS: usize = 600;
 const COMPACT_DROP_RATIO: f64 = 0.45;
 const COMPACT_MIN_TOKENS: i64 = 10_000;
 
+/// One USD/CNY pair for a cost component. `cny` is filled from the same fx
+/// used for the existing TaskModel totals after all rows are aggregated.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct TaskCostAmount {
+    pub usd: f64,
+    pub cny: f64,
+}
+
+/// Four-estimate split of the known local-price cost for full-window rows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct TaskCostBreakdown {
+    pub non_cache_input: TaskCostAmount,
+    pub cache_read: TaskCostAmount,
+    pub cache_write: TaskCostAmount,
+    pub output: TaskCostAmount,
+}
+
+impl TaskCostBreakdown {
+    fn add(&mut self, parts: crate::pricing::PriceCostParts) {
+        self.non_cache_input.usd += parts.non_cache_input;
+        self.cache_read.usd += parts.cache_read;
+        self.cache_write.usd += parts.cache_write;
+        self.output.usd += parts.output;
+    }
+
+    fn apply_fx(&mut self, fx: f64) {
+        for part in [
+            &mut self.non_cache_input,
+            &mut self.cache_read,
+            &mut self.cache_write,
+            &mut self.output,
+        ] {
+            part.cny = part.usd * fx;
+        }
+    }
+
+}
+
 /// Full-window totals, calculated before the 100-row preview limit. Retry
 /// counts are metadata, not additional billable rows.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -65,6 +103,10 @@ pub struct TaskModel {
     pub cost_cny: f64,
     pub unpriced_requests: i64,
     pub retries: i64,
+    /// `None` when no row in this model had a local price (or IPC predates the
+    /// field); an explicitly zero-priced model is `Some` with zero amounts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_breakdown: Option<TaskCostBreakdown>,
 }
 
 /// 一个会话的账本行（一次会话 = 同来源同 session_id 的全部请求）
@@ -269,10 +311,15 @@ fn aggregate(
             prompt.saturating_add(row.output_tokens.max(0))
         };
         agg.total_tokens += tokens;
-        let cost = crate::priced_cost_for_source(row, pricing, &row.source);
+        let priced = crate::priced_cost_parts_for_source(row, pricing, &row.source);
+        let (cost, parts) = match priced {
+            Some((total, parts)) => (Some(total), Some(parts)),
+            None => (None, None),
+        };
         let unpriced = i64::from(tokens > 0 && cost.is_none());
+        let cost_usd = cost.unwrap_or_default();
         agg.unpriced_requests += unpriced;
-        agg.cost_usd += cost.unwrap_or_default();
+        agg.cost_usd += cost_usd;
         if task {
             let model = models
                 .entry(row.model_id.as_str())
@@ -282,10 +329,16 @@ fn aggregate(
                 });
             model.requests += 1;
             model.total_tokens += tokens;
-            model.cost_usd += cost.unwrap_or_default();
+            model.cost_usd += cost_usd;
             model.cost_cny = model.cost_usd * fx;
             model.unpriced_requests += unpriced;
             model.retries += row.retry_count.max(0);
+            if let Some(parts) = parts {
+                model
+                    .cost_breakdown
+                    .get_or_insert_with(TaskCostBreakdown::default)
+                    .add(parts);
+            }
         }
         agg.last_at = agg.last_at.max(row.started_at);
         // Background title generation counts towards cost, never context.
@@ -333,6 +386,11 @@ fn aggregate(
         }
     }
     let hit_denominator = agg.input_tokens;
+    for model in models.values_mut() {
+        if let Some(breakdown) = model.cost_breakdown.as_mut() {
+            breakdown.apply_fx(fx);
+        }
+    }
     LiveSession {
         source: source.to_string(),
         session_id: session_id.to_string(),
@@ -710,6 +768,21 @@ mod tests {
         )
     }
 
+    fn close(actual: f64, expected: f64) {
+        let scale = actual.abs().max(expected.abs()).max(1e-12);
+        assert!(
+            (actual - expected).abs() <= 1e-12 * scale,
+            "{actual} != {expected}"
+        );
+    }
+
+    fn breakdown_total(parts: &TaskCostBreakdown) -> f64 {
+        parts.non_cache_input.usd
+            + parts.cache_read.usd
+            + parts.cache_write.usd
+            + parts.output.usd
+    }
+
     #[test]
     fn task_breakdown_covers_full_window_and_preserves_missing_price() {
         let mut rows: Vec<_> = (0..101)
@@ -744,10 +817,210 @@ mod tests {
         assert_eq!((m.requests, m.retries, m.total_tokens), (99, 3, 990_000));
         assert!((m.cost_usd - 1.98).abs() < 1e-9);
         assert!((m.cost_cny - s.cost_cny).abs() < 1e-9);
+        let breakdown = m.cost_breakdown.as_ref().expect("priced task model has parts");
+        close(breakdown.non_cache_input.usd, 1.98);
+        close(breakdown.cache_read.usd, 0.0);
+        close(breakdown.cache_write.usd, 0.0);
+        close(breakdown.output.usd, 0.0);
+        close(breakdown.non_cache_input.cny, 1.98 * 7.0);
+        close(breakdown.non_cache_input.usd + breakdown.cache_read.usd
+            + breakdown.cache_write.usd + breakdown.output.usd, m.cost_usd);
+        let free = &s.task_models[1];
+        assert_eq!(free.cost_breakdown, Some(TaskCostBreakdown::default()));
+        assert_eq!(free.unpriced_requests, 0, "zero price is known, not missing");
         assert_eq!(s.task_models[1].unpriced_requests, 0);
+        assert!(s.task_models[2].cost_breakdown.is_none());
         assert_eq!(s.task_models[2].unpriced_requests, 1);
         assert_eq!(s.unpriced_requests, 1);
+        let unknown_json = serde_json::to_value(&s.task_models[2]).unwrap();
+        assert!(unknown_json.get("cost_breakdown").is_none());
         assert!(aggregate_rows("claude", rows).task_models.is_empty());
+    }
+
+    #[test]
+    fn task_cost_parts_cover_full_window_models_and_cache_zero_tiny_retries() {
+        let mut rows: Vec<_> = (0..101)
+            .map(|i| {
+                let mut row = make_session_row("codex", i, 1000, 800, 100, 200);
+                row.model_id = "gpt-codex".into();
+                row.total_tokens = 1300;
+                if i == 0 {
+                    row.retry_count = 4;
+                }
+                row
+            })
+            .collect();
+        let mut free = make_session_row("codex", 1000, 500, 0, 0, 0);
+        free.model_id = "free".into();
+        free.total_tokens = 500;
+        rows.push(free);
+        let mut unknown = make_session_row("codex", 1001, 500, 0, 0, 0);
+        unknown.model_id = "unknown".into();
+        unknown.total_tokens = 500;
+        rows.push(unknown);
+        let mut tiny = make_session_row("codex", 1002, 1, 0, 0, 0);
+        tiny.model_id = "tiny".into();
+        tiny.total_tokens = 1;
+        rows.push(tiny);
+        let mut legacy = make_session_row("codex", 1003, 300, 0, 0, 100);
+        legacy.model_id = "legacy".into();
+        legacy.total_tokens = 400;
+        rows.push(legacy);
+        let prices = BTreeMap::from([
+            (
+                "gpt-codex".into(),
+                ModelPrice {
+                    input: 2.0,
+                    output: 10.0,
+                    cache_read: 0.5,
+                    cache_write: None,
+                },
+            ),
+            ("free".into(), ModelPrice::default()),
+            (
+                "tiny".into(),
+                ModelPrice {
+                    input: 0.000001,
+                    output: 0.000002,
+                    cache_read: 0.0,
+                    cache_write: None,
+                },
+            ),
+            (
+                "legacy".into(),
+                ModelPrice {
+                    input: 1.0,
+                    output: 2.0,
+                    cache_read: 0.0,
+                    cache_write: None,
+                },
+            ),
+        ]);
+        let session = aggregate(
+            "codex",
+            "demo",
+            &rows,
+            &prices,
+            7.0,
+            2_000,
+            &Default::default(),
+            true,
+        );
+        let find = |id: &str| {
+            session
+                .task_models
+                .iter()
+                .find(|model| model.model_id == id)
+                .unwrap()
+        };
+        assert_eq!(session.recent_requests.len(), 100);
+        assert_eq!(session.task_models.len(), 5);
+        let gpt = find("gpt-codex");
+        assert_eq!((gpt.requests, gpt.retries, gpt.unpriced_requests), (101, 4, 0));
+        let b = gpt.cost_breakdown.as_ref().expect("codex priced parts");
+        close(b.non_cache_input.usd, 101.0 * 100.0 * 2.0 / 1_000_000.0);
+        close(b.cache_read.usd, 101.0 * 800.0 * 0.5 / 1_000_000.0);
+        close(b.cache_write.usd, 101.0 * 100.0 * 2.0 / 1_000_000.0);
+        close(b.output.usd, 101.0 * 200.0 * 10.0 / 1_000_000.0);
+        close(breakdown_total(b), gpt.cost_usd);
+        close(gpt.cost_usd, 0.2828);
+        close(gpt.cost_cny, 0.2828 * 7.0);
+        close(b.non_cache_input.cny, b.non_cache_input.usd * 7.0);
+
+        let free = find("free");
+        assert_eq!(free.cost_breakdown, Some(TaskCostBreakdown::default()));
+        assert_eq!(free.unpriced_requests, 0);
+        let free_json = serde_json::to_value(free).unwrap();
+        assert_eq!(free_json["cost_breakdown"]["cache_read"]["usd"], 0.0);
+        let unknown = find("unknown");
+        assert!(unknown.cost_breakdown.is_none());
+        assert_eq!(unknown.unpriced_requests, 1);
+
+        let tiny = find("tiny");
+        assert_eq!(tiny.unpriced_requests, 0);
+        let tb = tiny.cost_breakdown.as_ref().expect("tiny priced parts");
+        assert!(tb.non_cache_input.usd > 0.0);
+        close(tb.non_cache_input.usd, 1.0 * 0.000001 / 1_000_000.0);
+        close(breakdown_total(tb), tiny.cost_usd);
+        let legacy = find("legacy");
+        let lb = legacy.cost_breakdown.as_ref().expect("legacy priced parts");
+        close(lb.non_cache_input.usd, 300.0 / 1_000_000.0);
+        close(lb.output.usd, 100.0 * 2.0 / 1_000_000.0);
+        assert_eq!(lb.cache_read.usd, 0.0);
+        assert_eq!(lb.cache_write.usd, 0.0);
+        close(breakdown_total(lb), legacy.cost_usd);
+        assert_eq!(session.unpriced_requests, 1);
+    }
+
+    #[test]
+    fn claude_task_parts_handle_separate_explicit_derived_cache_write_and_fx() {
+        let mut row1 = make_session_row("claude", 1, 1000, 100, 50, 200);
+        row1.model_id = "sonnet".into();
+        row1.total_tokens = 1350; // derived cache write = 1350-1000-200-100 = 50
+        let mut row2 = make_session_row("claude", 2, 100, 20, 30, 50);
+        row2.model_id = "sonnet".into();
+        row2.total_tokens = 150; // derived 0, explicit 30 wins
+        let mut separate = make_session_row("claude", 3, 500, 400, 30, 100);
+        separate.model_id = "opus".into();
+        separate.total_tokens = 1050; // derived 50 > explicit 30
+        let prices = BTreeMap::from([
+            (
+                "sonnet".into(),
+                ModelPrice {
+                    input: 2.0,
+                    output: 10.0,
+                    cache_read: 0.5,
+                    cache_write: None,
+                },
+            ),
+            (
+                "opus".into(),
+                ModelPrice {
+                    input: 3.0,
+                    output: 15.0,
+                    cache_read: 0.3,
+                    cache_write: Some(3.75),
+                },
+            ),
+        ]);
+        let session = aggregate(
+            "claude",
+            "demo",
+            &[row1, row2, separate],
+            &prices,
+            7.5,
+            1_000,
+            &Default::default(),
+            true,
+        );
+        let find = |id: &str| {
+            session
+                .task_models
+                .iter()
+                .find(|model| model.model_id == id)
+                .unwrap()
+        };
+        let sonnet = find("sonnet");
+        assert_eq!(sonnet.requests, 2);
+        let b = sonnet.cost_breakdown.as_ref().expect("sonnet parts");
+        close(b.non_cache_input.usd, 0.0022);
+        close(b.cache_read.usd, 0.00006);
+        close(b.cache_write.usd, 0.00016);
+        close(b.output.usd, 0.0025);
+        close(breakdown_total(b), sonnet.cost_usd);
+        close(sonnet.cost_usd, 0.00492);
+        close(sonnet.cost_cny, 0.00492 * 7.5);
+        close(b.output.cny, 0.0025 * 7.5);
+
+        let opus = find("opus");
+        let ob = opus.cost_breakdown.as_ref().expect("opus parts");
+        close(ob.non_cache_input.usd, 0.0015);
+        close(ob.cache_read.usd, 0.00012);
+        close(ob.cache_write.usd, 0.0001875);
+        close(ob.output.usd, 0.0015);
+        close(breakdown_total(ob), opus.cost_usd);
+        close(opus.cost_usd, 0.0033075);
+        close(ob.cache_write.cny, 0.0001875 * 7.5);
     }
 
     #[test]

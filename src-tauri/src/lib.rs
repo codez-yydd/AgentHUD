@@ -175,10 +175,20 @@ pub(crate) fn priced_cost_for_source<B: Billable>(
     map: &BTreeMap<String, ModelPrice>,
     source: &str,
 ) -> Option<f64> {
+    priced_cost_parts_for_source(s, map, source).map(|(total, _)| total)
+}
+
+/// Same resolved price as `priced_cost_for_source`, plus its four USD cost parts.
+/// Unknown model prices remain `None`; an explicitly zero-priced model is `Some(0)`.
+pub(crate) fn priced_cost_parts_for_source<B: Billable>(
+    s: &B,
+    map: &BTreeMap<String, ModelPrice>,
+    source: &str,
+) -> Option<(f64, pricing::PriceCostParts)> {
     let separate = matches!(source, "claude" | "kimi");
-    // 计费公式本体在 pricing::price_cost（与「等价花费」共用同一份，避免两处算歪）
+    // 计费公式本体与分项都来自 pricing::price_cost_and_parts（同一组权重）。
     let lookup = |p: &ModelPrice| {
-        pricing::price_cost(
+        pricing::price_cost_and_parts(
             separate,
             p,
             s.input_tokens(),

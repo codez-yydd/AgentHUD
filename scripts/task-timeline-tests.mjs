@@ -124,9 +124,10 @@ try {
   assert.equal(checked.match(/db-codex-quota__trial/g)?.length, 1);
   assert.match(checked, /1[.,]25/);
 
-  const model = (model_id, requests, cost_usd, unpriced_requests = 0) => ({
+  const model = (model_id, requests, cost_usd, unpriced_requests = 0, cost_breakdown) => ({
     model_id, requests, total_tokens: requests * 200, cost_usd, cost_cny: cost_usd * 7,
     retries: 0, unpriced_requests,
+    ...(cost_breakdown ? { cost_breakdown } : {}),
   });
   assert.equal(taskCosts(codex), null);
   root.task_models = [model("early", 1, 0.25), model("late", 1, 0.75)];
@@ -148,6 +149,167 @@ try {
   assert.equal(estimatedCost(3, "usd", 2), "$3.00*");
   assert.equal(estimatedCost(0, "cny", 2), "—");
   assert.equal(estimatedCost(0, "cny", 0), "¥0.00");
+
+  const [{ TaskCosts }, { TaskTimeline }] = await Promise.all([
+    server.ssrLoadModule("/src/dashboard/sessions/TaskCosts.tsx"),
+    server.ssrLoadModule("/src/dashboard/sessions/TaskTimelinePanel.tsx"),
+  ]);
+  const parts = (nonCache, cacheRead, cacheWrite, output) => ({
+    non_cache_input: { usd: nonCache, cny: nonCache * 7 },
+    cache_read: { usd: cacheRead, cny: cacheRead * 7 },
+    cache_write: { usd: cacheWrite, cny: cacheWrite * 7 },
+    output: { usd: output, cny: output * 7 },
+  });
+  const near = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-12, `${actual} != ${expected}`);
+  const renderWithLocale = (locale, node) => {
+    const previous = globalThis.localStorage;
+    const data = new Map([["zbar-locale", locale]]);
+    globalThis.localStorage = {
+      getItem: key => data.get(String(key)) ?? null,
+      setItem: (key, value) => data.set(String(key), String(value)),
+      removeItem: key => data.delete(String(key)),
+    };
+    try {
+      return renderToStaticMarkup(createElement(I18nProvider, null, node));
+    } finally {
+      if (previous === undefined) delete globalThis.localStorage;
+      else globalThis.localStorage = previous;
+    }
+  };
+  const renderCosts = (costs, currency, locale = "zh") =>
+    renderWithLocale(locale, createElement(TaskCosts, { costs, currency, missing: false }));
+
+  root.task_models = [model("shared", 2, 0.30, 0, parts(0.20, 0.05, 0.01, 0.04))];
+  first.task_models = [model("shared", 2, 0.20, 0, parts(0.02, 0.10, 0.03, 0.05))];
+  parallel.task_models = [model("other", 2, 0.10, 0, parts(0.01, 0.02, 0.03, 0.04))];
+  nested.task_models = [model("unknown", 2, 0, 2)];
+  const merged = taskCosts(codex);
+  assert.ok(merged?.total.cost_breakdown);
+  near(merged.total.cost_usd, 0.6);
+  near(merged.total.cost_breakdown.non_cache_input.usd, 0.23);
+  near(merged.total.cost_breakdown.cache_read.usd, 0.17);
+  near(merged.total.cost_breakdown.cache_write.usd, 0.07);
+  near(merged.total.cost_breakdown.output.usd, 0.13);
+  const shared = merged.models.find(row => row.model_id === "shared");
+  assert.equal(shared.requests, 4);
+  near(shared.cost_usd, 0.5);
+
+  const usdMarkup = renderCosts(merged, "usd");
+  assert.match(usdMarkup, /db-task-cost__breakdown/);
+  assert.match(usdMarkup, /非缓存输入/);
+  assert.match(usdMarkup, /缓存读取/);
+  assert.match(usdMarkup, /缓存写入/);
+  assert.match(usdMarkup, />输出</);
+  assert.match(usdMarkup, /已知小计/);
+  for (const amount of ["$0.23", "$0.17", "$0.07", "$0.13"]) {
+    assert.ok(usdMarkup.includes(amount), `missing USD breakdown ${amount}`);
+  }
+  const cnyMarkup = renderCosts(merged, "cny", "en");
+  assert.match(cnyMarkup, /Uncached input/);
+  assert.match(cnyMarkup, /Cache read/);
+  assert.match(cnyMarkup, /Cache write/);
+  assert.match(cnyMarkup, />Output</);
+  assert.match(cnyMarkup, /Known subtotal/);
+  for (const amount of ["¥1.61", "¥1.19", "¥0.49", "¥0.91"]) {
+    assert.ok(cnyMarkup.includes(amount), `missing CNY breakdown ${amount}`);
+  }
+  assert.ok(!cnyMarkup.includes("$0.23"));
+
+  const panelMarkup = renderWithLocale("zh", createElement(TaskTimeline, {
+    sessions: [root, first, parallel, nested],
+    currency: "usd",
+    generatedAt: 2000,
+    windowHours: 6,
+    reminder: undefined,
+    onDismiss() {},
+    onOpen() {},
+  }));
+  assert.match(panelMarkup, /db-task-cost__breakdown/);
+  assert.match(panelMarkup, /db-task__partial/);
+  assert.match(panelMarkup, /2 条请求缺少模型单价/);
+  assert.match(panelMarkup, /已知小计/);
+
+  // Legacy known-cost rows without a breakdown (or a malformed/mismatched
+  // breakdown) must hide the four parts, never present a partial sum as total.
+  root.task_models = [model("legacy", 8, 10)];
+  first.task_models = [];
+  parallel.task_models = [];
+  nested.task_models = [];
+  const legacyCosts = taskCosts(codex);
+  assert.ok(legacyCosts);
+  assert.equal(legacyCosts.total.cost_breakdown, undefined);
+  const legacyMarkup = renderCosts(legacyCosts, "usd");
+  assert.doesNotMatch(legacyMarkup, /db-task-cost__breakdown/);
+  assert.doesNotMatch(legacyMarkup, /非缓存输入|缓存读取|缓存写入/);
+  assert.ok(legacyMarkup.includes("$10.00"));
+
+  root.task_models = [model("modern", 4, 10, 0, parts(4, 2, 1, 3))];
+  first.task_models = [model("legacy", 4, 10)];
+  const mixedCosts = taskCosts(codex);
+  assert.ok(mixedCosts);
+  near(mixedCosts.total.cost_usd, 20);
+  assert.equal(mixedCosts.total.cost_breakdown, undefined);
+  const mixedMarkup = renderCosts(mixedCosts, "usd");
+  assert.doesNotMatch(mixedMarkup, /db-task-cost__breakdown/);
+  assert.doesNotMatch(mixedMarkup, /非缓存输入|缓存读取|缓存写入/);
+  assert.ok((mixedMarkup.match(/\$10\.00/g) ?? []).length >= 2);
+
+  root.task_models = [model("bad", 8, 10, 0, { non_cache_input: { usd: 10, cny: 70 } })];
+  first.task_models = [];
+  const badCosts = taskCosts(codex);
+  assert.ok(badCosts);
+  assert.equal(badCosts.total.cost_breakdown, undefined);
+  assert.doesNotMatch(renderCosts(badCosts, "usd"), /db-task-cost__breakdown/);
+  root.task_models = [model("mismatch", 8, 10, 0, parts(1, 1, 1, 1))];
+  const mismatchCosts = taskCosts(codex);
+  assert.ok(mismatchCosts);
+  assert.equal(mismatchCosts.total.cost_breakdown, undefined);
+  assert.doesNotMatch(renderCosts(mismatchCosts, "usd"), /db-task-cost__breakdown/);
+
+  // Unknown-price zero-cost rows do not hide another model's known split.
+  root.task_models = [model("free", 8, 0, 0, parts(0, 0, 0, 0))];
+  const freeCosts = taskCosts(codex);
+  assert.ok(freeCosts?.total.cost_breakdown);
+  for (const key of ["non_cache_input", "cache_read", "cache_write", "output"]) {
+    assert.equal(freeCosts.total.cost_breakdown[key].usd, 0);
+  }
+  const freeMarkup = renderCosts(freeCosts, "usd");
+  assert.match(freeMarkup, /db-task-cost__breakdown/);
+  assert.ok((freeMarkup.match(/\$0\.00/g) ?? []).length >= 4);
+  assert.ok(!freeMarkup.includes("已知小计"));
+
+  // Legacy zero-cost rows and zero-token failures (requests=1, unpriced=0,
+  // cost=0, no parts) must not hide another model's known split.
+  root.task_models = [model("known", 6, 0.6, 0, parts(0.3, 0.1, 0.1, 0.1))];
+  first.task_models = [model("old-zero", 1, 0, 0)];
+  parallel.task_models = [model("zero-token-failure", 1, 0, 0)];
+  nested.task_models = [];
+  const mixedZeroCosts = taskCosts(codex);
+  assert.ok(mixedZeroCosts?.total.cost_breakdown);
+  near(mixedZeroCosts.total.cost_usd, 0.6);
+  near(mixedZeroCosts.total.cost_breakdown.non_cache_input.usd, 0.3);
+  assert.match(renderCosts(mixedZeroCosts, "usd"), /db-task-cost__breakdown/);
+
+  first.task_models = [];
+  parallel.task_models = [];
+  root.task_models = [model("missing", 8, 0, 8)];
+  const missingCosts = taskCosts(codex);
+  assert.ok(missingCosts);
+  assert.equal(missingCosts.total.cost_breakdown, undefined);
+  assert.equal(missingCosts.total.unpriced_requests, 8);
+  const missingMarkup = renderCosts(missingCosts, "usd");
+  assert.doesNotMatch(missingMarkup, /db-task-cost__breakdown/);
+  assert.match(missingMarkup, /—/);
+
+  // A nonzero ultra-small estimate must not render as a true $0.0000 zero.
+  root.task_models = [model("tiny", 8, 1e-6, 0, parts(1e-7, 2e-7, 3e-7, 4e-7))];
+  const tinyCosts = taskCosts(codex);
+  assert.ok(tinyCosts?.total.cost_breakdown);
+  near(tinyCosts.total.cost_breakdown.non_cache_input.usd, 1e-7);
+  const tinyMarkup = renderCosts(tinyCosts, "usd");
+  assert.match(tinyMarkup, /db-task-cost__breakdown/);
+  assert.ok((tinyMarkup.match(/&lt;\$0\.0001/g) ?? []).length >= 4);
+  assert.ok(!tinyMarkup.includes("$0.0000"));
 
   const [settings, brands, pulse] = await Promise.all([
     server.ssrLoadModule("/src/dashboard/islandSettings/wset/schema.ts"),

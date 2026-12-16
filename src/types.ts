@@ -1726,6 +1726,20 @@ export interface TaskReminder {
   quota_end?: number;
 }
 
+/** Estimated USD/CNY amount for one full-window cost component. */
+export interface TaskCostAmount {
+  usd: number;
+  cny: number;
+}
+
+/** Known local-price estimate split; omitted when the backend has no priced rows. */
+export interface TaskCostBreakdown {
+  non_cache_input: TaskCostAmount;
+  cache_read: TaskCostAmount;
+  cache_write: TaskCostAmount;
+  output: TaskCostAmount;
+}
+
 export interface TaskModel {
   model_id: string;
   requests: number;
@@ -1734,6 +1748,8 @@ export interface TaskModel {
   cost_cny: number;
   unpriced_requests: number;
   retries: number;
+  /** Optional for older IPC payloads; never synthesize zeroes when absent. */
+  cost_breakdown?: TaskCostBreakdown;
 }
 
 /** 一个会话的账本行：同来源同 session_id 的全部请求聚合（窗口内）。

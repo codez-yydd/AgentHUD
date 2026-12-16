@@ -10571,6 +10571,31 @@ body.card-resizing * {
 .db-task-cost__share { color: var(--db-accent); }
 .db-task-cost[open] summary { margin-bottom: 8px; }
 .db-task-cost .db-sessions__note { margin-top: 6px; }
+.db-task-cost__breakdown {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 14px;
+  margin: 2px 0 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--db-border);
+  border-radius: 7px;
+  line-height: 1.45;
+}
+.db-task-cost__part {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  white-space: nowrap;
+}
+.db-task-cost__part > span:last-child {
+  color: var(--db-text);
+  font-weight: 600;
+}
+.db-task-cost__subtotal {
+  flex-basis: 100%;
+  color: var(--db-quota-warn);
+}
 
 .db-task-cost__selected {
   margin-left: 10px;

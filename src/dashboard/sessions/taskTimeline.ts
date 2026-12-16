@@ -1,5 +1,12 @@
 import { formatCost } from "../../format";
-import type { Currency, LiveSession, SessionToolCall, TaskModel, TaskReminder } from "../../types";
+import type {
+  Currency,
+  LiveSession,
+  SessionToolCall,
+  TaskCostBreakdown,
+  TaskModel,
+  TaskReminder,
+} from "../../types";
 
 export function projectName(session: LiveSession) {
   return session.project?.split(/[\\/]/).filter(Boolean).pop() ?? "";
@@ -133,7 +140,59 @@ export function locateReminder(groups: TaskGroup[], reminder: TaskReminder) {
   return found;
 }
 
-type Totals = Omit<TaskModel, "model_id">;
+type Totals = Omit<TaskModel, "model_id" | "cost_breakdown">;
+type TaskTotal = Totals & Pick<TaskModel, "cost_breakdown">;
+
+const COST_BREAKDOWN_KEYS = [
+  "non_cache_input",
+  "cache_read",
+  "cache_write",
+  "output",
+] as const;
+
+function usableBreakdown(value: unknown): value is TaskCostBreakdown {
+  if (!value || typeof value !== "object") return false;
+  const parts = value as Record<string, unknown>;
+  return COST_BREAKDOWN_KEYS.every((key) => {
+    const part = parts[key];
+    if (!part || typeof part !== "object") return false;
+    const { usd, cny } = part as Partial<Record<"usd" | "cny", unknown>>;
+    return (
+      typeof usd === "number" &&
+      Number.isFinite(usd) &&
+      typeof cny === "number" &&
+      Number.isFinite(cny)
+    );
+  });
+}
+
+function emptyBreakdown(): TaskCostBreakdown {
+  return {
+    non_cache_input: { usd: 0, cny: 0 },
+    cache_read: { usd: 0, cny: 0 },
+    cache_write: { usd: 0, cny: 0 },
+    output: { usd: 0, cny: 0 },
+  };
+}
+
+function closeAmount(actual: number, expected: number): boolean {
+  const scale = Math.max(Math.abs(actual), Math.abs(expected), Number.MIN_VALUE);
+  return Math.abs(actual - expected) <= 1e-9 * scale;
+}
+
+function rowBreakdown(model: TaskModel): TaskCostBreakdown | null {
+  if (!usableBreakdown(model.cost_breakdown)) return null;
+  const breakdown = model.cost_breakdown;
+  let usd = 0;
+  let cny = 0;
+  for (const key of COST_BREAKDOWN_KEYS) {
+    usd += breakdown[key].usd;
+    cny += breakdown[key].cny;
+  }
+  return closeAmount(usd, model.cost_usd) && closeAmount(cny, model.cost_cny)
+    ? breakdown
+    : null;
+}
 
 function emptyTotals(): Totals {
   return { requests: 0, total_tokens: 0, retries: 0, cost_usd: 0, cost_cny: 0, unpriced_requests: 0 };
@@ -153,8 +212,10 @@ function addTotals(total: Totals, model: TaskModel) {
 export function taskCosts(task: TaskGroup) {
   const main = emptyTotals();
   const agents = emptyTotals();
-  const total = emptyTotals();
+  const total: TaskTotal = emptyTotals();
   const models = new Map<string, TaskModel>();
+  let breakdown: TaskCostBreakdown | null = null;
+  let breakdownIncomplete = false;
   for (const { session, depth } of task.members) {
     for (const row of session.task_models ?? []) {
       const model = models.get(row.model_id) ?? { ...emptyTotals(), model_id: row.model_id };
@@ -162,9 +223,27 @@ export function taskCosts(task: TaskGroup) {
       models.set(row.model_id, model);
       addTotals(depth === 0 ? main : agents, row);
       addTotals(total, row);
+      if (!breakdownIncomplete) {
+        const parts = rowBreakdown(row);
+        if (parts) {
+          const accumulated: TaskCostBreakdown = breakdown ?? emptyBreakdown();
+          for (const key of COST_BREAKDOWN_KEYS) {
+            accumulated[key].usd += parts[key].usd;
+            accumulated[key].cny += parts[key].cny;
+          }
+          breakdown = accumulated;
+        } else if (row.cost_usd !== 0 || row.cost_cny !== 0) {
+          // Only a known nonzero amount without parts makes the split
+          // incomplete. Unknown-price or zero-cost legacy rows keep summing
+          // to the same total, so they must not hide another known split.
+          breakdownIncomplete = true;
+          breakdown = null;
+        }
+      }
     }
   }
   if (!total.requests || total.requests !== task.requests) return null;
+  if (!breakdownIncomplete && breakdown) total.cost_breakdown = breakdown;
   return {
     main, agents, total,
     models: [...models.values()].sort((a, b) =>
