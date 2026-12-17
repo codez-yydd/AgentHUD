@@ -138,6 +138,9 @@ jobs:
           path: out
           merge-multiple: true
 
+      - name: 测试安装产物与更新清单校验
+        run: python3 -m unittest discover -s scripts -p test_gen_latest.py
+
       - name: 生成双源 latest.json
         env:
           GH_REPO_NAME: codez-yydd/AgentHUD
