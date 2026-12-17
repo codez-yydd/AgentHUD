@@ -4281,6 +4281,7 @@ pub fn run() {
             // 主窗口「请求日志」页：本地来源（scope=all 并入远端其他设备）
             // 的请求级明细分页 + 模型筛选清单（async 命令，内部 spawn_blocking）
             request_logs::get_request_logs,
+            request_logs::get_task_request_log,
             request_logs::get_request_log_models,
             list_accounts,
             capture_account,

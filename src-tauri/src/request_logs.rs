@@ -529,11 +529,7 @@ fn select_list(conn: &Connection, source: &str) -> String {
     // id 列（ZCode 主库为 TEXT、其余为 INTEGER）；个别无 id 列的旧形态（单测
     // 内存表）按既有「按库实际结构降级」风格回退 SQLite 隐式 rowid。id 理论
     // 上可为 NULL，COALESCE 到 rowid 兜底
-    let row_key = if crate::db::has_column(conn, "model_usage", "id") {
-        "COALESCE(id, rowid)"
-    } else {
-        "rowid"
-    };
+    let row_key = local_log_id_expr(conn);
     // 状态扩展列（下标 18~20，按列探测）：error_code / retry_count /
     // timing_estimated。ZCode 主库前两列本来就有；Claude / Codex 导入库由导入
     // 器建列并回填（ensure_timing_columns）；其它来源 / 旧表降级 NULL / 0，不报错
@@ -565,6 +561,14 @@ fn select_list(conn: &Connection, source: &str) -> String {
          {session}, {project}, {duration}, {ttft}, {first_token}, {completed}, {status}, {raw_first_token}, {row_key}, \
          {error_code}, {retry_count}, {timing_estimated}, {service_tier}"
     )
+}
+
+fn local_log_id_expr(conn: &Connection) -> &'static str {
+    if crate::db::has_column(conn, "model_usage", "id") {
+        "COALESCE(id, rowid)"
+    } else {
+        "rowid"
+    }
 }
 
 /// Read one request and keep backend validation authoritative for the UI.
@@ -4195,10 +4199,8 @@ where
     })
 }
 
-/// 新查询自己的只读打开入口：不调用 `Connection::open`（不存在时会创建空库），
-/// 不改变原 `open_source` 的其他调用方。文件在 exists 检查后消失时只报错跳过，
-/// 绝不创建或写入来源库。
-fn open_cache_comparison_source(source: &str) -> Result<Option<Connection>, String> {
+/// 直接打开已有来源库。只读标志也覆盖文件在 exists 检查后消失的情况。
+fn open_source_read_only(source: &str) -> Result<Option<Connection>, String> {
     let path = if source == "zcode" {
         match crate::db::db_path() {
             Ok(path) => path,
@@ -4243,7 +4245,7 @@ pub fn collect_cache_hit_comparison(
         requested_sources,
         pricing,
         fx_rate,
-        open_cache_comparison_source,
+        open_source_read_only,
     )
 }
 
@@ -4850,12 +4852,77 @@ pub fn collect_request_log_models(
     Ok(merged)
 }
 
+fn task_request_row_id(source: &str, row_key: &str) -> Option<i64> {
+    if !matches!(source, "codex" | "claude") {
+        return None;
+    }
+    let (key_source, id) = row_key.split_once('|')?;
+    let row_id: i64 = id.parse().ok()?;
+    (key_source == source && id == row_id.to_string()).then_some(row_id)
+}
+
+fn query_task_request_log(
+    conn: &Connection,
+    source: &str,
+    row_id: i64,
+    started_at: i64,
+    session_id: &str,
+) -> rusqlite::Result<Option<RequestLogRow>> {
+    if !crate::db::has_column(conn, "model_usage", "session_id") {
+        return Ok(None);
+    }
+    let sql = format!(
+        "SELECT {} FROM model_usage
+         WHERE {} = ?1 AND started_at = ?2 AND session_id = ?3 COLLATE BINARY
+         LIMIT 2",
+        select_list(conn, source),
+        local_log_id_expr(conn),
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(params![row_id, started_at, session_id])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let detail = row_to_log(row, source)?;
+    if rows.next()?.is_some() {
+        return Ok(None);
+    }
+    Ok(Some(detail))
+}
+
 // ===== Tauri 命令（async 包装）=====
-// 本模块的取数 = 多库 SQLite 只读查询 + scope=all 时的同步 HTTP（ureq，10s
-// 超时）。Tauri v2 同步 command 跑主线程，网络慢会冻结托盘/窗口事件，统一
-// async + spawn_blocking 卸载到阻塞线程池（与 lib.rs 的 remote_usage 同款
-// 模式）；包装器保持命令名不变，前端 invoke 契约不受影响。同步实现是上面
-// 的 collect_request_logs / collect_request_log_models（单测直接构造）。
+// SQLite 读盘及 scope=all 的同步 HTTP 在阻塞线程池运行。
+
+/// 用任务时间线中的本机行标识打开一条已有记录。
+#[tauri::command]
+pub async fn get_task_request_log(
+    source: String,
+    row_key: String,
+    started_at: i64,
+    session_id: String,
+) -> Result<Option<RequestLogRow>, String> {
+    let Some(row_id) = task_request_row_id(&source, &row_key) else {
+        return Ok(None);
+    };
+    if started_at <= 0 || session_id.is_empty() {
+        return Ok(None);
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(conn) = open_source_read_only(&source)? else {
+            return Ok(None);
+        };
+        let detail = query_task_request_log(&conn, &source, row_id, started_at, &session_id)
+            .map_err(|e| format!("读取任务请求日志失败: {e}"))?;
+        Ok(detail.map(|mut row| {
+            let pricing = crate::load_pricing().unwrap_or_default();
+            row.cost_usd = crate::cost_for_source(&row, &pricing.usd, &row.source);
+            row.cost_cny = row.cost_usd * crate::load_fx_rate();
+            row
+        }))
+    })
+    .await
+    .map_err(|e| format!("任务请求日志查询失败: {e}"))?
+}
 
 /// 请求日志分页查询（scope = "all" 时并入远端其他设备明细；device 非空时
 /// 只查该远端设备、跳过本机来源）。
@@ -6309,6 +6376,77 @@ mod tests {
             timing_estimated: None,
         };
         assert_eq!(remote_row_to_log(&remote).row_key, "codex|dev-a|7");
+    }
+
+    #[test]
+    fn task_request_row_id_accepts_only_canonical_local_keys() {
+        assert_eq!(task_request_row_id("codex", "codex|12"), Some(12));
+        assert_eq!(task_request_row_id("claude", "claude|24"), Some(24));
+        for (source, key) in [
+            ("codex", "claude|12"),
+            ("codex", "codex|device-a|12"),
+            ("codex", "codex|012"),
+            ("codex", "codex|"),
+            ("codex", "codex|9223372036854775808"),
+            ("kimi", "kimi|12"),
+        ] {
+            assert_eq!(task_request_row_id(source, key), None);
+        }
+    }
+
+    #[test]
+    fn task_request_log_requires_exact_unambiguous_row_and_session() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE model_usage (
+                id INTEGER,
+                started_at INTEGER, session_id TEXT COLLATE NOCASE,
+                model_id TEXT, provider_id TEXT, input_tokens INTEGER, output_tokens INTEGER,
+                cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER,
+                reasoning_tokens INTEGER, computed_total_tokens INTEGER,
+                status TEXT, error_code TEXT, retry_count INTEGER);
+             INSERT INTO model_usage VALUES
+                (12, 1000, 'Session-a', 'paid-model', 'p', 20, 5, 10, 0, 0, 25, 'error', 'rate_limit', 2),
+                (13, 1000, 'Session-b', 'other-model', 'p', 20, 5, 10, 0, 0, 25, 'completed', NULL, 0),
+                (12, 1001, 'Session-a', 'later-model', 'p', 20, 5, 10, 0, 0, 25, 'completed', NULL, 0);",
+        )
+        .unwrap();
+        let detail = query_task_request_log(&conn, "codex", 12, 1000, "Session-a")
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.row_key, "codex|12");
+        assert_eq!(detail.model_id, "paid-model");
+        assert_eq!(detail.session_id.as_deref(), Some("Session-a"));
+        assert_eq!(detail.status.as_deref(), Some("error"));
+        assert_eq!(detail.error_code.as_deref(), Some("rate_limit"));
+        assert_eq!(detail.retry_count, 2);
+        assert!(detail.device.is_none());
+        for (id, ts, session) in [
+            (12, 1000, "session-a"),
+            (12, 1000, "Session-b"),
+            (12, 1002, "Session-a"),
+            (14, 1000, "Session-a"),
+        ] {
+            assert!(query_task_request_log(&conn, "codex", id, ts, session)
+                .unwrap()
+                .is_none());
+        }
+        conn.execute_batch("INSERT INTO model_usage SELECT * FROM model_usage WHERE id=12 AND started_at=1000")
+            .unwrap();
+        assert!(query_task_request_log(&conn, "codex", 12, 1000, "Session-a")
+            .unwrap()
+            .is_none());
+
+        conn.execute_batch("ALTER TABLE model_usage DROP COLUMN id").unwrap();
+        let legacy = query_task_request_log(&conn, "claude", 1, 1000, "Session-a")
+            .unwrap()
+            .unwrap();
+        assert_eq!(legacy.row_key, "claude|1");
+        conn.execute_batch("ALTER TABLE model_usage DROP COLUMN session_id")
+            .unwrap();
+        assert!(query_task_request_log(&conn, "claude", 1, 1000, "Session-a")
+            .unwrap()
+            .is_none());
     }
 
     /// 远端行的状态扩展列（proto 10）：status 经 normalize_status 归一（只认

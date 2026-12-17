@@ -103,11 +103,13 @@ function syncTimeText(ms: number): string {
   );
 }
 
+const EMPTY_MODEL_IDS: string[] = [];
+
 export function RequestDetailDrawer({
   row,
   currency,
   deviceLabel,
-  modelIds = [],
+  modelIds = EMPTY_MODEL_IDS,
   onClose,
 }: {
   row: RequestLogRow;

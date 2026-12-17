@@ -7,6 +7,7 @@ import { sourceLabel } from "../logs/model";
 import { costOf } from "../overview/derive";
 import { ToolActivity } from "./ToolActivity";
 import { TaskCosts } from "./TaskCosts";
+import { TaskRequestLogButton } from "./TaskRequestLogButton";
 import {
   estimatedCost,
   groupTasks,
@@ -100,7 +101,18 @@ export function TaskTimeline({
       className={selected ? "db-task__request--selected" : undefined}
     >
       <td className="num">{stamp(row.ts)}</td>
-      <td>{row.model_id || "—"}</td>
+      <td>
+        {row.model_id || "—"}
+        {selected && (chosen.source === "codex" || chosen.source === "claude") && (
+          <TaskRequestLogButton
+            key={JSON.stringify([chosen.source, chosen.session_id, row.row_key, row.ts])}
+            source={chosen.source}
+            sessionId={chosen.session_id}
+            request={row}
+            currency={currency}
+          />
+        )}
+      </td>
       <td className="db-table__num num">{taskRequestCount(row.input)}</td>
       <td className="db-table__num num">{taskRequestCount(row.cache_read)}</td>
       <td className="db-table__num num">{taskRequestCount(row.output)}</td>

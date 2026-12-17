@@ -11264,6 +11264,19 @@ body.card-resizing * {
   outline-offset: -2px;
 }
 
+.db-task__request-log {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin-top: 4px;
+}
+
+.db-task__request-log > [role="status"] {
+  white-space: normal;
+  max-inline-size: 180px;
+}
+
 .db-task__switch { justify-self: start; }
 
 .db-task__tools .db-task__meter {

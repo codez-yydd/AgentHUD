@@ -860,6 +860,15 @@ export async function getRequestLogModels(
   });
 }
 
+export function getTaskRequestLog(
+  source: "codex" | "claude",
+  rowKey: string,
+  startedAt: number,
+  sessionId: string,
+): Promise<RequestLogRow | null> {
+  return invoke("get_task_request_log", { source, rowKey, startedAt, sessionId });
+}
+
 /** 请求详情「等价花费」：同样一组 token 在指定参考模型上各要多少钱。
  *  `modelIds` 由调用方决定（日志页默认给当前范围内最常用的模型，用户也可改选）；
  *  参考价取自**编译期内置表**，与用户本地价格表无关；内置表里没有的 id 会被
