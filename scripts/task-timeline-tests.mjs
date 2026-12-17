@@ -10,7 +10,7 @@ try {
   const {
     groupTasks, trackPosition, targetName, toolTracks, locateReminder, reminderWindow,
     isTaskReminder, taskCosts, estimatedCost, taskRequestCost, taskRequestCount,
-    taskTopRequests, requestBreakdown, taskRetryStats, resolveTaskSession, stamp,
+    taskTopRequests, requestBreakdown, taskRetryStats, resolveTaskSession, locateTaskRequest, stamp,
   } = await server.ssrLoadModule(
     "/src/dashboard/sessions/taskTimeline.ts"
   );
@@ -543,6 +543,22 @@ try {
   ];
   nested.top_requests = [topRow("sub-high", 140, "sub-model", 0.07, 0.49, parts(0.01, 0.02, 0.01, 0.03))];
   first.top_requests = [topRow("first-high", 130, "first-model", 0.04, 0.28, parts(0.01, 0.01, 0.01, 0.01))];
+  const oldRequest = root.top_requests[0];
+  const recentRequest = nested.recent_requests[0];
+  const recentCandidate = { ...recentRequest, cost_usd: 0.01 };
+  const nearbyRequest = { ...recentRequest, ts: recentRequest.ts - 1 };
+  assert.deepEqual(locateTaskRequest(root, oldRequest), { kind: "outsideRecent", row: oldRequest });
+  assert.deepEqual(locateTaskRequest({
+    ...nested, recent_requests: [nearbyRequest, recentRequest], top_requests: [recentCandidate],
+  }, recentCandidate), { kind: "recent", row: recentRequest });
+  assert.deepEqual(locateTaskRequest(root, recentRequest), { kind: "unavailable" });
+  assert.deepEqual(locateTaskRequest(nested, nearbyRequest), { kind: "unavailable" });
+  assert.deepEqual(locateTaskRequest({
+    ...nested, recent_requests: [recentRequest, recentRequest], top_requests: [recentCandidate],
+  }, recentRequest), { kind: "unavailable" });
+  assert.deepEqual(locateTaskRequest({
+    ...root, top_requests: [oldRequest, oldRequest],
+  }, oldRequest), { kind: "unavailable" });
   const topItems = markup =>
     [...markup.matchAll(/class="db-task-cost__top-item"[^>]*>([\s\S]*?)<\/button>/g)]
       .map(match => match[1]);

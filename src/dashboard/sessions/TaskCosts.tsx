@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { formatTokensLocale } from "../../format";
 import { useI18n } from "../../i18n";
-import type { Currency, LiveSession, TaskCostBreakdown, TaskRetryStats } from "../../types";
+import type { Currency, LiveSession, TaskCostBreakdown, TaskRequest, TaskRetryStats } from "../../types";
 import { costOf } from "../overview/derive";
 import type { TaskGroup } from "./taskTimeline";
 import {
@@ -47,12 +47,12 @@ function BreakdownParts({ breakdown, currency }: {
   );
 }
 
-export function TaskCosts({ costs, currency, missing, taskMembers, onPickSession, initiallyOpen = false }: {
+export function TaskCosts({ costs, currency, missing, taskMembers, onPickRequest, initiallyOpen = false }: {
   costs: Breakdown;
   currency: Currency;
   missing: boolean;
   taskMembers?: TaskGroup["members"];
-  onPickSession?: (session: LiveSession) => void;
+  onPickRequest?: (session: LiveSession, request: TaskRequest) => void;
   initiallyOpen?: boolean;
 }) {
   const { t, locale } = useI18n();
@@ -188,7 +188,7 @@ export function TaskCosts({ costs, currency, missing, taskMembers, onPickSession
                   <button
                     type="button"
                     className="db-task-cost__top-item"
-                    onClick={() => onPickSession?.(item.session)}
+                    onClick={() => onPickRequest?.(item.session, item.request)}
                   >
                     <span className="db-task-cost__top-session">
                       {role} · {targetName(item.session)}

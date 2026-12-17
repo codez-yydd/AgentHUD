@@ -11255,6 +11255,15 @@ body.card-resizing * {
   top: 0;
 }
 
+.db-task__requests .db-task__request--selected > td {
+  background: var(--db-row-highlight);
+}
+
+.db-task__requests .db-task__request--selected:focus-visible {
+  outline: 2px solid var(--db-accent);
+  outline-offset: -2px;
+}
+
 .db-task__switch { justify-self: start; }
 
 .db-task__tools .db-task__meter {

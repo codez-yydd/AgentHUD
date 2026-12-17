@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { formatTokensLocale } from "../../format";
 import { useI18n } from "../../i18n";
 import { EmptyState } from "../../layout";
-import type { Currency, LiveSession, TaskReminder } from "../../types";
+import type { Currency, LiveSession, TaskReminder, TaskRequest } from "../../types";
 import { sourceLabel } from "../logs/model";
 import { costOf } from "../overview/derive";
 import { ToolActivity } from "./ToolActivity";
@@ -11,6 +11,7 @@ import {
   estimatedCost,
   groupTasks,
   locateReminder,
+  locateTaskRequest,
   resolveTaskSession,
   stamp,
   targetName,
@@ -18,6 +19,7 @@ import {
   taskRequestCost,
   taskRequestCount,
   trackPosition,
+  type TaskRequestTarget,
 } from "./taskTimeline";
 
 function elapsed(ms: number) {
@@ -41,12 +43,18 @@ export function TaskTimeline({
   const { t, locale } = useI18n();
   const groups = useMemo(() => groupTasks(sessions), [sessions]);
   const [showTools, setToolsOpen] = useState(false);
-  const [selection, setSelection] = useState<{ key: string; id: string }>();
+  const [selection, setSelection] = useState<{
+    key: string;
+    id: string;
+    request?: TaskRequestTarget;
+  }>();
   const match = reminder ? locateReminder(groups, reminder) : null;
   const task = reminder ? match?.task : groups.find(group => group.key === selection?.key) ?? groups[0];
   const costs = useMemo(() => task && taskCosts(task), [task]);
   const activePick = useRef<HTMLButtonElement>(null);
   const detailTitle = useRef<HTMLHeadingElement>(null);
+  const selectedRequestRow = useRef<HTMLTableRowElement>(null);
+  const requestStatus = useRef<HTMLParagraphElement>(null);
   const linkedKey = match?.task.key;
   useEffect(() => {
     if (!linkedKey) return;
@@ -54,6 +62,21 @@ export function TaskTimeline({
     detailTitle.current?.focus({ preventScroll: true });
     detailTitle.current?.scrollIntoView({ block: "nearest" });
   }, [linkedKey]);
+  const chosen = task && resolveTaskSession(task, selection, match?.session);
+  const selectionMatches = !!selection && selection.key === task?.key && selection.id === chosen?.session_id;
+  // If the selected session ages out, do not scan or focus its automatic fallback.
+  const toolsOpen = showTools && selectionMatches;
+  const requestTarget = selectionMatches && !toolsOpen ? selection?.request : undefined;
+  const requestLocation = requestTarget && chosen ? locateTaskRequest(chosen, requestTarget) : null;
+
+  // A fresh target moves focus once. Ledger refreshes reuse the target.
+  useEffect(() => {
+    if (!requestTarget) return;
+    const destination = selectedRequestRow.current ?? requestStatus.current;
+    destination?.focus({ preventScroll: true });
+    destination?.scrollIntoView({ block: "center", inline: "start" });
+  }, [requestTarget]);
+
   if (reminder && !match) {
     return (
       <EmptyState
@@ -65,13 +88,29 @@ export function TaskTimeline({
       />
     );
   }
-  if (!task) {
+  if (!task || !chosen) {
     return <EmptyState title={t("dashboard.sessions.tasks.empty")} hint={t("dashboard.sessions.tasks.hint")} />;
   }
-  const chosen = resolveTaskSession(task, selection, match?.session);
-  // If the selected row ages out, do not scan the automatic fallback's log.
-  const toolsOpen = showTools && selection?.key === task.key && chosen.session_id === selection.id;
   const requests = chosen.recent_requests ?? [];
+  const renderRequest = (row: TaskRequest, selected: boolean) => (
+    <tr
+      key={row.row_key}
+      ref={selected ? selectedRequestRow : undefined}
+      tabIndex={selected ? -1 : undefined}
+      className={selected ? "db-task__request--selected" : undefined}
+    >
+      <td className="num">{stamp(row.ts)}</td>
+      <td>{row.model_id || "—"}</td>
+      <td className="db-table__num num">{taskRequestCount(row.input)}</td>
+      <td className="db-table__num num">{taskRequestCount(row.cache_read)}</td>
+      <td className="db-table__num num">{taskRequestCount(row.output)}</td>
+      <td className="db-table__num num">{taskRequestCost(row, currency)}</td>
+      <td className="db-table__num num">{taskRequestCount(row.retry_count)}</td>
+      <td>{row.status === "completed" ? t("dashboard.logs.statusOk") :
+        row.status === "error" ? t("dashboard.logs.statusFailed") :
+        row.status === "cancelled" ? t("dashboard.logs.statusCancelled") : "—"}</td>
+    </tr>
+  );
   return (
     <div className="db-sessions__split">
       <aside className="db-sessions__picks" aria-label={t("dashboard.sessions.tabTasks")}>
@@ -136,12 +175,14 @@ export function TaskTimeline({
             currency={currency}
             missing={task.missing}
             taskMembers={task.members}
-            onPickSession={(session) => {
+            onPickRequest={(session, request) => {
               onDismiss();
               setToolsOpen(false);
-              // Select only the owning session; top rows beyond recent 100
-              // are not present in the request table to jump to.
-              setSelection({ key: task.key, id: session.session_id });
+              setSelection({
+                key: task.key,
+                id: session.session_id,
+                request: { row_key: request.row_key, ts: request.ts },
+              });
             }}
           />
         )}
@@ -216,6 +257,16 @@ export function TaskTimeline({
             {t("dashboard.sessions.tools.calls")}
           </button>
         </div>
+        {requestLocation?.kind === "outsideRecent" && (
+          <p className="db-sessions__detail-sub" role="status">
+            {t("dashboard.sessions.tasks.requestOutsideRecent")}
+          </p>
+        )}
+        {requestLocation?.kind === "unavailable" && (
+          <p className="db-sessions__detail-sub" role="status" ref={requestStatus} tabIndex={-1}>
+            {t("dashboard.sessions.tasks.requestUnavailable")}
+          </p>
+        )}
         {toolsOpen ? (
           <ToolActivity
             key={`${chosen.source}/${chosen.session_id}/${windowHours}`}
@@ -234,20 +285,15 @@ export function TaskTimeline({
                 <th className="db-table__num">{t("dashboard.logs.detailRetry")}</th>
                 <th>{t("dashboard.logs.colStatus")}</th>
               </tr></thead>
+              {requestLocation?.kind === "outsideRecent" && (
+                <tbody aria-label={t("dashboard.sessions.tasks.requestOutsideRecent")}>
+                  {renderRequest(requestLocation.row, true)}
+                </tbody>
+              )}
               <tbody>
-                {requests.map(row => (
-                  <tr key={row.row_key}>
-                    <td className="num">{stamp(row.ts)}</td>
-                    <td>{row.model_id || "—"}</td>
-                    <td className="db-table__num num">{taskRequestCount(row.input)}</td>
-                    <td className="db-table__num num">{taskRequestCount(row.cache_read)}</td>
-                    <td className="db-table__num num">{taskRequestCount(row.output)}</td>
-                    <td className="db-table__num num">{taskRequestCost(row, currency)}</td>
-                    <td className="db-table__num num">{taskRequestCount(row.retry_count)}</td>
-                    <td>{row.status === "completed" ? t("dashboard.logs.statusOk") :
-                      row.status === "error" ? t("dashboard.logs.statusFailed") :
-                      row.status === "cancelled" ? t("dashboard.logs.statusCancelled") : "—"}</td>
-                  </tr>
+                {requests.map(row => renderRequest(
+                  row,
+                  requestLocation?.kind === "recent" && row === requestLocation.row,
                 ))}
               </tbody>
             </table>

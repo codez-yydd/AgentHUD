@@ -390,6 +390,23 @@ export function resolveTaskSession(
   return matched ?? selected ?? task.root;
 }
 
+export type TaskRequestTarget = Pick<TaskRequest, "row_key" | "ts">;
+
+/** Top and recent requests carry the same row identity within one session. */
+export function locateTaskRequest(session: LiveSession, target: TaskRequestTarget) {
+  const matches = (row: TaskRequest) =>
+    row.row_key === target.row_key && row.ts === target.ts;
+  if (target.row_key) {
+    const recent = (session.recent_requests ?? []).filter(matches);
+    if (recent.length === 1) return { kind: "recent", row: recent[0] } as const;
+    if (recent.length === 0) {
+      const top = (session.top_requests ?? []).filter(matches);
+      if (top.length === 1) return { kind: "outsideRecent", row: top[0] } as const;
+    }
+  }
+  return { kind: "unavailable" } as const;
+}
+
 function emptyRetryStats(): TaskRetryStats {
   return { requests: 0, retries: 0, cost_usd: 0, cost_cny: 0, unpriced_requests: 0 };
 }
