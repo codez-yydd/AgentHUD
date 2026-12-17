@@ -149,9 +149,8 @@ export const dashboard = {
     "同步用量未完整返回，当前合计可能偏低。请刷新后再对账。",
   // 渐进渲染：本机数据已可见、远端（其他设备）仍在后台合并的页头弱标记
   "dashboard.overview.remoteMerging": "远端合并中…",
-  // Agent 表范围内 Token 旁的标记：该行数值含其他设备贡献
-  "dashboard.overview.remoteIncluded": "含远端",
-  "dashboard.overview.remoteIncludedHint": "该值包含其他设备同步上传的用量",
+  "dashboard.overview.remoteIncluded": "含同步",
+  "dashboard.overview.remoteIncludedHint": "该值包含本机和其他设备已同步的历史用量",
   "dashboard.overview.lastUpdated": "上次刷新 {time}",
   // 页头刷新按钮的原生提示（「上次刷新 …」不再常驻页头，收进 title 与
   // aria-label）；还没有成功取过数时只显示「刷新」，不带时间

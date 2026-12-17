@@ -1029,7 +1029,7 @@ try {
     remoteDeviceOptionAvailable,
     getOrStartDeviceListRequest,
   } = await server.ssrLoadModule("/src/ReportPanel.tsx");
-  assert.equal(REPORT_CACHE_KEY, "zbar-report-cache-v7");
+  assert.equal(REPORT_CACHE_KEY, "zbar-report-cache-v8");
   assert.equal(reportCacheWritable("all"), true);
   assert.equal(reportCacheWritable("local"), true);
   assert.equal(reportCacheWritable("dev-2"), false);
@@ -1082,9 +1082,9 @@ try {
     by_model: [{ ...cursorModel, requests: 2, total_tokens: 84, cost_usd: 2.5 }],
     by_model_daily: ["2025-12-31", "2026-01-01"].map(date => ({ ...cursorModel, date })),
   };
-  const cursorReport = (cursor, enabled = true) => assembleReport({
+  const cursorReport = (cursor) => assembleReport({
     fromMs: new Date(2025, 11, 31).getTime(), toMs: new Date(2026, 0, 1, 23).getTime(),
-    bucket: "day", agentVisibility: { cursor: enabled }, pricing: { usd: {} }, t: k => zh[k],
+    bucket: "day", pricing: { usd: {} }, t: k => zh[k],
     local: { cursor, fxRate: 7 }, remote: null,
   });
   const report = cursorReport(cursorUsage);
@@ -1095,7 +1095,6 @@ try {
   assert.deepEqual(cursorReport(partial).data.warnings, [zh["cursor.eventsIncomplete"]]);
   assert.equal(cursorReport(partial).data.agents[0].total_tokens, 84);
   assert.deepEqual(cursorReport(partial).cache, { sources: {} });
-  assert.deepEqual(cursorReport(partial, false).data.warnings, []);
   assert.deepEqual(cursorReport({ ...partial, daily: [] }).data.warnings, [zh["cursor.eventsIncomplete"]]);
   assert.equal(report.data.agents.length, 1);
   const cursorRow = report.data.agents[0];
@@ -1114,7 +1113,7 @@ try {
     assert.equal(top.length, 1);
     assert.deepEqual([top[0].agentId, top[0].tokens, top[0].cost], ["cursor", 84, cost]);
   }
-  assert.equal(cursorReport(cursorUsage, false).data.agents.length, 0);
+  assert.equal(cursorReport(null).data.agents.length, 0);
   assert.equal(cursorReport({ ...cursorUsage, daily: [] }).data.agents.length, 0);
   assert.equal(cursorReport({ ...cursorUsage, daily: [{ ...cursorUsage.daily[0], date: "11-01" }] }).data.agents.length, 0);
   {
@@ -1431,30 +1430,34 @@ try {
             total_tokens, requests: 1, cost_usd: 0, cost_cny: 0,
           })),
         };
-        if (command === "remote_usage") {
+        if (command === "get_combined_usage") {
           remoteCalls.push(args);
-          const peer = args.req.exclude_device === "mac" ? "windows" : "mac";
-          const trend = args.req.source === "codex"
-            ? [april, october].filter(ts => ts >= args.req.from_ms && ts < args.req.to_ms)
-              .map(ts => ({ label: String(ts), requests: 1, total_tokens: counts[peer][ts === april ? 0 : 1], by_model: [] }))
-            : [];
-          return { from_ms: args.req.from_ms, to_ms: args.req.to_ms,
-            overall: { requests: trend.length, total_tokens: trend.reduce((n, point) => n + point.total_tokens, 0) },
-            by_model: [], trend };
+          return {
+            pending_incomplete: false,
+            chunks: args.windows.map(([from_ms, to_ms]) => {
+              const trend = args.source === "codex"
+                ? [april, october].filter(ts => ts >= from_ms && ts < to_ms)
+                  .map(ts => ({ label: String(ts), requests: 2, total_tokens: ts === april ? 100 : 45, by_model: [] }))
+                : [];
+              return { from_ms, to_ms, by_model: [], trend, overall: {
+                requests: trend.reduce((n, point) => n + point.requests, 0),
+                total_tokens: trend.reduce((n, point) => n + point.total_tokens, 0),
+              } };
+            }),
+          };
         }
         if (command === "get_cursor_usage_events") return { daily: [], by_model_daily: [] };
         if (command.endsWith("_usage")) return { trend: [] };
       }
       if (command === "get_trend") return [];
       if (command === "get_cursor_usage" || command === "get_cursor_usage_events") return partial;
-      if (command === "remote_usage") {
-        remoteCalls.push(args?.req);
+      if (command === "get_combined_usage") {
+        remoteCalls.push(args);
         return {
-          from_ms: args.req.from_ms,
-          to_ms: args.req.to_ms,
-          overall: { requests: 0, total_tokens: 0 },
-          by_model: [],
-          trend: [],
+          pending_incomplete: false,
+          chunks: args.windows.map(([from_ms, to_ms]) => ({
+            from_ms, to_ms, overall: { requests: 0, total_tokens: 0 }, by_model: [], trend: [],
+          })),
         };
       }
       if (command === "get_agent_quota_history") return cli.map(source => ({
@@ -1511,8 +1514,7 @@ try {
       assert.equal(requests.get("get_" + id + "_usage").usage_only, true);
     }
 
-    // Overview remote gating: all-device mode must not fetch remote when the
-    // local device id cannot be excluded; explicit config/devices remain intact.
+    // All-device reconciliation requires a confirmed local device identity.
     const syncConfig = {
       enabled: true,
       device_token: "token",
@@ -1541,7 +1543,7 @@ try {
     const usableOverview = await runOverview(syncConfig);
     assert.equal(remoteCalls.length, 7);
     assert.equal(
-      remoteCalls.every((req) => req.exclude_device === "dev-1" && req.devices === ""),
+      remoteCalls.every((req) => req.deviceId === "dev-1"),
       true
     );
     assert.equal(usableOverview.remoteDegraded, false);
@@ -1554,13 +1556,12 @@ try {
         auditDevice = device_id;
         remoteCalls.length = 0;
         const overview = await runOverview({ ...syncConfig, device_id }, custom.fromMs);
-        const shards = remoteCalls.filter(({ req }) => req.source === "codex");
+        const { deviceId, windows: shards } = remoteCalls.find(req => req.source === "codex");
+        assert.equal(deviceId, device_id);
         assert.equal(shards.length, 3);
-        assert.equal(shards[0].req.from_ms, custom.fromMs);
-        assert.equal(shards.at(-1).req.to_ms, Date.now());
-        assert.ok(shards.every(({ req, exactTrend }, i) =>
-          exactTrend && req.bucket === "hour" && req.exclude_device === device_id &&
-          (i === 0 || req.from_ms === shards[i - 1].req.to_ms)));
+        assert.equal(shards[0][0], custom.fromMs);
+        assert.equal(shards.at(-1)[1], Date.now());
+        assert.ok(shards.every(([from], i) => i === 0 || from === shards[i - 1][1]));
         assert.equal(summarize(scopeView(overview, "all"), "today", custom).rangeTokens, 145);
         assert.equal(summarize(scopeView(overview, "local"), "today", custom).rangeTokens,
           device_id === "mac" ? 85 : 60);

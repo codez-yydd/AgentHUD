@@ -1728,10 +1728,10 @@ export const en: typeof zh = {
       "The sync server returned incomplete usage. Refresh before comparing totals.",
     // Progressive render: local data is visible while remote devices still merge
     "dashboard.overview.remoteMerging": "Merging remote…",
-    // Marker next to tokens-in-range when the row includes other devices' usage
-    "dashboard.overview.remoteIncluded": "incl. remote",
+    // Marker next to tokens-in-range when the row uses synced history.
+    "dashboard.overview.remoteIncluded": "incl. synced",
     "dashboard.overview.remoteIncludedHint":
-      "Includes usage uploaded from other devices",
+      "Includes usage history uploaded by this device and other devices",
     "dashboard.overview.lastUpdated": "Updated {time}",
     // Header refresh button tooltip ("last updated" no longer sits in the
     // header); plain "Refresh" until the first successful load

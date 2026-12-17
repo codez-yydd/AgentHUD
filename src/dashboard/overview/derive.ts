@@ -56,7 +56,7 @@ export function costOf(costUsd: number, costCny: number, currency: Currency): nu
 
 // ===== 数据范围视图（本机 / 全部设备）=====
 
-/** 单 Agent 的范围视图：合并后的日聚合 + 远端单独贡献（供「含远端」标记） */
+/** 单 Agent 的范围视图，「含同步」标记取自同步覆盖范围内的日聚合。 */
 export interface ViewAgent {
   id: UsageAgentId;
   /** 本机 + 远端合并后的按日聚合（local 范围下即本机） */
@@ -79,7 +79,7 @@ export interface OverviewView {
   fxRate: number;
   /** 本机价格表（模型成本折算用；null = 读不到，成本按 0） */
   pricing: PricingConfig | null;
-  /** 当前是否含远端（Agent 表的「含远端」标记只在此为 true 时可能展示） */
+  /** 当前视图是否使用了同步记录。 */
   includeRemote: boolean;
 }
 
@@ -87,8 +87,7 @@ export interface OverviewView {
  * 组装当前数据范围下的聚合视图。
  *
  * - local（或远端无任何贡献）：直接复用本机结果，零拷贝；
- * - all：本机与远端逐日相加（每个 Agent 一份 + 跨 Agent 合并一份），
- *   远端单独贡献保留给 Agent 表的「含远端」标记；
+ * - all：同步覆盖的日期使用已去重的全设备日聚合，其余日期沿用本机结果；
  * - Agent 顺序固定按 USAGE_AGENT_IDS：本机某 Agent 取数失败但远端有数据时
  *   该行仍应出现（反之亦然）。
  */
@@ -122,11 +121,8 @@ export function scopeView(raw: OverviewRaw, scope: OverviewScope): OverviewView 
   for (const id of USAGE_AGENT_IDS) {
     const local = localOf.get(id);
     const remote = remoteOf.get(id);
-    if (!local && !remote) continue;
-    const days = mergeDayMaps(
-      [local, remote].filter((map): map is Map<string, DayAgg> => map != null)
-    );
-    perAgent.push({ id, days, remoteDays: remote ?? null });
+    const days = local && remote ? new Map([...local, ...remote]) : (remote ?? local);
+    if (days) perAgent.push({ id, days, remoteDays: remote ?? null });
   }
   return {
     dayKeys: raw.dayKeys,
@@ -397,7 +393,7 @@ export interface AgentRow {
   rangeRequests: number;
   rangeCostUsd: number;
   rangeCostCny: number;
-  /** 范围内远端（其他设备）贡献的 token（> 0 时行内加「含远端」标记） */
+  /** 同步覆盖范围内的 Token，用于「含同步」标记。 */
   remoteRangeTokens: number;
   quota: QuotaInfo | null;
   codexModes?: CodexModeView;

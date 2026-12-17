@@ -1,14 +1,14 @@
 /**
- * 用量总览页取数 hook：并发拉取全部 Agent 的按日用量和 CLI 额度快照，同步开启时再合并「其他设备」的用量
+ * 用量总览页取数 hook：并发拉取全部 Agent 的按日用量和 CLI 额度快照，同步开启时再读取全设备用量
  * （数据范围见 OverviewScope）。
  *
  * 设计要点：
  *  - 本地 SQLite 型来源一次取满 365 天（热力图要铺满 52 周）；指标卡 /
- *    Cursor 仍查询近 90 天，其他设备可随自定义范围扩展。
+ *    Cursor 仍查询近 90 天，同步历史可随自定义范围扩展。
  *    （见 model.ts 的窗口常量）——切换页头时间范围只重新聚合、不重新取数；
  *  - 用量与菜单栏标题同口径，不按展示开关过滤（未安装的 CLI 静默
- *    回落 0，不占表行），本机 = 全部 USAGE_AGENT_IDS；「全部设备」再叠加
- *    远端其他设备（排除本机 device_id），成本一律按本机价格表折算；
+ *    回落 0，不占表行），本机 = 全部 USAGE_AGENT_IDS；「全部设备」包含已同步历史和本机待上传记录，
+ *    成本一律按本机价格表折算；
  *  - 远端取数按 source 逐源请求（服务端 by_model 带 source、趋势桶不带，
  *    只能按来源分请求）；一律用 hour 桶再归到本地自然日——服务端 day 桶是
  *    UTC 零点对齐，非 UTC 时区会与「本地自然日」错位，无法与菜单栏对齐
@@ -80,7 +80,6 @@ import {
   fetchTrend,
   getAgentQuotaHistory,
   loadFxRate,
-  remoteUsage,
 } from "../../api";
 import { remoteSourceOf } from "../compare/model";
 import { compareRemotePlan, isRemoteSyncUsable } from "../remoteScope";
@@ -100,6 +99,8 @@ import {
   addTrendDays,
   agentLabel,
   buildDayKeys,
+  dayKeyOf,
+  emptyDay,
   loadOverviewScope,
   mergeDayMaps,
   overviewRemoteStart,
@@ -109,8 +110,7 @@ import {
   type OverviewScope,
   type UsageAgentId,
 } from "./model";
-import { remoteHourlyWindows } from "../../remoteUsageRange";
-import { remoteTrendMatchesOverall } from "../../merge";
+import { loadSynchronizedUsage } from "../../remoteUsageRange";
 
 /** 日桶粒度（趋势/热力图/指标卡共用；不随范围切换，避免重复取数） */
 const TREND_BUCKET: TrendBucket = "day";
@@ -296,7 +296,7 @@ export interface OverviewRaw {
    *  未登录 / 取数失败为空表）——模型用量表按所选日键切片，避免 90 天
    *  历史模型出现在今日视图 */
   cursorByModelByDay: Map<string, Map<string, CursorModelAgg>>;
-  /** 远端（其他设备）各 Agent 的按日聚合；未启用同步 / 全部失败为空数组 */
+  /** 同步覆盖范围内各 Agent 去重后的按日用量。 */
   remotePerAgent: AgentDays[];
   /** 各 Agent 的当前额度剩余（取不到则无键；额度不合并远端） */
   quotas: Map<UsageAgentId, QuotaInfo>;
@@ -336,7 +336,7 @@ export interface OverviewDataState {
   syncEnabled: boolean;
   /** 同步配置是否已读到（或已超时回退）：未就绪前不闪「未启用同步」提示 */
   syncReady: boolean;
-  /** 远端（其他设备）数据仍在合并（页头弱标记用） */
+  /** 全设备用量仍在加载（页头标记用）。 */
   remotePending: boolean;
 }
 
@@ -474,7 +474,7 @@ async function loadAgentDays(
 }
 
 /**
- * 单 Agent 的远端（其他设备）按日用量。
+ * 单 Agent 的同步历史与待上传用量，按本地日聚合。
  * 来源名沿用对比页的域映射（remoteSourceOf：zai→zcode、opencodego→opencode、
  * minimax→minimaxcode，其余同名）；未登记远端来源的 Agent（Cursor 明细不上传）
  * 返回 null，调用方直接跳过。
@@ -485,18 +485,22 @@ async function loadRemoteAgentDays(
   id: UsageAgentId,
   fromMs: number,
   toMs: number,
-  excludeDevice: string,
+  deviceId: string,
   pricing: PricingConfig | null,
   fxRate: number,
   windowKeys: Set<string>
-): Promise<Map<string, DayAgg> | null> {
+): Promise<{ days: Map<string, DayAgg>; degraded: boolean } | null> {
   const source = remoteSourceOf(id);
   if (!source) return null;
   const days = new Map<string, DayAgg>();
+  // A complete empty synced day also replaces the local projection.
+  for (let day = startOfLocalDay(fromMs); day < toMs; day = addLocalDays(day, 1)) {
+    const key = dayKeyOf(day);
+    if (windowKeys.has(key)) days.set(key, emptyDay());
+  }
   let codexModesUnavailable = false;
-  for (const [from, to] of remoteHourlyWindows(fromMs, toMs)) {
-    const remote = await remoteUsage(from, to, "hour", { excludeDevice, source, exactTrend: true });
-    if (!remoteTrendMatchesOverall(remote)) throw new Error("Remote usage trend differs from totals");
+  const result = await loadSynchronizedUsage(source, fromMs, toMs, { allDeviceId: deviceId });
+  for (const remote of result.chunks) {
     addRemoteTrendDays(remote, pricing, fxRate, windowKeys, days);
     if (id === "codex" && remote.codex_modes == null &&
         !remote.trend.some(bucket => bucket.codex_modes != null)) {
@@ -508,7 +512,7 @@ async function loadRemoteAgentDays(
       if (day.requests > 0 || day.total > 0) day.codexModesUnavailableOnServer = true;
     }
   }
-  return days;
+  return { days, degraded: result.pending_incomplete };
 }
 
 function clampPct(v: number): number {
@@ -603,7 +607,7 @@ function quotaStart(now: number) {
  *
  * - 本机阶段：SQLite 日桶 + 额度快照 + 汇率并行取回；任一 Agent 失败只登记
  *   failures，全部失败时通过 fatalError 交给页面展示错误态；
- * - 启用同步时，合并其他设备的用量；
+ * - 启用同步时，读取同步历史及本机待上传用量；
  * - 已有可显示数据（快照命中 / 手动刷新）时维持一次性发布——两者都结束后
  *   才 publish 完整口径，不发布「仅本机」中间态，避免指标卡 / 额度从少到多
  *   跳一次；当天首载无任何可显示数据（eager = true）时，本机阶段一到就先
@@ -644,7 +648,7 @@ export async function loadOverview(
   // 直接在并发回调里 push（失败时才 push）会让 failures 顺序随完成先后漂移，
   // 提示条里的 Agent 名单每次刷新都不一样。
   // 「未安装 / 未登录」类错误静默跳过（按 0 处理，不占行、不进失败清单）：
-  // 该 Agent 若在其他设备有远端用量，仍会由「全部设备」视图从远端侧补上该行。
+  // 该 Agent 仍可在「全部设备」中显示已同步的历史用量。
   const results = await Promise.all(
     USAGE_AGENT_IDS.map(async (id) => ({
       id,
@@ -745,7 +749,7 @@ export async function loadOverview(
       return;
     }
     if (!config) return;
-    const excludeDevice = config.device_id;
+    const deviceId = config.device_id;
     const remoteResults = await Promise.all(
       USAGE_AGENT_IDS.map(async (id) => ({
         id,
@@ -754,7 +758,7 @@ export async function loadOverview(
             id,
             remoteStartMs,
             toMs,
-            excludeDevice,
+            deviceId,
             pricing,
             fxRate,
             usageKeySet
@@ -773,7 +777,8 @@ export async function loadOverview(
         if (error) remoteDegraded = true;
         continue;
       }
-      if (value.size > 0) remotePerAgent.push({ id, days: value });
+      remoteDegraded ||= value.degraded;
+      if (value.days.size > 0) remotePerAgent.push({ id, days: value.days });
     }
     remotePerAgent.sort((a, b) => orderOf(a.id) - orderOf(b.id));
     state.remotePerAgent = remotePerAgent;

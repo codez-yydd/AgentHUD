@@ -298,6 +298,14 @@ export async function remoteUsage(
   });
 }
 
+export async function fetchCombinedUsage(
+  source: string,
+  deviceId: string,
+  windows: [number, number][],
+): Promise<{ chunks: RemoteUsage[]; pending_incomplete: boolean }> {
+  return invoke("get_combined_usage", { source, deviceId, windows });
+}
+
 /** 拉取远端额度快照（带 device_id）。options 同 remoteUsage。 */
 export async function remoteSnapshots(
   fromMs: number,

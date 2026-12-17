@@ -6,7 +6,7 @@ import { codexSampleInfo, isGeminiModel, opencodeGoQuotaBadge } from "../../agen
  *
  * 品牌图标与配色对齐 agentVisibility 的 AGENT_COLOR / BrandIcon 惯例
  * （agent id 同时就是 BrandIcon 品牌名，无需再做域映射）。
- * 「全部设备」范围内某 Agent 含其他设备贡献时，范围内 Token 旁加「含远端」
+ * 「全部设备」范围内使用了同步记录的 Agent，其 Token 旁显示「含同步」
  * 小标记（token 值本身已是本机 + 远端的合并结果）。
  * 5 小时列优先取快照 hour5 窗口（Z.ai 的 hour5_pct、Codex/Claude/Kimi 的
  * windows key="hour5"），额度走 provider quota 通道的 Agent（OpenCode Go /
@@ -143,7 +143,7 @@ export function AgentTable({
                               {row.rangeTokens > 0
                                 ? formatTokensLocale(row.rangeTokens, locale)
                                 : "—"}
-                              {/* 范围内数值含其他设备贡献时的行内小标记（「全部设备」才会出现） */}
+                              {/* 「全部设备」统计已使用同步记录。 */}
                               {row.remoteRangeTokens > 0 && (
                                 <span
                                   className="db-tag db-tag--remote"

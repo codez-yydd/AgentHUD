@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter};
@@ -218,6 +218,9 @@ pub fn config_path() -> Result<PathBuf, String> {
 }
 
 static SYNC_CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Keep a local upload from changing the cloud ledger during reconciliation.
+pub(crate) static USAGE_SYNC_LOCK: RwLock<()> = RwLock::new(());
 
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
@@ -451,7 +454,7 @@ impl<'de> Deserialize<'de> for RemoteOverall {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct RemoteModelStat {
     #[serde(default)]
     pub model_id: String,
@@ -492,6 +495,8 @@ pub struct RemoteTrendBucketModel {
     pub output_tokens: i64,
     #[serde(default)]
     pub cache_read_tokens: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<i64>,
     #[serde(default)]
     pub total_tokens: i64,
 }
@@ -733,6 +738,7 @@ impl QuotaBatch {
 /// - 未找到 ZCode 数据库时，只跳过 ZCode 明细，快照和其他来源照常上传；
 /// - 其余来源失败时继续上传后续来源，保存已成功批次的游标，再返回错误。
 pub fn upload_incremental() -> Result<SyncOutcome, String> {
+    let usage_guard = USAGE_SYNC_LOCK.write().map_err(|e| e.to_string())?;
     let mut cfg = load_sync_config()?;
     if !cfg.enabled || cfg.device_token.is_empty() {
         return Err("同步未启用或未注册设备".into());
@@ -976,6 +982,7 @@ pub fn upload_incremental() -> Result<SyncOutcome, String> {
             "[agenthud-sync] 落盘前重读配置失败，放弃本轮落盘（下轮重传，服务端幂等兜底）: {e}"
         ),
     }
+    drop(usage_guard);
     // 价格表同步失败不影响用量上传；pending 保留，下一轮重试
     if let Err(e) = crate::pricing_sync::sync_with_server(&base, &token) {
         eprintln!("[agenthud-sync] 价格表同步失败（下一轮重试）: {e}");

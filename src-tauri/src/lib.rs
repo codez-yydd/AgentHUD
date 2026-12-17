@@ -12,6 +12,7 @@ mod cli_quota;
 mod codex;
 mod copilot;
 mod codex_quota_analysis;
+mod combined_usage;
 mod cookie_util;
 mod credential_overview;
 mod cursor;
@@ -2545,6 +2546,17 @@ async fn remote_usage(req: RemoteUsageRequest, exact_trend: Option<bool>) -> Res
         .map_err(|e| format!("远端用量任务失败: {e}"))?
 }
 
+#[tauri::command]
+async fn get_combined_usage(
+    source: String,
+    device_id: String,
+    windows: Vec<(i64, i64)>,
+) -> Result<combined_usage::CombinedUsage, String> {
+    tauri::async_runtime::spawn_blocking(move || combined_usage::query(&source, &device_id, &windows))
+        .await
+        .map_err(|e| format!("全部设备用量查询任务失败: {e}"))?
+}
+
 /// 拉取远端逐条请求明细（GET /usage_records，请求日志页「全部设备」口径的
 /// 原始远端数据；页面常规链路走 request_logs::get_request_logs 的远端合并，
 /// 本命令供独立调试 / 备用）。内部为同步 HTTP（ureq，10s 超时），必须卸载
@@ -4224,6 +4236,7 @@ pub fn run() {
             sync_now,
             disconnect_device,
             remote_usage,
+            get_combined_usage,
             remote_usage_records,
             remote_snapshots,
             remote_agent_quota_snapshots,
@@ -4864,6 +4877,7 @@ mod tests {
                 input_tokens,
                 output_tokens,
                 cache_read_tokens: cache_tokens,
+                cache_write_tokens: None,
                 total_tokens: tokens,
             }],
             total_tokens: tokens,

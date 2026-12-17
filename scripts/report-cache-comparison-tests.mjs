@@ -13,7 +13,8 @@ try {
     "/src/dashboard/ReportCacheComparisonCard.tsx"
   );
   const { I18nProvider } = await server.ssrLoadModule("/src/i18n/index.tsx");
-  const { mergeRemoteUsageDays, remoteTrendMatchesOverall } = await server.ssrLoadModule("/src/merge.ts");
+  const { assembleReport } = await server.ssrLoadModule("/src/ReportPanel.tsx");
+  const { mergeRemoteUsageBuckets, mergeStats, remoteTrendMatchesOverall } = await server.ssrLoadModule("/src/merge.ts");
 
   function withTz(zone, fn) {
     const saved = process.env.TZ;
@@ -48,12 +49,54 @@ try {
       response(midnight, end, point(midnight, 44)),
     ];
     assert.ok(chunks.every(remoteTrendMatchesOverall));
-    const daily = mergeRemoteUsageDays(start, end, chunks);
+    const daily = mergeRemoteUsageBuckets(start, end, chunks, "day");
     assert.deepEqual(daily.trend.map(row => [row.label, row.total_tokens]), [[String(start), 40], [String(midnight), 44]]);
     assert.equal(daily.by_model[0].total_tokens, 84);
     assert.equal(daily.overall.total_tokens, 84);
     const extra = { ...chunks[0], trend: [point(start - 3_600_000, 50), ...chunks[0].trend] };
     assert.equal(remoteTrendMatchesOverall(extra), false, "reject legacy buckets with usage outside the interval");
+
+    // Cloud owns the archived records; pending usage overlaps a cloud hour and
+    // the raw local snapshot still contains previously uploaded requests.
+    const combined = [...chunks, response(start, midnight, point(start, 6))];
+    const hour = mergeRemoteUsageBuckets(start, end, combined, "hour");
+    assert.equal(hour.trend[0].total_tokens, 24);
+    const localSource = total_tokens => ({
+      stats: { overall: { requests: 1, total_tokens }, by_model: [] },
+      trend: [{ label: "04-01", requests: 1, total_tokens, cost_usd: 0, cost_cny: 0 }],
+    });
+    const local = {
+      codex: { source: localSource(24) },
+      claude: { source: localSource(8) },
+      gemini: { source: localSource(4) },
+      fxRate: 7,
+    };
+    const report = assembleReport({
+      fromMs: start, toMs: end, bucket: "day", local, pricing: { usd: {} }, t: key => key,
+      remoteIncludesLocal: true,
+      remote: { codex: mergeRemoteUsageBuckets(start, end, combined, "day") },
+    });
+    assert.deepEqual(report.data.agents.map(a => [a.id, a.total_tokens]), [
+      ["codex", 90], ["claude", 8], ["gemini", 4],
+    ]);
+    assert.equal(report.data.trend.reduce((sum, p) => sum + p.total_tokens, 0), 102);
+    assert.equal(report.cache.sources.codex.stats.overall.total_tokens, 24);
+
+    const cloud = mergeRemoteUsageBuckets(start, end, combined, "day");
+    const trayLocal = {
+      ...local.codex.source.stats,
+      overall: { ...model(24), avg_tps: 50 },
+      by_model: [
+        { ...model(24), avg_tps: 50, output_tokens: 5, speedQuality: "request_average" },
+        { ...model(1), model_id: "missing-from-synchronized-ledger" },
+      ],
+    };
+    const tray = mergeStats(trayLocal, cloud, { remoteIncludesLocal: true });
+    assert.equal(tray.overall.total_tokens, 90);
+    assert.equal(tray.overall.avg_tps, 50);
+    assert.deepEqual(tray.by_model.map(m => [m.model_id, m.total_tokens, m.localSpeedWeightTokens]), [
+      ["example", 90, 5],
+    ]);
   });
 
   // ===== Local natural-day previous periods: cross-year, DST, includes today =====

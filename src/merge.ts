@@ -35,16 +35,16 @@ const USAGE_SUM_FIELDS = [
   "cache_write_tokens", "reasoning_tokens", "total_tokens",
 ] as const;
 
-/** Fold disjoint exact hourly responses into local dates for the usage report. */
-export function mergeRemoteUsageDays(
-  fromMs: number, toMs: number, chunks: RemoteUsage[],
+/** Fold synchronized and pending hourly responses into the report's buckets. */
+export function mergeRemoteUsageBuckets(
+  fromMs: number, toMs: number, chunks: RemoteUsage[], bucketType: TrendBucket,
 ): RemoteUsage {
   const overall: RemoteOverall = {
     requests: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0,
     cache_write_tokens: 0, reasoning_tokens: 0, total_tokens: 0,
   };
   const byModel = new Map<string, RemoteModelStat>();
-  const days = new Map<number, RemoteTrendBucket>();
+  const points = new Map<number, RemoteTrendBucket>();
   for (const chunk of chunks) {
     for (const key of USAGE_SUM_FIELDS) overall[key] += chunk.overall[key] ?? 0;
     if (chunk.overall.incomplete) overall.incomplete = true;
@@ -58,12 +58,12 @@ export function mergeRemoteUsageDays(
       if (startMs >= chunk.to_ms || startMs + 3_600_000 <= chunk.from_ms) continue;
       const date = new Date(Math.max(chunk.from_ms, startMs));
       date.setHours(0, 0, 0, 0);
-      const day = date.getTime();
-      const point = days.get(day) ?? { label: String(day), by_model: [], total_tokens: 0, requests: 0 };
+      const key = bucketType === "hour" ? startMs : date.getTime();
+      const point = points.get(key) ?? { label: String(key), by_model: [], total_tokens: 0, requests: 0 };
       point.requests += bucket.requests;
       point.total_tokens += bucket.total_tokens;
       for (const model of bucket.by_model) point.by_model.push(model);
-      days.set(day, point);
+      points.set(key, point);
     }
   }
   return {
@@ -71,7 +71,7 @@ export function mergeRemoteUsageDays(
     to_ms: toMs,
     overall,
     by_model: [...byModel.values()],
-    trend: [...days.entries()].sort(([a], [b]) => a - b).map(([, day]) => day),
+    trend: [...points.entries()].sort(([a], [b]) => a - b).map(([, point]) => point),
   };
 }
 
@@ -175,33 +175,25 @@ function modelIdentityKey(providerId: string, modelId: string): string {
   return `${providerId.length}:${providerId}${modelId}`;
 }
 
-/** 合并本地 stats + 远端 usage → 汇总 stats */
-export function mergeStats(local: Stats, remote: RemoteUsage): Stats {
+/** 合并用量，并保留本机的速度/TTFT 证据。 */
+export function mergeStats(local: Stats, remote: RemoteUsage, { remoteIncludesLocal = false } = {}): Stats {
   // 速度/TTFT 及其口径字段只在本地库有耗时数据：合并远端 token 后保留本地
   // 口径（远端无耗时字段，分子/分母/样本数/质量标记均不参与合并，均值/最快
   // 值仍代表本机样本，远端 Token 不进入任何速度权重——远端输出再多也不改
   // 本机 avg_tps；仅远端才有的模型不凭远端输出构造速度）
-  const addOverall = (a: OverallStat, b: RemoteUsage["overall"]): OverallStat => ({
-    requests: a.requests + b.requests,
-    input_tokens: a.input_tokens + b.input_tokens,
-    output_tokens: a.output_tokens + b.output_tokens,
-    cache_read_tokens: a.cache_read_tokens + b.cache_read_tokens,
-    cache_write_tokens: a.cache_write_tokens + b.cache_write_tokens,
-    reasoning_tokens: a.reasoning_tokens + b.reasoning_tokens,
-    total_tokens: a.total_tokens + b.total_tokens,
-    avg_tps: a.avg_tps ?? null,
-    max_tps: a.max_tps ?? null,
-    avg_ttft_ms: a.avg_ttft_ms ?? null,
-    speedOutputTokens: a.speedOutputTokens,
-    speedGenerationMs: a.speedGenerationMs,
-    speedSampleCount: a.speedSampleCount,
-    ttftSampleCount: a.ttftSampleCount,
-    speedQuality: a.speedQuality,
-  });
+  const overall: OverallStat = {
+    ...local.overall,
+    avg_tps: local.overall.avg_tps ?? null,
+    max_tps: local.overall.max_tps ?? null,
+    avg_ttft_ms: local.overall.avg_ttft_ms ?? null,
+  };
+  for (const field of USAGE_SUM_FIELDS) {
+    overall[field] = (remoteIncludesLocal ? 0 : overall[field]) + remote.overall[field];
+  }
 
   // by_model 按 model_id+provider_id 合并相加。本地行 spread 保留全部速度
   // 契约字段；远端行只叠加 token/请求（速度字段不动），远端独有模型不带速度。
-  const merged = new Map<string, ModelStat>();
+  const localByModel = new Map<string, ModelStat>();
   for (const m of local.by_model) {
     // 本机速度权重快照：request_average 行折叠时按输出 Token 加权，而本行
     // output_tokens 马上会被远端 Token 叠加——合并动它之前冻结本机值供折叠
@@ -216,32 +208,18 @@ export function mergeStats(local: Stats, remote: RemoteUsage): Stats {
     ) {
       row.localSpeedWeightTokens = row.output_tokens;
     }
-    merged.set(modelIdentityKey(m.provider_id, m.model_id), row);
+    localByModel.set(modelIdentityKey(m.provider_id, m.model_id), row);
   }
+  const merged = remoteIncludesLocal ? new Map<string, ModelStat>() : localByModel;
   for (const m of remote.by_model) {
     const k = modelIdentityKey(m.provider_id, m.model_id);
-    const ex = merged.get(k);
-    if (ex) {
-      ex.requests += m.requests;
-      ex.input_tokens += m.input_tokens;
-      ex.output_tokens += m.output_tokens;
-      ex.cache_read_tokens += m.cache_read_tokens;
-      ex.cache_write_tokens += m.cache_write_tokens;
-      ex.reasoning_tokens += m.reasoning_tokens;
-      ex.total_tokens += m.total_tokens;
-    } else {
-      merged.set(k, {
-        model_id: m.model_id,
-        provider_id: m.provider_id,
-        requests: m.requests,
-        input_tokens: m.input_tokens,
-        output_tokens: m.output_tokens,
-        cache_read_tokens: m.cache_read_tokens,
-        cache_write_tokens: m.cache_write_tokens,
-        reasoning_tokens: m.reasoning_tokens,
-        total_tokens: m.total_tokens,
-      });
+    const previous = localByModel.get(k);
+    const { source: _source, ...remoteModel } = m;
+    const row: ModelStat = { ...previous, ...remoteModel };
+    if (previous && !remoteIncludesLocal) {
+      for (const field of USAGE_SUM_FIELDS) row[field] += previous[field];
     }
+    merged.set(k, row);
   }
   // 按 total_tokens 降序
   const by_model = Array.from(merged.values()).sort(
@@ -251,7 +229,7 @@ export function mergeStats(local: Stats, remote: RemoteUsage): Stats {
   return {
     from_ms: local.from_ms,
     to_ms: local.to_ms,
-    overall: addOverall(local.overall, remote.overall),
+    overall,
     by_model,
     earliest_ms: local.earliest_ms,
     latest_ms: local.latest_ms,

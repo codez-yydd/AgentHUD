@@ -74,12 +74,11 @@ import { defaultCustomRange } from "./format";
 import {
   computeRemoteCost,
   hasRemoteUsage,
-  mergeCost,
   mergeStats,
-  mergeTrend,
   remoteToStats,
   remoteTrendToLocal,
 } from "./merge";
+import { loadSynchronizedUsageBuckets } from "./remoteUsageRange";
 import { loadCache, saveCache, removeCache, loadCacheByPrefix } from "./cache";
 import { useI18n } from "./i18n";
 import {
@@ -147,6 +146,15 @@ const MAX_CUSTOM_ENTRIES = 8;
 /** 由 preset 派生趋势分桶：今日/24h 按小时，更长范围按日 */
 function bucketOf(preset: RangePreset): TrendBucket {
   return preset === "today" || preset === "1d" ? "hour" : "day";
+}
+
+function trayUsageRange(
+  preset: RangePreset,
+  custom: { from: string; to: string },
+  deviceFilter: string,
+): [number, number] {
+  const [from, to] = resolveRange(preset, custom);
+  return [from, deviceFilter === "all" ? Math.min(to, Date.now()) : to];
 }
 
 /** 范围缓存 key：预设用 preset 名，custom 用日期区间 */
@@ -414,7 +422,7 @@ interface LocalCollectCtx {
     to: number,
     bucket: TrendBucket,
     df: string,
-    source: string | null
+    source: string
   ) => Promise<RemoteUsage | null>;
   pricing: PricingConfig;
   fxRate: number;
@@ -429,7 +437,7 @@ interface LocalCollectCtx {
  * 同构：快照只有 stats / trend）。这四个来源的明细都已在 sync.rs 里按各自的
  * source 名上传（server 白名单同值），故取数与合并口径与 refreshAgentRange
  * 完全一致：
- * - df === "all"：本机 + 远端其他设备（exclude_device = 本机设备）；
+ * - df === "all"：已同步历史 + 本机待上传用量；
  * - df === "local"：仅本机，不发远端请求；
  * - df === <device_id>：仅远端该设备（本机命令不发）。
  * 合并时 spread 本机快照以保留其额外字段（Kimi 的 rate_limits /
@@ -476,43 +484,27 @@ async function refreshLocalCollectRangeImpl<T extends LocalCollectSnapshot>(
 
   // 本机命令错误单独记录（未安装等）：远端有数据时仍可展示，不整体失败
   let localError: string | null = null;
-  // 用对象盒子承接 then 回调里的赋值：回调内赋值不参与控制流分析，
-  // 直接用 let 会被 TS 收窄成初始 null，后面无法安全解引用
-  const localBox: { snapshot: T | null } = { snapshot: null };
+  let local: T | null = null;
   try {
-    let remote: RemoteUsage | null = null;
-
     const wantLocal = df === "all" || df === "local";
     const wantRemote = compareRemotePlan(ctx.syncConfig, df).useRemote;
-
-    const tasks: Promise<unknown>[] = [];
     if (wantLocal) {
-      tasks.push(
-        fetchLocal(from, to, bucket)
-          .then((s) => (localBox.snapshot = s))
-          .catch((e) => {
-            localError = String(e);
-          })
-      );
+      try {
+        local = await fetchLocal(from, to, bucket);
+      } catch (e) {
+        localError = String(e);
+      }
     }
+    let remote: RemoteUsage | null = null;
     if (source && makeRemoteOnly && wantRemote && ctx.syncConfig) {
-      const isSpecificRemote = df !== "all";
-      tasks.push(
-        ctx.remoteUsage(from, to, bucket, df, source)
-          .then((r) => (remote = r))
-          .catch((e) => {
-            if (isSpecificRemote) throw e;
-            // "全部"模式：远端失败静默，仅用本地数据
-          })
-      );
+      remote = await ctx.remoteUsage(from, to, bucket, df, source).catch((e) => {
+        if (df !== "all") throw e;
+        return null;
+      });
     }
-
-    await Promise.all(tasks);
     if (!ctx.isCurrent()) return;
-    const local = localBox.snapshot;
 
-    // 合并本地 + 远端（与 refreshAgentRange 同款三分支；spread 本机快照以
-    // 保留 rate_limits 等非合并字段）
+    // 同步结果已包含本机用量，保留本机快照中的额度和速度字段。
     let snapshot: T | null;
     if (df === "local") {
       snapshot = local;
@@ -522,14 +514,8 @@ async function refreshLocalCollectRangeImpl<T extends LocalCollectSnapshot>(
       snapshot = {
         ...local,
         ...(agent.source === "kimi" && hasRemoteUsage(remote) ? { no_local_logs: false } : {}),
-        stats: mergeStats(local.stats, remote),
-        trend: mergeTrend(
-          local.trend,
-          remote,
-          ctx.pricing,
-          ctx.fxRate,
-          bucket
-        ),
+        stats: mergeStats(local.stats, remote, { remoteIncludesLocal: true }),
+        trend: remoteTrendToLocal(remote, ctx.pricing, ctx.fxRate, bucket),
       };
     } else {
       snapshot = local;
@@ -1358,17 +1344,17 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
       from: number,
       to: number,
       bucket: TrendBucket,
-      source?: string
+      source: string
     ): Promise<RemoteUsage | null> => {
       if (!config || epoch !== remoteEpochRef.current) return null;
       const allowed = await canQueryRemoteScope(config, df);
       if (epoch !== remoteEpochRef.current) return null;
       if (!allowed) return null;
-      const opts =
-        df === "all"
-          ? { excludeDevice: config.device_id, ...(source ? { source } : {}) }
-          : { devices: df, ...(source ? { source } : {}) };
-      return remoteUsage(from, to, bucket, opts);
+      if (df === "all") {
+        const { usage } = await loadSynchronizedUsageBuckets(source, from, to, bucket, { allDeviceId: config.device_id });
+        return usage;
+      }
+      return remoteUsage(from, to, bucket, { devices: df, source });
     },
     []
   );
@@ -1712,7 +1698,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
 
   /**
    * 刷新单个 z.ai 范围（范围无关，参数化 df/from/to/bucket）。
-   * 保留原 local/remote/merge 合并逻辑；刷新期间不清空旧值，只设 refreshing。
+   * 刷新期间不清空旧值，只设 refreshing。
    * pricing 未就绪时保留旧 cost，避免空价格表把花费覆盖成 0（冷启动保护）。
    */
   const refreshZaiRange = useCallback(
@@ -1737,61 +1723,26 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
       }));
 
       try {
-        let localStats: Stats | null = null;
-        let localCost: CostResult | null = null;
-        let localTrend: TrendPoint[] = [];
-        let remote: RemoteUsage | null = null;
-
         const wantLocal = df === "all" || df === "local";
-        // all 或指定远端设备时拉远程数据；选 local 时不拉
         const wantRemote = remotePlan.useRemote;
-
-        const tasks: Promise<unknown>[] = [];
-        if (wantLocal) {
-          tasks.push(
-            fetchStats(from, to).then((s) => (localStats = s)),
-            computeCost(from, to).then((c) => (localCost = c)),
-            fetchTrend(from, to, bucket).then((t) => (localTrend = t))
-          );
-        }
-        if (wantRemote && config) {
-          // source 固定 zcode：服务端不传 source 会合并全部来源，
-          // 其他设备上传的 Codex 数据会混入 Z.ai 口径并在汇总页重复计数
-          const isSpecificRemote = df !== "all";
-          tasks.push(
-            queryRemoteUsage(config, df, epoch, from, to, bucket, "zcode")
-              .then((r) => (remote = r))
-              .catch((e) => {
-                if (isSpecificRemote) throw e;
-                // "全部"模式：远端失败静默，仅用本地数据
-              })
-          );
-        }
-
-        await Promise.all(tasks);
+        let localError: unknown;
+        const local = wantLocal
+          ? await Promise.all([fetchStats(from, to), computeCost(from, to), fetchTrend(from, to, bucket)])
+              .catch(e => { localError = e; return null; })
+          : null;
+        const remote = wantRemote && config
+          ? await queryRemoteUsage(config, df, epoch, from, to, bucket, "zcode").catch(e => {
+              if (df !== "all") throw e;
+              return null;
+            })
+          : null;
         if (epoch !== remoteEpochRef.current) return;
-
-        // 合并本地 + 远端
-        let stats: Stats | null;
-        let cost: CostResult | null;
-        let trend: TrendPoint[];
-        if (df === "local") {
-          stats = localStats;
-          cost = localCost;
-          trend = localTrend;
-        } else if (remote && !localStats) {
-          stats = remoteToStats(remote);
-          cost = computeRemoteCost(remote, pricing, fxRate);
-          trend = remoteTrendToLocal(remote, pricing, fxRate, bucket);
-        } else if (localStats && remote) {
-          stats = mergeStats(localStats, remote);
-          cost = mergeCost(localCost, remote, pricing, fxRate);
-          trend = mergeTrend(localTrend, remote, pricing, fxRate, bucket);
-        } else {
-          stats = localStats;
-          cost = localCost;
-          trend = localTrend;
-        }
+        if (!remote && localError) throw localError;
+        const stats = remote
+          ? (local ? mergeStats(local[0], remote, { remoteIncludesLocal: true }) : remoteToStats(remote))
+          : local?.[0] ?? null;
+        const cost = remote ? computeRemoteCost(remote, pricing, fxRate) : local?.[1] ?? null;
+        const trend = remote ? remoteTrendToLocal(remote, pricing, fxRate, bucket) : local?.[2] ?? [];
 
         if (epoch === remoteEpochRef.current) setZaiCache((prev) =>
           trimCustomEntries(
@@ -1910,44 +1861,22 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
         [key]: { ...(prev[key] ?? EMPTY_AGENT), refreshing: true },
       }));
 
-      // 本地命令错误单独记录（未安装等）：远端有数据时仍可展示，不整体失败
       let localError: string | null = null;
-      // 用对象盒子承接 then 回调里的赋值：回调内赋值不参与控制流分析，
-      // 直接用 let 会被 TS 收窄成初始 null，后面无法安全解引用 stats/trend
-      const localBox: { snapshot: AgentSnapshot | null } = { snapshot: null };
       try {
-        let remote: RemoteUsage | null = null;
-
         const wantLocal = df === "all" || df === "local";
         const wantRemote = remotePlan.useRemote;
-
-        const tasks: Promise<unknown>[] = [];
-        if (wantLocal) {
-          tasks.push(
-            fetchLocal(from, to, bucket)
-              .then((s) => (localBox.snapshot = s))
-              .catch((e) => {
-                localError = String(e);
-              })
-          );
-        }
-        if (wantRemote && config) {
-          const isSpecificRemote = df !== "all";
-          tasks.push(
-            queryRemoteUsage(config, df, epoch, from, to, bucket, source)
-              .then((r) => (remote = r))
-              .catch((e) => {
-                if (isSpecificRemote) throw e;
-                // "全部"模式：远端失败静默，仅用本地数据
-              })
-          );
-        }
-
-        await Promise.all(tasks);
+        const local = wantLocal
+          ? await fetchLocal(from, to, bucket).catch(e => { localError = String(e); return null; })
+          : null;
+        const remote = wantRemote && config
+          ? await queryRemoteUsage(config, df, epoch, from, to, bucket, source).catch(e => {
+              if (df !== "all") throw e;
+              return null;
+            })
+          : null;
         if (epoch !== remoteEpochRef.current) return;
-        const local = localBox.snapshot;
 
-        // 合并本地 + 远端（与 z.ai 同款三分支）
+        // 全设备用量已去重，速率和额度沿用本机数据。
         let snapshot: AgentSnapshot | null;
         if (df === "local") {
           snapshot = local;
@@ -1960,8 +1889,8 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
         } else if (local && remote) {
           snapshot = {
             no_local_logs: local.no_local_logs && !hasRemoteUsage(remote),
-            stats: mergeStats(local.stats, remote),
-            trend: mergeTrend(local.trend, remote, pricing, fxRate, bucket),
+            stats: mergeStats(local.stats, remote, { remoteIncludesLocal: true }),
+            trend: remoteTrendToLocal(remote, pricing, fxRate, bucket),
             rate_limits: local.rate_limits,
           };
         } else {
@@ -2078,7 +2007,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
    * refreshLocalCollectRangeImpl（异步泛型函数不能直接当 useCallback 回调），
    * 这里只负责把当前闭包里的同步配置/价格/汇率/文案绑进去。
    * 取数与合并口径与 refreshAgentRange 完全一致：
-   * - df === "all"：本机 + 远端其他设备（exclude_device = 本机设备）；
+   * - df === "all"：已同步历史 + 本机待上传用量；
    * - df === "local"：仅本机，不发远端请求；
    * - df === <device_id>：仅远端该设备（本机命令不发）。
    * 这四个来源的明细都已在 sync.rs 里按各自的 source 名上传（server 白名单
@@ -2103,7 +2032,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
         scopeEpoch: epoch,
         isCurrent: () => epoch === remoteEpochRef.current,
         remoteUsage: (f, t, b, targetDf, source) =>
-          queryRemoteUsage(config, targetDf, epoch, f, t, b, source ?? undefined),
+          queryRemoteUsage(config, targetDf, epoch, f, t, b, source),
         pricing,
         fxRate,
         noDataText: (label) =>
@@ -2944,7 +2873,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
   const currentPreset = useCallback(() => presetRef.current, []);
   const refreshLocalPreset = useCallback((range: RangePreset) => {
     const customRange = customRef.current;
-    const [from, to] = resolveRange(range, customRange);
+    const [from, to] = trayUsageRange(range, customRange, deviceFilter);
     const key = `${deviceFilter}|${rangeKey(range, customRange)}`;
     const bucket = bucketOf(range);
     for (const refresh of [
@@ -3062,7 +2991,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
     if (previousRange.current === cKey) return;
     previousRange.current = cKey;
     if (!rangesEnabled || isDocHidden()) return;
-    const [f, t] = resolveRange(preset, custom);
+    const [f, t] = trayUsageRange(preset, custom, deviceFilter);
     const zKey = `${deviceFilter}|${cKey}`;
     const zEntry = zaiCacheRef.current[zKey];
     if (!zEntry || Date.now() - zEntry.ts > ZAI_STALE_MS) {
@@ -3221,7 +3150,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
       setDeviceFilter(nextFilter);
       return;
     }
-    const [f, t] = resolveRange(preset, custom);
+    const [f, t] = trayUsageRange(preset, custom, deviceFilter);
     const zKey = `${deviceFilter}|${rangeKey(preset, custom)}`;
     refreshZaiRange(deviceFilter, zKey, f, t, trendBucket);
     refreshCodexRange(deviceFilter, zKey, f, t, trendBucket);

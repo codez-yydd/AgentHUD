@@ -1,0 +1,468 @@
+use std::collections::{BTreeMap, HashSet};
+
+use rusqlite::{params, Connection, OpenFlags};
+use serde::Serialize;
+
+use crate::sync::{
+    self, RemoteModelStat, RemoteOverall, RemoteTrendBucket, RemoteTrendBucketModel, RemoteUsage,
+    RemoteUsageRecordsRequest, RemoteUsageRequest, SyncConfig,
+};
+
+const HOUR_MS: i64 = 3_600_000;
+const PAGE_SIZE: usize = 5_000;
+
+struct PendingRow {
+    local_rowid: i64,
+    started_at: i64,
+    model_id: String,
+    provider_id: String,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
+    reasoning_tokens: i64,
+    total_tokens: i64,
+    service_tier: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct CombinedUsage {
+    chunks: Vec<RemoteUsage>,
+    pending_incomplete: bool,
+}
+
+pub(crate) fn query(
+    source: &str,
+    device_id: &str,
+    windows: &[(i64, i64)],
+) -> Result<CombinedUsage, String> {
+    let (first, last) = windows
+        .first()
+        .zip(windows.last())
+        .ok_or("用量查询缺少时间范围")?;
+    let (from, to) = (first.0, last.1);
+    if from < 0
+        || to.saturating_sub(from) > 366 * 24 * HOUR_MS
+        || windows.len() > 5
+        || windows
+            .iter()
+            .any(|&(a, b)| b <= a || b.saturating_sub(a) > 91 * 24 * HOUR_MS)
+        || windows.windows(2).any(|w| w[0].1 != w[1].0)
+    {
+        return Err("用量查询时间范围无效".into());
+    }
+
+    let _guard = sync::USAGE_SYNC_LOCK.read().map_err(|e| e.to_string())?;
+    let cfg = sync::load_sync_config()?;
+    if cfg.device_id.trim().is_empty() || cfg.device_id != device_id {
+        return Err("同步设备身份已变更".into());
+    }
+    let since = upload_cursor(source, &cfg).ok_or("此用量来源不支持同步")?;
+    let mut chunks = Vec::with_capacity(windows.len());
+    for &(start, end) in windows {
+        chunks.extend(cloud_chunks(&cfg, source, start, end)?);
+    }
+
+    let pending = pending_chunks(&cfg, source, since, from, to, windows);
+    let pending_incomplete = pending.is_err();
+    // A failed local reconciliation must not discard confirmed cloud history.
+    chunks.extend(pending.unwrap_or_default());
+    Ok(CombinedUsage {
+        chunks,
+        pending_incomplete,
+    })
+}
+
+fn upload_cursor(source: &str, cfg: &SyncConfig) -> Option<i64> {
+    match source {
+        "zcode" => Some(cfg.last_uploaded_rowid),
+        "codex" => Some(cfg.last_uploaded_codex_rowid),
+        "claude" => Some(cfg.last_uploaded_claude_rowid),
+        _ => crate::local_agents::find(source)?.sync_cursor(cfg),
+    }
+}
+
+fn cloud_usage(
+    cfg: &SyncConfig,
+    source: &str,
+    from: i64,
+    to: i64,
+    device: &str,
+) -> Result<RemoteUsage, String> {
+    sync::fetch_hud_remote_usage_with_config(
+        RemoteUsageRequest {
+            from_ms: from,
+            to_ms: to,
+            bucket: "hour".into(),
+            source: source.into(),
+            exclude_device: String::new(),
+            devices: device.into(),
+        },
+        cfg,
+    )
+}
+
+fn trend_matches_totals(usage: &RemoteUsage) -> bool {
+    !usage.overall.incomplete
+        && usage.trend.iter().map(|b| b.requests).sum::<i64>() == usage.overall.requests
+        && usage.trend.iter().map(|b| b.total_tokens).sum::<i64>() == usage.overall.total_tokens
+}
+
+fn cloud_chunks(
+    cfg: &SyncConfig,
+    source: &str,
+    from: i64,
+    to: i64,
+) -> Result<Vec<RemoteUsage>, String> {
+    let usage = cloud_usage(cfg, source, from, to, "")?;
+    if trend_matches_totals(&usage) {
+        return Ok(vec![usage]);
+    }
+
+    // Older servers honor the interval in overall/by_model but return whole
+    // hours in trend. Recover a partial edge from its exact aggregate.
+    let first_hour_end = from.saturating_add((HOUR_MS - from % HOUR_MS) % HOUR_MS);
+    let last_hour_start = to - to % HOUR_MS;
+    let interior_from = first_hour_end.min(to);
+    let interior_to = last_hour_start.max(interior_from);
+    let mut chunks = Vec::with_capacity(3);
+    for (start, end, is_edge) in [
+        (from, interior_from, true),
+        (interior_from, interior_to, false),
+        (interior_to, to, true),
+    ] {
+        if start >= end {
+            continue;
+        }
+        let chunk = if start == from && end == to {
+            usage.clone()
+        } else {
+            cloud_usage(cfg, source, start, end, "")?
+        };
+        chunks.push(if is_edge && !chunk.overall.incomplete {
+            exact_edge(chunk)
+        } else if trend_matches_totals(&chunk) {
+            chunk
+        } else {
+            return Err("同步趋势与用量汇总不一致".into());
+        });
+    }
+    Ok(chunks)
+}
+
+fn exact_edge(mut usage: RemoteUsage) -> RemoteUsage {
+    usage.trend = vec![RemoteTrendBucket {
+        label: (usage.from_ms / HOUR_MS * HOUR_MS).to_string(),
+        by_model: usage.by_model.iter().map(trend_model).collect(),
+        requests: usage.overall.requests,
+        total_tokens: usage.overall.total_tokens,
+        codex_modes: usage.codex_modes.clone().unwrap_or_default(),
+    }];
+    usage
+}
+
+fn pending_chunks(
+    cfg: &SyncConfig,
+    source: &str,
+    since: i64,
+    from: i64,
+    to: i64,
+    windows: &[(i64, i64)],
+) -> Result<Vec<RemoteUsage>, String> {
+    let pending = local_pending_rows(source, since, from, to)?;
+    let mut chunks = Vec::new();
+    for &(start, end) in windows {
+        let candidates: Vec<_> = pending
+            .iter()
+            .filter(|row| (start..end).contains(&row.started_at))
+            .collect();
+        let Some(first) = candidates.iter().map(|row| row.started_at).min() else {
+            continue;
+        };
+        let last = candidates
+            .iter()
+            .map(|row| row.started_at)
+            .max()
+            .unwrap_or(first);
+        // A previous upload can have committed on the server before its local
+        // cursor was saved. Check actual row identities in the candidate range.
+        let uploaded = uploaded_rows(cfg, source, first, last + 1)?;
+        let chunk = aggregate_pending(source, start, end, candidates, &uploaded);
+        if chunk.overall.requests != 0 {
+            chunks.push(chunk);
+        }
+    }
+    Ok(chunks)
+}
+
+fn local_pending_rows(
+    source: &str,
+    since: i64,
+    from: i64,
+    to: i64,
+) -> Result<Vec<PendingRow>, String> {
+    let path = if source == "zcode" {
+        let Ok(path) = crate::db::db_path() else {
+            return Ok(Vec::new());
+        };
+        path
+    } else {
+        crate::pricing::config_dir()?.join(format!("{source}.sqlite"))
+    };
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    // The usage loaders have already imported available sessions. Read the ledger
+    // directly so a removed session directory cannot prevent reading its history.
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| e.to_string())?;
+    let tier = if source == "codex" && crate::db::has_column(&db, "model_usage", "service_tier") {
+        "service_tier"
+    } else {
+        "NULL"
+    };
+    // The derived tables use INTEGER PRIMARY KEY `id`, an alias of SQLite rowid.
+    let mut stmt = db
+        .prepare(&format!(
+            "SELECT rowid, started_at, COALESCE(model_id, ''), COALESCE(provider_id, ''),
+                COALESCE(input_tokens, 0), COALESCE(output_tokens, 0),
+                COALESCE(cache_read_input_tokens, 0), COALESCE(cache_creation_input_tokens, 0),
+                COALESCE(reasoning_tokens, 0), COALESCE(computed_total_tokens, 0), {tier}
+         FROM model_usage WHERE rowid > ?1 AND started_at >= ?2 AND started_at < ?3"
+        ))
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![since, from, to], |row| {
+            Ok(PendingRow {
+                local_rowid: row.get(0)?,
+                started_at: row.get(1)?,
+                model_id: row.get(2)?,
+                provider_id: row.get(3)?,
+                input_tokens: row.get(4)?,
+                output_tokens: row.get(5)?,
+                cache_read_tokens: row.get(6)?,
+                cache_write_tokens: row.get(7)?,
+                reasoning_tokens: row.get(8)?,
+                total_tokens: row.get(9)?,
+                service_tier: row.get(10)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+}
+
+fn uploaded_rows(
+    cfg: &SyncConfig,
+    source: &str,
+    from: i64,
+    to: i64,
+) -> Result<HashSet<(i64, i64)>, String> {
+    let mut ids = HashSet::new();
+    let mut offset = 0;
+    loop {
+        let page = sync::fetch_remote_usage_records_with_config(
+            RemoteUsageRecordsRequest {
+                from_ms: from,
+                to_ms: to,
+                source: source.into(),
+                model_id: String::new(),
+                exclude_device: String::new(),
+                devices: cfg.device_id.clone(),
+                limit: PAGE_SIZE as i64,
+                offset,
+            },
+            cfg,
+        )?;
+        if page.rows.is_empty() && offset < page.total {
+            return Err("同步明细分页不完整".into());
+        }
+        if page.total == 0 {
+            // Older services can return empty details despite having aggregate
+            // history. Only treat an empty response as absence if both agree.
+            let own = cloud_usage(cfg, source, from, to, &cfg.device_id)?;
+            if own.overall.incomplete || own.overall.requests != 0 {
+                return Err("同步服务无法确认已上传的本机明细".into());
+            }
+        }
+        offset += page.rows.len() as i64;
+        for row in page.rows {
+            if row.device_id != cfg.device_id || row.source != source {
+                return Err("同步明细来源或设备不匹配".into());
+            }
+            ids.insert((row.local_rowid, row.started_at));
+        }
+        if offset >= page.total {
+            if ids.len() as i64 != page.total {
+                return Err("同步明细数量不一致".into());
+            }
+            return Ok(ids);
+        }
+    }
+}
+
+fn aggregate_pending(
+    source: &str,
+    from: i64,
+    to: i64,
+    candidates: Vec<&PendingRow>,
+    uploaded: &HashSet<(i64, i64)>,
+) -> RemoteUsage {
+    let mut overall = RemoteOverall::default();
+    let mut models = BTreeMap::new();
+    let mut hours: BTreeMap<i64, (BTreeMap<_, RemoteModelStat>, RemoteTrendBucket)> =
+        BTreeMap::new();
+    for row in candidates {
+        if uploaded.contains(&(row.local_rowid, row.started_at)) {
+            continue;
+        }
+        overall.requests += 1;
+        overall.input_tokens += row.input_tokens;
+        overall.output_tokens += row.output_tokens;
+        overall.cache_read_tokens += row.cache_read_tokens;
+        overall.cache_write_tokens += row.cache_write_tokens;
+        overall.reasoning_tokens += row.reasoning_tokens;
+        overall.total_tokens += row.total_tokens;
+        let start = row.started_at.div_euclid(HOUR_MS) * HOUR_MS;
+        let (by_model, hour) = hours.entry(start).or_insert_with(|| {
+            (
+                BTreeMap::new(),
+                RemoteTrendBucket {
+                    label: start.to_string(),
+                    by_model: Vec::new(),
+                    requests: 0,
+                    total_tokens: 0,
+                    codex_modes: BTreeMap::new(),
+                },
+            )
+        });
+        hour.requests += 1;
+        hour.total_tokens += row.total_tokens;
+        if let Some(tier) = row
+            .service_tier
+            .as_deref()
+            .and_then(crate::codex_quota_analysis::normalized_tier)
+        {
+            let mode = hour.codex_modes.entry(tier.to_string()).or_default();
+            mode.requests += 1;
+            mode.total_tokens += row.total_tokens;
+        }
+        let key = (row.provider_id.clone(), row.model_id.clone());
+        add_model(models.entry(key.clone()).or_default(), source, row);
+        add_model(by_model.entry(key).or_default(), source, row);
+    }
+    let trend = hours
+        .into_values()
+        .map(|(by_model, mut hour)| {
+            hour.by_model = by_model.values().map(trend_model).collect();
+            hour
+        })
+        .collect();
+    RemoteUsage {
+        from_ms: from,
+        to_ms: to,
+        overall,
+        by_model: models.into_values().collect(),
+        trend,
+        codex_modes: (source == "codex").then(BTreeMap::new),
+    }
+}
+
+fn trend_model(model: &RemoteModelStat) -> RemoteTrendBucketModel {
+    RemoteTrendBucketModel {
+        source: model.source.clone(),
+        model_id: model.model_id.clone(),
+        provider_id: model.provider_id.clone(),
+        requests: model.requests,
+        input_tokens: model.input_tokens,
+        output_tokens: model.output_tokens,
+        cache_read_tokens: model.cache_read_tokens,
+        cache_write_tokens: Some(model.cache_write_tokens),
+        total_tokens: model.total_tokens,
+    }
+}
+
+fn add_model(model: &mut RemoteModelStat, source: &str, row: &PendingRow) {
+    if model.requests == 0 {
+        model.source = source.into();
+        model.provider_id = row.provider_id.clone();
+        model.model_id = row.model_id.clone();
+    }
+    model.requests += 1;
+    model.input_tokens += row.input_tokens;
+    model.output_tokens += row.output_tokens;
+    model.cache_read_tokens += row.cache_read_tokens;
+    model.cache_write_tokens += row.cache_write_tokens;
+    model.reasoning_tokens += row.reasoning_tokens;
+    model.total_tokens += row.total_tokens;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_unacknowledged_records_contribute_to_pending_usage() {
+        let row = |local_rowid, started_at, tokens| PendingRow {
+            local_rowid,
+            started_at,
+            model_id: "example".into(),
+            provider_id: "example".into(),
+            input_tokens: tokens,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            total_tokens: tokens,
+            service_tier: Some("fast".into()),
+        };
+        let accepted = row(7, HOUR_MS + 1, 40);
+        let pending = row(8, HOUR_MS + 2, 10);
+        let reused_id = row(9, HOUR_MS + 3, 20);
+        let uploaded = HashSet::from([(7, accepted.started_at), (9, 1)]);
+        let usage = aggregate_pending(
+            "codex",
+            HOUR_MS,
+            2 * HOUR_MS,
+            vec![&accepted, &pending, &reused_id],
+            &uploaded,
+        );
+        assert_eq!(
+            (usage.overall.requests, usage.overall.total_tokens),
+            (2, 30)
+        );
+        assert_eq!(usage.trend[0].total_tokens, 30);
+        assert_eq!(usage.trend[0].codex_modes["fast"].total_tokens, 30);
+        assert_eq!(usage.by_model[0].requests, 2);
+    }
+
+    #[test]
+    fn partial_hour_uses_exact_aggregate_when_trend_returns_the_whole_hour() {
+        let mut usage = RemoteUsage {
+            from_ms: HOUR_MS + 30,
+            to_ms: 2 * HOUR_MS,
+            overall: RemoteOverall {
+                requests: 1,
+                total_tokens: 30,
+                ..Default::default()
+            },
+            by_model: vec![RemoteModelStat {
+                requests: 1,
+                total_tokens: 30,
+                ..Default::default()
+            }],
+            trend: vec![RemoteTrendBucket {
+                label: HOUR_MS.to_string(),
+                requests: 4,
+                total_tokens: 90,
+                by_model: Vec::new(),
+                codex_modes: BTreeMap::new(),
+            }],
+            codex_modes: None,
+        };
+        assert!(!trend_matches_totals(&usage));
+        usage = exact_edge(usage);
+        assert!(trend_matches_totals(&usage));
+        assert_eq!(usage.trend[0].label, HOUR_MS.to_string());
+        assert_eq!(usage.trend[0].by_model[0].total_tokens, 30);
+    }
+}

@@ -28,8 +28,10 @@ import type {
 import {
   fetchClaudeUsage,
   fetchCodexUsage,
+  fetchCopilotUsage,
   fetchCursorUsageEvents,
   fetchDshUsage,
+  fetchGeminiUsage,
   fetchKimiUsage,
   fetchMinimaxcodeUsage,
   fetchOpencodeUsage,
@@ -38,7 +40,6 @@ import {
   fetchTrend,
   loadFxRate,
   listRemoteDevices,
-  remoteUsage,
   saveReport,
   selectableRemoteDevices,
 } from "./api";
@@ -52,14 +53,13 @@ import {
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import {
   mergeByModel,
-  mergeRemoteUsageDays,
-  remoteTrendMatchesOverall,
   mergeStats,
   mergeTrend,
   modelCost,
   remoteToStats,
 } from "./merge";
-import { remoteHourlyWindows } from "./remoteUsageRange";
+import { loadSynchronizedUsageBuckets } from "./remoteUsageRange";
+import { overviewRemoteStart } from "./dashboard/overview/model";
 import { BrandIcon, type BrandIconName } from "./BrandIcon";
 import {
   displayModelName,
@@ -246,6 +246,8 @@ const REPORT_SOURCE_REGISTRY = {
   codex: { label: "Codex", brand: "codex", remoteSource: "codex" },
   claude: { label: "Claude", brand: "claude", remoteSource: "claude" },
   cursor: { label: "Cursor", brand: "cursor" },
+  copilot: { label: "Copilot", brand: "copilot" },
+  gemini: { label: "Gemini", brand: "gemini" },
   // Kimi Code（本地 ~/.kimi-code 会话采集型）：本地取数走 fetchKimiUsage，
   // remoteSource 是**后端来源名 "kimi"**（sync.rs 增量上传与 server 白名单
   // 同值）。订阅额度（rate_limits）只来自本机 OAuth 查询，报告页额度区块
@@ -636,7 +638,7 @@ function selectedCost(
 // ============================================================
 
 // Cursor is always reloaded from the current session, never persisted with the report.
-export const REPORT_CACHE_KEY = "zbar-report-cache-v7";
+export const REPORT_CACHE_KEY = "zbar-report-cache-v8";
 /** 最多保留的范围口径数（超出滚动淘汰最旧）。 */
 const REPORT_CACHE_LIMIT = 4;
 /** 单条缓存序列化体积上限：超出先裁剪趋势点的按模型明细（体积大头），
@@ -790,6 +792,8 @@ function localResultsFromEntry(entry: ReportCacheEntry): LocalResults {
     dsh: loaded("dsh"),
     opencodego: loaded("opencodego"),
     minimax: loaded("minimax"),
+    copilot: loaded("copilot"),
+    gemini: loaded("gemini"),
     cursor: null,
     fxRate: entry.fxRate,
   };
@@ -815,6 +819,8 @@ interface LocalResults {
   /** MiniMax Code（本地 ~/.minimax 采集型）：取数走 fetchMinimaxcodeUsage，
    *  键是 UI 侧 agent id `minimax`（后端来源名是 `minimaxcode`，两个域异名） */
   minimax: LoadedSource | null;
+  copilot: LoadedSource | null;
+  gemini: LoadedSource | null;
   cursor: CursorEventUsage | null;
   fxRate: number;
 }
@@ -847,13 +853,13 @@ export function assembleReport(args: {
   fromMs: number;
   toMs: number;
   bucket: TrendBucket;
-  agentVisibility: AgentVisibility;
   pricing: PricingConfig;
   t: TFn;
   local: LocalResults;
   remote: RemoteResults | null;
+  remoteIncludesLocal?: boolean;
 }): Assembled {
-  const { fromMs, toMs, bucket, agentVisibility, pricing, t, local, remote } =
+  const { fromMs, toMs, bucket, pricing, t, local, remote, remoteIncludesLocal } =
     args;
   const fxRate = local.fxRate;
   const agents: ReportAgent[] = [];
@@ -864,9 +870,8 @@ export function assembleReport(args: {
     localSource: ReportSource | null,
     remoteUsageData: RemoteUsage | null
   ) => {
-    if (!agentVisibility[id]) return;
     const source = combineSource(
-      localSource,
+      remoteIncludesLocal && remoteUsageData ? null : localSource,
       remoteUsageData,
       pricing,
       fxRate,
@@ -903,10 +908,9 @@ export function assembleReport(args: {
     local.minimax?.source ?? null,
     remote?.minimax ?? null
   );
-  const cursorAgent =
-    agentVisibility.cursor && local.cursor
-      ? makeCursorAgent(local.cursor, fxRate)
-      : null;
+  addSourceAgent("copilot", local.copilot?.source ?? null, null);
+  addSourceAgent("gemini", local.gemini?.source ?? null, null);
+  const cursorAgent = local.cursor ? makeCursorAgent(local.cursor, fxRate) : null;
   if (cursorAgent && hasUsageInRange(cursorAgent.trend, fromMs, toMs, bucket)) {
     agents.push(cursorAgent);
   }
@@ -930,7 +934,7 @@ export function assembleReport(args: {
       fxRate,
       agents,
       trend: mergeReportTrends(trendAgents, bucket, fromMs, toMs),
-      warnings: agentVisibility.cursor && local.cursor?.events_incomplete
+      warnings: local.cursor?.events_incomplete
         ? [t("cursor.eventsIncomplete")] : [],
       notes,
     },
@@ -1220,7 +1224,7 @@ export function ReportContent({
   }, []);
 
   // 口径固定为全量后缓存为单条目（scope 不再携带范围/设备/可见性指纹，
-  // 重建时按当前 agentVisibility 过滤，可见性变化由刷新补齐）。
+  // 重建时使用缓存里的所有本机来源，刷新后补齐新增数据）。
   useEffect(() => {
     const initial = resolveReportRange(DEFAULT_REPORT_RANGE, null);
     const entry = readReportCache(
@@ -1232,7 +1236,6 @@ export function ReportContent({
           fromMs: entry.from_ms,
           toMs: entry.to_ms,
           bucket: entry.bucket,
-          agentVisibility,
           pricing,
           t,
           local: localResultsFromEntry(entry),
@@ -1265,9 +1268,10 @@ export function ReportContent({
     setLocalLoading(true);
     setSyncing(requestedFilter !== "local");
     setError(null);
-    // 当前范围直接查询 [fromMs, toMs)（本地自然日，结束日次 0 点），
-    // 不额外抓满 365 天；所有区块、导出、分享卡共享同一份结果。
+    // 查询仅覆盖所选日期，今天与总览一样取到刷新时刻。
     const { fromMs, toMs, bucket } = resolvedReportRange;
+    const now = Date.now();
+    const usageToMs = Math.min(toMs, now);
     const wantLocal = requestedFilter === "all" || requestedFilter === "local";
     const safe = async <T,>(task: () => Promise<T>): Promise<T | null> => {
       try {
@@ -1280,21 +1284,21 @@ export function ReportContent({
 
     // —— 本地阶段：本地命令先并发，先渲染（远端 10-15s 超时不再拖死首屏）——
     const localZaiPromise: Promise<ReportSource | null> =
-      agentVisibility.zai && wantLocal
+      wantLocal
         ? safe(async () => {
             const [stats, trend] = await Promise.all([
-              fetchStats(fromMs, toMs),
-              fetchTrend(fromMs, toMs, bucket),
+              fetchStats(fromMs, usageToMs),
+              fetchTrend(fromMs, usageToMs, bucket),
             ]);
             return { stats, trend };
           })
         : Promise.resolve(null);
     const localCodexPromise: Promise<LoadedSource | null> =
-      agentVisibility.codex && wantLocal
+      wantLocal
         ? safe(async () => {
             const snapshot: CodexSnapshot = await fetchCodexUsage(
               fromMs,
-              toMs,
+              usageToMs,
               bucket,
               { usageOnly: true }
             );
@@ -1302,29 +1306,30 @@ export function ReportContent({
           })
         : Promise.resolve(null);
     const localClaudePromise: Promise<LoadedSource | null> =
-      agentVisibility.claude && wantLocal
+      wantLocal
         ? safe(async () => {
             const snapshot: ClaudeSnapshot = await fetchClaudeUsage(
               fromMs,
-              toMs,
+              usageToMs,
               bucket,
               { usageOnly: true }
             );
             return { source: { stats: snapshot.stats, trend: snapshot.trend } };
           })
         : Promise.resolve(null);
+    const cursorFromMs = Math.max(fromMs, overviewRemoteStart(now));
     const localCursorPromise: Promise<CursorEventUsage | null> =
-      agentVisibility.cursor && wantLocal
-        ? safe(() => fetchCursorUsageEvents(fromMs, toMs))
+      wantLocal && cursorFromMs < usageToMs
+        ? safe(() => fetchCursorUsageEvents(cursorFromMs, usageToMs))
         : Promise.resolve(null);
     // Kimi 本机快照（未安装时 safe 兜底为 null）；远端部分见下面的
     // remoteUsageFor（source="kimi"），额度字段不进报告页
     const localKimiPromise: Promise<LoadedSource | null> =
-      agentVisibility.kimi && wantLocal
+      wantLocal
         ? safe(async () => {
             const snapshot: KimiSnapshot = await fetchKimiUsage(
               fromMs,
-              toMs,
+              usageToMs,
               bucket,
               { usageOnly: true }
             );
@@ -1334,11 +1339,11 @@ export function ReportContent({
     // dsh（DeepSeek Harness）本机快照（~/.dsh 会话数据，快照无 rate_limits）；
     // 未安装 / 无会话目录时 safe 兜底为 null，远端部分见 remoteUsageFor
     const localDshPromise: Promise<LoadedSource | null> =
-      agentVisibility.dsh && wantLocal
+      wantLocal
         ? safe(async () => {
             const snapshot: DshSnapshot = await fetchDshUsage(
               fromMs,
-              toMs,
+              usageToMs,
               bucket
             );
             return { source: { stats: snapshot.stats, trend: snapshot.trend } };
@@ -1348,11 +1353,11 @@ export function ReportContent({
     // 快照只有 stats/trend（Go 套餐额度走 providerQuota 另一条链路，报告页
     // 不展示）；未安装 / 本地库无数据时 safe 兜底为 null
     const localOpencodePromise: Promise<LoadedSource | null> =
-      agentVisibility.opencodego && wantLocal
+      wantLocal
         ? safe(async () => {
             const snapshot: OpencodeSnapshot = await fetchOpencodeUsage(
               fromMs,
-              toMs,
+              usageToMs,
               bucket
             );
             return { source: { stats: snapshot.stats, trend: snapshot.trend } };
@@ -1363,16 +1368,28 @@ export function ReportContent({
     // （套餐额度走 providerQuota 另一条链路，报告页不展示）；未安装 / 本地库
     // 无数据时 safe 兜底为 null
     const localMinimaxPromise: Promise<LoadedSource | null> =
-      agentVisibility.minimax && wantLocal
+      wantLocal
         ? safe(async () => {
             const snapshot: MinimaxcodeSnapshot = await fetchMinimaxcodeUsage(
               fromMs,
-              toMs,
+              usageToMs,
               bucket
             );
             return { source: { stats: snapshot.stats, trend: snapshot.trend } };
           })
         : Promise.resolve(null);
+    const localCopilotPromise = wantLocal
+      ? safe(async () => {
+          const { stats, trend } = await fetchCopilotUsage(fromMs, usageToMs, bucket);
+          return { source: { stats, trend } };
+        })
+      : Promise.resolve(null);
+    const localGeminiPromise = wantLocal
+      ? safe(async () => {
+          const { stats, trend } = await fetchGeminiUsage(fromMs, usageToMs, bucket);
+          return { source: { stats, trend } };
+        })
+      : Promise.resolve(null);
     const fxRatePromise = loadFxRate().catch(() => 7.2);
 
     // 每次加载/手动刷新都重新核对同步配置；共享读取自带 5s 超时与失败兜底。
@@ -1427,7 +1444,7 @@ export function ReportContent({
 
     let localPublished = false;
     const localTask = (async () => {
-      const [lz, lc, ll, lcur, lk, ld, lo, lm, fx] = await Promise.all([
+      const [lz, lc, ll, lcur, lk, ld, lo, lm, lcopilot, lgemini, fx] = await Promise.all([
         localZaiPromise,
         localCodexPromise,
         localClaudePromise,
@@ -1436,6 +1453,8 @@ export function ReportContent({
         localDshPromise,
         localOpencodePromise,
         localMinimaxPromise,
+        localCopilotPromise,
+        localGeminiPromise,
         fxRatePromise,
       ]);
       if (reqId !== loadReqId.current) return null;
@@ -1447,6 +1466,8 @@ export function ReportContent({
         dsh: ld,
         opencodego: lo,
         minimax: lm,
+        copilot: lcopilot,
+        gemini: lgemini,
         cursor: lcur,
         fxRate: fx,
       };
@@ -1454,7 +1475,6 @@ export function ReportContent({
         fromMs,
         toMs,
         bucket,
-        agentVisibility,
         pricing,
         t,
         local: localResults,
@@ -1524,30 +1544,20 @@ export function ReportContent({
           requestedFilter,
         );
       }
-      const remoteOptions = (source: string) =>
-        requestedFilter === "all"
-          ? { excludeDevice: config?.device_id ?? "", source }
-          : { devices: requestedFilter, source };
+      const scope = specific
+        ? { deviceId: requestedFilter }
+        : { allDeviceId: config?.device_id ?? "" };
       /** 有远端同步来源的 agent 统一走这里（source 字符串取自注册表）。 */
       const remoteUsageFor = (
         id: "zai" | "codex" | "claude" | "kimi" | "dsh" | "opencodego" | "minimax"
       ) =>
-        agentVisibility[id]
-          ? safe(async () => {
-              const options = {
-                ...remoteOptions(REPORT_SOURCE_REGISTRY[id].remoteSource),
-                exactTrend: true,
-              };
-              const parts: RemoteUsage[] = [];
-              for (const [from, to] of remoteHourlyWindows(fromMs, toMs)) {
-                if (reqId !== loadReqId.current) return null;
-                const result = await remoteUsage(from, to, "hour", options);
-                if (!remoteTrendMatchesOverall(result)) throw new Error("Remote usage trend differs from totals");
-                parts.push(result);
-              }
-              return bucket === "day" ? mergeRemoteUsageDays(fromMs, toMs, parts) : parts[0] ?? null;
-            })
-          : Promise.resolve(null);
+        safe(() => loadSynchronizedUsageBuckets(
+          REPORT_SOURCE_REGISTRY[id].remoteSource, fromMs, specific ? toMs : usageToMs, bucket, scope,
+        ));
+      // Imports performed by the local usage commands must finish before the
+      // all-device query scans for records that still need to be uploaded.
+      if (plan.useRemote && requestedFilter === "all" && !(await localTask)) return null;
+      if (reqId !== loadReqId.current) return null;
       const remotePromise = plan.useRemote && !deviceUnavailable
         ? Promise.all([
             remoteUsageFor("zai"),
@@ -1592,33 +1602,30 @@ export function ReportContent({
       const [rz, rc, rcl, rk, rd, ro, rm] = await (configOutcome.remotePromise ??
         Promise.resolve([null, null, null, null, null, null, null] as const));
       if (reqId !== loadReqId.current) return;
-      const remoteResults = [rz, rc, rcl, rk, rd, ro, rm].filter(
-        (_response, index) =>
-          agentVisibility[(["zai", "codex", "claude", "kimi", "dsh", "opencodego", "minimax"] as const)[index]]
-      );
-      if (!wantLocal && remoteResults.length > 0 && remoteResults.every((result) => result == null)) {
+      const remoteResults = [rz, rc, rcl, rk, rd, ro, rm];
+      if (!wantLocal && remoteResults.every((result) => result == null)) {
         setReport(null);
         setStale(false);
         setError(t("report.deviceUnavailable"));
         return;
       }
-      setRemoteDegraded(remoteResults.some((result) => result == null));
+      setRemoteDegraded(remoteResults.some((result) => !result || result.degraded));
       const built = assembleReport({
         fromMs,
         toMs,
         bucket,
-        agentVisibility,
         pricing,
         t,
         local: localOutcome.localResults,
+        remoteIncludesLocal: requestedFilter === "all",
         remote: {
-          zai: rz,
-          codex: rc,
-          claude: rcl,
-          kimi: rk,
-          dsh: rd,
-          opencodego: ro,
-          minimax: rm,
+          zai: rz?.usage ?? null,
+          codex: rc?.usage ?? null,
+          claude: rcl?.usage ?? null,
+          kimi: rk?.usage ?? null,
+          dsh: rd?.usage ?? null,
+          opencodego: ro?.usage ?? null,
+          minimax: rm?.usage ?? null,
         },
       });
       setReport(built.data);
@@ -1639,7 +1646,6 @@ export function ReportContent({
       }
     }
   }, [
-    agentVisibility,
     deviceFilter,
     pricing,
     t,
@@ -1719,7 +1725,7 @@ export function ReportContent({
     if (loadedPricing == null) return;
     setShareOpen(false);
     void load();
-  }, !!agentVisibility.cursor && (deviceFilter === "all" || deviceFilter === "local"), "cursor");
+  }, deviceFilter === "all" || deviceFilter === "local", "cursor");
 
   // 其他桌面窗口保存/注册/断开同步或增删设备后立即作废当前报告、设备名
   // 与在途响应，再按新身份重读一次。只响应显式失效事件，不监听普通缓存。
@@ -1743,40 +1749,37 @@ export function ReportContent({
   }), [deviceFilter, load]);
 
   // ===== Agent 筛选（纯前端 useMemo，切换不发请求） =====
-  // 筛选胶囊列表：agentVisibility 开启 ∩ 本次加载实际有数据——
-  // 没数据的 agent 不出现胶囊，避免点开全 0
+  // 筛选胶囊只显示本次加载实际有数据的来源。
   const activeReportAgents = useMemo(() => {
     if (!report) return [];
     return REPORT_AGENT_IDS.filter(
       (id) =>
-        agentVisibility[id] &&
         report.agents.some(
           (agent) => agent.id === id && agentHasDataInRange(agent)
         )
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps -- agentHasDataInRange 为组件内函数声明，随 report 闭包更新
-  }, [report, agentVisibility]);
+  }, [report]);
 
   const filteredAgents = useMemo(() => {
     if (!report) return [];
-    if (agentScope === "all" || !agentVisibility[agentScope]) {
+    if (agentScope === "all") {
       return report.agents;
     }
     return report.agents.filter((agent) => agent.id === agentScope);
-  }, [report, agentScope, agentVisibility]);
+  }, [report, agentScope]);
 
-  // 选中的 agent 被设置页关闭（visibility 隐藏）或本次数据为空时
-  // 回退「全部」，胶囊高亮同步
+  // 选中的来源在新范围没有数据时，回退「全部」。
   useEffect(() => {
     if (agentScope === "all" || !report) return;
     const hasData = report.agents.some(
       (agent) => agent.id === agentScope && agentHasDataInRange(agent)
     );
-    if (!agentVisibility[agentScope] || !hasData) {
+    if (!hasData) {
       setAgentScope("all");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 同上
-  }, [agentVisibility, agentScope, report]);
+  }, [agentScope, report]);
 
   // ===== 按日聚合（所选 agent，全部=合并） =====
   // dailyMap = 报告范围切片（KPI / 活跃度 / 热力图 / 趋势图共用同一范围）。
@@ -2191,7 +2194,7 @@ export function ReportContent({
   const selectedAgentName =
     agentScope === "all" ? undefined : REPORT_SOURCE_REGISTRY[agentScope].label;
   const scopedReport = useMemo(() => {
-    if (!report || agentScope === "all" || !agentVisibility[agentScope]) {
+    if (!report || agentScope === "all") {
       return report;
     }
     return {
@@ -2204,7 +2207,7 @@ export function ReportContent({
         report.to_ms
       ),
     };
-  }, [report, agentScope, agentVisibility, filteredAgents]);
+  }, [report, agentScope, filteredAgents]);
 
   /** 切换范围：同步使旧请求失效、清空旧范围数据并阻止旧分享/导出残留，
    *  再按新范围读取本机阶段缓存（若存在）并交给 load effect 直接查询。 */
@@ -2245,7 +2248,6 @@ export function ReportContent({
           fromMs: entry.from_ms,
           toMs: entry.to_ms,
           bucket: entry.bucket,
-          agentVisibility,
           pricing,
           t,
           local: localResultsFromEntry(entry),
