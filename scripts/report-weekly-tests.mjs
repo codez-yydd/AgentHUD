@@ -1,6 +1,7 @@
 // Offline regression tests for the sanitized fixed-range weekly report.
 // Uses synthetic aggregates only (no real DBs/session logs, no network/IPC).
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { createRef } from "react";
 import { createServer } from "vite";
 import { desktopSsrServerConfig } from "./desktop-ssr-loader.mjs";
@@ -14,6 +15,16 @@ import {
   makeSource as source,
   withTz,
 } from "./report-test-helpers.mjs";
+
+// The browser preview tests bypass the Tauri permission check for Copy Markdown.
+const dashboardCapability = JSON.parse(
+  await readFile(new URL("../src-tauri/capabilities/dashboard.json", import.meta.url), "utf8")
+);
+assert.ok(dashboardCapability.windows.includes("main-window"));
+assert.ok(
+  dashboardCapability.permissions.includes("clipboard-manager:allow-write-text"),
+  "Copy Markdown needs Tauri clipboard write permission in the main window"
+);
 
 const server = await createServer(desktopSsrServerConfig);
 try {
