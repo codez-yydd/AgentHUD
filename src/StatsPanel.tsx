@@ -67,7 +67,7 @@ import logo from "./assets/logo.png";
 
 /** GitHub 仓库地址：托盘工具栏 GitHub 按钮用系统浏览器打开（openUrl
  *  失败时退化为 window.open，参照 UpdaterCard 的 DOWNLOAD_PAGE） */
-const GITHUB_REPO = "https://github.com/codez-yydd/AgentHUD";
+const GITHUB_REPO = "https://github.com/codezwx/AgentHUD";
 
 /* ===== 底栏 / 「更多」菜单图标（24 视口、currentColor 描边，与主窗口图标集同款；
         面板窄窗内不再用 emoji 字符，避免不同系统渲染成彩色方块） ===== */

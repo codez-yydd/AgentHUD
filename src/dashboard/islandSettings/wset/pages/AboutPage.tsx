@@ -9,8 +9,8 @@ import { Button, PageHeader, Row, Section, Tag } from "../controls";
 import type { PageProps } from "./common";
 
 /** AgentHUD 仓库 / 反馈 / 协议地址（与主窗口「关于」页同源） */
-const REPO_URL = "https://github.com/codez-yydd/AgentHUD";
-const AUTHOR_URL = "https://github.com/codez-yydd";
+const REPO_URL = "https://github.com/codezwx/AgentHUD";
+const AUTHOR_URL = "https://github.com/codezwx";
 const ISSUES_URL = `${REPO_URL}/issues`;
 const LICENSE_URL = `${REPO_URL}/blob/main/LICENSE`;
 
@@ -63,7 +63,7 @@ export function AboutPage(_props: PageProps) {
       <Section title="开源信息">
         <Row title="作者">
           <div className="wset-rowbtns">
-            <Tag tone="hint">codez-yydd</Tag>
+            <Tag tone="hint">codezwx</Tag>
             <Button onClick={() => openExternal(AUTHOR_URL)}>打开主页</Button>
           </div>
         </Row>

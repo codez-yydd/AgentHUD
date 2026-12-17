@@ -6,7 +6,7 @@
 
 ## 1. 选择安装包
 
-打开 [GitHub Releases](https://github.com/codez-yydd/AgentHUD/releases/latest) 或 [Gitee 发行版](https://gitee.com/codezwx/AgentHUD/releases)，展开对应版本的附件。
+打开 [GitHub Releases](https://github.com/codezwx/AgentHUD/releases/latest) 或 [Gitee 发行版](https://gitee.com/codezwx/AgentHUD/releases)，展开对应版本的附件。
 
 | 设备 | 选择文件 | 安装和启动 |
 | --- | --- | --- |

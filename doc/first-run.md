@@ -6,7 +6,7 @@ Start with a coding agent you already use. You can check local activity without 
 
 ## 1. Choose an installer
 
-Open [GitHub Releases](https://github.com/codez-yydd/AgentHUD/releases/latest) or [Gitee Releases](https://gitee.com/codezwx/AgentHUD/releases) and expand the release assets.
+Open [GitHub Releases](https://github.com/codezwx/AgentHUD/releases/latest) or [Gitee Releases](https://gitee.com/codezwx/AgentHUD/releases) and expand the release assets.
 
 | Device | Download | Install and launch |
 | --- | --- | --- |

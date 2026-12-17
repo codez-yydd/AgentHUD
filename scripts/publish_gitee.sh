@@ -44,7 +44,7 @@ VERSION="${1:-}"
 # 与 GitHub Release 说明保持一致时传入相同文本
 RELEASE_BODY="${2:-AgentHUD v${VERSION} 自动更新通道，保持最新版即可。}"
 
-GH_REPO="codez-yydd/AgentHUD"
+GH_REPO="codezwx/AgentHUD"
 GITEE_REPO="codezwx/AgentHUD"
 GH_PROXY="${GH_PROXY-http://127.0.0.1:33210}"   # 置 GH_PROXY="" 可禁用代理
 API="https://gitee.com/api/v5/repos/$GITEE_REPO/releases"

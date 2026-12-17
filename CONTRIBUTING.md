@@ -4,7 +4,7 @@
 
 ## 读数不一致时
 
-打开[额度与用量反馈表](https://github.com/codez-yydd/AgentHUD/issues/new?template=quota.yml)。不用安装开发工具，也不用购买其他套餐。**表单是公开的**。如果问题涉及凭证泄露、账号串用或越权，请先看[安全联系说明](SECURITY.md)。
+打开[额度与用量反馈表](https://github.com/codezwx/AgentHUD/issues/new?template=quota.yml)。不用安装开发工具，也不用购买其他套餐。**表单是公开的**。如果问题涉及凭证泄露、账号串用或越权，请先看[安全联系说明](SECURITY.md)。
 
 1. 确认两边查看的是同一账号、同一周期和同一额度池。个人额度、模型额度和组织共享额度要分别核对。
 2. 刷新一次，记录核对日期、时间、时区、AgentHUD 与客户端版本。套餐名和地区可以省略。
@@ -46,7 +46,7 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- community_quot
 
 ### Report a mismatch
 
-Use the [public quota and usage form](https://github.com/codez-yydd/AgentHUD/issues/new?template=quota.yml). You can contribute without developer tools or an extra subscription. For potential credential exposure or cross-account access, follow [SECURITY.md](SECURITY.md).
+Use the [public quota and usage form](https://github.com/codezwx/AgentHUD/issues/new?template=quota.yml). You can contribute without developer tools or an extra subscription. For potential credential exposure or cross-account access, follow [SECURITY.md](SECURITY.md).
 
 1. Compare the same account, time window and pool. Keep individual, per-model and shared quotas separate.
 2. Refresh once. Note the date, time, time zone, AgentHUD version and client version. The public plan name and region are optional.

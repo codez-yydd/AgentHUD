@@ -24,8 +24,8 @@ import { PageTitleWithDesc } from "./primitives";
 const LINKS: { titleKey: MessageKey; url: string; sub: string }[] = [
   {
     titleKey: "dashboard.about.linkGitHub",
-    url: "https://github.com/codez-yydd/AgentHUD",
-    sub: "github.com/codez-yydd/AgentHUD",
+    url: "https://github.com/codezwx/AgentHUD",
+    sub: "github.com/codezwx/AgentHUD",
   },
   {
     titleKey: "dashboard.about.linkGitee",
@@ -39,8 +39,8 @@ const LINKS: { titleKey: MessageKey; url: string; sub: string }[] = [
   },
   {
     titleKey: "dashboard.about.linkIssues",
-    url: "https://github.com/codez-yydd/AgentHUD/issues",
-    sub: "github.com/codez-yydd/AgentHUD/issues",
+    url: "https://github.com/codezwx/AgentHUD/issues",
+    sub: "github.com/codezwx/AgentHUD/issues",
   },
 ];
 

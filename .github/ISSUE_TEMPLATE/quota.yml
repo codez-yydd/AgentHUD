@@ -7,7 +7,7 @@ body:
       value: |
         **这是公开页面。请只填写读数。** 请勿上传截图、原始响应、会话、账号、路径、密钥、Cookie 或请求头。
         **This page is public.** Only share the readings you choose. Leave out screenshots, raw responses, sessions, accounts, paths, keys, cookies and headers.
-        [安全问题请先申请私下联系 · Request a private contact for security issues](https://github.com/codez-yydd/AgentHUD/blob/main/SECURITY.md)
+        [安全问题请先申请私下联系 · Request a private contact for security issues](https://github.com/codezwx/AgentHUD/blob/main/SECURITY.md)
   - type: dropdown
     id: agent
     attributes:

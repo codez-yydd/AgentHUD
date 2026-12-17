@@ -143,7 +143,7 @@ jobs:
 
       - name: 生成双源 latest.json
         env:
-          GH_REPO_NAME: codez-yydd/AgentHUD
+          GH_REPO_NAME: ${{ github.repository }}
           GITEE_REPO_NAME: codezwx/AgentHUD
         run: |
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
@@ -165,7 +165,7 @@ jobs:
       - name: 发布 GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: codez-yydd/AgentHUD
+          GH_REPO: ${{ github.repository }}
         run: |
           # 重跑幂等：上次失败可能留下残缺 release，先清理（tag 保留）
           gh release view "v$VERSION" >/dev/null 2>&1 && gh release delete "v$VERSION" --yes || true

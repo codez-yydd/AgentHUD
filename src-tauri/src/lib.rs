@@ -3618,7 +3618,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 
 /// GitHub 更新源（与 tauri.conf.json plugins.updater.endpoints 保持同步，勿单独修改）
 const UPDATER_GITHUB_LATEST: &str =
-    "https://github.com/codez-yydd/AgentHUD/releases/latest/download/latest.json";
+    "https://github.com/codezwx/AgentHUD/releases/latest/download/latest.json";
 /// Gitee 更新源（与 tauri.conf.json plugins.updater.endpoints 保持同步，勿单独修改）
 const UPDATER_GITEE_LATEST: &str =
     "https://gitee.com/codezwx/AgentHUD/releases/download/latest/latest.json";

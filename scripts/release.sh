@@ -48,7 +48,7 @@ done
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
-GITHUB_REPO="codez-yydd/AgentHUD"
+GITHUB_REPO="codezwx/AgentHUD"
 GITEE_REPO="codezwx/AgentHUD"
 KEY_PATH="${TAURI_SIGNING_PRIVATE_KEY_PATH:-$HOME/.tauri/zbar-updater.key}"
 BUNDLE_DIR="$ROOT/src-tauri/target/release/bundle"

@@ -1,6 +1,6 @@
 # AgentHUD · Usage and quotas for AI coding agents
 
-**English** · [简体中文](README.zh-CN.md) · [Download from GitHub](https://github.com/codez-yydd/AgentHUD/releases/latest) · [Download from Gitee](https://gitee.com/codezwx/AgentHUD/releases) · [MIT](LICENSE)
+**English** · [简体中文](README.zh-CN.md) · [Download from GitHub](https://github.com/codezwx/AgentHUD/releases/latest) · [Download from Gitee](https://gitee.com/codezwx/AgentHUD/releases) · [MIT](LICENSE)
 
 **How much Codex quota is left? When does Claude reset?** AgentHUD puts plan limits, token counts and estimated costs for your coding agents on your desktop. Check the island before starting another task, then open the dashboard to investigate a spike down to individual sessions and requests.
 
@@ -12,7 +12,7 @@
 
 [Illustrated setup guide · From download to your first request](doc/first-run.md)
 
-1. Download a Windows x64 or macOS installer from [GitHub](https://github.com/codez-yydd/AgentHUD/releases) or [Gitee](https://gitee.com/codezwx/AgentHUD/releases). On macOS, choose Apple Silicon or Intel. On Linux, [build from source](#build-from-source).
+1. Download a Windows x64 or macOS installer from [GitHub](https://github.com/codezwx/AgentHUD/releases) or [Gitee](https://gitee.com/codezwx/AgentHUD/releases). On macOS, choose Apple Silicon or Intel. On Linux, [build from source](#build-from-source).
 2. Run a request in your usual coding agent. Click the tray icon (menu bar on macOS) or press <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>Z</kbd> to open the panel. On macOS use <kbd>Option</kbd> for <kbd>Alt</kbd>.
 3. Right-click the tray icon to enable the island or open the main window. AgentHUD reads local usage records. For subscription limits, sign in to the provider or add an account under **Credentials**.
 
@@ -322,11 +322,11 @@ GitHub Actions builds Windows x64 NSIS and both macOS architectures and publishe
 
 ## Community and license
 
-If AgentHUD saves you a few trips between quota pages, [give it a star on GitHub](https://github.com/codez-yydd/AgentHUD). When reporting an issue, include your OS, app version and agent name. Redact account details and credentials.
+If AgentHUD saves you a few trips between quota pages, [give it a star on GitHub](https://github.com/codezwx/AgentHUD). When reporting an issue, include your OS, app version and agent name. Redact account details and credentials.
 
-[Report a quota or usage mismatch](https://github.com/codez-yydd/AgentHUD/issues/new?template=quota.yml) · [Contribute synthetic samples](CONTRIBUTING.md) · [Security contact](SECURITY.md)
+[Report a quota or usage mismatch](https://github.com/codezwx/AgentHUD/issues/new?template=quota.yml) · [Contribute synthetic samples](CONTRIBUTING.md) · [Security contact](SECURITY.md)
 
-[GitHub](https://github.com/codez-yydd/AgentHUD) · [Gitee](https://gitee.com/codezwx/AgentHUD) · [Issues](https://github.com/codez-yydd/AgentHUD/issues) · [Release notes](.github/release-notes/)
+[GitHub](https://github.com/codezwx/AgentHUD) · [Gitee](https://gitee.com/codezwx/AgentHUD) · [Issues](https://github.com/codezwx/AgentHUD/issues) · [Release notes](.github/release-notes/)
 
 Thanks to [wisland-zus](https://cnb.cool/shiroki.live/wisland-zus) for the island interactions and modules, [electron-liquid-glass](https://github.com/Meridius-Labs/electron-liquid-glass) for glass rendering and [cc-switch](https://github.com/farion1231/cc-switch) for model pricing data.
 

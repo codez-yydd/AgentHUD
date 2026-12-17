@@ -1,6 +1,6 @@
 # AgentHUD · AI 编程助手用量与额度监控
 
-[English](README.md) · **简体中文** · [GitHub 下载](https://github.com/codez-yydd/AgentHUD/releases/latest) · [Gitee 下载](https://gitee.com/codezwx/AgentHUD/releases) · [MIT](LICENSE)
+[English](README.md) · **简体中文** · [GitHub 下载](https://github.com/codezwx/AgentHUD/releases/latest) · [Gitee 下载](https://gitee.com/codezwx/AgentHUD/releases) · [MIT](LICENSE)
 
 **Codex 还剩多少额度？Claude 什么时候重置？** AgentHUD 把多个编程助手的套餐余量、Token 用量和估算花费放在桌面上。看一眼灵动岛就能决定下个任务用哪个 Agent，打开主窗口还能查到每次请求和每段会话。
 
@@ -12,7 +12,7 @@
 
 [首次安装图解 · 从选择安装包到核对第一条请求](doc/first-run.zh-CN.md)
 
-1. 从 [GitHub](https://github.com/codez-yydd/AgentHUD/releases) 或 [Gitee](https://gitee.com/codezwx/AgentHUD/releases) 下载 Windows x64 或 macOS 安装包。macOS 请按芯片选择 Apple Silicon 或 Intel，Linux 用户可[从源码构建](#从源码构建)。
+1. 从 [GitHub](https://github.com/codezwx/AgentHUD/releases) 或 [Gitee](https://gitee.com/codezwx/AgentHUD/releases) 下载 Windows x64 或 macOS 安装包。macOS 请按芯片选择 Apple Silicon 或 Intel，Linux 用户可[从源码构建](#从源码构建)。
 2. 用你常用的 Agent 完成一次请求。点击系统托盘图标（macOS 菜单栏），或按 <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>Z</kbd> 打开面板。macOS 上用 <kbd>Option</kbd> 代替 <kbd>Alt</kbd>。
 3. 右键点击托盘图标，在菜单中开启**灵动岛**，或选择**打开主窗口**。用量来自本机会话记录。要查订阅额度，请先登录对应服务，或在「凭证与账号」添加凭证。
 
@@ -322,11 +322,11 @@ GitHub Actions 构建 Windows x64 NSIS 和 macOS 双架构安装包，发布签�
 
 ## 社区与许可
 
-如果 AgentHUD 帮你省去了切换多个窗口查额度的麻烦，欢迎在 [GitHub 上点个 Star](https://github.com/codez-yydd/AgentHUD)。反馈问题时请附上系统、版本和 Agent 名称，并隐去账号与凭证。
+如果 AgentHUD 帮你省去了切换多个窗口查额度的麻烦，欢迎在 [GitHub 上点个 Star](https://github.com/codezwx/AgentHUD)。反馈问题时请附上系统、版本和 Agent 名称，并隐去账号与凭证。
 
-[反馈额度或用量差异](https://github.com/codez-yydd/AgentHUD/issues/new?template=quota.yml) · [如何贡献模拟样本](CONTRIBUTING.md) · [安全问题联系](SECURITY.md)
+[反馈额度或用量差异](https://github.com/codezwx/AgentHUD/issues/new?template=quota.yml) · [如何贡献模拟样本](CONTRIBUTING.md) · [安全问题联系](SECURITY.md)
 
-[GitHub](https://github.com/codez-yydd/AgentHUD) · [Gitee](https://gitee.com/codezwx/AgentHUD) · [问题反馈](https://github.com/codez-yydd/AgentHUD/issues) · [发行说明](.github/release-notes/)
+[GitHub](https://github.com/codezwx/AgentHUD) · [Gitee](https://gitee.com/codezwx/AgentHUD) · [问题反馈](https://github.com/codezwx/AgentHUD/issues) · [发行说明](.github/release-notes/)
 
 感谢 [wisland-zus](https://cnb.cool/shiroki.live/wisland-zus) 提供灵动岛交互和功能模块、[electron-liquid-glass](https://github.com/Meridius-Labs/electron-liquid-glass) 提供液态玻璃渲染代码，以及 [cc-switch](https://github.com/farion1231/cc-switch) 提供模型参考价格数据。
 
