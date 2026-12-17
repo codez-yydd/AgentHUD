@@ -2,7 +2,7 @@ import { subscribeSyncConfigInvalidated } from "./dashboard/syncConfig";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { NowProvider } from "./nowClock";
-import { useFirstShow } from "./useFirstShow";
+import { usePanelContent } from "./usePanelContent";
 import { DataProvider } from "./DataCache";
 import { ResizeHandles } from "./ResizeHandles";
 import { PanelOverlayContext } from "./panelOverlay";
@@ -59,7 +59,7 @@ export default function App() {
   useEffect(() => subscribeSyncConfigInvalidated(() => {}), []);
 
   const { locale, setLocale, t } = useI18n();
-  const shown = useFirstShow();
+  const { contentMounted, rangesReleased } = usePanelContent();
   const [view, setView] = useState<View>("stats");
   // 面板浮层挂载点（.panel-shell）：凭证表单等「覆盖整个面板」的浮层经
   // createPortal 挂到这里（见 panelOverlay.ts），不再被单张凭证卡的定位边界
@@ -442,26 +442,27 @@ export default function App() {
     /* 共享 1s 时钟（内存压降专项 6）：面板各处倒计时不再各自挂定时器，
        全树每秒一次重渲染；窗口 hidden 时暂停（见 nowClock.tsx） */
     <NowProvider>
-    <DataProvider pricing={pricing} credentialPresence={credentialPresence} rangesEnabled={shown}>
+    <DataProvider pricing={pricing} credentialPresence={credentialPresence} rangesEnabled={contentMounted} rangesReleased={rangesReleased}>
       <PanelOverlayContext.Provider value={overlayHost}>
       <div className="panel-shell" ref={overlayRef}>
-        {shown && (
-          <Suspense fallback={<div role="status">{t("common.loading")}</div>}>
-            {view === "stats" ? (
-              <StatsPanel
-                currency={currency}
-                pricing={pricing}
-                agentVisibility={agentVisibility}
-                credentialPresence={credentialPresence}
-                onGoSettings={() => setView("settings")}
-              />
-            ) : (
-              <SettingsPanel onBack={backToStats} />
-            )}
-          </Suspense>
+        {contentMounted && (
+          <>
+            <Suspense fallback={<div role="status">{t("common.loading")}</div>}>
+              {view === "stats" ? (
+                <StatsPanel
+                  currency={currency}
+                  pricing={pricing}
+                  agentVisibility={agentVisibility}
+                  credentialPresence={credentialPresence}
+                  onGoSettings={() => setView("settings")}
+                />
+              ) : (
+                <SettingsPanel onBack={backToStats} />
+              )}
+            </Suspense>
+            <ResizeHandles />
+          </>
         )}
-        {/* 边缘拖拽热区：所有 view 共用，放在 panel-shell 最后一个子节点 */}
-        <ResizeHandles />
       </div>
       </PanelOverlayContext.Provider>
     </DataProvider>

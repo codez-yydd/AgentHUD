@@ -3,6 +3,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -415,7 +416,7 @@ interface LocalCollectAgent<T extends LocalCollectSnapshot> {
 interface LocalCollectCtx {
   syncConfig: SyncConfig | null;
   /** 发起时的同步身份世代；await 后不一致则不得回填缓存。 */
-  scopeEpoch: number;
+  scopeEpoch: string;
   isCurrent: () => boolean;
   remoteUsage: (
     from: number,
@@ -495,6 +496,7 @@ async function refreshLocalCollectRangeImpl<T extends LocalCollectSnapshot>(
         localError = String(e);
       }
     }
+    if (!ctx.isCurrent()) return;
     let remote: RemoteUsage | null = null;
     if (source && makeRemoteOnly && wantRemote && ctx.syncConfig) {
       remote = await ctx.remoteUsage(from, to, bucket, df, source).catch((e) => {
@@ -1018,13 +1020,18 @@ function useHiddenAwareTimer(
 function useSplitCachePersist<T>(
   baseKey: string,
   cache: Record<string, T>,
-  syncWrite: boolean
+  syncWrite: boolean,
+  released: boolean,
 ): void {
   const prevRef = useRef<Record<string, T> | null>(null);
   useEffect(() => {
+    if (released) {
+      prevRef.current = null;
+      return;
+    }
     persistSplitCache(baseKey, cache, prevRef.current, syncWrite);
     prevRef.current = cache;
-  }, [cache, baseKey, syncWrite]);
+  }, [cache, baseKey, syncWrite, released]);
 }
 
 /** 今日增量回落切段上限（与后端 quota_history::MAX_DROP_SEGMENTS 同值）：
@@ -1076,6 +1083,7 @@ function useRangeRefresh(
 interface ProviderProps {
   /** 不影响后台账号、额度与更新服务，只延迟用量范围查询。 */
   rangesEnabled: boolean;
+  rangesReleased: boolean;
   /** 价格表（合并远程花费时需要） */
   pricing: PricingConfig;
   /** 凭证驱动 provider 的「已有凭证」状态（App 层探测；120s 额度轮询
@@ -1084,7 +1092,7 @@ interface ProviderProps {
   children: ReactNode;
 }
 
-export function DataProvider({ pricing, credentialPresence, rangesEnabled, children }: ProviderProps) {
+export function DataProvider({ pricing, credentialPresence, rangesEnabled, rangesReleased, children }: ProviderProps) {
   // ===== i18n：t 走 ref 镜像读取，避免把 t 列进刷新回调依赖导致
   //      语言切换重建全部定时器 / 触发全范围刷新 =====
   const { t } = useI18n();
@@ -1279,6 +1287,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
   const syncConfigRef = useRef<SyncConfig | null>(null);
   /** 配置失效 / 设备筛选切换时递增；旧世代响应不得回填缓存。 */
   const remoteEpochRef = useRef(0);
+  const rangeGate = useRef({ enabled: rangesEnabled, epoch: 0 });
   const syncReadReqIdRef = useRef(0);
 
   const clearRemoteScopedCaches = useCallback(() => {
@@ -1346,9 +1355,10 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
       bucket: TrendBucket,
       source: string
     ): Promise<RemoteUsage | null> => {
-      if (!config || epoch !== remoteEpochRef.current) return null;
+      const rangeEpoch = rangeGate.current.epoch;
+      if (!config || epoch !== remoteEpochRef.current || !rangeGate.current.enabled) return null;
       const allowed = await canQueryRemoteScope(config, df);
-      if (epoch !== remoteEpochRef.current) return null;
+      if (epoch !== remoteEpochRef.current || rangeEpoch !== rangeGate.current.epoch) return null;
       if (!allowed) return null;
       if (df === "all") {
         const { usage } = await loadSynchronizedUsageBuckets(source, from, to, bucket, { allDeviceId: config.device_id });
@@ -1588,6 +1598,26 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
   const dshInflight = useRef<Set<string>>(new Set());
   const opencodeInflight = useRef<Set<string>>(new Set());
   const minimaxcodeInflight = useRef<Set<string>>(new Set());
+
+  useLayoutEffect(() => {
+    rangeGate.current.enabled = rangesEnabled;
+    if (!rangesReleased) return;
+    rangeGate.current.epoch += 1;
+    // Range snapshots can be rebuilt on reopen. Login, quota and updater state
+    // lives outside this cache, and pending disk writes still finish normally.
+    flushPersistNow();
+    setZaiCache({});
+    setCursorCache({});
+    setCodexCache({});
+    setClaudeCache({});
+    setKimiCache({});
+    setCopilotCache({});
+    setGeminiCache({});
+    setDshCache({});
+    setOpencodeCache({});
+    setMinimaxcodeCache({});
+  }, [rangesEnabled, rangesReleased]);
+
   const quotaReqId = useRef(0);
   const accountQuotasReqId = useRef(0);
   const accountTodayDeltasReqId = useRef(0);
@@ -1709,12 +1739,14 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
       to: number,
       bucket: TrendBucket
     ) => {
-      if (!syncConfigReady) return;
+      if (!syncConfigReady || !rangeGate.current.enabled) return;
       const epoch = remoteEpochRef.current;
+      const rangeEpoch = rangeGate.current.epoch;
+      const isCurrent = () => epoch === remoteEpochRef.current && rangeEpoch === rangeGate.current.epoch;
       const config = syncConfig;
       const remotePlan = compareRemotePlan(config, df);
       if (remotePlan.resetToLocal) return;
-      const inflightKey = `${epoch}|${key}`;
+      const inflightKey = `${epoch}|${rangeEpoch}|${key}`;
       if (zaiInflight.current.has(inflightKey)) return; // 同范围已在刷新，跳过
       zaiInflight.current.add(inflightKey);
       setZaiCache((prev) => ({
@@ -1730,13 +1762,14 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
           ? await Promise.all([fetchStats(from, to), computeCost(from, to), fetchTrend(from, to, bucket)])
               .catch(e => { localError = e; return null; })
           : null;
+        if (!isCurrent()) return;
         const remote = wantRemote && config
           ? await queryRemoteUsage(config, df, epoch, from, to, bucket, "zcode").catch(e => {
               if (df !== "all") throw e;
               return null;
             })
           : null;
-        if (epoch !== remoteEpochRef.current) return;
+        if (!isCurrent()) return;
         if (!remote && localError) throw localError;
         const stats = remote
           ? (local ? mergeStats(local[0], remote, { remoteIncludesLocal: true }) : remoteToStats(remote))
@@ -1744,7 +1777,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
         const cost = remote ? computeRemoteCost(remote, pricing, fxRate) : local?.[1] ?? null;
         const trend = remote ? remoteTrendToLocal(remote, pricing, fxRate, bucket) : local?.[2] ?? [];
 
-        if (epoch === remoteEpochRef.current) setZaiCache((prev) =>
+        if (isCurrent()) setZaiCache((prev) =>
           trimCustomEntries(
             {
               ...prev,
@@ -1762,7 +1795,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
           )
         );
       } catch (e) {
-        if (epoch === remoteEpochRef.current) setZaiCache((prev) =>
+        if (isCurrent()) setZaiCache((prev) =>
           trimCustomEntries(
             {
               ...prev,
@@ -1790,8 +1823,10 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
   const cursorSequence = useRef(0);
   const cursorAccepted = useRef({ sequence: 0, period: "" });
   const refreshCursorRange = useCallback((key: string, from: number, to: number) => {
+    if (!rangeGate.current.enabled) return;
     const epoch = remoteEpochRef.current;
-    const inflightKey = `${epoch}|${key}`;
+    const rangeEpoch = rangeGate.current.epoch;
+    const inflightKey = `${epoch}|${rangeEpoch}|${key}`;
     if (cursorInflight.current.has(inflightKey)) return;
     cursorInflight.current.add(inflightKey);
     const sequence = ++cursorSequence.current;
@@ -1799,7 +1834,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
       ...prev, [key]: { ...(prev[key] ?? EMPTY_CURSOR), refreshing: true },
     }));
     const finish = (snapshot: CursorSnapshot | null, error: string | null) => {
-      if (epoch !== remoteEpochRef.current) return;
+      if (epoch !== remoteEpochRef.current || rangeEpoch !== rangeGate.current.epoch) return;
       const period = snapshot?.login_period ?? "";
       const accepted = cursorAccepted.current;
       if (sequence < accepted.sequence && period !== accepted.period) return;
@@ -1848,12 +1883,14 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
       bucket: TrendBucket
     ) => {
       const { source, label, fetchLocal, inflight, setCache } = agent;
-      if (!syncConfigReady) return;
+      if (!syncConfigReady || !rangeGate.current.enabled) return;
       const epoch = remoteEpochRef.current;
+      const rangeEpoch = rangeGate.current.epoch;
+      const isCurrent = () => epoch === remoteEpochRef.current && rangeEpoch === rangeGate.current.epoch;
       const config = syncConfig;
       const remotePlan = compareRemotePlan(config, df);
       if (remotePlan.resetToLocal) return;
-      const inflightKey = `${epoch}|${key}`;
+      const inflightKey = `${epoch}|${rangeEpoch}|${key}`;
       if (inflight.has(inflightKey)) return;
       inflight.add(inflightKey);
       setCache((prev) => ({
@@ -1868,13 +1905,14 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
         const local = wantLocal
           ? await fetchLocal(from, to, bucket).catch(e => { localError = String(e); return null; })
           : null;
+        if (!isCurrent()) return;
         const remote = wantRemote && config
           ? await queryRemoteUsage(config, df, epoch, from, to, bucket, source).catch(e => {
               if (df !== "all") throw e;
               return null;
             })
           : null;
-        if (epoch !== remoteEpochRef.current) return;
+        if (!isCurrent()) return;
 
         // 全设备用量已去重，速率和额度沿用本机数据。
         let snapshot: AgentSnapshot | null;
@@ -1897,7 +1935,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
           snapshot = local;
         }
 
-        if (epoch === remoteEpochRef.current) setCache((prev) =>
+        if (isCurrent()) setCache((prev) =>
           trimCustomEntries(
             {
               ...prev,
@@ -1915,7 +1953,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
           )
         );
       } catch (e) {
-        if (epoch === remoteEpochRef.current) setCache((prev) =>
+        if (isCurrent()) setCache((prev) =>
           trimCustomEntries(
             {
               ...prev,
@@ -2023,14 +2061,15 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
       to: number,
       bucket: TrendBucket
     ) => {
-      if (!syncConfigReady) return;
+      if (!syncConfigReady || !rangeGate.current.enabled) return;
       const epoch = remoteEpochRef.current;
+      const rangeEpoch = rangeGate.current.epoch;
       const config = syncConfig;
       if (compareRemotePlan(config, df).resetToLocal) return;
       void refreshLocalCollectRangeImpl(agent, df, key, from, to, bucket, {
         syncConfig: config,
-        scopeEpoch: epoch,
-        isCurrent: () => epoch === remoteEpochRef.current,
+        scopeEpoch: `${epoch}|${rangeEpoch}`,
+        isCurrent: () => epoch === remoteEpochRef.current && rangeEpoch === rangeGate.current.epoch,
         remoteUsage: (f, t, b, targetDf, source) =>
           queryRemoteUsage(config, targetDf, epoch, f, t, b, source),
         pricing,
@@ -3055,13 +3094,13 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, child
   // saveCache 写子键：迁移结果必须先于下方版本标记落盘（同一次 commit 的
   // effect 按声明顺序同步执行，不受防抖影响），时序语义与既有约定一致；
   // 开关仅在迁移会话为 true 且写完标记即复位，正常路径恒走防抖调度器。
-  useSplitCachePersist("zbar-zai-cache", zaiCache, speedMigrationSyncWrite);
-  useSplitCachePersist("zbar-codex-cache", codexCache, false);
-  useSplitCachePersist("zbar-claude-cache", claudeCache, speedMigrationSyncWrite);
-  useSplitCachePersist("zbar-kimi-cache", kimiCache, speedMigrationSyncWrite);
-  useSplitCachePersist("zbar-dsh-cache", dshCache, false);
-  useSplitCachePersist("zbar-opencode-cache", opencodeCache, false);
-  useSplitCachePersist("zbar-minimaxcode-cache", minimaxcodeCache, false);
+  useSplitCachePersist("zbar-zai-cache", zaiCache, speedMigrationSyncWrite, rangesReleased);
+  useSplitCachePersist("zbar-codex-cache", codexCache, false, rangesReleased);
+  useSplitCachePersist("zbar-claude-cache", claudeCache, speedMigrationSyncWrite, rangesReleased);
+  useSplitCachePersist("zbar-kimi-cache", kimiCache, speedMigrationSyncWrite, rangesReleased);
+  useSplitCachePersist("zbar-dsh-cache", dshCache, false, rangesReleased);
+  useSplitCachePersist("zbar-opencode-cache", opencodeCache, false, rangesReleased);
+  useSplitCachePersist("zbar-minimaxcode-cache", minimaxcodeCache, false, rangesReleased);
   // 版本标记写入：必须位于 zai/claude/kimi 三个持久化 effect 之后。同一次
   // commit 的 effect 按声明顺序同步执行，挂载轮先落盘迁移后的缓存、再写
   // 版本标记；若两步之间进程被杀，只会残留「版本=旧 + 缓存=已剥离」，

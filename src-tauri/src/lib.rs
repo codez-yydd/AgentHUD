@@ -1,4 +1,4 @@
-#![allow(linker_messages)]
+#![cfg_attr(test, allow(linker_messages))]
 
 mod accounts;
 mod agent_assets;
@@ -4042,9 +4042,8 @@ pub fn run() {
             // 托盘菜单窗口按需现场建窗（建窗函数幂等）：
             // - tray-menu：首次右键托盘时 show_tray_menu 现场建（隐藏后
             //   120s 无再次使用自动销毁，见 tray_menu.rs）；
-            // - shot / rec：启动 2.5s 后由下方「截图覆盖窗口预热」块隐藏预建
-            //   （板块隐藏时整段跳过）；热键早于预热、或板块隐藏时，仍由
-            //   reuse_overlay / build_recorder_window 的冷建路径现场建。
+            // - shot：启动 2.5s 后隐藏预建，截图板块隐藏时跳过。
+            // - rec：开始录制时才建窗，关闭预览或取消后释放。
             // 主窗口预热 v2.0.4 恢复（省内存改造曾取消）：取消预建后改为
             // 点击时冷建，dev 模式 vite 按需编译 dashboard.html 首次加载
             // 8-10 秒，点击「打开主窗口」时主线程同步冷建重页面 WebView
@@ -4070,13 +4069,7 @@ pub fn run() {
                 let handle = app.handle().clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(2500));
-                    // 截图板块在设置里被隐藏时整段跳过：覆盖窗 / 录制条都是
-                    // 全屏、backgroundThrottling 关闭的隐藏 WebView，建好就
-                    // 一直占渲染进程内存，正是「关掉的板块不占资源」要避免的。
-                    // 此时不建窗，真正的截图 / 录屏入口仍会现场建窗（只吃一次
-                    // WebView 冷启动）；等用户在设置里重新显示，由
-                    // island::sync_tab_services → screenshot::set_tab_visible
-                    // 延迟预热。
+                    // 板块隐藏时留给热键按需建窗，重新启用后再预热。
                     if island::load_config()
                         .hidden_tabs
                         .iter()
@@ -4085,33 +4078,9 @@ pub fn run() {
                         eprintln!("[zbar-shot] 截图板块已隐藏，跳过启动预热");
                         return;
                     }
-                    let app_warm = handle.clone();
                     let _ = tauri::async_runtime::block_on(
-                        island::screenshot::shot_prewarm(app_warm),
+                        island::screenshot::shot_prewarm(handle),
                     );
-                    // 截图覆盖窗口热身后顺带预热录制条窗口（rec.html 空白
-                    // 待命页，再延迟 1.5s 避开启动高峰抢 WebView 资源）：
-                    // 首次录制复用窗口只走 navigate + 定位 + show，省掉
-                    // WebView 冷启动的几百毫秒。失败只记日志，首次录制
-                    // 仍能现场建窗。
-                    std::thread::sleep(std::time::Duration::from_millis(1500));
-                    // 这 1.5s 里用户可能在设置里刚隐藏截图板块：预热前再复查一次
-                    //（与 screenshot::set_tab_visible 的延迟复查同款），隐藏就不再
-                    // 建录制条窗口，避免关掉的板块留一个隐藏 WebView 占内存。
-                    if island::load_config()
-                        .hidden_tabs
-                        .iter()
-                        .any(|key| key == "shot")
-                    {
-                        eprintln!("[zbar-rec] 截图板块已隐藏，跳过录制窗口预热");
-                        return;
-                    }
-                    let app_rec = handle.clone();
-                    if let Err(e) = tauri::async_runtime::block_on(
-                        island::screenshot::prewarm_recorder_window(app_rec),
-                    ) {
-                        eprintln!("[zbar-rec] 预热录制窗口失败: {e}");
-                    }
                 });
             }
             spawn_fx_rate_refresher();

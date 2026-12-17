@@ -1975,14 +1975,8 @@ pub async fn shot_prewarm(app: AppHandle) -> Result<(), String> {
 /// 截图板块在标签栏显隐时收敛预热窗口（由 `island::sync_tab_services` 在后台
 /// 线程调用，本函数内部自己处理线程/延迟，调用方不必等待）。
 ///
-/// - `visible = false`：没有进行中的截图会话、也没有录制/预览会话时才销毁
-///   `shot-overlay` 与 `shot-recorder` 两个常驻隐藏窗口。它们是全屏、且
-///   `backgroundThrottling` 关闭的 WebView，隐藏着也会一直占渲染进程内存；
-///   板块被关掉就没有理由继续预热。截图/录制进行中（或预览窗还挂着，会话
-///   仍在 RECORDS 里）一律不销毁，避免截图中途窗口消失、预览被强杀。
-/// - `visible = true`：延迟 1.5s 再预热（`shot_prewarm` /
-///   `prewarm_recorder_window` 都幂等），避开保存配置的主线程高峰；期间反复
-///   切换最多多起几个空转的延迟线程，预热本身不会重复建窗。
+/// - `visible = false`：没有截图、录制或预览会话时释放隐藏窗口。
+/// - `visible = true`：延迟 1.5s 预热截图覆盖层，避开保存配置的主线程高峰。
 pub async fn set_tab_visible(app: AppHandle, visible: bool) {
     if visible {
         std::thread::spawn(move || {
@@ -1996,8 +1990,7 @@ pub async fn set_tab_visible(app: AppHandle, visible: bool) {
             {
                 return;
             }
-            let _ = tauri::async_runtime::block_on(shot_prewarm(app.clone()));
-            let _ = tauri::async_runtime::block_on(record::prewarm_recorder_window(app));
+            let _ = tauri::async_runtime::block_on(shot_prewarm(app));
         });
         return;
     }

@@ -457,8 +457,7 @@ pub(crate) fn ensure_window(app: &AppHandle) {
     });
 }
 
-/// 启动预热延迟：避开启动高峰（托盘 / 主窗 / 岛 / 截图覆盖窗 2.5s、
-/// 录制条约 4.2s 都在抢 WebView2 资源），排在这两波之后。
+/// 启动预热延迟：避开托盘面板、主窗、岛和截图覆盖窗的启动高峰。
 const POPUP_PREWARM_DELAY_MS: u64 = 5_000;
 
 /// 启动预热（lib.rs setup 挂点，岛启动之后调用）：岛与浮窗开关都开启时，

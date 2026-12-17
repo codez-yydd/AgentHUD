@@ -13,6 +13,7 @@ let usageReads = 0;
 const cursorQueries = [];
 const cliQueries = [];
 const cliPeriods = {};
+let updateChecks = 0;
 let forecastReads = 0;
 let suspended = false;
 let cursorPeriod = null;
@@ -100,6 +101,10 @@ function assert(ok, message) {
 }
 mockWindows(dashboard ? "main-window" : "panel");
 mockIPC(async (cmd, args) => {
+  if (cmd === "check_update") {
+    updateChecks++;
+    return null;
+  }
   if (cmd === "plugin:opener|open_url") {
     openedUrls.push(args.url);
     return;
@@ -3346,6 +3351,32 @@ async function checkGrokQuotaPanel(shell) {
   "Restoring an existing Grok account duplicated or skipped its quota refresh");
 }
 
+async function checkPanelIdleRelease(shell) {
+  const { PANEL_IDLE_RELEASE_MS } = await import("../src/usePanelContent");
+  const setTimer = window.setTimeout.bind(window);
+  window.setTimeout = (handler, delay, ...args) =>
+    setTimer(handler, delay === PANEL_IDLE_RELEASE_MS ? 150 : delay, ...args);
+  try {
+    const previousUsage = ranges.length;
+    show(false);
+    await pause(50);
+    assert(shell.firstElementChild, "Short hide unmounted the panel");
+    await pause(220);
+    assert(!shell.firstElementChild && ranges.length === previousUsage, "Idle panel retained its UI or kept querying usage");
+    const checks = updateChecks;
+    const quotas = grokQuotaCalls;
+    await emit("zbar://remote-update-command", "check");
+    window.dispatchEvent(new CustomEvent("zbar-credentials-changed", { detail: { provider: "grok" } }));
+    await pause(250);
+    assert(updateChecks === checks + 1 && grokQuotaCalls === quotas + 1, "Idle eviction stopped the update bridge or background quota handler");
+    show(true);
+    await pause(850);
+    assert(shell.firstElementChild && ranges.length === previousUsage + 1, "Panel did not re-open and fetch current usage exactly once");
+  } finally {
+    window.setTimeout = setTimer;
+  }
+}
+
 async function run() {
   if (dashboard) await import("../src/dashboard-main");
   else await import("../src/main");
@@ -3388,6 +3419,7 @@ async function run() {
     await checkPanelResumeProviders(shell);
   }
   await checkCopilotLogin(shell);
+  if (!dashboard) await checkPanelIdleRelease(shell);
 }
 const report = document.querySelector("#report");
 run().then(

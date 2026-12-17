@@ -15,9 +15,7 @@
 //! - MP4 用 VideoToolbox 硬编 H.264，再用纯 Rust 的 `mp4` 写封装，边录边写，
 //!   内存占用与时长无关；
 //! - GIF 先把 JPEG 帧落到临时目录，停止时统一编码，这样裁剪可以按帧重编；
-//! - 录制条/预览窗是同一个常驻窗口：应用启动时预热隐藏预建（rec.html 空白
-//!   待命页），录制时 navigate 整页重载复用（WebView 进程热着，省冷启动），
-//!   录制结束/取消/关预览只 hide 不销毁，下次录制继续复用；
+//! - 开始录制时创建窗口。录制结束后复用同一窗口做预览，取消或关闭预览后释放；
 //! - 录制条窗口由于有独立标题，抓帧时用 `OnScreenBelowWindow` 把它自己排除
 //!   在画面之外，录出来的区域里不会出现录制条。
 
@@ -48,6 +46,8 @@ use crate::webview_args::MergedRendererBuilder;
 /// 录制条 / 预览窗的窗口 label（capabilities/rec.json 同步）
 pub const REC_WINDOW_LABEL: &str = "shot-recorder";
 const REC_WINDOW_TITLE: &str = "AgentHUD 录制";
+// UI 线程上的建窗与清理共用此记录，旧会话的关闭命令不能销毁新会话的窗口。
+static RECORDER_WINDOW_SESSION: AtomicU64 = AtomicU64::new(0);
 /// 录制时长上限（毫秒），按格式区分：
 /// - MP4 走 ffmpeg / VideoToolbox 流式写盘，内存占用与时长无关，放宽到 1 小时；
 /// - GIF 抓帧逐帧缓存（JPEG 帧落临时目录 + 整段时间轴驻留内存），1 小时
@@ -392,7 +392,7 @@ async fn start_recording(
         // 的录制条窗口（复用模式下 navigate 失败会留下隐藏窗）；覆盖层从未
         // 缩过（缩窗在两者都成功之后），restore 只是幂等兜底
         remove_record(record_id);
-        hide_recorder_window(&app).await;
+        close_recorder_window(&app, record_id).await;
         let _ = restore_overlay_for_record(&app, session.monitor.x, session.monitor.y).await;
         return Err(e);
     }
@@ -410,7 +410,7 @@ async fn start_recording(
                 Ok((spec, notice)) => (spec, notice),
                 Err(e) => {
                     remove_record(record_id);
-                    hide_recorder_window(&app).await;
+                    close_recorder_window(&app, record_id).await;
                     let _ =
                         restore_overlay_for_record(&app, session.monitor.x, session.monitor.y)
                             .await;
@@ -429,7 +429,7 @@ async fn start_recording(
     // 失败时覆盖层保持原样，不会出现「提前缩窗又被打回」的闪动。
     if let Err(e) = park_overlay_for_record(&app).await {
         remove_record(record_id);
-        hide_recorder_window(&app).await;
+        close_recorder_window(&app, record_id).await;
         let _ = restore_overlay_for_record(&app, session.monitor.x, session.monitor.y).await;
         return Err(e);
     }
@@ -814,9 +814,7 @@ pub async fn shot_record_close(app: AppHandle, record_id: u64) -> Result<(), Str
     // 抓帧线程已退出，恢复采集排除（线程收尾处已恢复过，这里兜底幂等）
     restore_capture_exclude(&app).await;
     remove_record(record_id);
-    // 关闭走 hide_recorder_window：板块可见时隐藏复用（下次录制 navigate
-    // 整页重载，不吃 WebView 冷启动），板块隐藏时销毁
-    hide_recorder_window(&app).await;
+    close_recorder_window(&app, record_id).await;
     close_shot(&app).await
 }
 
@@ -837,9 +835,7 @@ pub async fn shot_record_cancel(
     // 抓帧线程已退出，恢复采集排除（线程收尾处已恢复过，这里兜底幂等）
     restore_capture_exclude(&app).await;
     remove_record(record_id);
-    // 取消同样走 hide_recorder_window：板块可见时隐藏复用（隐藏前可能带着
-    // 失败/取消态的内容，下次录制会整页 navigate 重载掉），板块隐藏时销毁
-    hide_recorder_window(&app).await;
+    close_recorder_window(&app, record_id).await;
     if let Some(text) = message.filter(|text| !text.trim().is_empty()) {
         let _ = app.emit_to(super::SHOT_WINDOW_LABEL, super::SHOT_RECORD_ERROR_EVENT, text);
     }
@@ -1078,12 +1074,7 @@ fn resolve_recorder_bar_position(
     (candidates[0], true)
 }
 
-/// 录制条 / 预览窗窗口（同一个窗口：录制中是右下角录制条，结束后原地放大
-/// 成预览）。已存在则复用——整页 navigate 到新会话参数（WebView 进程热着，
-/// 与截图覆盖层 reuse_overlay 同模式，省 WebView 冷启动的几百毫秒），恢复
-/// 录制条尺寸并按选区避让重新落位后 show；不存在才新建。窗口的消失统一
-/// 收敛为 hide（录制结束/取消/关预览，见 hide_recorder_window 与
-/// shot_record_close/cancel），让下一次录制继续吃到热 WebView。
+/// 同一个窗口显示录制条和结束预览。开始录制时创建，已有窗口则更新会话、尺寸与位置。
 fn build_recorder_window(
     app: &AppHandle,
     record_id: u64,
@@ -1098,6 +1089,7 @@ fn build_recorder_window(
     let work = monitor_work_area(monitor);
     let ((x, y), _) = resolve_recorder_bar_position(monitor, work, selection);
     if let Some(win) = app.get_webview_window(REC_WINDOW_LABEL) {
+        RECORDER_WINDOW_SESSION.store(record_id, Ordering::Relaxed);
         // 复用：先隐藏并把预览态留下的大窗缩回录制条尺寸、按选区重新落位，
         // 再 navigate 到新参数整页重载（RecApp 挂新 id/format 重新初始化），
         // 最后 show。navigate 后旧文档还会画到新文档就绪为止，预览态内容
@@ -1143,6 +1135,7 @@ fn build_recorder_window(
     .merged_renderer()
     .build()
     .map_err(|e| format!("创建录制窗口失败: {e}"))?;
+    RECORDER_WINDOW_SESSION.store(record_id, Ordering::Relaxed);
     // 冷建分支与复用分支同一套收尾：透明底 + 按选区避让落位 + show。
     // 窗口隐藏出生、show 前背景已置全透明，页面未加载完只会短暂透明空白
     //（录制条从无到有），不会出现黑屏；倒计时由 rec.html 加载后按 URL
@@ -1154,90 +1147,25 @@ fn build_recorder_window(
     Ok(win)
 }
 
-/// 隐藏录制条 / 预览窗：板块可见时窗口常驻复用，启动预热、录制、预览共用
-/// 同一个 WebView；销毁会让下次录制重新吃 WebView 冷启动。错误回滚路径
-/// （probe 失败 / 建窗失败 / 收起覆盖层失败）也走这里。
-///
-/// 截图板块已隐藏时不再保留待命窗口，直接销毁——与 `set_tab_visible` 的隐藏
-/// 分支同口径，否则这个隐藏的 WebView 会重新常驻到下次显隐切换。
-async fn hide_recorder_window(app: &AppHandle) {
-    let tab_hidden = super::super::load_config()
-        .hidden_tabs
-        .iter()
-        .any(|key| key == "shot");
+/// 录制失败、取消或关闭预览后，释放空闲的录制窗口。
+async fn close_recorder_window(app: &AppHandle, record_id: u64) {
     let app_main = app.clone();
     let _ = on_main_thread(app, move || {
+        if RECORDER_WINDOW_SESSION.load(Ordering::Relaxed) != record_id {
+            return Ok(());
+        }
         if let Some(win) = app_main.get_webview_window(REC_WINDOW_LABEL) {
-            if tab_hidden {
-                let _ = win.destroy();
-            } else {
+            if let Err(e) = win.destroy() {
                 let _ = win.hide();
-                super::return_to_standby(&win, None);
+                crate::webview_args::set_idle(&win, true);
+                eprintln!("[agenthud-record] 释放录制窗口失败: {e}");
+                return Ok(());
             }
         }
+        RECORDER_WINDOW_SESSION.store(0, Ordering::Relaxed);
         Ok(())
     })
     .await;
-}
-
-/// 预热录制条窗口：应用启动线程（lib.rs）在截图覆盖窗口预热完成后顺带
-/// 调用，隐藏预建 rec.html 空白待命页。首次录制由 [`build_recorder_window`]
-/// 复用该窗口：只走 navigate + 定位 + show，省掉 WebView 冷启动。幂等：
-/// 窗口已存在（已预热 / 录制中 / 预览中）直接返回。待命页无 id 参数，
-/// RecApp 渲染全透明空白页，不起轮询、不报错、不触发任何取消副作用。
-pub async fn prewarm_recorder_window(app: AppHandle) -> Result<(), String> {
-    let app_main = app.clone();
-    on_main_thread(&app, move || {
-        // 延迟预热期间板块可能已被隐藏：以最新配置为准，避免过期的预热
-        // 建出刚被隐藏路径销毁的窗（此时该由隐藏路径负责销毁，不该重建）。
-        if super::super::load_config()
-            .hidden_tabs
-            .iter()
-            .any(|key| key == "shot")
-        {
-            return Ok(());
-        }
-        if app_main.get_webview_window(REC_WINDOW_LABEL).is_some() {
-            return Ok(()); // 已有窗口（已预热 / 录制中 / 预览中），不动
-        }
-        let monitor = monitor_list(&app_main)
-            .into_iter()
-            .find(|m| m.primary)
-            .or_else(|| monitor_list(&app_main).into_iter().next())
-            .ok_or_else(|| "没有检测到显示器".to_string())?;
-        // 窗口保持隐藏，位置随手落在录制条默认位（右下角），只为让 WebView
-        // 提前加载 rec.html；真正显示时 build_recorder_window 会重新定位
-        let work = monitor_work_area(&monitor);
-        let ((x, y), _) = resolve_recorder_bar_position(&monitor, work, None);
-        let win = WebviewWindowBuilder::new(
-            &app_main,
-            REC_WINDOW_LABEL,
-            WebviewUrl::App("rec.html".into()),
-        )
-        .title(REC_WINDOW_TITLE)
-        .inner_size(REC_BAR_W, REC_BAR_H)
-        .decorations(false)
-        .transparent(true)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .shadow(false)
-        .resizable(false)
-        .maximizable(false)
-        .minimizable(false)
-        .closable(false)
-        .visible(false)
-        .focused(false)
-        .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
-        // 合并 WebView2 渲染进程（内存压降专项，见 webview_args.rs 模块注释）
-        .merged_renderer()
-        .build()
-        .map_err(|e| format!("预热录制窗口失败: {e}"))?;
-        crate::webview_args::set_idle(&win, true);
-        let _ = win.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
-        let _ = win.set_position(PhysicalPosition::new(x, y));
-        Ok(())
-    })
-    .await
 }
 
 // ============================================================
