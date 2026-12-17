@@ -131,4 +131,52 @@ export const report = {
     "不可用：Cursor 只提供远端事件汇总，缺少完整且可靠的缓存写入数据",
   "report.cacheCompare.footnote":
     "命中率按每个来源的缓存读取量占输入总量计算。历史数据可能有缺失。仅展示统计，不推断变化原因。",
+
+  // ===== 失败与重试（仅主窗口本机来源、当前期） =====
+  "report.requestOutcomes.title": "失败与重试",
+  "report.requestOutcomes.range": "本期 {range}",
+  "report.requestOutcomes.rangeEmpty": "本期 —",
+  "report.requestOutcomes.loading": "正在核对该本机来源的状态与重试记录…",
+  "report.requestOutcomes.loadError":
+    "失败与重试分析加载失败，不影响报告其他内容",
+  "report.requestOutcomes.empty":
+    "当前来源与区间没有可用的失败或重试记录",
+  "report.requestOutcomes.deviceUnavailable":
+    "当前选择了其他设备：无法按来源取得可靠的状态与重试记录，暂不分析",
+  "report.requestOutcomes.total": "总请求数",
+  "report.requestOutcomes.failed": "失败",
+  "report.requestOutcomes.cancelled": "取消",
+  "report.requestOutcomes.retryRequests": "含重试请求数",
+  "report.requestOutcomes.retryAttempts": "记录的重试次数",
+  "report.requestOutcomes.related": "相关请求（去重）",
+  "report.requestOutcomes.cost": "相关请求估算费用",
+  "report.requestOutcomes.noData": "本期没有请求记录。",
+  "report.requestOutcomes.readError": "状态与重试记录读取失败。",
+  "report.requestOutcomes.unavailable":
+    "当前数据未包含失败与重试汇总，无法判断状态或重试情况。",
+  "report.requestOutcomes.missingStatus":
+    "该来源未提供状态记录，失败和取消显示为 —。",
+  "report.requestOutcomes.missingRetry":
+    "该来源未提供重试记录，重试统计显示为 —。",
+  "report.requestOutcomes.unknownStatus":
+    "状态未知 {n} 行，未计入失败或取消。",
+  "report.requestOutcomes.unknownRetry":
+    "重试值缺失或异常 {n} 行，未计入重试。",
+  "report.requestOutcomes.partialConfirmed":
+    "只要确认失败、取消或发生过重试，就计入相关请求。* 表示统计不完整。",
+  "report.requestOutcomes.noConfirmed":
+    "没有任何记录确认失败、取消或重试，且部分记录无法确认，因此不显示为 0。",
+  "report.requestOutcomes.sourceUnavailable":
+    "该来源未提供状态和重试记录。",
+  "report.requestOutcomes.costError":
+    "费用暂时无法计价（计价查询失败）；状态与重试统计仍可参考。",
+  "report.requestOutcomes.partialPricing":
+    "部分相关请求缺价或 Token 数据不完整，费用仅含已计价部分。",
+  "report.requestOutcomes.noPricing":
+    "相关请求缺价或 Token 数据不完整，无法估算费用。",
+  "report.requestOutcomes.cursorUnavailable":
+    "不可用：Cursor 仅提供远端事件汇总，无法核对失败、取消与重试记录。",
+  "report.requestOutcomes.footnote":
+    "同一请求可能既重试又失败或取消。费用按当前价格和汇率估算，每条请求只算一次，无法单独算出重试多花了多少。",
+  "report.requestOutcomes.pricedCoverage": "已计价 {priced}/{related} 条",
 };

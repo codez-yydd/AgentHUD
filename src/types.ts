@@ -205,6 +205,37 @@ export interface CacheHitSourceComparison {
   status: CacheHitComparisonStatus;
   earliest_ms: number | null;
   history_insufficient: boolean;
+  /** Present for the current-period failure/retry card (same report IPC). */
+  request_outcomes?: RequestOutcomeSummary | null;
+}
+
+export type RequestOutcomeStatus =
+  | "ok"
+  | "partial"
+  | "missing_fields"
+  | "no_data"
+  | "error";
+
+/** Aggregate-only failure/retry evidence for one local source in the current range. */
+export interface RequestOutcomeSummary {
+  status: RequestOutcomeStatus;
+  requests: number;
+  failed_requests: number | null;
+  cancelled_requests: number | null;
+  retry_requests: number | null;
+  retry_attempts: number | null;
+  related_requests: number | null;
+  related_cost_usd: number | null;
+  related_cost_cny: number | null;
+  related_priced_requests: number;
+  related_unpriced_requests: number;
+  related_invalid_token_rows: number;
+  cost_error: boolean;
+  related_partial: boolean;
+  status_missing: boolean;
+  retry_missing: boolean;
+  status_unknown_rows: number;
+  retry_unknown_rows: number;
 }
 
 export interface CacheHitComparison {

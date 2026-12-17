@@ -700,6 +700,55 @@ export const en: typeof zh = {
       "Unavailable: Cursor only provides remote event summaries without complete, reliable cache-write data",
     "report.cacheCompare.footnote":
       "Hit rate compares cache reads with the total input per source. Historical data may be incomplete. Statistics only; no cause is inferred.",
+
+    // ===== Failures and retries (main-window local sources, current period) =====
+    "report.requestOutcomes.title": "Failures and retries",
+    "report.requestOutcomes.range": "Current {range}",
+    "report.requestOutcomes.rangeEmpty": "Current —",
+    "report.requestOutcomes.loading":
+      "Checking local status and retry records for this source…",
+    "report.requestOutcomes.loadError":
+      "Failure and retry analysis failed to load; the rest of the report is unaffected",
+    "report.requestOutcomes.empty":
+      "No usable failure or retry records for this source and range",
+    "report.requestOutcomes.deviceUnavailable":
+      "A remote device is selected: reliable per-source status and retry records are unavailable, so this analysis is hidden",
+    "report.requestOutcomes.total": "Total requests",
+    "report.requestOutcomes.failed": "Failed",
+    "report.requestOutcomes.cancelled": "Cancelled",
+    "report.requestOutcomes.retryRequests": "Requests with retries",
+    "report.requestOutcomes.retryAttempts": "Recorded retries",
+    "report.requestOutcomes.related": "Related requests (unique)",
+    "report.requestOutcomes.cost": "Estimated related cost",
+    "report.requestOutcomes.noData": "No requests in this period.",
+    "report.requestOutcomes.readError": "Could not read status and retry records.",
+    "report.requestOutcomes.unavailable":
+      "This response does not include failure and retry summaries, so status and retry data cannot be determined.",
+    "report.requestOutcomes.missingStatus":
+      "This source does not provide status records; failed and cancelled are shown as —.",
+    "report.requestOutcomes.missingRetry":
+      "This source does not provide retry records; retry counts are shown as —.",
+    "report.requestOutcomes.unknownStatus":
+      "{n} rows have unknown status and are excluded from failed or cancelled.",
+    "report.requestOutcomes.unknownRetry":
+      "{n} rows have missing or invalid retry values and are excluded from retries.",
+    "report.requestOutcomes.partialConfirmed":
+      "A request is included when failure, cancellation or any retry is confirmed. * marks incomplete statistics.",
+    "report.requestOutcomes.noConfirmed":
+      "No failure, cancellation or retry is confirmed, and some records are uncertain, so no zero is shown.",
+    "report.requestOutcomes.sourceUnavailable":
+      "This source does not provide status or retry records.",
+    "report.requestOutcomes.costError":
+      "Cost is temporarily unavailable because the pricing query failed; status and retry counts are still usable.",
+    "report.requestOutcomes.partialPricing":
+      "Some related requests lack prices or complete token data; cost includes priced rows only.",
+    "report.requestOutcomes.noPricing":
+      "Related requests lack prices or complete token data, so no cost is estimated.",
+    "report.requestOutcomes.cursorUnavailable":
+      "Unavailable: Cursor only provides remote event aggregates without reliable failure, cancellation or retry records.",
+    "report.requestOutcomes.footnote":
+      "A request may both retry and fail or be cancelled. Cost uses current prices and exchange rate, counting each request once; it cannot isolate how much retries cost extra.",
+    "report.requestOutcomes.pricedCoverage": "Priced {priced}/{related} requests",
   } satisfies typeof report),
 
   ...({

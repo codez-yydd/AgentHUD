@@ -114,6 +114,7 @@ import {
   ReportCacheComparison,
   type CacheComparisonAgentMeta,
 } from "./dashboard/ReportCacheComparisonCard";
+import { ReportRequestOutcomes } from "./dashboard/ReportRequestOutcomesCard";
 import {
   allowedCacheComparisonSources,
   reportComparisonPeriod,
@@ -1197,9 +1198,15 @@ export function ReportContent({
     useState<CacheComparisonState | null>(null);
   const comparisonRemoteDevice =
     deviceFilter !== "all" && deviceFilter !== "local";
+  // The same IPC also returns status/retry costs, so a pricing change must hide
+  // the previous key's cost immediately (not briefly show an old estimate).
+  const comparisonPricingKey = useMemo(
+    () => JSON.stringify(loadedPricing?.usd ?? null),
+    [loadedPricing]
+  );
   const cacheComparisonKey = `${comparisonPeriod?.currentFromMs ?? ""}:${
     comparisonPeriod?.currentToMs ?? ""
-  }:${deviceFilter}:${allowedComparisonSources.join(",")}:${cacheComparisonRefresh}`;
+  }:${deviceFilter}:${allowedComparisonSources.join(",")}:${cacheComparisonRefresh}:${comparisonPricingKey}`;
 
   useEffect(() => () => {
     deviceListReqIdRef.current++;
@@ -2314,6 +2321,25 @@ export function ReportContent({
       period={comparisonPeriod}
     />
   ) : null;
+  const requestOutcomesCard = showRangePicker ? (
+    <ReportRequestOutcomes
+      data={cacheComparisonData}
+      loading={cacheComparisonLoading}
+      error={cacheComparisonError}
+      agentVisibility={agentVisibility}
+      agentScope={agentScope}
+      reportAgentIds={reportAgentIds}
+      agentMeta={REPORT_CACHE_COMPARISON_META}
+      deviceUnavailable={comparisonRemoteDevice}
+      scopeNote={
+        syncEnabled
+          ? t("report.cacheCompare.localScopeRemote")
+          : t("report.cacheCompare.localScope")
+      }
+      period={comparisonPeriod}
+      currency={currency}
+    />
+  ) : null;
 
   return (
     <div className="report-scope flex-1 min-h-0 flex flex-col">
@@ -2459,6 +2485,7 @@ export function ReportContent({
           report?.warnings.length ? null : (
             <div className="page-stack">
               {cacheComparisonCard}
+              {requestOutcomesCard}
               <SectionCard className="report-card">
                 <div className="py-6 text-center">
                   <div className="text-sm text-slate-800/80">{t("report.emptyTitle")}</div>
@@ -2554,6 +2581,7 @@ export function ReportContent({
 
             {/* 缓存命中率对比（仅主窗口；独立轻量只读汇总，不进导出/分享数据） */}
             {cacheComparisonCard}
+            {requestOutcomesCard}
 
             {/* 活跃度汇总条：五项布局，1px 竖分隔线
                 （首项为日均请求：累计 Token 与上方 KPI 的总消耗重复） */}

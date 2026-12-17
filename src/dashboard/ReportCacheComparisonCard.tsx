@@ -51,7 +51,7 @@ export interface ReportCacheComparisonProps {
   period: ReportComparisonPeriod | null;
 }
 
-function sourceMetaOf(
+export function sourceMetaOf(
   agentId: string,
   agentMeta: Record<string, CacheComparisonAgentMeta>
 ): CacheComparisonAgentMeta {

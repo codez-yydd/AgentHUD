@@ -2798,12 +2798,16 @@ async fn get_report_cache_comparison(
     req: ReportCacheComparisonRequest,
 ) -> Result<crate::request_logs::CacheHitComparison, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let pricing = load_pricing().unwrap_or_default().usd;
+        let fx_rate = load_fx_rate();
         crate::request_logs::collect_cache_hit_comparison(
             req.from_ms,
             req.to_ms,
             req.prev_from_ms,
             req.prev_to_ms,
             &req.sources,
+            &pricing,
+            fx_rate,
         )
     })
     .await

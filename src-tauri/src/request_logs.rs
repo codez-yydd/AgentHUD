@@ -3301,6 +3301,43 @@ pub struct CacheHitSourceComparison {
     pub status: String,
     pub earliest_ms: Option<i64>,
     pub history_insufficient: bool,
+    /// 仅为本期追加的状态/重试聚合；旧调用方或缓存对比单独查询时不填。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_outcomes: Option<RequestOutcomeSummary>,
+}
+
+/// 主窗口用量报告「失败与重试」的只读来源聚合。费用是失败/取消/含重试
+/// 请求并集的估算，每行只计一次，不是额外重试费用。所有可选项在字段缺失、
+/// NULL 或异常值时保持 None，不能用 0 代替。
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct RequestOutcomeSummary {
+    /// ok | partial | missing_fields | no_data | error
+    pub status: String,
+    pub requests: i64,
+    /// 调用/取消失败的已确认行数；NULL、未知状态、缺失字段不计入。
+    pub failed_requests: Option<i64>,
+    pub cancelled_requests: Option<i64>,
+    /// retry_count > 0 的已确认请求数与记录的重试次数之和。
+    pub retry_requests: Option<i64>,
+    pub retry_attempts: Option<i64>,
+    /// 失败 ∪ 取消 ∪ 含重试（去重）的已确认请求数；有未知行时只是已确认
+    /// 子集（related_partial=true）。没有可确认的相关行且有未知行时为 None。
+    pub related_requests: Option<i64>,
+    pub related_cost_usd: Option<f64>,
+    pub related_cost_cny: Option<f64>,
+    pub related_priced_requests: i64,
+    /// 已确认相关行中缺价或 Token 数据无效、无法计价的请求数。
+    pub related_unpriced_requests: i64,
+    pub related_invalid_token_rows: i64,
+    /// 计价查询本身失败（与「缺价」或 Token 不完整分开，计数仍保留）。
+    pub cost_error: bool,
+    /// 状态/重试有缺列、NULL 或异常值时，相关计数与费用只是已确认子集。
+    pub related_partial: bool,
+    /// 旧库缺列；与列存在但行值为 NULL / 未知 / 异常区分。
+    pub status_missing: bool,
+    pub retry_missing: bool,
+    pub status_unknown_rows: i64,
+    pub retry_unknown_rows: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Default, PartialEq)]
@@ -3343,6 +3380,7 @@ fn cache_hit_source_error(source: &str) -> CacheHitSourceComparison {
         status: "error".to_string(),
         earliest_ms: None,
         history_insufficient: false,
+        request_outcomes: None,
     }
 }
 
@@ -3356,6 +3394,7 @@ fn cache_hit_source_no_data(source: &str) -> CacheHitSourceComparison {
         status: "no_data".to_string(),
         earliest_ms: None,
         history_insufficient: false,
+        request_outcomes: None,
     }
 }
 
@@ -3546,6 +3585,7 @@ fn query_cache_hit_period(
     })
 }
 
+#[cfg(test)]
 fn query_cache_hit_source(
     conn: Option<&Connection>,
     source: &str,
@@ -3559,18 +3599,33 @@ fn query_cache_hit_source(
     };
     // 本期、上期与最早时间在同一只读事务中读取，避免两期来自不同写入快照。
     let tx = conn.unchecked_transaction()?;
+    let row = query_cache_hit_source_in_tx(
+        &tx, source, from_ms, to_ms, prev_from_ms, prev_to_ms,
+    )?;
+    tx.commit()?;
+    Ok(row)
+}
+
+fn query_cache_hit_source_in_tx(
+    tx: &Connection,
+    source: &str,
+    from_ms: i64,
+    to_ms: i64,
+    prev_from_ms: i64,
+    prev_to_ms: i64,
+) -> rusqlite::Result<CacheHitSourceComparison> {
     let earliest_ms: Option<i64> =
         tx.query_row("SELECT MIN(started_at) FROM model_usage", [], |row| {
             row.get(0)
         })?;
     let missing_columns: Vec<String> = cache_hit_required_columns(source)
         .into_iter()
-        .filter(|column| !crate::db::has_column(&tx, "model_usage", column))
+        .filter(|column| !crate::db::has_column(tx, "model_usage", column))
         .map(str::to_string)
         .collect();
-    let current = query_cache_hit_period(&tx, source, from_ms, to_ms, &missing_columns)?;
+    let current = query_cache_hit_period(tx, source, from_ms, to_ms, &missing_columns)?;
     let mut previous =
-        query_cache_hit_period(&tx, source, prev_from_ms, prev_to_ms, &missing_columns)?;
+        query_cache_hit_period(tx, source, prev_from_ms, prev_to_ms, &missing_columns)?;
     // 历史覆盖以来源库最早记录时间判断；不晚于上期起点才视为覆盖完整。
     // 无法检测中间断档（来源库无更细覆盖元数据），界面限制说明会写明。
     let history_insufficient = earliest_ms.is_some_and(|earliest| earliest > prev_from_ms);
@@ -3614,7 +3669,6 @@ fn query_cache_hit_source(
     } else {
         None
     };
-    tx.commit()?;
     Ok(CacheHitSourceComparison {
         source: source.to_string(),
         basis: cache_hit_basis(source).to_string(),
@@ -3624,7 +3678,414 @@ fn query_cache_hit_source(
         status: status.to_string(),
         earliest_ms,
         history_insufficient,
+        request_outcomes: None,
     })
+}
+
+fn request_outcome_placeholder(status: &str) -> RequestOutcomeSummary {
+    RequestOutcomeSummary {
+        status: status.to_string(),
+        requests: 0,
+        failed_requests: None,
+        cancelled_requests: None,
+        retry_requests: None,
+        retry_attempts: None,
+        related_requests: None,
+        related_cost_usd: None,
+        related_cost_cny: None,
+        related_priced_requests: 0,
+        related_unpriced_requests: 0,
+        related_invalid_token_rows: 0,
+        cost_error: false,
+        related_partial: false,
+        status_missing: false,
+        retry_missing: false,
+        status_unknown_rows: 0,
+        retry_unknown_rows: 0,
+    }
+}
+
+fn request_outcome_no_data() -> RequestOutcomeSummary {
+    request_outcome_placeholder("no_data")
+}
+
+fn request_outcome_error() -> RequestOutcomeSummary {
+    request_outcome_placeholder("error")
+}
+
+fn request_outcome_missing_fields(requests: i64) -> RequestOutcomeSummary {
+    if requests == 0 {
+        return request_outcome_no_data();
+    }
+    RequestOutcomeSummary {
+        status: "missing_fields".to_string(),
+        requests,
+        failed_requests: None,
+        cancelled_requests: None,
+        retry_requests: None,
+        retry_attempts: None,
+        related_requests: None,
+        related_cost_usd: None,
+        related_cost_cny: None,
+        related_priced_requests: 0,
+        related_unpriced_requests: 0,
+        related_invalid_token_rows: 0,
+        cost_error: false,
+        related_partial: true,
+        status_missing: true,
+        retry_missing: true,
+        status_unknown_rows: requests,
+        retry_unknown_rows: requests,
+    }
+}
+
+struct RelatedOutcomeCost {
+    usd: f64,
+    priced: i64,
+    unpriced: i64,
+    invalid_tokens: i64,
+}
+
+/// 只对已确认属于「失败 / 取消 / 含重试」并集的行计价。先按模型汇总逐行
+/// 计费权重，再复用共享 `price_cost` 与当前价格表；每个相关请求只计一次。
+/// 缺 Token 字段、NULL、非整数或负数 token 的行不按免费计价。
+fn query_related_outcome_cost(
+    conn: &Connection,
+    source: &str,
+    from_ms: i64,
+    to_ms: i64,
+    related_predicate: &str,
+    related_count: i64,
+    pricing: &BTreeMap<String, crate::pricing::ModelPrice>,
+) -> rusqlite::Result<RelatedOutcomeCost> {
+    let required = [
+        "input_tokens",
+        "output_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+    ];
+    if required
+        .iter()
+        .any(|column| !crate::db::has_column(conn, "model_usage", column))
+    {
+        return Ok(RelatedOutcomeCost {
+            usd: 0.0,
+            priced: 0,
+            unpriced: related_count,
+            invalid_tokens: related_count,
+        });
+    }
+    let tokens = usage_token_sql(conn, source);
+    let separate = crate::pricing::source_is_separate(source);
+    let mut token_valid = String::from(
+        "typeof(input_tokens) = 'integer' AND input_tokens >= 0 \
+         AND typeof(output_tokens) = 'integer' AND output_tokens >= 0 \
+         AND typeof(cache_read_input_tokens) = 'integer' AND cache_read_input_tokens >= 0 \
+         AND typeof(cache_creation_input_tokens) = 'integer' AND cache_creation_input_tokens >= 0",
+    );
+    if !separate {
+        token_valid.push_str(" AND cache_read_input_tokens <= input_tokens");
+    }
+    let valid = token_valid.as_str();
+    let mut stmt = conn.prepare(&format!(
+        "SELECT COALESCE(model_id,''), COUNT(*), \
+                COALESCE(SUM(CASE WHEN {valid} THEN 1 ELSE 0 END),0), \
+                COALESCE(SUM(CASE WHEN {valid} THEN {non_cache} ELSE 0 END),0), \
+                COALESCE(SUM(CASE WHEN {valid} THEN {cache_read} ELSE 0 END),0), \
+                COALESCE(SUM(CASE WHEN {valid} THEN {cache_write} ELSE 0 END),0), \
+                COALESCE(SUM(CASE WHEN {valid} THEN {output} ELSE 0 END),0) \
+         FROM model_usage \
+         WHERE started_at >= ?1 AND started_at < ?2 AND ({related_predicate}) \
+         GROUP BY COALESCE(model_id,'')",
+        valid = valid,
+        non_cache = &tokens.billed_non_cache_input,
+        cache_read = &tokens.billed_cache_read,
+        cache_write = &tokens.billed_cache_write,
+        output = &tokens.billed_output,
+    ))?;
+    let rows = stmt.query_map(params![from_ms, to_ms], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, i64>(4)?,
+            row.get::<_, i64>(5)?,
+            row.get::<_, i64>(6)?,
+        ))
+    })?;
+    let mut cost = RelatedOutcomeCost {
+        usd: 0.0,
+        priced: 0,
+        unpriced: 0,
+        invalid_tokens: 0,
+    };
+    for row in rows {
+        let (model_id, total, valid, non_cache, cache_read, cache_write, output) = row?;
+        let invalid = total.saturating_sub(valid).max(0);
+        cost.invalid_tokens = cost.invalid_tokens.saturating_add(invalid);
+        cost.unpriced = cost.unpriced.saturating_add(invalid);
+        if valid <= 0 {
+            continue;
+        }
+        match lookup_model_price(&model_id, pricing) {
+            Some(price) => {
+                cost.priced = cost.priced.saturating_add(valid);
+                cost.usd += price_cost_from_billing_weights(
+                    separate,
+                    price,
+                    BillingWeights {
+                        non_cache_input: non_cache,
+                        cache_read,
+                        cache_write,
+                        output,
+                    },
+                );
+            }
+            None => cost.unpriced = cost.unpriced.saturating_add(valid),
+        }
+    }
+    Ok(cost)
+}
+
+/// 本期单个来源的状态/重试计数与并集估算费用。所有证据来自一次只读快照；
+/// 缺失列、NULL、未知状态、异常重试值不等同于真实 0，也不会产生相关费用。
+fn query_request_outcome(
+    conn: &Connection,
+    source: &str,
+    from_ms: i64,
+    to_ms: i64,
+    pricing: &BTreeMap<String, crate::pricing::ModelPrice>,
+    fx: f64,
+) -> rusqlite::Result<RequestOutcomeSummary> {
+    let status_present = crate::db::has_column(conn, "model_usage", "status");
+    let retry_present = crate::db::has_column(conn, "model_usage", "retry_count");
+    let status_known = if status_present {
+        "status IN ('completed','cancelled','error')"
+    } else {
+        "0"
+    };
+    let status_unknown = if status_present {
+        "(status IS NULL OR status NOT IN ('completed','cancelled','error'))"
+    } else {
+        "1"
+    };
+    let failed = if status_present {
+        "(status = 'error')"
+    } else {
+        "0"
+    };
+    let cancelled = if status_present {
+        "(status = 'cancelled')"
+    } else {
+        "0"
+    };
+    let retry_valid = if retry_present {
+        "(retry_count IS NOT NULL AND typeof(retry_count) = 'integer' AND retry_count >= 0)"
+    } else {
+        "0"
+    };
+    let retry_unknown = if retry_present {
+        "(NOT (retry_count IS NOT NULL AND typeof(retry_count) = 'integer' AND retry_count >= 0))"
+    } else {
+        "1"
+    };
+    let retry_positive = if retry_present {
+        "(retry_count IS NOT NULL AND typeof(retry_count) = 'integer' AND retry_count > 0)"
+    } else {
+        "0"
+    };
+    let retry_attempts = if retry_present {
+        "CASE WHEN retry_count IS NOT NULL AND typeof(retry_count) = 'integer' AND retry_count > 0 \
+           THEN retry_count ELSE 0 END"
+    } else {
+        "0"
+    };
+    let related = if status_present && retry_present {
+        "(status IN ('error','cancelled') OR \
+          (retry_count IS NOT NULL AND typeof(retry_count) = 'integer' AND retry_count > 0))"
+    } else if status_present {
+        "status IN ('error','cancelled')"
+    } else if retry_present {
+        "(retry_count IS NOT NULL AND typeof(retry_count) = 'integer' AND retry_count > 0)"
+    } else {
+        "0"
+    };
+    let sql = format!(
+        "SELECT COUNT(*), \
+                COALESCE(SUM(CASE WHEN {failed} THEN 1 ELSE 0 END),0), \
+                COALESCE(SUM(CASE WHEN {cancelled} THEN 1 ELSE 0 END),0), \
+                COALESCE(SUM(CASE WHEN {status_unknown} THEN 1 ELSE 0 END),0), \
+                COALESCE(SUM(CASE WHEN {status_known} THEN 1 ELSE 0 END),0), \
+                COALESCE(SUM(CASE WHEN {retry_unknown} THEN 1 ELSE 0 END),0), \
+                COALESCE(SUM(CASE WHEN {retry_valid} THEN 1 ELSE 0 END),0), \
+                COALESCE(SUM(CASE WHEN {retry_positive} THEN 1 ELSE 0 END),0), \
+                COALESCE(SUM(CASE WHEN {retry_positive} THEN {retry_attempts} ELSE 0 END),0), \
+                COALESCE(SUM(CASE WHEN {related} THEN 1 ELSE 0 END),0) \
+         FROM model_usage WHERE started_at >= ?1 AND started_at < ?2"
+    );
+    let (
+        requests,
+        failed_count,
+        cancelled_count,
+        status_unknown_rows,
+        status_known_rows,
+        retry_unknown_rows,
+        retry_valid_rows,
+        retry_positive_count,
+        retry_attempts_sum,
+        related_count,
+    ): (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) =
+        conn.query_row(&sql, params![from_ms, to_ms], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+                row.get(8)?,
+                row.get(9)?,
+            ))
+        })?;
+    if requests == 0 {
+        return Ok(request_outcome_no_data());
+    }
+    let failed_requests = (status_present && status_known_rows > 0).then_some(failed_count);
+    let cancelled_requests = (status_present && status_known_rows > 0).then_some(cancelled_count);
+    let retry_requests = (retry_present && retry_valid_rows > 0).then_some(retry_positive_count);
+    let retry_attempts = (retry_present && retry_valid_rows > 0).then_some(retry_attempts_sum);
+    let uncertain = !status_present
+        || !retry_present
+        || status_unknown_rows > 0
+        || retry_unknown_rows > 0;
+    let related_partial = uncertain;
+    let mut cost_failed = false;
+    let (
+        related_requests,
+        related_cost_usd,
+        related_cost_cny,
+        priced,
+        unpriced,
+        invalid_tokens,
+    ) = if related_count == 0 {
+        if uncertain {
+            (None, None, None, 0, 0, 0)
+        } else {
+            (Some(0), Some(0.0), Some(0.0), 0, 0, 0)
+        }
+    } else {
+        match query_related_outcome_cost(
+            conn,
+            source,
+            from_ms,
+            to_ms,
+            &related,
+            related_count,
+            pricing,
+        ) {
+            Ok(cost) => {
+                let usd = (cost.priced > 0).then_some(cost.usd);
+                let cny = usd.and_then(|usd| (fx.is_finite() && fx > 0.0).then_some(usd * fx));
+                (
+                    Some(related_count),
+                    usd,
+                    cny,
+                    cost.priced,
+                    cost.unpriced,
+                    cost.invalid_tokens,
+                )
+            }
+            Err(error) => {
+                // 计数已经在上面读到；计价失败只是费用不可用，不能连带丢失
+                // 已确认的失败/取消/重试计数。宁可不展示费用，也不按免费处理。
+                eprintln!(
+                    "[agenthud-request-logs] 失败与重试分析来源 {source} 计价失败: {error}"
+                );
+                cost_failed = true;
+                (Some(related_count), None, None, 0, related_count, 0)
+            }
+        }
+    };
+    let status = if !status_present && !retry_present {
+        "missing_fields"
+    } else if uncertain || cost_failed {
+        "partial"
+    } else {
+        "ok"
+    };
+    Ok(RequestOutcomeSummary {
+        status: status.to_string(),
+        requests,
+        failed_requests,
+        cancelled_requests,
+        retry_requests,
+        retry_attempts,
+        related_requests,
+        related_cost_usd,
+        related_cost_cny,
+        related_priced_requests: priced,
+        related_unpriced_requests: unpriced,
+        related_invalid_token_rows: invalid_tokens,
+        cost_error: cost_failed,
+        related_partial,
+        status_missing: !status_present,
+        retry_missing: !retry_present,
+        status_unknown_rows,
+        retry_unknown_rows,
+    })
+}
+
+fn query_cache_hit_and_outcomes_source(
+    conn: Option<&Connection>,
+    source: &str,
+    from_ms: i64,
+    to_ms: i64,
+    prev_from_ms: i64,
+    prev_to_ms: i64,
+    pricing: &BTreeMap<String, crate::pricing::ModelPrice>,
+    fx: f64,
+) -> (
+    Result<CacheHitSourceComparison, String>,
+    Result<RequestOutcomeSummary, String>,
+) {
+    let Some(conn) = conn else {
+        return (
+            Ok(cache_hit_source_no_data(source)),
+            Ok(request_outcome_no_data()),
+        );
+    };
+    let tx = match conn.unchecked_transaction() {
+        Ok(tx) => tx,
+        Err(error) => {
+            let message = error.to_string();
+            return (Err(message.clone()), Err(message));
+        }
+    };
+    let cache_result = query_cache_hit_source_in_tx(
+        &tx, source, from_ms, to_ms, prev_from_ms, prev_to_ms,
+    )
+    .map_err(|error| error.to_string());
+    // 两个聚合分别保留结果。旧库完全没有状态/重试列时直接复用缓存查询已经
+    // 得到的本期请求数，不再为同一来源额外扫一遍无字段表。
+    let status_present = crate::db::has_column(&tx, "model_usage", "status");
+    let retry_present = crate::db::has_column(&tx, "model_usage", "retry_count");
+    let outcome_result = if !status_present && !retry_present {
+        if let Ok(row) = &cache_result {
+            Ok(request_outcome_missing_fields(row.current.requests))
+        } else {
+            query_request_outcome(&tx, source, from_ms, to_ms, pricing, fx)
+                .map_err(|error| error.to_string())
+        }
+    } else {
+        query_request_outcome(&tx, source, from_ms, to_ms, pricing, fx)
+            .map_err(|error| error.to_string())
+    };
+    // 只读事务无需写盘；提交失败也不丢弃已读到的两个独立结果。
+    let _ = tx.commit();
+    (cache_result, outcome_result)
 }
 
 fn cache_comparison_day_span(start_ms: i64, end_ms: i64) -> Option<i64> {
@@ -3658,6 +4119,8 @@ fn collect_cache_hit_comparison_with<F>(
     prev_from_ms: i64,
     prev_to_ms: i64,
     requested_sources: &[String],
+    pricing: &BTreeMap<String, crate::pricing::ModelPrice>,
+    fx_rate: f64,
     mut open: F,
 ) -> Result<CacheHitComparison, String>
 where
@@ -3683,26 +4146,44 @@ where
     let mut sources = Vec::with_capacity(selected.len());
     let mut failed_sources = Vec::new();
     for source in selected {
-        let result = match open(source) {
-            Ok(conn) => query_cache_hit_source(
+        let (cache_result, outcome_result) = match open(source) {
+            Ok(conn) => query_cache_hit_and_outcomes_source(
                 conn.as_ref(),
                 source,
                 from_ms,
                 to_ms,
                 prev_from_ms,
                 prev_to_ms,
-            )
-            .map_err(|e| format!("{e}")),
-            Err(error) => Err(error),
+                pricing,
+                fx_rate,
+            ),
+            Err(error) => (Err(error.clone()), Err(error)),
         };
-        match result {
-            Ok(row) => sources.push(row),
+        let mut failed = false;
+        let mut row = match cache_result {
+            Ok(row) => row,
             Err(error) => {
-                eprintln!("[agenthud-request-logs] 缓存命中率对比来源 {source} 查询失败: {error}");
-                failed_sources.push(source.to_string());
-                sources.push(cache_hit_source_error(source));
+                eprintln!(
+                    "[agenthud-request-logs] 缓存命中率对比来源 {source} 查询失败: {error}"
+                );
+                failed = true;
+                cache_hit_source_error(source)
             }
+        };
+        row.request_outcomes = Some(match outcome_result {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                eprintln!(
+                    "[agenthud-request-logs] 失败与重试分析来源 {source} 查询失败: {error}"
+                );
+                failed = true;
+                request_outcome_error()
+            }
+        });
+        if failed {
+            failed_sources.push(source.to_string());
         }
+        sources.push(row);
     }
     Ok(CacheHitComparison {
         from_ms,
@@ -3739,16 +4220,20 @@ fn open_cache_comparison_source(source: &str) -> Result<Option<Connection>, Stri
     Ok(Some(conn))
 }
 
-/// 主窗口报告「缓存命中率对比」专用：单次 IPC 汇总两个相邻等长本地自然日
-/// 区间，仅读调用方可见来源的本地派生/主库聚合，不触发导入、不拉取远端、
-/// 不读取明细行。`requested_sources` 是前端按来源可见性筛选后的白名单；
-/// 未列入的来源不会打开或查询，结果也只含这些来源。
+/// 主窗口报告「缓存命中率对比」+「失败与重试」专用：单次 IPC 汇总两个
+/// 相邻等长本地自然日区间，仅读调用方可见来源的本地派生/主库聚合，不触发
+/// 导入、不拉取远端、不读取明细行。`requested_sources` 是前端按来源可见性
+/// 筛选后的白名单；未列入的来源不会打开或查询，结果也只含这些来源。
+/// 本期状态/重试与缓存对比共用同一白名单、校验和逐来源只读事务；费用按当前
+/// 价格表与汇率估算。价格表/汇率由 Tauri 命令在阻塞线程读取后传入。
 pub fn collect_cache_hit_comparison(
     from_ms: i64,
     to_ms: i64,
     prev_from_ms: i64,
     prev_to_ms: i64,
     requested_sources: &[String],
+    pricing: &BTreeMap<String, crate::pricing::ModelPrice>,
+    fx_rate: f64,
 ) -> Result<CacheHitComparison, String> {
     collect_cache_hit_comparison_with(
         from_ms,
@@ -3756,9 +4241,12 @@ pub fn collect_cache_hit_comparison(
         prev_from_ms,
         prev_to_ms,
         requested_sources,
+        pricing,
+        fx_rate,
         open_cache_comparison_source,
     )
 }
+
 /// 单来源查询：(该来源区间内的全范围聚合, 按 started_at DESC 的前 limit 行)。
 /// 库不存在返回 (空聚合, 空)；其余错误上报给调用方记录并跳过。
 ///
@@ -8293,6 +8781,7 @@ mod tests {
         )
         .is_err());
 
+        let no_prices = BTreeMap::new();
         let calls = RefCell::new(Vec::new());
         let requested = vec![
             "claude".to_string(),
@@ -8301,7 +8790,15 @@ mod tests {
             "zcode".to_string(),
         ];
         let result =
-            collect_cache_hit_comparison_with(from, to, prev_from, from, &requested, |source| {
+            collect_cache_hit_comparison_with(
+                from,
+                to,
+                prev_from,
+                from,
+                &requested,
+                &no_prices,
+                1.0,
+                |source| {
                 calls.borrow_mut().push(source.to_string());
                 match source {
                     "zcode" => {
@@ -8339,6 +8836,8 @@ mod tests {
             prev_from,
             from,
             &["gemini".to_string()],
+            &no_prices,
+            1.0,
             |_| {
                 *hidden_calls.borrow_mut() += 1;
                 Ok(None)
@@ -8347,13 +8846,490 @@ mod tests {
         assert!(unknown.is_err());
         assert_eq!(*hidden_calls.borrow(), 0);
 
-        let empty = collect_cache_hit_comparison_with(from, to, prev_from, from, &[], |_| {
-            *hidden_calls.borrow_mut() += 1;
-            Ok(None)
-        })
+        let empty = collect_cache_hit_comparison_with(
+            from,
+            to,
+            prev_from,
+            from,
+            &[],
+            &no_prices,
+            1.0,
+            |_| {
+                *hidden_calls.borrow_mut() += 1;
+                Ok(None)
+            },
+        )
         .unwrap();
         assert!(empty.sources.is_empty());
         assert!(empty.failed_sources.is_empty());
         assert_eq!(*hidden_calls.borrow(), 0);
     }
+    fn outcome_test_table(conn: &Connection) {
+        conn.execute_batch(
+            "CREATE TABLE model_usage (
+                started_at INTEGER NOT NULL,
+                model_id TEXT,
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                cache_read_input_tokens INTEGER,
+                cache_creation_input_tokens INTEGER,
+                computed_total_tokens INTEGER,
+                status TEXT,
+                retry_count INTEGER
+            );",
+        )
+        .unwrap();
+    }
+
+    fn outcome_test_insert(
+        conn: &Connection,
+        started_at: i64,
+        model_id: &str,
+        input: Option<i64>,
+        output: Option<i64>,
+        read: Option<i64>,
+        write: Option<i64>,
+        status: Option<&str>,
+        retry: rusqlite::types::Value,
+    ) {
+        let total = match (input, output, read, write) {
+            (Some(input), Some(output), Some(read), Some(write)) => {
+                Some(input + output + read + write)
+            }
+            _ => None,
+        };
+        conn.execute(
+            "INSERT INTO model_usage (
+                started_at, model_id, input_tokens, output_tokens,
+                cache_read_input_tokens, cache_creation_input_tokens,
+                computed_total_tokens, status, retry_count
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                started_at, model_id, input, output, read, write, total, status, retry
+            ],
+        )
+        .unwrap();
+    }
+
+    fn outcome_test_price(
+        input: f64,
+        output: f64,
+        cache_read: f64,
+        cache_write: Option<f64>,
+    ) -> crate::pricing::ModelPrice {
+        crate::pricing::ModelPrice {
+            input,
+            output,
+            cache_read,
+            cache_write,
+        }
+    }
+
+    #[test]
+    fn request_outcome_unions_mixed_status_and_retry_and_prices_confirmed_rows_once() {
+        let conn = Connection::open_in_memory().unwrap();
+        outcome_test_table(&conn);
+        let m1 = outcome_test_price(2.0, 4.0, 0.5, Some(1.0));
+        let mut pricing = BTreeMap::new();
+        pricing.insert("m1".to_string(), m1.clone());
+        // Row 1 is both failed and retried; row 5 has unknown status but retry>0,
+        // so it is still a confirmed related row. Row 6 is entirely uncertain and
+        // contributes neither to counts nor to zero-cost assumptions.
+        outcome_test_insert(
+            &conn, 2_000, "m1", Some(100), Some(10), Some(0), Some(0),
+            Some("error"), rusqlite::types::Value::Integer(3),
+        );
+        outcome_test_insert(
+            &conn, 2_100, "m1", Some(50), Some(5), Some(0), Some(0),
+            Some("completed"), rusqlite::types::Value::Integer(2),
+        );
+        outcome_test_insert(
+            &conn, 2_200, "m2", Some(10), Some(1), Some(0), Some(0),
+            Some("cancelled"), rusqlite::types::Value::Integer(0),
+        );
+        outcome_test_insert(
+            &conn, 2_300, "m2", Some(10), Some(1), Some(0), Some(0),
+            Some("completed"), rusqlite::types::Value::Integer(0),
+        );
+        outcome_test_insert(
+            &conn, 2_400, "m1", Some(200), Some(20), Some(0), Some(0),
+            None, rusqlite::types::Value::Integer(1),
+        );
+        outcome_test_insert(
+            &conn, 2_500, "m2", Some(10), Some(1), Some(0), Some(0),
+            Some("mystery"), rusqlite::types::Value::Null,
+        );
+        let outcome =
+            query_request_outcome(&conn, "zcode", 2_000, 3_000, &pricing, 7.0).unwrap();
+        assert_eq!(outcome.status, "partial");
+        assert_eq!(outcome.requests, 6);
+        assert_eq!(outcome.failed_requests, Some(1));
+        assert_eq!(outcome.cancelled_requests, Some(1));
+        assert_eq!(outcome.retry_requests, Some(3));
+        assert_eq!(outcome.retry_attempts, Some(6));
+        assert_eq!(outcome.status_unknown_rows, 2);
+        assert_eq!(outcome.retry_unknown_rows, 1);
+        assert_eq!(outcome.related_requests, Some(4));
+        assert!(outcome.related_partial);
+        assert_eq!(outcome.related_priced_requests, 3);
+        assert_eq!(outcome.related_unpriced_requests, 1);
+        assert_eq!(outcome.related_invalid_token_rows, 0);
+        assert!(!outcome.cost_error);
+        let expected_usd = crate::pricing::price_cost(false, &m1, 100, 10, 0, 0, 110)
+            + crate::pricing::price_cost(false, &m1, 50, 5, 0, 0, 55)
+            + crate::pricing::price_cost(false, &m1, 200, 20, 0, 0, 220);
+        assert!((outcome.related_cost_usd.unwrap() - expected_usd).abs() < 1e-12);
+        assert!((outcome.related_cost_cny.unwrap() - expected_usd * 7.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn request_outcome_respects_half_open_window_boundaries() {
+        let conn = Connection::open_in_memory().unwrap();
+        outcome_test_table(&conn);
+        for (started_at, status) in [
+            (999, "error"),
+            (1_000, "error"),
+            (1_999, "cancelled"),
+            (2_000, "error"),
+        ] {
+            outcome_test_insert(
+                &conn, started_at, "unknown", Some(10), Some(1), Some(0), Some(0),
+                Some(status), rusqlite::types::Value::Integer(0),
+            );
+        }
+        let outcome = query_request_outcome(
+            &conn,
+            "zcode",
+            1_000,
+            2_000,
+            &BTreeMap::new(),
+            7.0,
+        )
+        .unwrap();
+        assert_eq!(outcome.requests, 2);
+        assert_eq!(outcome.failed_requests, Some(1));
+        assert_eq!(outcome.cancelled_requests, Some(1));
+        assert_eq!(outcome.related_requests, Some(2));
+        assert_eq!(outcome.related_unpriced_requests, 2);
+        assert_eq!(outcome.related_cost_usd, None, "缺价不能当作 0");
+        assert_eq!(outcome.related_cost_cny, None);
+    }
+
+    #[test]
+    fn request_outcome_distinguishes_zero_price_partial_pricing_and_invalid_tokens() {
+        let conn = Connection::open_in_memory().unwrap();
+        outcome_test_table(&conn);
+        let zero = outcome_test_price(0.0, 0.0, 0.0, Some(0.0));
+        let known = outcome_test_price(2.0, 4.0, 0.5, Some(1.0));
+        let mut pricing = BTreeMap::new();
+        pricing.insert("zero".to_string(), zero.clone());
+        pricing.insert("known".to_string(), known.clone());
+        for (started_at, model, input, output, read, write) in [
+            (2_000, "zero", Some(10), Some(1), Some(0), Some(0)),
+            (2_100, "known", Some(10), Some(1), Some(0), Some(0)),
+            (2_200, "missing", Some(10), Some(1), Some(0), Some(0)),
+            (2_300, "known", None, Some(1), Some(0), Some(0)),
+            (2_400, "known", Some(-1), Some(1), Some(0), Some(0)),
+            (2_500, "known", Some(10), Some(1), Some(0), Some(0)),
+        ] {
+            outcome_test_insert(
+                &conn, started_at, model, input, output, read, write,
+                Some(if started_at == 2_500 { "completed" } else { "error" }),
+                rusqlite::types::Value::Integer(0),
+            );
+        }
+        let zero_only = query_request_outcome(&conn, "zcode", 2_000, 2_100, &pricing, 7.0).unwrap();
+        assert_eq!(zero_only.related_requests, Some(1));
+        assert_eq!(zero_only.related_priced_requests, 1);
+        assert_eq!(zero_only.related_unpriced_requests, 0);
+        assert_eq!(zero_only.related_cost_usd, Some(0.0), "明确零价是已知的 0");
+        assert_eq!(zero_only.related_cost_cny, Some(0.0));
+        assert_eq!(zero_only.related_invalid_token_rows, 0);
+
+        let known_single =
+            query_request_outcome(&conn, "zcode", 2_100, 2_200, &pricing, 7.0).unwrap();
+        let known_cost = crate::pricing::price_cost(false, &known, 10, 1, 0, 0, 11);
+        assert!((known_single.related_cost_usd.unwrap() - known_cost).abs() < 1e-12);
+        assert!((known_single.related_cost_cny.unwrap() - known_cost * 7.0).abs() < 1e-12);
+
+        let missing_price =
+            query_request_outcome(&conn, "zcode", 2_200, 2_300, &pricing, 7.0).unwrap();
+        assert_eq!(missing_price.related_requests, Some(1));
+        assert_eq!(missing_price.related_priced_requests, 0);
+        assert_eq!(missing_price.related_unpriced_requests, 1);
+        assert_eq!(missing_price.related_cost_usd, None);
+        assert_eq!(missing_price.related_cost_cny, None);
+
+        let partial = query_request_outcome(&conn, "zcode", 2_000, 2_300, &pricing, 7.0).unwrap();
+        assert_eq!(partial.related_requests, Some(3));
+        assert_eq!(partial.related_priced_requests, 2);
+        assert_eq!(partial.related_unpriced_requests, 1);
+        assert!(!partial.related_partial, "状态/重试字段完整，仅价格覆盖不完整");
+        assert!((partial.related_cost_usd.unwrap() - known_cost).abs() < 1e-12);
+        assert!((partial.related_cost_cny.unwrap() - known_cost * 7.0).abs() < 1e-12);
+
+        let invalid = query_request_outcome(&conn, "zcode", 2_300, 2_500, &pricing, 7.0).unwrap();
+        assert_eq!(invalid.related_requests, Some(2));
+        assert_eq!(invalid.related_priced_requests, 0);
+        assert_eq!(invalid.related_unpriced_requests, 2);
+        assert_eq!(invalid.related_invalid_token_rows, 2);
+        assert_eq!(invalid.related_cost_usd, None, "无效 Token 不能按免费计");
+        assert_eq!(invalid.related_cost_cny, None);
+        assert!(!invalid.cost_error);
+    }
+
+    #[test]
+    fn request_outcome_does_not_price_missing_token_columns_as_free() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE model_usage (
+                started_at INTEGER NOT NULL,
+                model_id TEXT,
+                output_tokens INTEGER,
+                cache_read_input_tokens INTEGER,
+                cache_creation_input_tokens INTEGER,
+                status TEXT,
+                retry_count INTEGER
+            );
+            INSERT INTO model_usage VALUES (1000, 'known', 1, 0, 0, 'error', 0);",
+        )
+        .unwrap();
+        let mut pricing = BTreeMap::new();
+        pricing.insert(
+            "known".to_string(),
+            outcome_test_price(2.0, 4.0, 0.5, Some(1.0)),
+        );
+        let outcome =
+            query_request_outcome(&conn, "zcode", 0, 2_000, &pricing, 7.0).unwrap();
+        assert_eq!(outcome.related_requests, Some(1));
+        assert_eq!(outcome.related_priced_requests, 0);
+        assert_eq!(outcome.related_unpriced_requests, 1);
+        assert_eq!(outcome.related_invalid_token_rows, 1);
+        assert_eq!(outcome.related_cost_usd, None);
+        assert_eq!(outcome.related_cost_cny, None);
+        assert!(!outcome.cost_error);
+    }
+
+    #[test]
+    fn request_outcome_missing_columns_and_unknown_values_do_not_become_zero() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE model_usage (
+                started_at INTEGER NOT NULL,
+                model_id TEXT,
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                cache_read_input_tokens INTEGER,
+                cache_creation_input_tokens INTEGER,
+                computed_total_tokens INTEGER
+            );
+            INSERT INTO model_usage VALUES (100, 'm', 10, 1, 0, 0, 11);
+            INSERT INTO model_usage VALUES (200, 'm', 20, 2, 0, 0, 22);",
+        )
+        .unwrap();
+        let no_fields =
+            query_request_outcome(&conn, "zcode", 0, 1_000, &BTreeMap::new(), 7.0).unwrap();
+        assert_eq!(no_fields.status, "missing_fields");
+        assert_eq!(no_fields.requests, 2);
+        assert_eq!(no_fields.failed_requests, None);
+        assert_eq!(no_fields.cancelled_requests, None);
+        assert_eq!(no_fields.retry_requests, None);
+        assert_eq!(no_fields.retry_attempts, None);
+        assert_eq!(no_fields.related_requests, None);
+        assert_eq!(no_fields.related_cost_usd, None);
+        assert_eq!(no_fields.related_cost_cny, None);
+        assert!(no_fields.status_missing && no_fields.retry_missing);
+        assert!(no_fields.related_partial);
+        assert_eq!(no_fields.status_unknown_rows, 2);
+        assert_eq!(no_fields.retry_unknown_rows, 2);
+        let empty = query_request_outcome(&conn, "zcode", 5_000, 6_000, &BTreeMap::new(), 7.0)
+            .unwrap();
+        assert_eq!(empty.status, "no_data");
+        assert_eq!(empty.requests, 0);
+        assert_eq!(empty.related_requests, None);
+
+        // The production source helper uses the cache query's request count when
+        // both status and retry columns are absent (no extra full-table scan).
+        let (cache_result, outcome_result) = query_cache_hit_and_outcomes_source(
+            Some(&conn),
+            "zcode",
+            0,
+            1_000,
+            1_000,
+            2_000,
+            &BTreeMap::new(),
+            7.0,
+        );
+        let cache = cache_result.unwrap();
+        let outcome = outcome_result.unwrap();
+        assert_eq!(outcome.requests, cache.current.requests);
+        assert_eq!(outcome.status, "missing_fields");
+
+        // One missing dimension still keeps confirmed counts and known cost.
+        let status_only = Connection::open_in_memory().unwrap();
+        status_only
+            .execute_batch(
+                "CREATE TABLE model_usage (
+                    started_at INTEGER NOT NULL, model_id TEXT,
+                    input_tokens INTEGER, output_tokens INTEGER,
+                    cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER,
+                    computed_total_tokens INTEGER, status TEXT
+                );
+                INSERT INTO model_usage VALUES (1000, 'm', 10, 1, 0, 0, 11, 'error');
+                INSERT INTO model_usage VALUES (2000, 'm', 10, 1, 0, 0, 11, 'completed');",
+            )
+            .unwrap();
+        let mut pricing = BTreeMap::new();
+        let price = outcome_test_price(2.0, 4.0, 0.5, Some(1.0));
+        pricing.insert("m".to_string(), price.clone());
+        let status_only_outcome =
+            query_request_outcome(&status_only, "zcode", 0, 1_500, &pricing, 7.0).unwrap();
+        assert_eq!(status_only_outcome.status, "partial");
+        assert!(!status_only_outcome.status_missing);
+        assert!(status_only_outcome.retry_missing);
+        assert_eq!(status_only_outcome.failed_requests, Some(1));
+        assert_eq!(status_only_outcome.cancelled_requests, Some(0));
+        assert_eq!(status_only_outcome.retry_requests, None);
+        assert_eq!(status_only_outcome.related_requests, Some(1));
+        assert!(status_only_outcome.related_partial);
+        assert!(status_only_outcome.related_cost_usd.is_some());
+        let none_confirmed =
+            query_request_outcome(&status_only, "zcode", 1_500, 2_500, &pricing, 7.0).unwrap();
+        assert_eq!(none_confirmed.failed_requests, Some(0));
+        assert_eq!(none_confirmed.related_requests, None, "有未知重试字段，不显示假零");
+
+        let invalid = Connection::open_in_memory().unwrap();
+        outcome_test_table(&invalid);
+        outcome_test_insert(
+            &invalid, 3_000, "m", Some(10), Some(1), Some(0), Some(0),
+            Some("error"), rusqlite::types::Value::Null,
+        );
+        outcome_test_insert(
+            &invalid, 3_100, "m", Some(10), Some(1), Some(0), Some(0),
+            Some("completed"), rusqlite::types::Value::Integer(-1),
+        );
+        outcome_test_insert(
+            &invalid, 3_200, "m", Some(10), Some(1), Some(0), Some(0),
+            Some("completed"), rusqlite::types::Value::Text("bad".to_string()),
+        );
+        outcome_test_insert(
+            &invalid, 3_300, "m", Some(10), Some(1), Some(0), Some(0),
+            None, rusqlite::types::Value::Integer(0),
+        );
+        outcome_test_insert(
+            &invalid, 3_400, "m", Some(10), Some(1), Some(0), Some(0),
+            Some("completed"), rusqlite::types::Value::Integer(0),
+        );
+        let null_retry =
+            query_request_outcome(&invalid, "zcode", 3_000, 3_100, &pricing, 7.0).unwrap();
+        assert_eq!(null_retry.retry_unknown_rows, 1);
+        assert_eq!(null_retry.retry_requests, None);
+        assert_eq!(null_retry.retry_attempts, None);
+        assert_eq!(null_retry.failed_requests, Some(1));
+        assert_eq!(null_retry.related_requests, Some(1));
+        assert!(null_retry.related_partial);
+        assert!(null_retry.related_cost_usd.is_some(), "已确认失败的已知费用仍保留");
+
+        let invalid_retries =
+            query_request_outcome(&invalid, "zcode", 3_100, 3_300, &pricing, 7.0).unwrap();
+        assert_eq!(invalid_retries.retry_unknown_rows, 2);
+        assert_eq!(invalid_retries.retry_requests, None);
+        assert_eq!(invalid_retries.failed_requests, Some(0));
+        assert_eq!(invalid_retries.related_requests, None, "无已确认相关行且不确定时不显示 0");
+        assert_eq!(invalid_retries.related_cost_usd, None);
+
+        let unknown_status =
+            query_request_outcome(&invalid, "zcode", 3_300, 3_400, &pricing, 7.0).unwrap();
+        assert_eq!(unknown_status.status_unknown_rows, 1);
+        assert_eq!(unknown_status.failed_requests, None);
+        assert_eq!(unknown_status.cancelled_requests, None);
+        assert_eq!(unknown_status.related_requests, None);
+        assert!(unknown_status.related_partial);
+    }
+
+    #[test]
+    fn request_outcome_queries_fail_independently_and_cost_failure_keeps_counts() {
+        let mut pricing = BTreeMap::new();
+        pricing.insert("m".to_string(), outcome_test_price(2.0, 4.0, 0.5, Some(1.0)));
+
+        let no_model_id = Connection::open_in_memory().unwrap();
+        no_model_id
+            .execute_batch(
+                "CREATE TABLE model_usage (
+                    started_at INTEGER NOT NULL,
+                    input_tokens INTEGER, output_tokens INTEGER,
+                    cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER,
+                    computed_total_tokens INTEGER, status TEXT, retry_count INTEGER
+                );
+                INSERT INTO model_usage VALUES (1000, 10, 1, 0, 0, 11, 'error', 0);",
+            )
+            .unwrap();
+        let cost_failed =
+            query_request_outcome(&no_model_id, "zcode", 0, 2_000, &pricing, 7.0).unwrap();
+        assert_eq!(cost_failed.status, "partial");
+        assert_eq!(cost_failed.failed_requests, Some(1));
+        assert_eq!(cost_failed.related_requests, Some(1));
+        assert!(cost_failed.cost_error);
+        assert_eq!(cost_failed.related_cost_usd, None);
+        assert_eq!(cost_failed.related_priced_requests, 0);
+        assert_eq!(cost_failed.related_unpriced_requests, 1);
+
+        // Outcome aggregate overflows on retry_count while cache answer still exists.
+        let outcome_fail = Connection::open_in_memory().unwrap();
+        outcome_test_table(&outcome_fail);
+        for started_at in [100, 200, 300] {
+            outcome_test_insert(
+                &outcome_fail, started_at, "m", Some(10), Some(1), Some(0), Some(0),
+                Some("completed"), rusqlite::types::Value::Integer(i64::MAX),
+            );
+        }
+        let (cache_result, outcome_result) = query_cache_hit_and_outcomes_source(
+            Some(&outcome_fail),
+            "zcode",
+            0,
+            1_000,
+            -1_000,
+            0,
+            &pricing,
+            7.0,
+        );
+        assert!(cache_result.is_ok(), "缓存结果不能因状态/重试查询失败而丢失");
+        assert!(outcome_result.is_err());
+
+        // Cache token-sum aggregate overflows while status/retry outcome succeeds.
+        let cache_fail = Connection::open_in_memory().unwrap();
+        cache_fail
+            .execute_batch(
+                "CREATE TABLE model_usage (
+                    started_at INTEGER NOT NULL, model_id TEXT,
+                    input_tokens INTEGER, output_tokens INTEGER,
+                    cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER,
+                    computed_total_tokens INTEGER, status TEXT, retry_count INTEGER
+                );",
+            )
+            .unwrap();
+        for started_at in [100, 200, 300] {
+            cache_fail
+                .execute(
+                    "INSERT INTO model_usage VALUES (?1, 'm', ?2, 0, 0, 0, ?2, 'completed', 0)",
+                    params![started_at, i64::MAX],
+                )
+                .unwrap();
+        }
+        let (cache_result, outcome_result) = query_cache_hit_and_outcomes_source(
+            Some(&cache_fail),
+            "zcode",
+            0,
+            1_000,
+            -1_000,
+            0,
+            &pricing,
+            7.0,
+        );
+        assert!(cache_result.is_err());
+        let outcome = outcome_result.expect("状态/重试结果不能因缓存查询失败而丢失");
+        assert_eq!(outcome.requests, 3);
+        assert_eq!(outcome.related_requests, Some(0));
+    }
+
 }
