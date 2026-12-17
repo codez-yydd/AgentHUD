@@ -849,7 +849,59 @@ try {
     assert.match(brands.NOTIFY_BRAND_ICONS[source], /^data:image\/svg/);
     assert.notEqual(pulse.notifyPulseColor(source, {}, "fallback"), "fallback");
   }
-  console.log("Task grouping, costs, top/recent requests, retries, tool intervals, quota changes and reminder navigation passed.");
+  const { ReadComparison, readComparisonOf } = await server.ssrLoadModule(
+    "/src/dashboard/sessions/ToolActivity.tsx"
+  );
+  const readSummary = {
+    comparable_samples: 5,
+    same_content: 3,
+    changed_content: 2,
+    partial: false,
+  };
+  const zhRead = renderWithLocale("zh", createElement(ReadComparison, { summary: readSummary }));
+  assert.match(zhRead, /Read 返回内容对比/);
+  assert.match(zhRead, /仅本机 Claude Code · 当前会话与时间范围/);
+  assert.match(zhRead, /可比样本/);
+  assert.match(zhRead, /<dd>5<\/dd>/);
+  assert.match(zhRead, /相同返回内容/);
+  assert.match(zhRead, /<dd>3<\/dd>/);
+  assert.match(zhRead, /返回内容变化/);
+  assert.match(zhRead, /<dd>2<\/dd>/);
+  assert.match(zhRead, /相同返回内容不代表源内容未变，也不推断浪费金额/);
+  assert.doesNotMatch(zhRead, /\/synthetic|tool_use_id|file_path|sha256|hash/i);
+
+  const enRead = renderWithLocale("en", createElement(ReadComparison, { summary: readSummary }));
+  assert.match(enRead, /Read returned-content comparison/);
+  assert.match(enRead, /Local Claude Code only/);
+  assert.match(enRead, /Comparable samples/);
+  assert.match(enRead, /<dd>5<\/dd>/);
+  assert.match(enRead, /Same returned content/);
+  assert.match(enRead, /Returned content changed/);
+  assert.match(enRead, /does not imply wasted cost/);
+
+  const noEvidence = renderWithLocale("zh", createElement(ReadComparison, {
+    summary: { comparable_samples: 0, same_content: 0, changed_content: 0, partial: true },
+  }));
+  assert.match(noEvidence, /暂无可比的成功 Read 返回文本/);
+  assert.match(noEvidence, /部分 Read 记录无法比较/);
+  assert.match(noEvidence, /日志截断、失败、未配对、ID 歧义、重叠或内容不完整/);
+  assert.doesNotMatch(noEvidence, /可比样本/);
+  assert.doesNotMatch(noEvidence, /<dl/);
+  const noEvidenceEn = renderWithLocale("en", createElement(ReadComparison, {
+    summary: { comparable_samples: 0, same_content: 0, changed_content: 0, partial: true },
+  }));
+  assert.match(noEvidenceEn, /No comparable successful Read text yet/);
+  assert.match(noEvidenceEn, /Partial Read records could not be compared/);
+  assert.doesNotMatch(noEvidenceEn, /Comparable samples/);
+  assert.doesNotMatch(noEvidenceEn, /<dl/);
+
+  // Unsupported sources never display comparison evidence even if a stray
+  // field is present in an old/other payload.
+  assert.equal(readComparisonOf("codex", { calls: [], partial: false, read_comparison: readSummary }), undefined);
+  assert.equal(readComparisonOf("claude", { calls: [], partial: false, read_comparison: readSummary }), readSummary);
+  assert.equal(readComparisonOf("claude", { calls: [], partial: false }), undefined);
+
+  console.log("Task grouping, costs, top/recent requests, retries, tool intervals, Read comparison, quota changes and reminder navigation passed.");
 } finally {
   await server.close();
 }

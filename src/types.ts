@@ -1773,9 +1773,19 @@ export interface SessionToolCall {
   failed: boolean;
 }
 
+/** Claude Code Read returned-content comparison; aggregate counts only. */
+export interface SessionReadComparison {
+  comparable_samples: number;
+  same_content: number;
+  changed_content: number;
+  partial: boolean;
+}
+
 export interface SessionToolFeed {
   calls: SessionToolCall[];
   partial: boolean;
+  /** Present only for local Claude Code; absent for unsupported sources. */
+  read_comparison?: SessionReadComparison;
 }
 
 /** Target supplied by the desktop when a specific task notice is opened. */
