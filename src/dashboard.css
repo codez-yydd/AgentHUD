@@ -11354,6 +11354,10 @@ body.card-resizing * {
   padding: 8px 10px;
 }
 
+.db-task .db-sessions__detail-title[tabindex="-1"] {
+  scroll-margin-block-start: 88px;
+}
+
 .db-task-cost > summary {
   cursor: pointer;
   line-height: 1.65;

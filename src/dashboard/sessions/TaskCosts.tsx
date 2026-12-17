@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { formatTokensLocale } from "../../format";
 import { useI18n } from "../../i18n";
 import type { Currency, LiveSession, TaskCostBreakdown, TaskRetryStats } from "../../types";
@@ -46,14 +47,16 @@ function BreakdownParts({ breakdown, currency }: {
   );
 }
 
-export function TaskCosts({ costs, currency, missing, taskMembers, onPickSession }: {
+export function TaskCosts({ costs, currency, missing, taskMembers, onPickSession, initiallyOpen = false }: {
   costs: Breakdown;
   currency: Currency;
   missing: boolean;
   taskMembers?: TaskGroup["members"];
   onPickSession?: (session: LiveSession) => void;
+  initiallyOpen?: boolean;
 }) {
   const { t, locale } = useI18n();
+  const [open, setOpen] = useState(initiallyOpen);
   const { main, agents, total, models } = costs;
   const breakdown = total.cost_breakdown;
   const amount = (row: Pick<Breakdown["total"], "cost_usd" | "cost_cny" | "unpriced_requests">) => {
@@ -94,7 +97,7 @@ export function TaskCosts({ costs, currency, missing, taskMembers, onPickSession
     return estimatedCost(cost, currency, stats.unpriced_requests);
   };
   return (
-    <details className="db-task-cost">
+    <details className="db-task-cost" open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary>
         <span>{t("dashboard.sessions.cost.title")}</span>
         <span className="num">{mainLabel} {amount(main)}</span>

@@ -367,6 +367,7 @@ try {
     requestRows(markup).find(row => row.includes(`>${model}<`));
 
   const usdRequests = renderRequests("usd", "zh");
+  assert.match(usdRequests, /<details class="db-task-cost">/);
   const usdTable = requestSection(usdRequests);
   for (const label of ["输入", "缓存读取", "输出", "估算费用", "重试", "状态"]) {
     assert.ok(usdTable.includes(`>${label}</th>`), `missing request column ${label}`);
@@ -402,10 +403,16 @@ try {
   // same selected-session switch as the context chart.
   nested.task_key = notice.task_key;
   const subagentRequests = renderRequests("usd", "zh", notice);
+  assert.match(subagentRequests, /<details class="db-task-cost" open="">/);
+  assert.match(subagentRequests, /<h3 tabindex="-1" class="db-sessions__detail-title">/);
   const subagentTable = requestSection(subagentRequests);
   assert.ok(subagentTable.includes("sub-model"));
   assert.ok(subagentTable.includes("$0.0042"));
   assert.ok(!subagentTable.includes("gpt-codex"));
+  assert.doesNotMatch(renderRequests("usd", "zh", { ...notice, task_key: null }), /db-task-cost/);
+  first.task_key = notice.task_key;
+  assert.doesNotMatch(renderRequests("usd", "en", notice), /db-task-cost/);
+  first.task_key = undefined;
 
   // Highest-cost requests: merge member candidates, rank raw USD, keep ties
   // stable and never collide cross-session row keys.

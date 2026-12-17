@@ -46,9 +46,13 @@ export function TaskTimeline({
   const task = reminder ? match?.task : groups.find(group => group.key === selection?.key) ?? groups[0];
   const costs = useMemo(() => task && taskCosts(task), [task]);
   const activePick = useRef<HTMLButtonElement>(null);
+  const detailTitle = useRef<HTMLHeadingElement>(null);
   const linkedKey = match?.task.key;
   useEffect(() => {
-    if (linkedKey) activePick.current?.scrollIntoView({ block: "nearest" });
+    if (!linkedKey) return;
+    activePick.current?.scrollIntoView({ block: "nearest" });
+    detailTitle.current?.focus({ preventScroll: true });
+    detailTitle.current?.scrollIntoView({ block: "nearest" });
   }, [linkedKey]);
   if (reminder && !match) {
     return (
@@ -99,7 +103,13 @@ export function TaskTimeline({
       <div className="db-sessions__detail db-task">
         <header className="db-sessions__detail-head">
           <div>
-            <h3 className="db-sessions__detail-title">{targetName(task.root)}</h3>
+            <h3
+              ref={detailTitle}
+              tabIndex={match ? -1 : undefined}
+              className="db-sessions__detail-title"
+            >
+              {targetName(task.root)}
+            </h3>
             <p className="db-sessions__detail-sub num">
               {task.requests} {t("dashboard.sessions.context.requests")} ·{" "}
               {formatTokensLocale(task.tokens, locale)} tokens ·{" "}
@@ -120,6 +130,8 @@ export function TaskTimeline({
         )}
         {costs && (
           <TaskCosts
+            key={task.key}
+            initiallyOpen={match != null}
             costs={costs}
             currency={currency}
             missing={task.missing}
