@@ -8,6 +8,7 @@ import type {
   Currency,
   RequestOutcomeSummary,
 } from "../types";
+import type { TFn } from "../i18n";
 import { formatTaskCost } from "./sessions/taskTimeline";
 import {
   selectCacheComparisonRows,
@@ -86,4 +87,46 @@ export function selectRequestOutcomeRows(
     rows: selected.rows,
     cursorUnavailable: selected.cursorUnavailable,
   };
+}
+
+export function outcomeNotes(outcome: RequestOutcomeSummary, t: TFn): string[] {
+  const notes: string[] = [];
+  if (outcome.status_missing) {
+    if (!outcome.retry_missing) {
+      notes.push(t("report.requestOutcomes.missingStatus"));
+    }
+  } else if (outcome.status_unknown_rows > 0) {
+    notes.push(
+      t("report.requestOutcomes.unknownStatus", { n: outcome.status_unknown_rows })
+    );
+  }
+  if (outcome.retry_missing) {
+    if (!outcome.status_missing) {
+      notes.push(t("report.requestOutcomes.missingRetry"));
+    }
+  } else if (outcome.retry_unknown_rows > 0) {
+    notes.push(
+      t("report.requestOutcomes.unknownRetry", { n: outcome.retry_unknown_rows })
+    );
+  }
+  if (outcome.related_partial) {
+    notes.push(
+      t(
+        outcome.related_requests === null
+          ? "report.requestOutcomes.noConfirmed"
+          : "report.requestOutcomes.partialConfirmed"
+      )
+    );
+  }
+  if (outcome.cost_error) {
+    notes.push(t("report.requestOutcomes.costError"));
+  } else {
+    const costState = requestOutcomeCostState(outcome);
+    if (costState === "partial") {
+      notes.push(t("report.requestOutcomes.partialPricing"));
+    } else if (costState === "none") {
+      notes.push(t("report.requestOutcomes.noPricing"));
+    }
+  }
+  return notes;
 }

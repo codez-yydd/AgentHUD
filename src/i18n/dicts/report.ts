@@ -179,4 +179,44 @@ export const report = {
   "report.requestOutcomes.footnote":
     "同一请求可能既重试又失败或取消。费用按当前价格和汇率估算，每条请求只算一次，无法单独算出重试多花了多少。",
   "report.requestOutcomes.pricedCoverage": "已计价 {priced}/{related} 条",
+  // ===== 脱敏周报（固定近 7 天与此前 7 天，仅本机） =====
+  "report.weekly.title": "脱敏周报",
+  "report.weekly.entry": "脱敏周报",
+  "report.weekly.openHint":
+    "打开脱敏周报预览（固定近 7 天与此前 7 天，仅本机）",
+  "report.weekly.previewTitle": "脱敏周报预览",
+  "report.weekly.previewLabel": "Markdown 预览",
+  "report.weekly.close": "关闭",
+  "report.weekly.copy": "复制 Markdown",
+  "report.weekly.save": "保存 .md",
+  "report.weekly.copied": "已复制脱敏周报 Markdown",
+  "report.weekly.copyError": "复制失败，请稍后重试",
+  "report.weekly.saved": "已保存脱敏周报",
+  "report.weekly.saveError": "保存失败，请稍后重试",
+  "report.weekly.waiting": "正在等待本机报告刷新完成…",
+  "report.weekly.loading": "正在读取近 7 天与此前 7 天的本机汇总…",
+  "report.weekly.loadError": "脱敏周报加载失败，未生成预览。",
+  "report.weekly.currentRange":
+    "本期（近 7 个本地自然日，含今天，尚未结束）：{range}",
+  "report.weekly.previousRange": "此前 7 天：{range}",
+  "report.weekly.scopeLocal": "仅本机范围，不含其他设备",
+  "report.weekly.scopeAgents": "当前可见 Agent：{agents}",
+  "report.weekly.noLocalAgents": "无可用的本机来源",
+  "report.weekly.cursorExcluded":
+    "Cursor 不纳入：没有可核对的本机缓存与状态/重试记录。",
+  "report.weekly.independent":
+    "固定区间，独立于上方报告范围与设备筛选。",
+  "report.weekly.privacy":
+    "仅包含固定来源名、数字、日期与固定文案；不含账号、设备、路径、项目、模型、会话或错误原文。",
+  "report.weekly.md.basis": "口径",
+  "report.weekly.md.change": "变化",
+  "report.weekly.md.currentLabel": "本期",
+  "report.weekly.md.previousLabel": "此前 7 天",
+  "report.weekly.md.outcomesTitle": "失败与重试（仅本期）",
+  "report.weekly.md.outcomesCurrentOnly":
+    "失败与重试只覆盖本期（近 7 天）；此前 7 天仅有缓存对比。",
+  "report.weekly.md.readComparisonOmitted":
+    "重复读取对比目前仅在“会话 → 任务时间线”按单个会话提供；没有可靠的周范围聚合，因此未纳入本周报，也未扫描会话日志。",
+  "report.weekly.md.footer": "由 AgentHUD 在本地生成 · {date}",
+
 };

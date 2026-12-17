@@ -115,6 +115,7 @@ import {
   type CacheComparisonAgentMeta,
 } from "./dashboard/ReportCacheComparisonCard";
 import { ReportRequestOutcomes } from "./dashboard/ReportRequestOutcomesCard";
+import { ReportWeeklyReport } from "./dashboard/ReportWeeklyReport";
 import {
   allowedCacheComparisonSources,
   reportComparisonPeriod,
@@ -2409,6 +2410,16 @@ export function ReportContent({
             )}
           </div>
           <div className="flex items-center gap-0.5 shrink-0">
+            {showRangePicker && (
+              <ReportWeeklyReport
+                agentVisibility={agentVisibility}
+                agentScope={agentScope}
+                currency={currency}
+                ready={loadedPricing != null && !localLoading}
+                refreshToken={cacheComparisonRefresh}
+                pricingKey={comparisonPricingKey}
+              />
+            )}
             <button
               onClick={() => setShareOpen(true)}
               disabled={!report || localLoading}

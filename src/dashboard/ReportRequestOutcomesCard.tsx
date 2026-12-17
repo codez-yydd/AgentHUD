@@ -4,13 +4,12 @@
  */
 import { BrandIcon } from "../BrandIcon";
 import type { AgentVisibility } from "../agentVisibility";
-import { useI18n, type TFn } from "../i18n";
+import { useI18n } from "../i18n";
 import { SectionCard } from "../layout";
 import type {
   CacheHitComparison,
   CacheHitSourceComparison,
   Currency,
-  RequestOutcomeSummary,
 } from "../types";
 import {
   comparisonDateRange,
@@ -19,8 +18,8 @@ import {
   type ReportComparisonPeriod,
 } from "./reportCacheComparison";
 import {
+  outcomeNotes,
   requestOutcomeCostIsPartial,
-  requestOutcomeCostState,
   requestOutcomeCostText,
   selectRequestOutcomeRows,
 } from "./reportRequestOutcomes";
@@ -66,48 +65,6 @@ function OutcomeMetric({
       {note && <div className="outcome__coverage">{note}</div>}
     </div>
   );
-}
-
-function outcomeNotes(outcome: RequestOutcomeSummary, t: TFn): string[] {
-  const notes: string[] = [];
-  if (outcome.status_missing) {
-    if (!outcome.retry_missing) {
-      notes.push(t("report.requestOutcomes.missingStatus"));
-    }
-  } else if (outcome.status_unknown_rows > 0) {
-    notes.push(
-      t("report.requestOutcomes.unknownStatus", { n: outcome.status_unknown_rows })
-    );
-  }
-  if (outcome.retry_missing) {
-    if (!outcome.status_missing) {
-      notes.push(t("report.requestOutcomes.missingRetry"));
-    }
-  } else if (outcome.retry_unknown_rows > 0) {
-    notes.push(
-      t("report.requestOutcomes.unknownRetry", { n: outcome.retry_unknown_rows })
-    );
-  }
-  if (outcome.related_partial) {
-    notes.push(
-      t(
-        outcome.related_requests === null
-          ? "report.requestOutcomes.noConfirmed"
-          : "report.requestOutcomes.partialConfirmed"
-      )
-    );
-  }
-  if (outcome.cost_error) {
-    notes.push(t("report.requestOutcomes.costError"));
-  } else {
-    const costState = requestOutcomeCostState(outcome);
-    if (costState === "partial") {
-      notes.push(t("report.requestOutcomes.partialPricing"));
-    } else if (costState === "none") {
-      notes.push(t("report.requestOutcomes.noPricing"));
-    }
-  }
-  return notes;
 }
 
 function OutcomeRow({

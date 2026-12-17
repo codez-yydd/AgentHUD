@@ -10822,6 +10822,278 @@ body.card-resizing * {
 .db-report-embed .outcome__foot {
   font-size: 10.5px;
 }
+
+/* 用量报告：脱敏周报入口与手动预览（固定近 7 天与外 7 天，仅本机；明暗走 --db-*） */
+.weekly-report-entry {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid var(--db-row-border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--db-text-dim);
+  font-size: 10.5px;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.weekly-report-entry:hover {
+  background: var(--db-hover);
+  color: var(--db-text);
+}
+
+.weekly-report-entry:focus-visible,
+.weekly-report__close:focus-visible {
+  outline: 2px solid var(--db-accent);
+  outline-offset: 2px;
+}
+
+.weekly-report-entry__icon {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+}
+
+.weekly-report__backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+  background: rgba(0, 0, 0, 0.48);
+}
+
+.weekly-report__dialog {
+  display: flex;
+  flex-direction: column;
+  width: min(920px, 96vw);
+  height: min(780px, 90vh);
+  height: min(780px, 90dvh);
+  max-height: calc(100vh - 24px);
+  max-height: calc(100dvh - 24px);
+  overflow: hidden;
+  border: 1px solid var(--db-card-border);
+  border-radius: 16px;
+  background: var(--db-card-solid);
+  color: var(--db-text);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.3);
+  outline: none;
+}
+
+.weekly-report__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px 10px;
+  border-bottom: 1px solid var(--db-row-border);
+  flex-shrink: 0;
+}
+
+.weekly-report__heading {
+  min-width: 0;
+}
+
+.weekly-report__title {
+  margin: 0;
+  color: var(--db-text);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.weekly-report__hint {
+  margin: 3px 0 0;
+  color: var(--db-text-dim);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+.weekly-report__close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+  border-radius: 6px;
+  color: var(--db-text-3);
+  font-size: 16px;
+  line-height: 1;
+  background: transparent;
+}
+
+.weekly-report__close:hover {
+  background: var(--db-hover);
+  color: var(--db-text);
+}
+
+.weekly-report__scope {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  padding: 9px 14px 0;
+  flex-shrink: 0;
+}
+
+.weekly-report__pill {
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--db-seg-bg);
+  color: var(--db-text-dim);
+  font-size: 10.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.weekly-report__pill--local {
+  color: var(--db-text);
+}
+
+.weekly-report__limit {
+  flex-basis: 100%;
+  color: var(--db-accent-amber);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+.weekly-report__body {
+  flex: 1 1 auto;
+  min-height: 0;
+  margin: 8px 14px 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--db-row-border);
+  border-radius: 10px;
+  background: var(--db-sticky-bg);
+}
+
+.weekly-report__markdown {
+  margin: 0;
+  padding: 12px;
+  color: var(--db-text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 2;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 11px;
+  line-height: 1.65;
+}
+
+.weekly-report__markdown:focus-visible {
+  outline: 2px solid var(--db-accent);
+  outline-offset: -2px;
+  border-radius: 8px;
+}
+
+.weekly-report__notice {
+  padding: 24px 12px;
+  color: var(--db-text-dim);
+  text-align: center;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.weekly-report__notice--error {
+  color: var(--db-quota-danger);
+}
+
+.weekly-report__foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin-top: 10px;
+  padding: 10px 14px 12px;
+  border-top: 1px solid var(--db-row-border);
+  flex-shrink: 0;
+}
+
+.weekly-report__status {
+  flex: 1 1 160px;
+  min-height: 14px;
+  color: var(--db-text-dim);
+  font-size: 10.5px;
+}
+
+.weekly-report__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* The shared secondary button uses a muted slate tint; inside the modal make
+   enabled Copy clearly readable (and keep disabled visibly muted). */
+.weekly-report__actions .btn-secondary {
+  border: 1px solid var(--db-control-border);
+  background: var(--db-control-bg);
+  color: var(--db-text);
+  font-weight: 600;
+}
+
+.weekly-report__actions .btn-secondary:hover:not(:disabled) {
+  border-color: var(--db-control-border);
+  background: var(--db-control-bg-hover);
+  color: var(--db-text);
+}
+
+.weekly-report__actions .btn-secondary:disabled {
+  border-color: var(--db-row-border);
+  background: var(--db-control-bg);
+  color: var(--db-text-3);
+}
+
+.weekly-report__actions .btn-secondary:focus-visible,
+.weekly-report__actions .btn-primary:focus-visible {
+  outline: 2px solid var(--db-accent);
+  outline-offset: 2px;
+}
+
+@media (max-width: 620px) {
+  .weekly-report__backdrop {
+    padding: 4px;
+  }
+
+  .weekly-report__dialog {
+    width: min(100%, 100vw);
+    height: min(780px, calc(100vh - 8px));
+    height: min(780px, calc(100dvh - 8px));
+    max-height: calc(100vh - 8px);
+    max-height: calc(100dvh - 8px);
+    border-radius: 12px;
+  }
+
+  .weekly-report__head,
+  .weekly-report__scope,
+  .weekly-report__foot {
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+
+  .weekly-report__body {
+    margin-left: 10px;
+    margin-right: 10px;
+  }
+
+  .weekly-report__title {
+    font-size: 12.5px;
+  }
+
+  .weekly-report__markdown {
+    padding: 10px;
+    font-size: 10.5px;
+  }
+}
 .heat-fade-left {
   background: linear-gradient(to right, var(--db-hover) 0%, transparent 70%);
 }
