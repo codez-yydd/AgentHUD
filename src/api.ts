@@ -9,6 +9,7 @@ import type {
   AppSettings,
   AutoCleanupConfig,
   CaptureOutcome,
+  CacheHitComparison,
   CleanupResult,
   CleanupStatus,
   ClaudeSnapshot,
@@ -50,6 +51,7 @@ import type {
   RemoteSnapshot,
   RemoteAgentQuotaSnapshot,
   RemoteUsage,
+  ReportCacheComparisonRequest,
   EquivalentCost,
   ReferenceTable,
   RequestLogModelCount,
@@ -189,6 +191,13 @@ export async function fetchTrend(
   return invoke<TrendPoint[]>("get_trend", {
     req: { from_ms: fromMs, to_ms: toMs, bucket },
   });
+}
+
+/** 主窗口用量报告：单次 IPC 获取本期/上期本机来源缓存命中率汇总。 */
+export async function fetchReportCacheComparison(
+  req: ReportCacheComparisonRequest
+): Promise<CacheHitComparison> {
+  return invoke<CacheHitComparison>("get_report_cache_comparison", { req });
 }
 
 export async function computeCost(

@@ -10376,6 +10376,270 @@ body.card-resizing * {
   color: var(--db-text-dim);
 }
 
+/* 用量报告：缓存命中率对比（主窗口紧凑区块；亮暗全部走 --db-* 令牌）。
+   下降用危险色底 + 明确文字，不只依赖颜色；不可比较保持中性。 */
+.cache-compare-card .section-title {
+  white-space: nowrap;
+}
+
+.cache-compare__scope {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
+  color: var(--db-text-3);
+}
+
+.cache-compare {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cache-compare__periods {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.cache-compare__pill {
+  border-radius: 999px;
+  padding: 2px 8px;
+  background: var(--db-seg-bg);
+  color: var(--db-text-dim);
+  font-size: 11px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+
+.cache-compare__hint {
+  border-radius: 999px;
+  padding: 2px 8px;
+  color: var(--db-accent-amber);
+  background: color-mix(in srgb, var(--db-accent-amber) 12%, transparent);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.cache-compare__rows {
+  container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.cache-compare__row {
+  display: grid;
+  grid-template-columns:
+    minmax(118px, 1.1fr) minmax(112px, 1fr) minmax(112px, 1fr)
+    minmax(108px, 0.85fr);
+  grid-template-areas: "source current previous delta";
+  column-gap: 12px;
+  row-gap: 5px;
+  align-items: start;
+  padding: 9px 0;
+  border-top: 1px solid var(--db-row-border);
+  min-width: 0;
+}
+
+.cache-compare__row:first-child {
+  border-top: none;
+  padding-top: 2px;
+}
+
+.cache-compare__source {
+  grid-area: source;
+  min-width: 0;
+}
+
+.cache-compare__source-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.cache-compare__source-icon {
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+.cache-compare__source-name {
+  color: var(--db-text);
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cache-compare__basis {
+  margin-top: 3px;
+  color: var(--db-text-3);
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+
+.cache-compare__period {
+  min-width: 0;
+}
+
+.cache-compare__period--current {
+  grid-area: current;
+}
+
+.cache-compare__period--previous {
+  grid-area: previous;
+}
+
+.cache-compare__label {
+  color: var(--db-text-dim);
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+
+.cache-compare__rate {
+  margin-top: 1px;
+  color: var(--db-text);
+  font-size: 17px;
+  line-height: 1.25;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.cache-compare__rate--missing {
+  color: var(--db-text-3);
+}
+
+.cache-compare__meta {
+  margin-top: 1px;
+  color: var(--db-text-dim);
+  font-size: 10.5px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: normal;
+}
+
+.cache-compare__metric {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 4px;
+}
+
+.cache-compare__metric-label {
+  color: var(--db-text-dim);
+}
+
+.cache-compare__metric-value {
+  color: var(--db-text-dim);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.cache-compare__delta-wrap {
+  grid-area: delta;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+  text-align: right;
+}
+
+.cache-compare__delta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--db-text-dim);
+  background: var(--db-seg-bg);
+  font-variant-numeric: tabular-nums;
+}
+
+.cache-compare__delta--down {
+  color: var(--db-quota-danger);
+  background: color-mix(in srgb, var(--db-quota-danger) 12%, transparent);
+}
+
+.cache-compare__delta--up {
+  color: var(--db-accent-emerald);
+  background: color-mix(in srgb, var(--db-accent-emerald) 12%, transparent);
+}
+
+.cache-compare__delta--unknown {
+  color: var(--db-text-3);
+  background: var(--db-seg-bg);
+}
+
+.cache-compare__reason {
+  color: var(--db-text-dim);
+  font-size: 10.5px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.cache-compare__notice {
+  color: var(--db-text-dim);
+  font-size: 12px;
+  line-height: 1.55;
+  padding: 2px 0;
+}
+
+.cache-compare__notice--error {
+  color: var(--db-quota-danger);
+}
+
+.cache-compare__row--unavailable {
+  grid-template-columns: minmax(118px, 1.1fr) minmax(0, 1fr);
+  grid-template-areas: "source reason";
+}
+
+.cache-compare__cursor-reason {
+  grid-area: reason;
+}
+
+/* 紧凑双列：首行来源 + 涨跌（一眼识别趋势），次行本期/上期并排便于比较；
+   Cursor 不可用行保持单列说明，不破坏网格。 */
+@container (max-width: 620px) {
+  .cache-compare__row {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-areas:
+      "source delta"
+      "current previous";
+    column-gap: 12px;
+    row-gap: 7px;
+  }
+
+  .cache-compare__row--unavailable {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas:
+      "source"
+      "reason";
+  }
+}
+
+.cache-compare__foot {
+  color: var(--db-text-3);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+.db-report-embed .cache-compare__meta,
+.db-report-embed .cache-compare__basis,
+.db-report-embed .cache-compare__foot,
+.db-report-embed .cache-compare__reason {
+  font-size: 10.5px;
+}
+
 .heat-fade-left {
   background: linear-gradient(to right, var(--db-hover) 0%, transparent 70%);
 }

@@ -18,7 +18,8 @@
     "test:island-memory": "node scripts/verify-island-memory.mjs",
     "test:window-memory": "node scripts/verify-island-memory.mjs --dashboard && node scripts/verify-island-memory.mjs --panel",
     "test:notify": "node scripts/notify-regression-tests.mjs",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "test:report-cache": "node scripts/report-cache-comparison-tests.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "2.11.1",

@@ -163,6 +163,67 @@ export interface TrendPoint {
   by_model?: TrendPointModel[];
 }
 
+// ===== 用量报告：缓存命中率两期对比（仅本机本地来源；见 request_logs.rs） =====
+
+export type CacheHitPeriodStatus =
+  | "ok"
+  | "zero_denominator"
+  | "missing_fields"
+  | "invalid_tokens"
+  | "no_data"
+  | "insufficient_history"
+  | "error";
+
+export type CacheHitComparisonStatus =
+  | "comparable"
+  | "no_current"
+  | "no_previous"
+  | "no_data"
+  | "insufficient_history"
+  | "missing_fields"
+  | "invalid_tokens"
+  | "zero_denominator"
+  | "error";
+
+export interface CacheHitPeriod {
+  requests: number;
+  known_samples: number;
+  cache_read_tokens: number | null;
+  denominator_tokens: number | null;
+  cache_hit_rate: number | null;
+  status: CacheHitPeriodStatus;
+  missing_fields: string[];
+  invalid_rows: number;
+}
+
+export interface CacheHitSourceComparison {
+  source: string;
+  basis: "included_input" | "separate_input_cache_read_cache_write";
+  current: CacheHitPeriod;
+  previous: CacheHitPeriod;
+  delta_percentage_points: number | null;
+  status: CacheHitComparisonStatus;
+  earliest_ms: number | null;
+  history_insufficient: boolean;
+}
+
+export interface CacheHitComparison {
+  from_ms: number;
+  to_ms: number;
+  prev_from_ms: number;
+  prev_to_ms: number;
+  sources: CacheHitSourceComparison[];
+  failed_sources: string[];
+}
+
+export interface ReportCacheComparisonRequest {
+  from_ms: number;
+  to_ms: number;
+  prev_from_ms: number;
+  prev_to_ms: number;
+  sources: string[];
+}
+
 // ===== Coding Plan 额度查询（与 Rust quota.rs 结构一一对应） =====
 
 /** MCP 工具用量明细（仅 MCP 月度额度会出现） */

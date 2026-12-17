@@ -3244,6 +3244,521 @@ pub fn collect_model_usage(
     }
 }
 
+// ===== 用量报告：缓存命中率对比（仅本机本地来源，纯只读汇总）=====
+//
+// 该查询只汇总两组相邻等长本地自然日窗口的原始 token 列，不导入、不迁移、
+// 不读取请求明细，也不把远端设备数据混进本机口径。分子分母按来源逐行
+// 求和后再求比，绝不平均各请求的命中率：
+// - separate（claude / kimi）：分母 = Σ(input + cache_read + cache_write)
+// - included（zcode / codex / dsh / opencode / minimaxcode）：分母 = Σinput
+// 旧库缺缓存列、行级缓存字段为 NULL、负数或 included 缓存读取超过输入、
+// 历史记录起点晚于上期起点、分母为 0 或样本缺失时均返回不可比较状态；
+// 真实零命中是 denominator > 0 且分子为 0（不是不可比较，也不能被归零掩盖）。
+
+pub(crate) const CACHE_HIT_COMPARISON_SOURCES: [&str; 7] = [
+    "zcode",
+    "codex",
+    "claude",
+    "kimi",
+    "dsh",
+    "opencode",
+    "minimaxcode",
+];
+
+#[derive(Debug, Clone, Serialize, Default, PartialEq)]
+pub struct CacheHitPeriod {
+    /// 窗口内全部用量行数（含缓存字段缺失/无效的行，便于核对样本口径）。
+    pub requests: i64,
+    /// 窗口内参与本来源分母/分子计算的完整样本数。
+    pub known_samples: i64,
+    /// 缓存读取 token；缺字段、不完整或不可信值为 None，真实零命中为 Some(0)。
+    pub cache_read_tokens: Option<i64>,
+    /// 分母 token；口径由来源的 basis 决定；分母为 0 时仍返回 Some(0)。
+    pub denominator_tokens: Option<i64>,
+    /// 按行加总后的命中率；分母为 0 / 缺字段 / 无效 / 无样本时为 None。
+    pub cache_hit_rate: Option<f64>,
+    /// ok | zero_denominator | missing_fields | invalid_tokens | no_data |
+    /// insufficient_history | error
+    pub status: String,
+    /// 缺失的缓存列（或存在 NULL 缓存字段的列名）；用于界面限制说明。
+    pub missing_fields: Vec<String>,
+    /// 完整字段行中数值不可信（负数 / included 缓存读取超过输入）的行数。
+    pub invalid_rows: i64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct CacheHitSourceComparison {
+    /// 后端来源名（与报告来源映射由前端完成）。
+    pub source: String,
+    /// included_input | separate_input_cache_read_cache_write
+    pub basis: String,
+    pub current: CacheHitPeriod,
+    pub previous: CacheHitPeriod,
+    /// 本期 − 上期，百分点；仅在双方 status == ok 且字段可信时给出。
+    pub delta_percentage_points: Option<f64>,
+    /// comparable | no_current | no_previous | no_data | insufficient_history |
+    /// missing_fields | invalid_tokens | zero_denominator | error
+    pub status: String,
+    pub earliest_ms: Option<i64>,
+    pub history_insufficient: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Default, PartialEq)]
+pub struct CacheHitComparison {
+    pub from_ms: i64,
+    pub to_ms: i64,
+    pub prev_from_ms: i64,
+    pub prev_to_ms: i64,
+    pub sources: Vec<CacheHitSourceComparison>,
+    /// 只包含本机来源名（库打开/查询失败），不含远端。
+    pub failed_sources: Vec<String>,
+}
+
+fn cache_hit_basis(source: &str) -> &'static str {
+    if crate::pricing::source_is_separate(source) {
+        "separate_input_cache_read_cache_write"
+    } else {
+        "included_input"
+    }
+}
+
+fn empty_cache_period(status: &str) -> CacheHitPeriod {
+    CacheHitPeriod {
+        status: status.to_string(),
+        ..Default::default()
+    }
+}
+
+fn no_data_cache_period() -> CacheHitPeriod {
+    empty_cache_period("no_data")
+}
+
+fn cache_hit_source_error(source: &str) -> CacheHitSourceComparison {
+    CacheHitSourceComparison {
+        source: source.to_string(),
+        basis: cache_hit_basis(source).to_string(),
+        current: empty_cache_period("error"),
+        previous: empty_cache_period("error"),
+        delta_percentage_points: None,
+        status: "error".to_string(),
+        earliest_ms: None,
+        history_insufficient: false,
+    }
+}
+
+fn cache_hit_source_no_data(source: &str) -> CacheHitSourceComparison {
+    CacheHitSourceComparison {
+        source: source.to_string(),
+        basis: cache_hit_basis(source).to_string(),
+        current: no_data_cache_period(),
+        previous: no_data_cache_period(),
+        delta_percentage_points: None,
+        status: "no_data".to_string(),
+        earliest_ms: None,
+        history_insufficient: false,
+    }
+}
+
+fn cache_hit_required_columns(source: &str) -> Vec<&'static str> {
+    let mut columns = vec!["input_tokens", "cache_read_input_tokens"];
+    if crate::pricing::source_is_separate(source) {
+        columns.push("cache_creation_input_tokens");
+    }
+    columns
+}
+
+/// 单窗口只读聚合：COUNT、NULL 计数、完整样本数与分子/分母 SUM 全部放在
+/// 同一条 SQL，避免并发写入时请求数与分子分母来自不同快照。外层再放进
+/// 同一只读事务，保证本期、上期与最早时间来自同一快照。
+fn query_cache_hit_period(
+    conn: &Connection,
+    source: &str,
+    from_ms: i64,
+    to_ms: i64,
+    missing_columns: &[String],
+) -> rusqlite::Result<CacheHitPeriod> {
+    if !missing_columns.is_empty() {
+        let requests: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM model_usage WHERE started_at >= ?1 AND started_at < ?2",
+            params![from_ms, to_ms],
+            |row| row.get(0),
+        )?;
+        return Ok(CacheHitPeriod {
+            requests,
+            known_samples: 0,
+            cache_read_tokens: None,
+            denominator_tokens: None,
+            cache_hit_rate: None,
+            status: if requests == 0 {
+                "no_data"
+            } else {
+                "missing_fields"
+            }
+            .to_string(),
+            missing_fields: missing_columns.to_vec(),
+            invalid_rows: 0,
+        });
+    }
+
+    let separate = crate::pricing::source_is_separate(source);
+    let has_write_column =
+        crate::db::has_column(conn, "model_usage", "cache_creation_input_tokens");
+    let complete = if separate {
+        "input_tokens IS NOT NULL AND cache_read_input_tokens IS NOT NULL \
+         AND cache_creation_input_tokens IS NOT NULL"
+    } else {
+        "input_tokens IS NOT NULL AND cache_read_input_tokens IS NOT NULL"
+    };
+    let invalid = if separate {
+        "input_tokens < 0 OR cache_read_input_tokens < 0 OR cache_creation_input_tokens < 0"
+    } else if has_write_column {
+        "input_tokens < 0 OR cache_read_input_tokens < 0 \
+         OR cache_creation_input_tokens < 0 OR cache_read_input_tokens > input_tokens"
+    } else {
+        "input_tokens < 0 OR cache_read_input_tokens < 0 \
+         OR cache_read_input_tokens > input_tokens"
+    };
+
+    let (
+        requests,
+        input_null,
+        read_null,
+        write_null,
+        invalid_rows,
+        known,
+        input_sum,
+        read_sum,
+        write_sum,
+    ): (i64, i64, i64, i64, i64, i64, i64, i64, i64) = if separate {
+        conn.query_row(
+            &format!(
+                "SELECT COUNT(*), \
+                    COALESCE(SUM(CASE WHEN input_tokens IS NULL THEN 1 ELSE 0 END),0), \
+                    COALESCE(SUM(CASE WHEN cache_read_input_tokens IS NULL THEN 1 ELSE 0 END),0), \
+                    COALESCE(SUM(CASE WHEN cache_creation_input_tokens IS NULL THEN 1 ELSE 0 END),0), \
+                    COALESCE(SUM(CASE WHEN {complete} AND ({invalid}) THEN 1 ELSE 0 END),0), \
+                    COALESCE(SUM(CASE WHEN {complete} THEN 1 ELSE 0 END),0), \
+                    COALESCE(SUM(CASE WHEN {complete} THEN MAX(COALESCE(input_tokens,0),0) ELSE 0 END),0), \
+                    COALESCE(SUM(CASE WHEN {complete} THEN MAX(COALESCE(cache_read_input_tokens,0),0) ELSE 0 END),0), \
+                    COALESCE(SUM(CASE WHEN {complete} THEN MAX(COALESCE(cache_creation_input_tokens,0),0) ELSE 0 END),0) \
+                 FROM model_usage WHERE started_at >= ?1 AND started_at < ?2"
+            ),
+            params![from_ms, to_ms],
+            |row| {
+                Ok((
+                    row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?,
+                    row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?,
+                ))
+            },
+        )?
+    } else {
+        let (requests, input_null, read_null, invalid_rows, known, input_sum, read_sum): (
+            i64, i64, i64, i64, i64, i64, i64,
+        ) = conn.query_row(
+            &format!(
+                "SELECT COUNT(*), \
+                    COALESCE(SUM(CASE WHEN input_tokens IS NULL THEN 1 ELSE 0 END),0), \
+                    COALESCE(SUM(CASE WHEN cache_read_input_tokens IS NULL THEN 1 ELSE 0 END),0), \
+                    COALESCE(SUM(CASE WHEN {complete} AND ({invalid}) THEN 1 ELSE 0 END),0), \
+                    COALESCE(SUM(CASE WHEN {complete} THEN 1 ELSE 0 END),0), \
+                    COALESCE(SUM(CASE WHEN {complete} THEN MAX(COALESCE(input_tokens,0),0) ELSE 0 END),0), \
+                    COALESCE(SUM(CASE WHEN {complete} THEN MAX(COALESCE(cache_read_input_tokens,0),0) ELSE 0 END),0) \
+                 FROM model_usage WHERE started_at >= ?1 AND started_at < ?2"
+            ),
+            params![from_ms, to_ms],
+            |row| {
+                Ok((
+                    row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?,
+                    row.get(4)?, row.get(5)?, row.get(6)?,
+                ))
+            },
+        )?;
+        (
+            requests,
+            input_null,
+            read_null,
+            0,
+            invalid_rows,
+            known,
+            input_sum,
+            read_sum,
+            0,
+        )
+    };
+
+    if requests == 0 {
+        return Ok(no_data_cache_period());
+    }
+    let mut missing_fields = Vec::new();
+    if input_null > 0 {
+        missing_fields.push("input_tokens".to_string());
+    }
+    if read_null > 0 {
+        missing_fields.push("cache_read_input_tokens".to_string());
+    }
+    if separate && write_null > 0 {
+        missing_fields.push("cache_creation_input_tokens".to_string());
+    }
+    if known < requests {
+        return Ok(CacheHitPeriod {
+            requests,
+            known_samples: known,
+            cache_read_tokens: None,
+            denominator_tokens: None,
+            cache_hit_rate: None,
+            status: "missing_fields".to_string(),
+            missing_fields,
+            invalid_rows,
+        });
+    }
+    if invalid_rows > 0 {
+        return Ok(CacheHitPeriod {
+            requests,
+            known_samples: known,
+            cache_read_tokens: None,
+            denominator_tokens: None,
+            cache_hit_rate: None,
+            status: "invalid_tokens".to_string(),
+            missing_fields,
+            invalid_rows,
+        });
+    }
+    let denominator = if separate {
+        input_sum.saturating_add(read_sum).saturating_add(write_sum)
+    } else {
+        input_sum
+    };
+    let rate = (denominator > 0).then(|| read_sum as f64 / denominator as f64);
+    Ok(CacheHitPeriod {
+        requests,
+        known_samples: known,
+        cache_read_tokens: Some(read_sum),
+        denominator_tokens: Some(denominator),
+        cache_hit_rate: rate,
+        status: if denominator > 0 {
+            "ok"
+        } else {
+            "zero_denominator"
+        }
+        .to_string(),
+        missing_fields,
+        invalid_rows,
+    })
+}
+
+fn query_cache_hit_source(
+    conn: Option<&Connection>,
+    source: &str,
+    from_ms: i64,
+    to_ms: i64,
+    prev_from_ms: i64,
+    prev_to_ms: i64,
+) -> rusqlite::Result<CacheHitSourceComparison> {
+    let Some(conn) = conn else {
+        return Ok(cache_hit_source_no_data(source));
+    };
+    // 本期、上期与最早时间在同一只读事务中读取，避免两期来自不同写入快照。
+    let tx = conn.unchecked_transaction()?;
+    let earliest_ms: Option<i64> =
+        tx.query_row("SELECT MIN(started_at) FROM model_usage", [], |row| {
+            row.get(0)
+        })?;
+    let missing_columns: Vec<String> = cache_hit_required_columns(source)
+        .into_iter()
+        .filter(|column| !crate::db::has_column(&tx, "model_usage", column))
+        .map(str::to_string)
+        .collect();
+    let current = query_cache_hit_period(&tx, source, from_ms, to_ms, &missing_columns)?;
+    let mut previous =
+        query_cache_hit_period(&tx, source, prev_from_ms, prev_to_ms, &missing_columns)?;
+    // 历史覆盖以来源库最早记录时间判断；不晚于上期起点才视为覆盖完整。
+    // 无法检测中间断档（来源库无更细覆盖元数据），界面限制说明会写明。
+    let history_insufficient = earliest_ms.is_some_and(|earliest| earliest > prev_from_ms);
+    if history_insufficient
+        && matches!(
+            previous.status.as_str(),
+            "ok" | "zero_denominator" | "no_data"
+        )
+    {
+        previous.status = "insufficient_history".to_string();
+        previous.cache_read_tokens = None;
+        previous.denominator_tokens = None;
+        previous.cache_hit_rate = None;
+    }
+    let status = if current.status == "missing_fields"
+        || previous.status == "missing_fields"
+        || !current.missing_fields.is_empty()
+        || !previous.missing_fields.is_empty()
+    {
+        "missing_fields"
+    } else if current.status == "invalid_tokens" || previous.status == "invalid_tokens" {
+        "invalid_tokens"
+    } else if current.status == "no_data" && previous.status == "no_data" {
+        "no_data"
+    } else if history_insufficient {
+        "insufficient_history"
+    } else if current.status == "no_data" {
+        "no_current"
+    } else if previous.status == "no_data" {
+        "no_previous"
+    } else if current.status == "zero_denominator" || previous.status == "zero_denominator" {
+        "zero_denominator"
+    } else {
+        "comparable"
+    };
+    let delta_percentage_points = if status == "comparable" {
+        current
+            .cache_hit_rate
+            .zip(previous.cache_hit_rate)
+            .map(|(now, before)| (now - before) * 100.0)
+    } else {
+        None
+    };
+    tx.commit()?;
+    Ok(CacheHitSourceComparison {
+        source: source.to_string(),
+        basis: cache_hit_basis(source).to_string(),
+        current,
+        previous,
+        delta_percentage_points,
+        status: status.to_string(),
+        earliest_ms,
+        history_insufficient,
+    })
+}
+
+fn cache_comparison_day_span(start_ms: i64, end_ms: i64) -> Option<i64> {
+    let start = crate::local_day::local_naive_at(start_ms)?.date();
+    let end = crate::local_day::local_naive_at(end_ms)?.date();
+    Some(end.signed_duration_since(start).num_days())
+}
+
+fn validate_cache_comparison_windows(
+    from_ms: i64,
+    to_ms: i64,
+    prev_from_ms: i64,
+    prev_to_ms: i64,
+) -> Result<(), String> {
+    if to_ms <= from_ms || prev_from_ms >= prev_to_ms || prev_to_ms != from_ms {
+        return Err("缓存命中率对比需要相邻的半开区间".to_string());
+    }
+    let current_days = cache_comparison_day_span(from_ms, to_ms)
+        .ok_or_else(|| "缓存命中率对比的本地日期超出可表示范围".to_string())?;
+    let previous_days = cache_comparison_day_span(prev_from_ms, prev_to_ms)
+        .ok_or_else(|| "缓存命中率对比的本地日期超出可表示范围".to_string())?;
+    if current_days <= 0 || previous_days != current_days {
+        return Err("缓存命中率对比需要两个等长的本地自然日区间".to_string());
+    }
+    Ok(())
+}
+
+fn collect_cache_hit_comparison_with<F>(
+    from_ms: i64,
+    to_ms: i64,
+    prev_from_ms: i64,
+    prev_to_ms: i64,
+    requested_sources: &[String],
+    mut open: F,
+) -> Result<CacheHitComparison, String>
+where
+    F: FnMut(&str) -> Result<Option<Connection>, String>,
+{
+    validate_cache_comparison_windows(from_ms, to_ms, prev_from_ms, prev_to_ms)?;
+    // 白名单：只允许固定的本机报告来源；重复项去重、输出按固定来源顺序。
+    if requested_sources
+        .iter()
+        .any(|source| !CACHE_HIT_COMPARISON_SOURCES.contains(&source.as_str()))
+    {
+        return Err("缓存命中率对比包含不支持的来源".to_string());
+    }
+    let selected: Vec<&str> = CACHE_HIT_COMPARISON_SOURCES
+        .iter()
+        .copied()
+        .filter(|source| {
+            requested_sources
+                .iter()
+                .any(|requested| requested == source)
+        })
+        .collect();
+    let mut sources = Vec::with_capacity(selected.len());
+    let mut failed_sources = Vec::new();
+    for source in selected {
+        let result = match open(source) {
+            Ok(conn) => query_cache_hit_source(
+                conn.as_ref(),
+                source,
+                from_ms,
+                to_ms,
+                prev_from_ms,
+                prev_to_ms,
+            )
+            .map_err(|e| format!("{e}")),
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(row) => sources.push(row),
+            Err(error) => {
+                eprintln!("[agenthud-request-logs] 缓存命中率对比来源 {source} 查询失败: {error}");
+                failed_sources.push(source.to_string());
+                sources.push(cache_hit_source_error(source));
+            }
+        }
+    }
+    Ok(CacheHitComparison {
+        from_ms,
+        to_ms,
+        prev_from_ms,
+        prev_to_ms,
+        sources,
+        failed_sources,
+    })
+}
+
+/// 新查询自己的只读打开入口：不调用 `Connection::open`（不存在时会创建空库），
+/// 不改变原 `open_source` 的其他调用方。文件在 exists 检查后消失时只报错跳过，
+/// 绝不创建或写入来源库。
+fn open_cache_comparison_source(source: &str) -> Result<Option<Connection>, String> {
+    let path = if source == "zcode" {
+        match crate::db::db_path() {
+            Ok(path) => path,
+            Err(_) => return Ok(None),
+        }
+    } else {
+        source_db_path(source)?
+    };
+    if !path.exists() {
+        return Ok(None);
+    }
+    let conn = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("只读打开来源库失败: {e}"))?;
+    conn.busy_timeout(std::time::Duration::from_secs(3))
+        .map_err(|e| format!("设置只读 busy_timeout 失败: {e}"))?;
+    Ok(Some(conn))
+}
+
+/// 主窗口报告「缓存命中率对比」专用：单次 IPC 汇总两个相邻等长本地自然日
+/// 区间，仅读调用方可见来源的本地派生/主库聚合，不触发导入、不拉取远端、
+/// 不读取明细行。`requested_sources` 是前端按来源可见性筛选后的白名单；
+/// 未列入的来源不会打开或查询，结果也只含这些来源。
+pub fn collect_cache_hit_comparison(
+    from_ms: i64,
+    to_ms: i64,
+    prev_from_ms: i64,
+    prev_to_ms: i64,
+    requested_sources: &[String],
+) -> Result<CacheHitComparison, String> {
+    collect_cache_hit_comparison_with(
+        from_ms,
+        to_ms,
+        prev_from_ms,
+        prev_to_ms,
+        requested_sources,
+        open_cache_comparison_source,
+    )
+}
 /// 单来源查询：(该来源区间内的全范围聚合, 按 started_at DESC 的前 limit 行)。
 /// 库不存在返回 (空聚合, 空)；其余错误上报给调用方记录并跳过。
 ///
@@ -7433,5 +7948,412 @@ mod tests {
                 }
             }
         }
+    }
+    fn cache_test_table(conn: &Connection) {
+        conn.execute_batch(
+            "CREATE TABLE model_usage (
+                started_at INTEGER NOT NULL,
+                model_id TEXT,
+                provider_id TEXT,
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                cache_read_input_tokens INTEGER,
+                cache_creation_input_tokens INTEGER,
+                reasoning_tokens INTEGER,
+                computed_total_tokens INTEGER
+            );",
+        )
+        .unwrap();
+    }
+
+    fn cache_test_insert(
+        conn: &Connection,
+        started_at: i64,
+        input: i64,
+        output: i64,
+        read: i64,
+        write: i64,
+    ) {
+        conn.execute(
+            "INSERT INTO model_usage (
+                started_at, model_id, provider_id, input_tokens, output_tokens,
+                cache_read_input_tokens, cache_creation_input_tokens
+             ) VALUES (?1, 'm', 'p', ?2, ?3, ?4, ?5)",
+            params![started_at, input, output, read, write],
+        )
+        .unwrap();
+    }
+
+    fn cache_test_day(offset: i64) -> i64 {
+        let base = chrono::NaiveDate::from_ymd_opt(2024, 3, 1).unwrap();
+        let date = base
+            .checked_add_days(chrono::Days::new(offset as u64))
+            .unwrap();
+        crate::local_day::local_day_start_on_or_after_date(date).unwrap()
+    }
+
+    #[test]
+    fn cache_hit_comparison_sums_before_dividing_and_uses_source_specific_denominators() {
+        // 每期两行且单行命中率不同：必须先 SUM 分子/分母再相除，不能平均行命中率。
+        for source in CACHE_HIT_COMPARISON_SOURCES {
+            let conn = Connection::open_in_memory().unwrap();
+            cache_test_table(&conn);
+            cache_test_insert(&conn, 500, 10, 0, 0, 0);
+            cache_test_insert(&conn, 1_100, 100, 5, 20, 20);
+            cache_test_insert(&conn, 1_200, 300, 6, 20, 40);
+            cache_test_insert(&conn, 2_100, 100, 7, 10, 5);
+            cache_test_insert(&conn, 2_200, 150, 8, 0, 0);
+            cache_test_insert(&conn, 3_000, 999, 0, 500, 0);
+
+            let row =
+                query_cache_hit_source(Some(&conn), source, 2_000, 3_000, 1_000, 2_000).unwrap();
+            assert_eq!(row.source, source);
+            assert_eq!(row.status, "comparable", "{source}");
+            assert_eq!(row.earliest_ms, Some(500));
+            assert!(!row.history_insufficient);
+            assert_eq!(row.current.requests, 2, "{source}");
+            assert_eq!(row.current.known_samples, 2, "{source}");
+            assert_eq!(row.current.cache_read_tokens, Some(10), "{source}");
+            assert_eq!(row.previous.cache_read_tokens, Some(40), "{source}");
+            assert_eq!(row.previous.requests, 2, "{source}");
+            if crate::pricing::source_is_separate(source) {
+                assert_eq!(row.basis, "separate_input_cache_read_cache_write");
+                assert_eq!(row.current.denominator_tokens, Some(265), "{source}");
+                assert_eq!(row.previous.denominator_tokens, Some(500), "{source}");
+                let current = 10.0 / 265.0;
+                let previous = 40.0 / 500.0;
+                assert!((row.current.cache_hit_rate.unwrap() - current).abs() < 1e-12);
+                assert!((row.previous.cache_hit_rate.unwrap() - previous).abs() < 1e-12);
+                assert!(
+                    (row.delta_percentage_points.unwrap() - (current - previous) * 100.0).abs()
+                        < 1e-12
+                );
+                // 简单平均单行命中率会得到不同结果，确认未采用平均百分比。
+                let row1 = 10.0 / 115.0;
+                let row2 = 0.0;
+                assert!((current - (row1 + row2) / 2.0).abs() > 1e-4);
+            } else {
+                assert_eq!(row.basis, "included_input");
+                assert_eq!(row.current.denominator_tokens, Some(250), "{source}");
+                assert_eq!(row.previous.denominator_tokens, Some(400), "{source}");
+                assert!((row.current.cache_hit_rate.unwrap() - 10.0 / 250.0).abs() < 1e-12);
+                assert!((row.previous.cache_hit_rate.unwrap() - 40.0 / 400.0).abs() < 1e-12);
+                assert!((row.delta_percentage_points.unwrap() - (-6.0)).abs() < 1e-12);
+                assert!((row.current.cache_hit_rate.unwrap() - 0.05).abs() > 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn cache_hit_comparison_keeps_true_zero_distinct_from_unusable_periods() {
+        // 真实零命中：分子为 0 但分母 > 0，仍是可比较的有效 0.00%，能识别下降。
+        let conn = Connection::open_in_memory().unwrap();
+        cache_test_table(&conn);
+        cache_test_insert(&conn, 900, 100, 0, 0, 0);
+        cache_test_insert(&conn, 1_100, 100, 0, 20, 0);
+        cache_test_insert(&conn, 2_100, 100, 0, 0, 0);
+        let zero =
+            query_cache_hit_source(Some(&conn), "zcode", 2_000, 3_000, 1_000, 2_000).unwrap();
+        assert_eq!(zero.status, "comparable");
+        assert_eq!(zero.current.status, "ok");
+        assert_eq!(zero.current.cache_hit_rate, Some(0.0));
+        assert_eq!(zero.current.cache_read_tokens, Some(0));
+        assert_eq!(zero.previous.cache_hit_rate, Some(0.2));
+        assert!((zero.delta_percentage_points.unwrap() - (-20.0)).abs() < 1e-12);
+
+        // 分母为 0：即使分子为 0 也不能当作 0% 命中率。
+        let conn = Connection::open_in_memory().unwrap();
+        cache_test_table(&conn);
+        cache_test_insert(&conn, 900, 0, 0, 0, 0);
+        cache_test_insert(&conn, 1_100, 0, 0, 0, 0);
+        cache_test_insert(&conn, 2_100, 0, 0, 0, 0);
+        let zero_den =
+            query_cache_hit_source(Some(&conn), "zcode", 2_000, 3_000, 1_000, 2_000).unwrap();
+        assert_eq!(zero_den.status, "zero_denominator");
+        assert_eq!(zero_den.current.status, "zero_denominator");
+        assert_eq!(zero_den.current.cache_read_tokens, Some(0));
+        assert_eq!(zero_den.current.denominator_tokens, Some(0));
+        assert_eq!(zero_den.current.cache_hit_rate, None);
+        assert_eq!(zero_den.delta_percentage_points, None);
+
+        // 旧库完全缺缓存列：不能把缺字段当成 0，更不产生下降。
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE model_usage (started_at INTEGER, output_tokens INTEGER);
+             INSERT INTO model_usage VALUES (1100, 5), (2100, 7);",
+        )
+        .unwrap();
+        let old = query_cache_hit_source(Some(&conn), "zcode", 2_000, 3_000, 1_000, 2_000).unwrap();
+        assert_eq!(old.status, "missing_fields");
+        assert_eq!(old.current.status, "missing_fields");
+        assert_eq!(old.current.known_samples, 0);
+        assert_eq!(old.current.requests, 1);
+        assert_eq!(old.current.cache_read_tokens, None);
+        assert_eq!(old.current.denominator_tokens, None);
+        assert_eq!(old.current.cache_hit_rate, None);
+        assert_eq!(old.delta_percentage_points, None);
+        assert!(old
+            .current
+            .missing_fields
+            .contains(&"input_tokens".to_string()));
+        assert!(old
+            .current
+            .missing_fields
+            .contains(&"cache_read_input_tokens".to_string()));
+
+        // separate 源缺缓存写列同样不可比较。
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE model_usage (started_at INTEGER, input_tokens INTEGER,
+                cache_read_input_tokens INTEGER);
+             INSERT INTO model_usage VALUES (900, 10, 0), (1100, 100, 20), (2100, 100, 10);",
+        )
+        .unwrap();
+        let old_separate =
+            query_cache_hit_source(Some(&conn), "claude", 2_000, 3_000, 1_000, 2_000).unwrap();
+        assert_eq!(old_separate.status, "missing_fields");
+        assert!(old_separate
+            .current
+            .missing_fields
+            .contains(&"cache_creation_input_tokens".to_string()));
+        assert_eq!(old_separate.delta_percentage_points, None);
+
+        // 行级缓存字段 NULL：不能只拿完整子集算命中率。
+        let conn = Connection::open_in_memory().unwrap();
+        cache_test_table(&conn);
+        cache_test_insert(&conn, 900, 10, 0, 0, 0);
+        cache_test_insert(&conn, 1_100, 100, 0, 20, 0);
+        cache_test_insert(&conn, 2_100, 100, 0, 10, 0);
+        conn.execute(
+            "INSERT INTO model_usage (
+                started_at, input_tokens, output_tokens, cache_read_input_tokens,
+                cache_creation_input_tokens
+             ) VALUES (2200, 50, 0, NULL, 0)",
+            [],
+        )
+        .unwrap();
+        let partial =
+            query_cache_hit_source(Some(&conn), "zcode", 2_000, 3_000, 1_000, 2_000).unwrap();
+        assert_eq!(partial.status, "missing_fields");
+        assert_eq!(partial.current.requests, 2);
+        assert_eq!(partial.current.known_samples, 1);
+        assert_eq!(partial.current.cache_hit_rate, None);
+        assert_eq!(partial.delta_percentage_points, None);
+        assert_eq!(
+            partial.current.missing_fields,
+            vec!["cache_read_input_tokens"]
+        );
+    }
+
+    #[test]
+    fn cache_hit_comparison_rejects_untrusted_tokens_instead_of_clamping_false_result() {
+        // included：缓存读取大于输入（无论原始值还是负数）不能算出 >100% 或归零假下降。
+        let conn = Connection::open_in_memory().unwrap();
+        cache_test_table(&conn);
+        cache_test_insert(&conn, 900, 10, 0, 0, 0);
+        cache_test_insert(&conn, 1_100, 100, 0, 20, 0);
+        cache_test_insert(&conn, 2_100, 10, 0, 11, 0);
+        let over =
+            query_cache_hit_source(Some(&conn), "zcode", 2_000, 3_000, 1_000, 2_000).unwrap();
+        assert_eq!(over.status, "invalid_tokens");
+        assert_eq!(over.current.status, "invalid_tokens");
+        assert_eq!(over.current.invalid_rows, 1);
+        assert_eq!(over.current.cache_read_tokens, None);
+        assert_eq!(over.current.denominator_tokens, None);
+        assert_eq!(over.current.cache_hit_rate, None);
+        assert_eq!(over.delta_percentage_points, None);
+
+        let conn = Connection::open_in_memory().unwrap();
+        cache_test_table(&conn);
+        cache_test_insert(&conn, 900, 10, 0, 0, 0);
+        cache_test_insert(&conn, 1_100, 100, 0, 20, 0);
+        conn.execute(
+            "INSERT INTO model_usage (
+                started_at, input_tokens, output_tokens, cache_read_input_tokens,
+                cache_creation_input_tokens
+             ) VALUES (2100, 100, 0, -1, 0)",
+            [],
+        )
+        .unwrap();
+        let negative =
+            query_cache_hit_source(Some(&conn), "zcode", 2_000, 3_000, 1_000, 2_000).unwrap();
+        assert_eq!(negative.status, "invalid_tokens");
+        assert_eq!(negative.current.invalid_rows, 1);
+        assert_eq!(negative.current.cache_hit_rate, None);
+        assert_eq!(negative.delta_percentage_points, None);
+
+        // separate：任一项负数都不可信；分母包含缓存写也不能洗成合法 0%。
+        let conn = Connection::open_in_memory().unwrap();
+        cache_test_table(&conn);
+        cache_test_insert(&conn, 900, 10, 0, 0, 0);
+        cache_test_insert(&conn, 1_100, 100, 0, 20, 10);
+        cache_test_insert(&conn, 2_100, 100, 0, 10, -1);
+        let separate =
+            query_cache_hit_source(Some(&conn), "claude", 2_000, 3_000, 1_000, 2_000).unwrap();
+        assert_eq!(separate.status, "invalid_tokens");
+        assert_eq!(separate.current.invalid_rows, 1);
+        assert_eq!(separate.current.cache_hit_rate, None);
+        assert_eq!(separate.delta_percentage_points, None);
+    }
+
+    #[test]
+    fn cache_hit_comparison_reports_absent_previous_and_insufficient_history() {
+        // 上期确实没有用量，但来源最早记录早于上期起点：无上期样本，不算下降。
+        let conn = Connection::open_in_memory().unwrap();
+        cache_test_table(&conn);
+        cache_test_insert(&conn, 500, 10, 0, 0, 0);
+        cache_test_insert(&conn, 2_100, 100, 0, 20, 0);
+        let no_previous =
+            query_cache_hit_source(Some(&conn), "zcode", 2_000, 3_000, 1_000, 2_000).unwrap();
+        assert_eq!(no_previous.status, "no_previous");
+        assert_eq!(no_previous.current.status, "ok");
+        assert_eq!(no_previous.current.cache_hit_rate, Some(0.2));
+        assert_eq!(no_previous.previous.status, "no_data");
+        assert_eq!(no_previous.previous.cache_hit_rate, None);
+        assert_eq!(no_previous.delta_percentage_points, None);
+
+        // 历史最早记录落在上期内：上期只覆盖部分，命中率/变化均不比较。
+        let conn = Connection::open_in_memory().unwrap();
+        cache_test_table(&conn);
+        cache_test_insert(&conn, 1_500, 100, 0, 80, 0);
+        cache_test_insert(&conn, 2_100, 100, 0, 10, 0);
+        let partial =
+            query_cache_hit_source(Some(&conn), "zcode", 2_000, 3_000, 1_000, 2_000).unwrap();
+        assert_eq!(partial.status, "insufficient_history");
+        assert!(partial.history_insufficient);
+        assert_eq!(partial.earliest_ms, Some(1_500));
+        assert_eq!(partial.current.status, "ok");
+        assert_eq!(partial.previous.status, "insufficient_history");
+        assert_eq!(partial.previous.requests, 1);
+        assert_eq!(partial.previous.cache_hit_rate, None);
+        assert_eq!(partial.previous.cache_read_tokens, None);
+        assert_eq!(partial.previous.denominator_tokens, None);
+        assert_eq!(partial.delta_percentage_points, None);
+
+        // 两期均无数据。
+        let conn = Connection::open_in_memory().unwrap();
+        cache_test_table(&conn);
+        let empty =
+            query_cache_hit_source(Some(&conn), "zcode", 2_000, 3_000, 1_000, 2_000).unwrap();
+        assert_eq!(empty.status, "no_data");
+        assert_eq!(empty.current.status, "no_data");
+        assert_eq!(empty.previous.status, "no_data");
+        assert_eq!(empty.current.cache_hit_rate, None);
+        assert_eq!(empty.delta_percentage_points, None);
+    }
+
+    #[test]
+    fn cache_hit_comparison_reads_readonly_database_without_changing_bytes() {
+        let path = std::env::temp_dir().join(format!(
+            "agenthud-cache-compare-readonly-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        {
+            let conn = Connection::open(&path).unwrap();
+            cache_test_table(&conn);
+            cache_test_insert(&conn, 900, 10, 0, 0, 0);
+            cache_test_insert(&conn, 1_100, 100, 0, 20, 0);
+            cache_test_insert(&conn, 2_100, 100, 0, 10, 0);
+        }
+        let before = std::fs::read(&path).unwrap();
+        let conn = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        let row = query_cache_hit_source(Some(&conn), "zcode", 2_000, 3_000, 1_000, 2_000).unwrap();
+        assert_eq!(row.status, "comparable");
+        assert_eq!(row.current.cache_hit_rate, Some(0.1));
+        drop(conn);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn cache_hit_comparison_whitelists_requested_sources_validates_calendar_windows_and_reports_failures(
+    ) {
+        use std::cell::RefCell;
+
+        let prev_from = cache_test_day(0);
+        let from = cache_test_day(1);
+        let to = cache_test_day(2);
+        assert!(validate_cache_comparison_windows(from, to, prev_from, from).is_ok());
+        assert!(validate_cache_comparison_windows(
+            cache_test_day(1),
+            cache_test_day(2),
+            prev_from,
+            cache_test_day(1) - 1
+        )
+        .is_err());
+        assert!(validate_cache_comparison_windows(
+            cache_test_day(0),
+            cache_test_day(2),
+            cache_test_day(2),
+            cache_test_day(3)
+        )
+        .is_err());
+
+        let calls = RefCell::new(Vec::new());
+        let requested = vec![
+            "claude".to_string(),
+            "zcode".to_string(),
+            "codex".to_string(),
+            "zcode".to_string(),
+        ];
+        let result =
+            collect_cache_hit_comparison_with(from, to, prev_from, from, &requested, |source| {
+                calls.borrow_mut().push(source.to_string());
+                match source {
+                    "zcode" => {
+                        let conn = Connection::open_in_memory().unwrap();
+                        cache_test_table(&conn);
+                        cache_test_insert(&conn, prev_from - 1_000, 10, 0, 0, 0);
+                        cache_test_insert(&conn, prev_from + 1_000, 100, 0, 10, 0);
+                        cache_test_insert(&conn, from + 1_000, 100, 0, 20, 0);
+                        Ok(Some(conn))
+                    }
+                    "codex" => Ok(None),
+                    "claude" => Err("synthetic open failure".to_string()),
+                    other => panic!("hidden/unrequested source was queried: {other}"),
+                }
+            })
+            .unwrap();
+        assert_eq!(*calls.borrow(), vec!["zcode", "codex", "claude"]);
+        assert_eq!(
+            result
+                .sources
+                .iter()
+                .map(|item| item.source.as_str())
+                .collect::<Vec<_>>(),
+            vec!["zcode", "codex", "claude"]
+        );
+        assert_eq!(result.sources[0].status, "comparable");
+        assert_eq!(result.sources[1].status, "no_data");
+        assert_eq!(result.sources[2].status, "error");
+        assert_eq!(result.failed_sources, vec!["claude"]);
+
+        let hidden_calls = RefCell::new(0usize);
+        let unknown = collect_cache_hit_comparison_with(
+            from,
+            to,
+            prev_from,
+            from,
+            &["gemini".to_string()],
+            |_| {
+                *hidden_calls.borrow_mut() += 1;
+                Ok(None)
+            },
+        );
+        assert!(unknown.is_err());
+        assert_eq!(*hidden_calls.borrow(), 0);
+
+        let empty = collect_cache_hit_comparison_with(from, to, prev_from, from, &[], |_| {
+            *hidden_calls.borrow_mut() += 1;
+            Ok(None)
+        })
+        .unwrap();
+        assert!(empty.sources.is_empty());
+        assert!(empty.failed_sources.is_empty());
+        assert_eq!(*hidden_calls.borrow(), 0);
     }
 }

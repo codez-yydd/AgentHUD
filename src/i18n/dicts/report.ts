@@ -88,4 +88,47 @@ export const report = {
   "report.md.tokenPeak": "Token 峰值：{label}，{tokens} Token",
   "report.md.notes": "说明",
   "report.md.footer": "由 AgentHUD 自动生成 · {date}",
+
+  // ===== 缓存命中率对比（仅主窗口本机本地来源） =====
+  "report.cacheCompare.title": "缓存命中率对比",
+  "report.cacheCompare.current": "本期",
+  "report.cacheCompare.previous": "上期",
+  "report.cacheCompare.localScope": "仅本机来源",
+  "report.cacheCompare.localScopeRemote": "仅本机来源，不含其他设备",
+  "report.cacheCompare.includesToday": "含今天，本期尚未结束",
+  "report.cacheCompare.loading": "正在核对本机缓存数据…",
+  "report.cacheCompare.loadError":
+    "缓存命中率对比加载失败，不影响报告其他内容",
+  "report.cacheCompare.empty":
+    "当前来源与区间没有可用的缓存数据",
+  "report.cacheCompare.deviceUnavailable":
+    "当前选择了其他设备：无法按来源取得可靠的缓存命中率，暂不对比",
+  "report.cacheCompare.sample": "有效请求 {known}/{requests}",
+  "report.cacheCompare.readLabel": "缓存读取",
+  "report.cacheCompare.inputTotalLabel": "输入总量",
+  "report.cacheCompare.tokenUnit": "Token",
+  "report.cacheCompare.basisIncluded": "输入总量含缓存读取",
+  "report.cacheCompare.basisSeparate":
+    "输入总量含普通输入、缓存读取和写入",
+  "report.cacheCompare.deltaDown": "下降 {delta} 个百分点",
+  "report.cacheCompare.deltaUp": "上升 {delta} 个百分点",
+  "report.cacheCompare.deltaFlat": "持平",
+  "report.cacheCompare.deltaUnknown": "不可比较",
+  "report.cacheCompare.status.comparable": "可比较",
+  "report.cacheCompare.status.noCurrent": "本期没有有效请求",
+  "report.cacheCompare.status.noPrevious": "上期没有有效请求",
+  "report.cacheCompare.status.noData": "没有可用样本",
+  "report.cacheCompare.status.insufficientHistory":
+    "历史数据不足（最早记录 {date}）",
+  "report.cacheCompare.status.missingFields":
+    "旧数据缺少缓存信息，未计算命中率",
+  "report.cacheCompare.status.invalidTokens":
+    "缓存数据异常，未比较",
+  "report.cacheCompare.status.zeroDenominator":
+    "输入总量为 0，无法计算命中率",
+  "report.cacheCompare.status.error": "读取失败",
+  "report.cacheCompare.cursorUnavailable":
+    "不可用：Cursor 只提供远端事件汇总，缺少完整且可靠的缓存写入数据",
+  "report.cacheCompare.footnote":
+    "命中率按每个来源的缓存读取量占输入总量计算。历史数据可能有缺失。仅展示统计，不推断变化原因。",
 };

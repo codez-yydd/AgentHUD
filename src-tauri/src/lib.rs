@@ -2780,6 +2780,36 @@ async fn get_trend(req: TrendRequest) -> Result<Vec<TrendBucket>, String> {
     .map_err(|e| format!("趋势查询任务失败: {e}"))?
 }
 
+/// 用量报告「缓存命中率对比」入参：本期与紧邻的上一等长本地自然日区间。
+#[derive(Debug, Deserialize)]
+struct ReportCacheComparisonRequest {
+    from_ms: i64,
+    to_ms: i64,
+    prev_from_ms: i64,
+    prev_to_ms: i64,
+    /// 前端按来源可见性筛选后的允许来源；后端仍按固定白名单过滤。
+    sources: Vec<String>,
+}
+
+/// 主窗口报告专用的轻量只读汇总：两个相邻区间 × 本机七个本地来源一次
+/// IPC 返回。只读聚合，不触发导入、不读取请求明细、不请求远端设备。
+#[tauri::command]
+async fn get_report_cache_comparison(
+    req: ReportCacheComparisonRequest,
+) -> Result<crate::request_logs::CacheHitComparison, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::request_logs::collect_cache_hit_comparison(
+            req.from_ms,
+            req.to_ms,
+            req.prev_from_ms,
+            req.prev_to_ms,
+            &req.sources,
+        )
+    })
+    .await
+    .map_err(|e| format!("缓存命中率对比查询任务失败: {e}"))?
+}
+
 /// 调整原生毛玻璃视图的不透明度，让背景保持柔和透出而不让文字穿透。
 /// Tauri 会把 NSVisualEffectView 放在 contentView 下方，并用这个 tag 标记它。
 #[cfg(target_os = "macos")]
@@ -4164,6 +4194,7 @@ pub fn run() {
             fetch_quota,
             compute_cost,
             get_trend,
+            get_report_cache_comparison,
             save_report,
             // 请求详情「等价花费」：同一组 token 换成参考模型要多少钱（只读内置表）
             get_equivalent_costs,

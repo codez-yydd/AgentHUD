@@ -8,6 +8,7 @@ import {
   type RefObject,
 } from "react";
 import type {
+  CacheHitComparison,
   ClaudeSnapshot,
   CodexSnapshot,
   Currency,
@@ -33,6 +34,7 @@ import {
   fetchMinimaxcodeUsage,
   fetchOpencodeUsage,
   fetchStats,
+  fetchReportCacheComparison,
   fetchTrend,
   loadFxRate,
   listRemoteDevices,
@@ -108,6 +110,14 @@ import {
   isRemoteSyncUsable,
   remoteDeviceListIdentity,
 } from "./dashboard/remoteScope";
+import {
+  ReportCacheComparison,
+  type CacheComparisonAgentMeta,
+} from "./dashboard/ReportCacheComparisonCard";
+import {
+  allowedCacheComparisonSources,
+  reportComparisonPeriod,
+} from "./dashboard/reportCacheComparison";
 
 const EMPTY_PRICING: PricingConfig = { usd: {} };
 const DEVICE_LIST_TIMEOUT_MS = 5_000;
@@ -120,6 +130,13 @@ interface Props {
   showRangePicker?: boolean;
   /** 主窗口报告页才展示总览同款模型用量表，避免窄窗宿主多出卡片。 */
   showModelTable?: boolean;
+}
+
+interface CacheComparisonState {
+  key: string;
+  data: CacheHitComparison | null;
+  loading: boolean;
+  error: boolean;
 }
 
 /** 报告时间范围预设（与用量总览同一组档位；自定义区间另由 CustomRangeValue 承载）。 */
@@ -264,6 +281,18 @@ type ReportAgentSourceId = keyof typeof REPORT_SOURCE_REGISTRY;
 const REPORT_AGENT_IDS = Object.keys(
   REPORT_SOURCE_REGISTRY
 ) as ReportAgentSourceId[];
+
+/** 缓存命中率对比复用报告来源标签、品牌图标与品牌色，避免另维护一套。 */
+const REPORT_CACHE_COMPARISON_META = Object.fromEntries(
+  REPORT_AGENT_IDS.map((id) => [
+    id,
+    {
+      label: REPORT_SOURCE_REGISTRY[id].label,
+      brand: REPORT_SOURCE_REGISTRY[id].brand,
+      color: AGENT_COLOR[id],
+    },
+  ])
+) as Record<ReportAgentSourceId, CacheComparisonAgentMeta>;
 
 /** 图例前缀用的来源名：优先取同步协议 provider 的注册名，未登记的 provider
  *  （dsh 的 provider_id 是自由字符串，如 "deepseek-account" / 第三方）回退到
@@ -1153,6 +1182,25 @@ export function ReportContent({
     new Map<string, Promise<DeviceInfo[] | null>>()
   );
 
+  // 缓存命中率对比独立于报告导出/窄窗数据流：仅主窗口按需一次轻量 IPC。
+  // key 同时绑定区间、设备、可见来源与手动刷新；切换后旧结果立即隐藏，防闪回。
+  const comparisonPeriod = useMemo(
+    () => reportComparisonPeriod(resolvedReportRange.fromMs, resolvedReportRange.toMs),
+    [resolvedReportRange.fromMs, resolvedReportRange.toMs]
+  );
+  const allowedComparisonSources = useMemo(
+    () => allowedCacheComparisonSources(agentVisibility, agentScope),
+    [agentVisibility, agentScope]
+  );
+  const [cacheComparisonRefresh, setCacheComparisonRefresh] = useState(0);
+  const [cacheComparisonState, setCacheComparisonState] =
+    useState<CacheComparisonState | null>(null);
+  const comparisonRemoteDevice =
+    deviceFilter !== "all" && deviceFilter !== "local";
+  const cacheComparisonKey = `${comparisonPeriod?.currentFromMs ?? ""}:${
+    comparisonPeriod?.currentToMs ?? ""
+  }:${deviceFilter}:${allowedComparisonSources.join(",")}:${cacheComparisonRefresh}`;
+
   useEffect(() => () => {
     deviceListReqIdRef.current++;
     deviceListRequestsRef.current.clear();
@@ -1584,6 +1632,65 @@ export function ReportContent({
     void load();
     return () => { loadReqId.current++; };
   }, [load, loadedPricing]);
+
+  // 两期缓存对比在当前本地导入完成（localLoading=false）之后才读派生库，
+  // 避免读到导入中的旧样本；本机导入/刷新会先清空 key 对应旧数据防闪回。
+  useEffect(() => {
+    if (!showRangePicker) return;
+    if (
+      comparisonRemoteDevice ||
+      !comparisonPeriod ||
+      allowedComparisonSources.length === 0
+    ) {
+      return;
+    }
+    if (loadedPricing == null || localLoading) return;
+    let cancelled = false;
+    setCacheComparisonState({
+      key: cacheComparisonKey,
+      data: null,
+      loading: true,
+      error: false,
+    });
+    fetchReportCacheComparison({
+      from_ms: comparisonPeriod.currentFromMs,
+      to_ms: comparisonPeriod.currentToMs,
+      prev_from_ms: comparisonPeriod.previousFromMs,
+      prev_to_ms: comparisonPeriod.previousToMs,
+      sources: allowedComparisonSources,
+    })
+      .then((data) => {
+        if (!cancelled) {
+          setCacheComparisonState({
+            key: cacheComparisonKey,
+            data,
+            loading: false,
+            error: false,
+          });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setCacheComparisonState({
+            key: cacheComparisonKey,
+            data: null,
+            loading: false,
+            error: true,
+          });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    showRangePicker,
+    comparisonRemoteDevice,
+    comparisonPeriod,
+    allowedComparisonSources,
+    loadedPricing,
+    localLoading,
+    cacheComparisonKey,
+  ]);
 
   useLoginChange(() => {
     if (loadedPricing == null) return;
@@ -2160,6 +2267,54 @@ export function ReportContent({
     }
   };
 
+  const cacheComparisonKeyMatches =
+    cacheComparisonState?.key === cacheComparisonKey;
+  const cacheComparisonActive =
+    showRangePicker &&
+    !comparisonRemoteDevice &&
+    comparisonPeriod !== null &&
+    allowedComparisonSources.length > 0;
+  const cacheComparisonWaiting =
+    !comparisonRemoteDevice && (loadedPricing == null || localLoading);
+  const cacheComparisonData =
+    cacheComparisonActive &&
+    cacheComparisonKeyMatches &&
+    !cacheComparisonWaiting &&
+    !cacheComparisonState?.error
+      ? cacheComparisonState?.data ?? null
+      : null;
+  const cacheComparisonLoading =
+    showRangePicker &&
+    cacheComparisonActive &&
+    (cacheComparisonWaiting ||
+      !cacheComparisonKeyMatches ||
+      cacheComparisonState?.loading === true);
+  const cacheComparisonError =
+    showRangePicker &&
+    cacheComparisonActive &&
+    cacheComparisonKeyMatches &&
+    !cacheComparisonWaiting &&
+    cacheComparisonState?.error === true;
+  const reportAgentIds = report ? report.agents.map((agent) => agent.id) : [];
+  const cacheComparisonCard = showRangePicker ? (
+    <ReportCacheComparison
+      data={cacheComparisonData}
+      loading={cacheComparisonLoading}
+      error={cacheComparisonError}
+      agentVisibility={agentVisibility}
+      agentScope={agentScope}
+      reportAgentIds={reportAgentIds}
+      agentMeta={REPORT_CACHE_COMPARISON_META}
+      deviceUnavailable={comparisonRemoteDevice}
+      scopeNote={
+        syncEnabled
+          ? t("report.cacheCompare.localScopeRemote")
+          : t("report.cacheCompare.localScope")
+      }
+      period={comparisonPeriod}
+    />
+  ) : null;
+
   return (
     <div className="report-scope flex-1 min-h-0 flex flex-col">
       {/* 工具区：时间范围（主窗口）+ 设备筛选 + 分享/刷新；其他宿主不传
@@ -2248,7 +2403,10 @@ export function ReportContent({
               </svg>
             </button>
             <button
-              onClick={load}
+              onClick={() => {
+                setCacheComparisonRefresh((value) => value + 1);
+                void load();
+              }}
               disabled={localLoading}
               className="toolbar-btn"
               title={t("report.refresh")}
@@ -2298,12 +2456,17 @@ export function ReportContent({
             }
           />
         ) : !report || report.agents.length === 0 ? (
-          report?.warnings.length ? null : <SectionCard className="report-card">
-            <div className="py-6 text-center">
-              <div className="text-sm text-slate-800/80">{t("report.emptyTitle")}</div>
-              <div className="text-[10px] report-sub leading-relaxed mt-1.5">{t("report.emptyHint")}</div>
+          report?.warnings.length ? null : (
+            <div className="page-stack">
+              {cacheComparisonCard}
+              <SectionCard className="report-card">
+                <div className="py-6 text-center">
+                  <div className="text-sm text-slate-800/80">{t("report.emptyTitle")}</div>
+                  <div className="text-[10px] report-sub leading-relaxed mt-1.5">{t("report.emptyHint")}</div>
+                </div>
+              </SectionCard>
             </div>
-          </SectionCard>
+          )
         ) : (
           <div className="page-stack">
             {/* 分项加载提示：固定高度占位，状态出现/消失不引起下方内容跳动 */}
@@ -2388,6 +2551,9 @@ export function ReportContent({
                 label={t("report.kpi.activeDays")}
               />
             </div>
+
+            {/* 缓存命中率对比（仅主窗口；独立轻量只读汇总，不进导出/分享数据） */}
+            {cacheComparisonCard}
 
             {/* 活跃度汇总条：五项布局，1px 竖分隔线
                 （首项为日均请求：累计 Token 与上方 KPI 的总消耗重复） */}

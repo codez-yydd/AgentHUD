@@ -71,6 +71,10 @@ Cursor usage still requires online events. Reports and the Overview with Cursor 
 
 If Cursor returns incomplete usage records, Overview, the floating panel summary and reports flag the partial totals. Markdown exports and share cards include the same warning. Background daily totals, period comparisons and daily quota estimates skip incomplete records. Refresh to retry.
 
+The main-window usage report also shows a compact **Cache hit rate comparison** for enabled local sources: the selected range versus the immediately preceding range of the same number of local calendar days (crossing years and daylight-saving changes). Both date ranges are shown, with a note when the current range includes today and is still in progress. Rates add cache reads and the source's input total before dividing: input totals include cache reads for ZCode, Codex, DSH, OpenCode and MiniMax Code, and include regular input plus cache reads and writes for Claude and Kimi. Each row reports rates, change in percentage points, exact valid-request samples, cache reads and input totals. The comparison uses one read-only local summary after the report's local refresh, queries only visible or selected sources, and does not change exports, share cards or the narrow window.
+
+Limitations: this comparison covers local sources only. Other remote devices are unavailable, and Cursor is marked unavailable because its remote event summaries lack complete, reliable cache-write data. Zero input totals, missing cache fields in older data, invalid values, insufficient history, no prior samples and read failures are shown as not comparable instead of a decline. History coverage uses each local source's earliest stored record and cannot detect internal gaps; no cause is inferred.
+
 | 30-day trends and activity heatmap | Cache hits, latency, speed and status by request |
 | --- | --- |
 | ![Usage overview](doc/img/en/dashboard-overview.png) | ![Request logs](doc/img/en/dashboard-logs.png) |
