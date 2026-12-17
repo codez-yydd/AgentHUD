@@ -1,8 +1,13 @@
 use rusqlite::Connection;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+
+#[allow(dead_code)]
+#[path = "support/usage_reconciliation.rs"]
+mod usage_reconciliation;
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_agenthud-cli")
@@ -245,124 +250,12 @@ const ALL_USAGE_SOURCES: [&str; 9] = [
     "gemini",
     "zcode",
 ];
-const REAL_USAGE_INDEXES: [(&str, &[&str]); 6] = [
-    (
-        "codex",
-        &["idx_codex_model_usage_started", "idx_codex_mu_session"],
-    ),
-    (
-        "claude",
-        &[
-            "idx_claude_model_usage_started",
-            "idx_claude_model_usage_updated",
-            "idx_claude_mu_session",
-        ],
-    ),
-    (
-        "dsh",
-        &[
-            "idx_dsh_mu_started",
-            "idx_dsh_mu_updated",
-            "idx_dsh_mu_session",
-        ],
-    ),
-    (
-        "opencode",
-        &[
-            "idx_opencode_mu_started",
-            "idx_opencode_mu_updated",
-            "idx_opencode_mu_session",
-        ],
-    ),
-    (
-        "kimi",
-        &[
-            "idx_kimi_model_usage_started",
-            "idx_kimi_model_usage_updated",
-            "idx_kimi_mu_session",
-        ],
-    ),
-    (
-        "minimaxcode",
-        &[
-            "idx_minimaxcode_mu_started",
-            "idx_minimaxcode_mu_updated",
-            "idx_minimaxcode_mu_session",
-        ],
-    ),
-];
-
 /// Compact mirror of the production DDL: shared token columns plus each
 /// source's identifying columns and fixed source index names.
 fn create_real_usage_table(conn: &Connection, source: &str) {
-    let (identity, extra, unique) = match source {
-        "codex" => (
-            "event_seq INTEGER NOT NULL",
-            "status TEXT, retry_count INTEGER NOT NULL DEFAULT 0",
-            "UNIQUE(session_id, event_seq)",
-        ),
-        "claude" => (
-            "dedupe_key TEXT NOT NULL",
-            "updated_at INTEGER NOT NULL DEFAULT 0, project_key TEXT, status TEXT, retry_count INTEGER NOT NULL DEFAULT 0",
-            "UNIQUE(dedupe_key)",
-        ),
-        "dsh" => (
-            "dedupe_key TEXT NOT NULL",
-            "updated_at INTEGER NOT NULL DEFAULT 0, project_key TEXT, delegation_depth INTEGER NOT NULL DEFAULT 0",
-            "UNIQUE(dedupe_key)",
-        ),
-        "opencode" => (
-            "dedupe_key TEXT NOT NULL",
-            "updated_at INTEGER NOT NULL DEFAULT 0, project_key TEXT, delegation_depth INTEGER NOT NULL DEFAULT 0, reported_cost_usd REAL",
-            "UNIQUE(dedupe_key)",
-        ),
-        "kimi" => (
-            "dedupe_key TEXT NOT NULL",
-            "updated_at INTEGER NOT NULL DEFAULT 0",
-            "UNIQUE(dedupe_key)",
-        ),
-        "minimaxcode" => (
-            "dedupe_key TEXT NOT NULL",
-            "updated_at INTEGER NOT NULL DEFAULT 0, project_key TEXT, delegation_depth INTEGER NOT NULL DEFAULT 0, reported_cost_usd REAL",
-            "UNIQUE(dedupe_key)",
-        ),
-        other => panic!("unknown real schema fixture source {other}"),
-    };
-    let mut ddl = format!(
-        "CREATE TABLE model_usage (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            session_id TEXT NOT NULL,
-            {identity},
-            started_at INTEGER NOT NULL,
-            model_id TEXT NOT NULL DEFAULT '',
-            provider_id TEXT NOT NULL DEFAULT '{source}',
-            input_tokens INTEGER NOT NULL DEFAULT 0,
-            output_tokens INTEGER NOT NULL DEFAULT 0,
-            cache_read_input_tokens INTEGER NOT NULL DEFAULT 0,
-            cache_creation_input_tokens INTEGER NOT NULL DEFAULT 0,
-            reasoning_tokens INTEGER NOT NULL DEFAULT 0,
-            computed_total_tokens INTEGER NOT NULL DEFAULT 0,
-            duration_ms REAL,
-            {extra},
-            {unique}
-        );"
-    );
-    let indexes = REAL_USAGE_INDEXES
-        .iter()
-        .find(|(name, _)| *name == source)
-        .expect("real source index list")
-        .1;
-    for index in indexes {
-        let column = if index.ends_with("_updated") {
-            "updated_at"
-        } else if index.ends_with("_session") {
-            "session_id"
-        } else {
-            "started_at"
-        };
-        ddl.push_str(&format!("CREATE INDEX {index} ON model_usage({column});"));
-    }
-    conn.execute_batch(&ddl).expect("create real desktop DDL");
+    // The shared reconciliation helper owns the standard source DDL so this
+    // older suite and the desktop parity test cannot drift apart.
+    usage_reconciliation::create_imported_schema(conn, source);
 }
 
 /// The real events-based schema shapes: a real events table, owned gem_* or
@@ -400,7 +293,7 @@ fn events_schema_sql(source: &str) -> &'static str {
 }
 
 fn create_real_events_usage_table(conn: &Connection, source: &str) {
-    create_events_usage_table_with_events_sql(conn, source, events_schema_sql(source));
+    usage_reconciliation::create_events_schema(conn, source);
 }
 
 fn create_events_usage_table_with_events_sql(conn: &Connection, source: &str, events_sql: &str) {
@@ -447,19 +340,7 @@ fn create_events_usage_table_with_events_sql(conn: &Connection, source: &str, ev
 }
 
 fn create_real_zcode_usage_table(conn: &Connection) {
-    create_zcode_usage_table_with_columns(
-        conn,
-        "id TEXT PRIMARY KEY, session_id TEXT NOT NULL, turn_id TEXT,
-         started_at INTEGER NOT NULL, model_id TEXT, provider_id TEXT,
-         input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
-         cache_read_input_tokens INTEGER NOT NULL DEFAULT 0,
-         cache_creation_input_tokens INTEGER NOT NULL DEFAULT 0,
-         reasoning_tokens INTEGER NOT NULL DEFAULT 0,
-         computed_total_tokens INTEGER NOT NULL DEFAULT 0,
-         status TEXT, error_code TEXT, retry_count INTEGER NOT NULL DEFAULT 0,
-         duration_ms REAL, time_to_first_token_ms INTEGER,
-         first_token_at INTEGER, completed_at INTEGER, timing_estimated INTEGER",
-    );
+    usage_reconciliation::create_zcode_schema(conn);
 }
 
 fn create_zcode_usage_table_with_columns(conn: &Connection, columns: &str) {
@@ -830,6 +711,209 @@ fn assert_grouped_case(
     assert_eq!(bounded_models[0]["model_id"], models[0].0);
     assert_scope(&bounded_models[0], models[0].1);
     assert_close(bounded_models[0]["cost_share"].as_f64().unwrap(), 1.0);
+}
+
+fn scope_from_reconciliation_fixture(expected: &Value) -> ScopeExpect {
+    let parts = expected["parts"].as_object();
+    let cny_parts = expected["cny_parts"].as_object();
+    ScopeExpect {
+        records: expected["records"].as_u64().unwrap(),
+        priced: expected["priced_records"].as_u64().unwrap(),
+        unpriced: expected["unpriced_records"].as_u64().unwrap(),
+        total_tokens: expected["total_tokens"].as_i64().unwrap(),
+        input: expected["input_tokens"].as_i64().unwrap(),
+        output: expected["output_tokens"].as_i64().unwrap(),
+        read: expected["cache_read_tokens"].as_i64().unwrap(),
+        write: expected["cache_write_tokens"].as_i64().unwrap(),
+        total: expected["total"].as_f64(),
+        parts: [
+            parts
+                .and_then(|p| p["non_cache_input"].as_f64())
+                .unwrap_or(0.0),
+            parts.and_then(|p| p["cache_read"].as_f64()).unwrap_or(0.0),
+            parts.and_then(|p| p["cache_write"].as_f64()).unwrap_or(0.0),
+            parts.and_then(|p| p["output"].as_f64()).unwrap_or(0.0),
+        ],
+        cny_total: expected["cny_total"].as_f64(),
+        cny_parts: [
+            cny_parts
+                .and_then(|p| p["non_cache_input"].as_f64())
+                .unwrap_or(0.0),
+            cny_parts
+                .and_then(|p| p["cache_read"].as_f64())
+                .unwrap_or(0.0),
+            cny_parts
+                .and_then(|p| p["cache_write"].as_f64())
+                .unwrap_or(0.0),
+            cny_parts.and_then(|p| p["output"].as_f64()).unwrap_or(0.0),
+        ],
+    }
+}
+
+#[test]
+fn usage_nine_sources_reconcile_shared_fixture_with_desktop_contract() {
+    let shared = usage_reconciliation::fixture();
+    let pricing = fixture("pricing.json");
+    let fx = shared["fx_rate"].as_f64().expect("shared fx_rate");
+    let fx_arg = fx.to_string();
+    let day_keys = [
+        usage_reconciliation::local_day_key(shared["day1_ms"].as_i64().unwrap()),
+        usage_reconciliation::local_day_key(shared["day2_ms"].as_i64().unwrap()),
+    ];
+    assert_ne!(
+        day_keys[0], day_keys[1],
+        "fixture day lanes must resolve to distinct local dates"
+    );
+    let dir = temp_test_dir("usage-nine-source-reconciliation");
+
+    assert_eq!(shared["groups"].as_array().unwrap().len(), 5);
+    for source in usage_reconciliation::SOURCES {
+        let group = usage_reconciliation::group_for_source(&shared, source);
+        let expected = &group["expected"];
+        let db = dir.join(format!("{source}.sqlite"));
+        usage_reconciliation::create_source_file(&db, &shared, source);
+        let before = std::fs::read(&db).expect("read synthetic reconciliation db");
+        let db_arg = db.to_string_lossy().into_owned();
+        let base_args = [
+            "usage",
+            "--source",
+            source,
+            "--db",
+            &db_arg,
+            "--pricing",
+            &pricing,
+            "--fx",
+            &fx_arg,
+        ];
+
+        let plain_output = run(&base_args, None);
+        let plain = stdout_json(&plain_output);
+        assert_eq!(plain["source"], source);
+        assert_eq!(plain["currency"], "USD");
+        assert_close(plain["fx_rate"].as_f64().unwrap(), fx);
+        assert_scope(&plain, scope_from_reconciliation_fixture(expected));
+        assert!(
+            plain.get("models").is_none(),
+            "{source}: default model leak"
+        );
+        assert!(plain.get("days").is_none(), "{source}: default day leak");
+        let plain_text = plain.to_string();
+        assert!(!plain_text.contains("session-parity"), "{source}");
+        assert!(!plain_text.contains(&db_arg), "{source}");
+        for model in expected["models"].as_array().unwrap() {
+            let model_id = model["model_id"].as_str().unwrap();
+            assert!(
+                !plain_text.contains(model_id),
+                "{source}: leaked {model_id}"
+            );
+        }
+        assert_eq!(
+            std::fs::read(&db).expect("reread synthetic reconciliation db"),
+            before,
+            "{source}: CLI modified source database"
+        );
+
+        let mut grouped_args = base_args.to_vec();
+        grouped_args.extend(["--by-model", "--by-day"]);
+        let grouped = stdout_json(&run(&grouped_args, None));
+        assert_eq!(grouped["source"], source);
+        assert_eq!(grouped["currency"], "USD");
+        assert_close(grouped["fx_rate"].as_f64().unwrap(), fx);
+        assert_scope(&grouped, scope_from_reconciliation_fixture(expected));
+
+        let actual_models = grouped["models"].as_array().unwrap();
+        let expected_models = expected["models"].as_array().unwrap();
+        let expected_by_id: BTreeMap<&str, &Value> = expected_models
+            .iter()
+            .map(|model| (model["model_id"].as_str().unwrap(), model))
+            .collect();
+        assert_eq!(
+            expected_by_id.len(),
+            expected_models.len(),
+            "{source}: duplicate expected model rows"
+        );
+        assert_eq!(
+            actual_models.len(),
+            expected_by_id.len() + 1,
+            "{source}: CLI has one non-empty row per expected model plus the empty bucket"
+        );
+        let mut seen_models = BTreeMap::new();
+        let mut saw_empty = false;
+        for actual in actual_models {
+            let model_id = actual["model_id"].as_str().unwrap();
+            if model_id.is_empty() {
+                assert!(!saw_empty, "{source}: duplicate empty-model bucket");
+                saw_empty = true;
+                assert_scope(
+                    actual,
+                    scope_from_reconciliation_fixture(&expected["empty_model"]),
+                );
+                assert_eq!(actual["cost_share"], Value::Null, "{source}");
+            } else {
+                let model = expected_by_id
+                    .get(model_id)
+                    .unwrap_or_else(|| panic!("{source}: unexpected CLI model {model_id}"));
+                assert!(
+                    seen_models.insert(model_id, actual).is_none(),
+                    "{source}: duplicate CLI model {model_id}"
+                );
+                assert_scope(actual, scope_from_reconciliation_fixture(model));
+                match model["cost_share"].as_f64() {
+                    Some(share) => assert_close(actual["cost_share"].as_f64().unwrap(), share),
+                    None => assert_eq!(actual["cost_share"], Value::Null, "{source}/{model_id}"),
+                }
+            }
+        }
+        assert!(saw_empty, "{source}: CLI omitted the empty-model bucket");
+        assert_eq!(
+            seen_models.len(),
+            expected_by_id.len(),
+            "{source}: CLI model rows do not cover every expected model"
+        );
+        for model_id in expected_by_id.keys() {
+            assert!(
+                seen_models.contains_key(model_id),
+                "{source}: CLI omitted model {model_id}"
+            );
+        }
+
+        let actual_days = grouped["days"].as_array().unwrap();
+        let expected_days = expected["days"].as_array().unwrap();
+        assert_eq!(actual_days.len(), expected_days.len());
+        let mut actual_days_by_key = BTreeMap::new();
+        for actual in actual_days {
+            let date = actual["date"].as_str().unwrap();
+            assert!(
+                actual_days_by_key.insert(date, actual).is_none(),
+                "{source}: duplicate day bucket {date}"
+            );
+        }
+        assert_eq!(actual_days_by_key.len(), actual_days.len());
+        let mut previous_date: Option<&str> = None;
+        for actual in actual_days {
+            let date = actual["date"].as_str().unwrap();
+            if let Some(previous) = previous_date {
+                assert!(previous < date, "{source}: CLI days are not sorted");
+            }
+            previous_date = Some(date);
+        }
+        for day in expected_days {
+            let lane = day["lane"].as_u64().unwrap() as usize;
+            let date = day_keys.get(lane).expect("fixture lane date key");
+            let actual = actual_days_by_key
+                .get(date.as_str())
+                .unwrap_or_else(|| panic!("{source}: no CLI day bucket for timestamp lane {lane}"));
+            assert_scope(actual, scope_from_reconciliation_fixture(day));
+            assert_eq!(actual["cost_share"], Value::Null, "{source}: day share");
+        }
+        assert_eq!(
+            std::fs::read(&db).expect("reread source db after grouped run"),
+            before,
+            "{source}: grouped CLI modified source database"
+        );
+    }
+
+    std::fs::remove_dir_all(&dir).expect("remove nine-source reconciliation dir");
 }
 
 #[test]

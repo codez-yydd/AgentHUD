@@ -1,0 +1,1178 @@
+{
+  "fx_rate": 7.2,
+  "day1_ms": 1710072000000,
+  "day2_ms": 1710158400000,
+  "groups": [
+    {
+      "name": "included_positive_total",
+      "sources": [
+        "zcode",
+        "codex",
+        "dsh"
+      ],
+      "rows": [
+        {
+          "lane": 0,
+          "model_id": "gpt-codex",
+          "input_tokens": 1000,
+          "output_tokens": 200,
+          "cache_read_tokens": 300,
+          "cache_write_tokens": 100,
+          "total_tokens": 1500,
+          "reasoning_tokens": 50,
+          "retry_count": 4
+        },
+        {
+          "lane": 1,
+          "model_id": "free-synthetic",
+          "input_tokens": 40,
+          "output_tokens": 5,
+          "cache_read_tokens": 10,
+          "cache_write_tokens": 5,
+          "total_tokens": 0,
+          "reasoning_tokens": 3,
+          "retry_count": 2
+        },
+        {
+          "lane": 1,
+          "model_id": "",
+          "input_tokens": 30,
+          "output_tokens": 7,
+          "cache_read_tokens": 10,
+          "cache_write_tokens": 5,
+          "total_tokens": 60,
+          "reasoning_tokens": 0,
+          "retry_count": 1
+        },
+        {
+          "lane": 1,
+          "model_id": "unknown-model",
+          "input_tokens": 20,
+          "output_tokens": 10,
+          "cache_read_tokens": 0,
+          "cache_write_tokens": 0,
+          "total_tokens": 30,
+          "reasoning_tokens": 0,
+          "retry_count": 0
+        }
+      ],
+      "expected": {
+        "records": 4,
+        "priced_records": 2,
+        "unpriced_records": 2,
+        "input_tokens": 1200,
+        "desktop_raw_input_tokens": 1090,
+        "output_tokens": 222,
+        "cache_read_tokens": 320,
+        "cache_write_tokens": 110,
+        "total_tokens": 1640,
+        "total": 0.00355,
+        "parts": {
+          "non_cache_input": 0.0012,
+          "cache_read": 0.00015,
+          "cache_write": 0.0002,
+          "output": 0.002
+        },
+        "cny_total": 0.025560000000000003,
+        "cny_parts": {
+          "non_cache_input": 0.00864,
+          "cache_read": 0.00108,
+          "cache_write": 0.00144,
+          "output": 0.014400000000000001
+        },
+        "models": [
+          {
+            "model_id": "free-synthetic",
+            "records": 1,
+            "priced_records": 1,
+            "unpriced_records": 0,
+            "input_tokens": 45,
+            "desktop_raw_input_tokens": 40,
+            "output_tokens": 5,
+            "cache_read_tokens": 10,
+            "cache_write_tokens": 5,
+            "total_tokens": 50,
+            "total": 0.0,
+            "parts": {
+              "non_cache_input": 0.0,
+              "cache_read": 0.0,
+              "cache_write": 0.0,
+              "output": 0.0
+            },
+            "cny_total": 0.0,
+            "cny_parts": {
+              "non_cache_input": 0.0,
+              "cache_read": 0.0,
+              "cache_write": 0.0,
+              "output": 0.0
+            },
+            "cost_share": 0.0
+          },
+          {
+            "model_id": "gpt-codex",
+            "records": 1,
+            "priced_records": 1,
+            "unpriced_records": 0,
+            "input_tokens": 1100,
+            "desktop_raw_input_tokens": 1000,
+            "output_tokens": 200,
+            "cache_read_tokens": 300,
+            "cache_write_tokens": 100,
+            "total_tokens": 1500,
+            "total": 0.00355,
+            "parts": {
+              "non_cache_input": 0.0012,
+              "cache_read": 0.00015,
+              "cache_write": 0.0002,
+              "output": 0.002
+            },
+            "cny_total": 0.025560000000000003,
+            "cny_parts": {
+              "non_cache_input": 0.00864,
+              "cache_read": 0.00108,
+              "cache_write": 0.00144,
+              "output": 0.014400000000000001
+            },
+            "cost_share": 1.0
+          },
+          {
+            "model_id": "unknown-model",
+            "records": 1,
+            "priced_records": 0,
+            "unpriced_records": 1,
+            "input_tokens": 20,
+            "desktop_raw_input_tokens": 20,
+            "output_tokens": 10,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
+            "total_tokens": 30,
+            "total": null,
+            "parts": null,
+            "cny_total": null,
+            "cny_parts": null,
+            "cost_share": null
+          }
+        ],
+        "empty_model": {
+          "model_id": "",
+          "cost_share": null,
+          "records": 1,
+          "priced_records": 0,
+          "unpriced_records": 1,
+          "input_tokens": 35,
+          "desktop_raw_input_tokens": 30,
+          "output_tokens": 7,
+          "cache_read_tokens": 10,
+          "cache_write_tokens": 5,
+          "total_tokens": 60,
+          "total": null,
+          "parts": null,
+          "cny_total": null,
+          "cny_parts": null
+        },
+        "days": [
+          {
+            "lane": 0,
+            "records": 1,
+            "priced_records": 1,
+            "unpriced_records": 0,
+            "input_tokens": 1100,
+            "desktop_raw_input_tokens": 1000,
+            "output_tokens": 200,
+            "cache_read_tokens": 300,
+            "cache_write_tokens": 100,
+            "total_tokens": 1500,
+            "total": 0.00355,
+            "parts": {
+              "non_cache_input": 0.0012,
+              "cache_read": 0.00015,
+              "cache_write": 0.0002,
+              "output": 0.002
+            },
+            "cny_total": 0.025560000000000003,
+            "cny_parts": {
+              "non_cache_input": 0.00864,
+              "cache_read": 0.00108,
+              "cache_write": 0.00144,
+              "output": 0.014400000000000001
+            }
+          },
+          {
+            "lane": 1,
+            "records": 3,
+            "priced_records": 1,
+            "unpriced_records": 2,
+            "input_tokens": 100,
+            "desktop_raw_input_tokens": 90,
+            "output_tokens": 22,
+            "cache_read_tokens": 20,
+            "cache_write_tokens": 10,
+            "total_tokens": 140,
+            "total": 0.0,
+            "parts": {
+              "non_cache_input": 0.0,
+              "cache_read": 0.0,
+              "cache_write": 0.0,
+              "output": 0.0
+            },
+            "cny_total": 0.0,
+            "cny_parts": {
+              "non_cache_input": 0.0,
+              "cache_read": 0.0,
+              "cache_write": 0.0,
+              "output": 0.0
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "separate_prompt_and_cache_write",
+      "sources": [
+        "claude",
+        "kimi"
+      ],
+      "rows": [
+        {
+          "lane": 0,
+          "model_id": "claude-sonnet",
+          "input_tokens": 1000,
+          "output_tokens": 200,
+          "cache_read_tokens": 300,
+          "cache_write_tokens": 100,
+          "total_tokens": 1500,
+          "reasoning_tokens": 50,
+          "retry_count": 4
+        },
+        {
+          "lane": 1,
+          "model_id": "free-synthetic",
+          "input_tokens": 40,
+          "output_tokens": 5,
+          "cache_read_tokens": 10,
+          "cache_write_tokens": 5,
+          "total_tokens": 0,
+          "reasoning_tokens": 3,
+          "retry_count": 2
+        },
+        {
+          "lane": 1,
+          "model_id": "",
+          "input_tokens": 30,
+          "output_tokens": 7,
+          "cache_read_tokens": 10,
+          "cache_write_tokens": 5,
+          "total_tokens": 60,
+          "reasoning_tokens": 0,
+          "retry_count": 1
+        },
+        {
+          "lane": 1,
+          "model_id": "unknown-model",
+          "input_tokens": 20,
+          "output_tokens": 10,
+          "cache_read_tokens": 0,
+          "cache_write_tokens": 0,
+          "total_tokens": 30,
+          "reasoning_tokens": 0,
+          "retry_count": 0
+        }
+      ],
+      "expected": {
+        "records": 4,
+        "priced_records": 2,
+        "unpriced_records": 2,
+        "input_tokens": 1520,
+        "desktop_raw_input_tokens": 1090,
+        "output_tokens": 222,
+        "cache_read_tokens": 320,
+        "cache_write_tokens": 110,
+        "total_tokens": 1650,
+        "total": 0.004525,
+        "parts": {
+          "non_cache_input": 0.002,
+          "cache_read": 0.00015,
+          "cache_write": 0.000375,
+          "output": 0.002
+        },
+        "cny_total": 0.032580000000000005,
+        "cny_parts": {
+          "non_cache_input": 0.014400000000000001,
+          "cache_read": 0.00108,
+          "cache_write": 0.0027,
+          "output": 0.014400000000000001
+        },
+        "models": [
+          {
+            "model_id": "claude-sonnet",
+            "records": 1,
+            "priced_records": 1,
+            "unpriced_records": 0,
+            "input_tokens": 1400,
+            "desktop_raw_input_tokens": 1000,
+            "output_tokens": 200,
+            "cache_read_tokens": 300,
+            "cache_write_tokens": 100,
+            "total_tokens": 1500,
+            "total": 0.004525,
+            "parts": {
+              "non_cache_input": 0.002,
+              "cache_read": 0.00015,
+              "cache_write": 0.000375,
+              "output": 0.002
+            },
+            "cny_total": 0.032580000000000005,
+            "cny_parts": {
+              "non_cache_input": 0.014400000000000001,
+              "cache_read": 0.00108,
+              "cache_write": 0.0027,
+              "output": 0.014400000000000001
+            },
+            "cost_share": 1.0
+          },
+          {
+            "model_id": "free-synthetic",
+            "records": 1,
+            "priced_records": 1,
+            "unpriced_records": 0,
+            "input_tokens": 55,
+            "desktop_raw_input_tokens": 40,
+            "output_tokens": 5,
+            "cache_read_tokens": 10,
+            "cache_write_tokens": 5,
+            "total_tokens": 60,
+            "total": 0.0,
+            "parts": {
+              "non_cache_input": 0.0,
+              "cache_read": 0.0,
+              "cache_write": 0.0,
+              "output": 0.0
+            },
+            "cny_total": 0.0,
+            "cny_parts": {
+              "non_cache_input": 0.0,
+              "cache_read": 0.0,
+              "cache_write": 0.0,
+              "output": 0.0
+            },
+            "cost_share": 0.0
+          },
+          {
+            "model_id": "unknown-model",
+            "records": 1,
+            "priced_records": 0,
+            "unpriced_records": 1,
+            "input_tokens": 20,
+            "desktop_raw_input_tokens": 20,
+            "output_tokens": 10,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
+            "total_tokens": 30,
+            "total": null,
+            "parts": null,
+            "cny_total": null,
+            "cny_parts": null,
+            "cost_share": null
+          }
+        ],
+        "empty_model": {
+          "model_id": "",
+          "cost_share": null,
+          "records": 1,
+          "priced_records": 0,
+          "unpriced_records": 1,
+          "input_tokens": 45,
+          "desktop_raw_input_tokens": 30,
+          "output_tokens": 7,
+          "cache_read_tokens": 10,
+          "cache_write_tokens": 5,
+          "total_tokens": 60,
+          "total": null,
+          "parts": null,
+          "cny_total": null,
+          "cny_parts": null
+        },
+        "days": [
+          {
+            "lane": 0,
+            "records": 1,
+            "priced_records": 1,
+            "unpriced_records": 0,
+            "input_tokens": 1400,
+            "desktop_raw_input_tokens": 1000,
+            "output_tokens": 200,
+            "cache_read_tokens": 300,
+            "cache_write_tokens": 100,
+            "total_tokens": 1500,
+            "total": 0.004525,
+            "parts": {
+              "non_cache_input": 0.002,
+              "cache_read": 0.00015,
+              "cache_write": 0.000375,
+              "output": 0.002
+            },
+            "cny_total": 0.032580000000000005,
+            "cny_parts": {
+              "non_cache_input": 0.014400000000000001,
+              "cache_read": 0.00108,
+              "cache_write": 0.0027,
+              "output": 0.014400000000000001
+            }
+          },
+          {
+            "lane": 1,
+            "records": 3,
+            "priced_records": 1,
+            "unpriced_records": 2,
+            "input_tokens": 120,
+            "desktop_raw_input_tokens": 90,
+            "output_tokens": 22,
+            "cache_read_tokens": 20,
+            "cache_write_tokens": 10,
+            "total_tokens": 150,
+            "total": 0.0,
+            "parts": {
+              "non_cache_input": 0.0,
+              "cache_read": 0.0,
+              "cache_write": 0.0,
+              "output": 0.0
+            },
+            "cny_total": 0.0,
+            "cny_parts": {
+              "non_cache_input": 0.0,
+              "cache_read": 0.0,
+              "cache_write": 0.0,
+              "output": 0.0
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "included_recomputed_total",
+      "sources": [
+        "opencode",
+        "minimaxcode"
+      ],
+      "rows": [
+        {
+          "lane": 0,
+          "model_id": "gpt-codex",
+          "input_tokens": 1000,
+          "output_tokens": 200,
+          "cache_read_tokens": 300,
+          "cache_write_tokens": 100,
+          "total_tokens": 1500,
+          "reasoning_tokens": 50,
+          "retry_count": 4
+        },
+        {
+          "lane": 1,
+          "model_id": "free-synthetic",
+          "input_tokens": 40,
+          "output_tokens": 5,
+          "cache_read_tokens": 10,
+          "cache_write_tokens": 5,
+          "total_tokens": 0,
+          "reasoning_tokens": 3,
+          "retry_count": 2
+        },
+        {
+          "lane": 1,
+          "model_id": "",
+          "input_tokens": 30,
+          "output_tokens": 7,
+          "cache_read_tokens": 10,
+          "cache_write_tokens": 5,
+          "total_tokens": 60,
+          "reasoning_tokens": 0,
+          "retry_count": 1
+        },
+        {
+          "lane": 1,
+          "model_id": "unknown-model",
+          "input_tokens": 20,
+          "output_tokens": 10,
+          "cache_read_tokens": 0,
+          "cache_write_tokens": 0,
+          "total_tokens": 30,
+          "reasoning_tokens": 0,
+          "retry_count": 0
+        }
+      ],
+      "expected": {
+        "records": 4,
+        "priced_records": 2,
+        "unpriced_records": 2,
+        "input_tokens": 1200,
+        "desktop_raw_input_tokens": 1090,
+        "output_tokens": 222,
+        "cache_read_tokens": 320,
+        "cache_write_tokens": 110,
+        "total_tokens": 1422,
+        "total": 0.00355,
+        "parts": {
+          "non_cache_input": 0.0012,
+          "cache_read": 0.00015,
+          "cache_write": 0.0002,
+          "output": 0.002
+        },
+        "cny_total": 0.025560000000000003,
+        "cny_parts": {
+          "non_cache_input": 0.00864,
+          "cache_read": 0.00108,
+          "cache_write": 0.00144,
+          "output": 0.014400000000000001
+        },
+        "models": [
+          {
+            "model_id": "free-synthetic",
+            "records": 1,
+            "priced_records": 1,
+            "unpriced_records": 0,
+            "input_tokens": 45,
+            "desktop_raw_input_tokens": 40,
+            "output_tokens": 5,
+            "cache_read_tokens": 10,
+            "cache_write_tokens": 5,
+            "total_tokens": 50,
+            "total": 0.0,
+            "parts": {
+              "non_cache_input": 0.0,
+              "cache_read": 0.0,
+              "cache_write": 0.0,
+              "output": 0.0
+            },
+            "cny_total": 0.0,
+            "cny_parts": {
+              "non_cache_input": 0.0,
+              "cache_read": 0.0,
+              "cache_write": 0.0,
+              "output": 0.0
+            },
+            "cost_share": 0.0
+          },
+          {
+            "model_id": "gpt-codex",
+            "records": 1,
+            "priced_records": 1,
+            "unpriced_records": 0,
+            "input_tokens": 1100,
+            "desktop_raw_input_tokens": 1000,
+            "output_tokens": 200,
+            "cache_read_tokens": 300,
+            "cache_write_tokens": 100,
+            "total_tokens": 1300,
+            "total": 0.00355,
+            "parts": {
+              "non_cache_input": 0.0012,
+              "cache_read": 0.00015,
+              "cache_write": 0.0002,
+              "output": 0.002
+            },
+            "cny_total": 0.025560000000000003,
+            "cny_parts": {
+              "non_cache_input": 0.00864,
+              "cache_read": 0.00108,
+              "cache_write": 0.00144,
+              "output": 0.014400000000000001
+            },
+            "cost_share": 1.0
+          },
+          {
+            "model_id": "unknown-model",
+            "records": 1,
+            "priced_records": 0,
+            "unpriced_records": 1,
+            "input_tokens": 20,
+            "desktop_raw_input_tokens": 20,
+            "output_tokens": 10,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
+            "total_tokens": 30,
+            "total": null,
+            "parts": null,
+            "cny_total": null,
+            "cny_parts": null,
+            "cost_share": null
+          }
+        ],
+        "empty_model": {
+          "model_id": "",
+          "cost_share": null,
+          "records": 1,
+          "priced_records": 0,
+          "unpriced_records": 1,
+          "input_tokens": 35,
+          "desktop_raw_input_tokens": 30,
+          "output_tokens": 7,
+          "cache_read_tokens": 10,
+          "cache_write_tokens": 5,
+          "total_tokens": 42,
+          "total": null,
+          "parts": null,
+          "cny_total": null,
+          "cny_parts": null
+        },
+        "days": [
+          {
+            "lane": 0,
+            "records": 1,
+            "priced_records": 1,
+            "unpriced_records": 0,
+            "input_tokens": 1100,
+            "desktop_raw_input_tokens": 1000,
+            "output_tokens": 200,
+            "cache_read_tokens": 300,
+            "cache_write_tokens": 100,
+            "total_tokens": 1300,
+            "total": 0.00355,
+            "parts": {
+              "non_cache_input": 0.0012,
+              "cache_read": 0.00015,
+              "cache_write": 0.0002,
+              "output": 0.002
+            },
+            "cny_total": 0.025560000000000003,
+            "cny_parts": {
+              "non_cache_input": 0.00864,
+              "cache_read": 0.00108,
+              "cache_write": 0.00144,
+              "output": 0.014400000000000001
+            }
+          },
+          {
+            "lane": 1,
+            "records": 3,
+            "priced_records": 1,
+            "unpriced_records": 2,
+            "input_tokens": 100,
+            "desktop_raw_input_tokens": 90,
+            "output_tokens": 22,
+            "cache_read_tokens": 20,
+            "cache_write_tokens": 10,
+            "total_tokens": 122,
+            "total": 0.0,
+            "parts": {
+              "non_cache_input": 0.0,
+              "cache_read": 0.0,
+              "cache_write": 0.0,
+              "output": 0.0
+            },
+            "cny_total": 0.0,
+            "cny_parts": {
+              "non_cache_input": 0.0,
+              "cache_read": 0.0,
+              "cache_write": 0.0,
+              "output": 0.0
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "copilot_events_dedupe_legacy",
+      "sources": [
+        "copilot"
+      ],
+      "rows": [
+        {
+          "lane": 0,
+          "model_id": "gpt-codex",
+          "input_tokens": 1000,
+          "output_tokens": 200,
+          "cache_read_tokens": 300,
+          "cache_write_tokens": 100,
+          "total_tokens": 1500,
+          "reasoning_tokens": 50,
+          "retry_count": 4,
+          "requests": 5,
+          "file": "session-parity",
+          "event_key": "copilot-main"
+        },
+        {
+          "lane": 1,
+          "model_id": "free-synthetic",
+          "input_tokens": 40,
+          "output_tokens": 5,
+          "cache_read_tokens": 10,
+          "cache_write_tokens": 5,
+          "total_tokens": 0,
+          "reasoning_tokens": 3,
+          "retry_count": 2,
+          "requests": 2,
+          "file": "row-1.jsonl",
+          "event_key": "key-1"
+        },
+        {
+          "lane": 1,
+          "model_id": "",
+          "input_tokens": 30,
+          "output_tokens": 7,
+          "cache_read_tokens": 10,
+          "cache_write_tokens": 5,
+          "total_tokens": 60,
+          "reasoning_tokens": 0,
+          "retry_count": 1,
+          "requests": 1,
+          "file": "row-2.jsonl",
+          "event_key": "key-2"
+        },
+        {
+          "lane": 1,
+          "model_id": "unknown-model",
+          "input_tokens": 20,
+          "output_tokens": 10,
+          "cache_read_tokens": 0,
+          "cache_write_tokens": 0,
+          "total_tokens": 30,
+          "reasoning_tokens": 0,
+          "retry_count": 0,
+          "requests": 3,
+          "file": "row-3.jsonl",
+          "event_key": "key-3"
+        },
+        {
+          "lane": 1,
+          "model_id": "copy-model",
+          "input_tokens": 9999,
+          "output_tokens": 999,
+          "cache_read_tokens": 0,
+          "cache_write_tokens": 0,
+          "total_tokens": 10998,
+          "reasoning_tokens": 0,
+          "retry_count": 4,
+          "requests": 99,
+          "file": "a-copy.jsonl",
+          "event_key": "copilot-main"
+        },
+        {
+          "lane": 0,
+          "model_id": "legacy-model",
+          "input_tokens": 9999,
+          "output_tokens": 999,
+          "cache_read_tokens": 0,
+          "cache_write_tokens": 0,
+          "total_tokens": 10998,
+          "reasoning_tokens": 0,
+          "retry_count": 0,
+          "file": "legacy-owner",
+          "event_key": "legacy-main",
+          "requests": 1,
+          "legacy": 1
+        }
+      ],
+      "expected": {
+        "records": 4,
+        "priced_records": 2,
+        "unpriced_records": 2,
+        "input_tokens": 1090,
+        "desktop_raw_input_tokens": 1090,
+        "output_tokens": 222,
+        "cache_read_tokens": 320,
+        "cache_write_tokens": 110,
+        "total_tokens": 1635,
+        "total": 0.00355,
+        "parts": {
+          "non_cache_input": 0.0012,
+          "cache_read": 0.00015,
+          "cache_write": 0.0002,
+          "output": 0.002
+        },
+        "cny_total": 0.025560000000000003,
+        "cny_parts": {
+          "non_cache_input": 0.00864,
+          "cache_read": 0.00108,
+          "cache_write": 0.00144,
+          "output": 0.014400000000000001
+        },
+        "models": [
+          {
+            "model_id": "free-synthetic",
+            "records": 1,
+            "priced_records": 1,
+            "unpriced_records": 0,
+            "input_tokens": 40,
+            "desktop_raw_input_tokens": 40,
+            "output_tokens": 5,
+            "cache_read_tokens": 10,
+            "cache_write_tokens": 5,
+            "total_tokens": 45,
+            "total": 0.0,
+            "parts": {
+              "non_cache_input": 0.0,
+              "cache_read": 0.0,
+              "cache_write": 0.0,
+              "output": 0.0
+            },
+            "cny_total": 0.0,
+            "cny_parts": {
+              "non_cache_input": 0.0,
+              "cache_read": 0.0,
+              "cache_write": 0.0,
+              "output": 0.0
+            },
+            "cost_share": 0.0
+          },
+          {
+            "model_id": "gpt-codex",
+            "records": 1,
+            "priced_records": 1,
+            "unpriced_records": 0,
+            "input_tokens": 1000,
+            "desktop_raw_input_tokens": 1000,
+            "output_tokens": 200,
+            "cache_read_tokens": 300,
+            "cache_write_tokens": 100,
+            "total_tokens": 1500,
+            "total": 0.00355,
+            "parts": {
+              "non_cache_input": 0.0012,
+              "cache_read": 0.00015,
+              "cache_write": 0.0002,
+              "output": 0.002
+            },
+            "cny_total": 0.025560000000000003,
+            "cny_parts": {
+              "non_cache_input": 0.00864,
+              "cache_read": 0.00108,
+              "cache_write": 0.00144,
+              "output": 0.014400000000000001
+            },
+            "cost_share": 1.0
+          },
+          {
+            "model_id": "unknown-model",
+            "records": 1,
+            "priced_records": 0,
+            "unpriced_records": 1,
+            "input_tokens": 20,
+            "desktop_raw_input_tokens": 20,
+            "output_tokens": 10,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
+            "total_tokens": 30,
+            "total": null,
+            "parts": null,
+            "cny_total": null,
+            "cny_parts": null,
+            "cost_share": null
+          }
+        ],
+        "empty_model": {
+          "model_id": "",
+          "cost_share": null,
+          "records": 1,
+          "priced_records": 0,
+          "unpriced_records": 1,
+          "input_tokens": 30,
+          "desktop_raw_input_tokens": 30,
+          "output_tokens": 7,
+          "cache_read_tokens": 10,
+          "cache_write_tokens": 5,
+          "total_tokens": 60,
+          "total": null,
+          "parts": null,
+          "cny_total": null,
+          "cny_parts": null
+        },
+        "days": [
+          {
+            "lane": 0,
+            "records": 1,
+            "priced_records": 1,
+            "unpriced_records": 0,
+            "input_tokens": 1000,
+            "desktop_raw_input_tokens": 1000,
+            "output_tokens": 200,
+            "cache_read_tokens": 300,
+            "cache_write_tokens": 100,
+            "total_tokens": 1500,
+            "total": 0.00355,
+            "parts": {
+              "non_cache_input": 0.0012,
+              "cache_read": 0.00015,
+              "cache_write": 0.0002,
+              "output": 0.002
+            },
+            "cny_total": 0.025560000000000003,
+            "cny_parts": {
+              "non_cache_input": 0.00864,
+              "cache_read": 0.00108,
+              "cache_write": 0.00144,
+              "output": 0.014400000000000001
+            }
+          },
+          {
+            "lane": 1,
+            "records": 3,
+            "priced_records": 1,
+            "unpriced_records": 2,
+            "input_tokens": 90,
+            "desktop_raw_input_tokens": 90,
+            "output_tokens": 22,
+            "cache_read_tokens": 20,
+            "cache_write_tokens": 10,
+            "total_tokens": 135,
+            "total": 0.0,
+            "parts": {
+              "non_cache_input": 0.0,
+              "cache_read": 0.0,
+              "cache_write": 0.0,
+              "output": 0.0
+            },
+            "cny_total": 0.0,
+            "cny_parts": {
+              "non_cache_input": 0.0,
+              "cache_read": 0.0,
+              "cache_write": 0.0,
+              "output": 0.0
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "gemini_events_dedupe",
+      "sources": [
+        "gemini"
+      ],
+      "rows": [
+        {
+          "lane": 0,
+          "model_id": "gpt-codex",
+          "input_tokens": 1000,
+          "output_tokens": 200,
+          "cache_read_tokens": 300,
+          "cache_write_tokens": 0,
+          "total_tokens": 1500,
+          "reasoning_tokens": 50,
+          "retry_count": 4,
+          "file": "owner.jsonl",
+          "event_key": "gemini-main"
+        },
+        {
+          "lane": 1,
+          "model_id": "free-synthetic",
+          "input_tokens": 40,
+          "output_tokens": 5,
+          "cache_read_tokens": 10,
+          "cache_write_tokens": 0,
+          "total_tokens": 0,
+          "reasoning_tokens": 3,
+          "retry_count": 2,
+          "file": "row-1.jsonl",
+          "event_key": "key-1"
+        },
+        {
+          "lane": 1,
+          "model_id": "",
+          "input_tokens": 30,
+          "output_tokens": 7,
+          "cache_read_tokens": 10,
+          "cache_write_tokens": 0,
+          "total_tokens": 60,
+          "reasoning_tokens": 0,
+          "retry_count": 1,
+          "file": "row-2.jsonl",
+          "event_key": "key-2"
+        },
+        {
+          "lane": 1,
+          "model_id": "unknown-model",
+          "input_tokens": 20,
+          "output_tokens": 10,
+          "cache_read_tokens": 0,
+          "cache_write_tokens": 0,
+          "total_tokens": 30,
+          "reasoning_tokens": 0,
+          "retry_count": 0,
+          "file": "row-3.jsonl",
+          "event_key": "key-3"
+        },
+        {
+          "lane": 1,
+          "model_id": "copy-model",
+          "input_tokens": 9999,
+          "output_tokens": 999,
+          "cache_read_tokens": 0,
+          "cache_write_tokens": 0,
+          "total_tokens": 10998,
+          "reasoning_tokens": 0,
+          "retry_count": 4,
+          "file": "a-copy.json",
+          "event_key": "gemini-main"
+        }
+      ],
+      "expected": {
+        "records": 4,
+        "priced_records": 2,
+        "unpriced_records": 2,
+        "input_tokens": 1090,
+        "desktop_raw_input_tokens": 1090,
+        "output_tokens": 222,
+        "cache_read_tokens": 320,
+        "cache_write_tokens": 0,
+        "total_tokens": 1635,
+        "total": 0.00355,
+        "parts": {
+          "non_cache_input": 0.0014,
+          "cache_read": 0.00015,
+          "cache_write": 0.0,
+          "output": 0.002
+        },
+        "cny_total": 0.025560000000000003,
+        "cny_parts": {
+          "non_cache_input": 0.01008,
+          "cache_read": 0.00108,
+          "cache_write": 0.0,
+          "output": 0.014400000000000001
+        },
+        "models": [
+          {
+            "model_id": "free-synthetic",
+            "records": 1,
+            "priced_records": 1,
+            "unpriced_records": 0,
+            "input_tokens": 40,
+            "desktop_raw_input_tokens": 40,
+            "output_tokens": 5,
+            "cache_read_tokens": 10,
+            "cache_write_tokens": 0,
+            "total_tokens": 45,
+            "total": 0.0,
+            "parts": {
+              "non_cache_input": 0.0,
+              "cache_read": 0.0,
+              "cache_write": 0.0,
+              "output": 0.0
+            },
+            "cny_total": 0.0,
+            "cny_parts": {
+              "non_cache_input": 0.0,
+              "cache_read": 0.0,
+              "cache_write": 0.0,
+              "output": 0.0
+            },
+            "cost_share": 0.0
+          },
+          {
+            "model_id": "gpt-codex",
+            "records": 1,
+            "priced_records": 1,
+            "unpriced_records": 0,
+            "input_tokens": 1000,
+            "desktop_raw_input_tokens": 1000,
+            "output_tokens": 200,
+            "cache_read_tokens": 300,
+            "cache_write_tokens": 0,
+            "total_tokens": 1500,
+            "total": 0.00355,
+            "parts": {
+              "non_cache_input": 0.0014,
+              "cache_read": 0.00015,
+              "cache_write": 0.0,
+              "output": 0.002
+            },
+            "cny_total": 0.025560000000000003,
+            "cny_parts": {
+              "non_cache_input": 0.01008,
+              "cache_read": 0.00108,
+              "cache_write": 0.0,
+              "output": 0.014400000000000001
+            },
+            "cost_share": 1.0
+          },
+          {
+            "model_id": "unknown-model",
+            "records": 1,
+            "priced_records": 0,
+            "unpriced_records": 1,
+            "input_tokens": 20,
+            "desktop_raw_input_tokens": 20,
+            "output_tokens": 10,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
+            "total_tokens": 30,
+            "total": null,
+            "parts": null,
+            "cny_total": null,
+            "cny_parts": null,
+            "cost_share": null
+          }
+        ],
+        "empty_model": {
+          "model_id": "",
+          "cost_share": null,
+          "records": 1,
+          "priced_records": 0,
+          "unpriced_records": 1,
+          "input_tokens": 30,
+          "desktop_raw_input_tokens": 30,
+          "output_tokens": 7,
+          "cache_read_tokens": 10,
+          "cache_write_tokens": 0,
+          "total_tokens": 60,
+          "total": null,
+          "parts": null,
+          "cny_total": null,
+          "cny_parts": null
+        },
+        "days": [
+          {
+            "lane": 0,
+            "records": 1,
+            "priced_records": 1,
+            "unpriced_records": 0,
+            "input_tokens": 1000,
+            "desktop_raw_input_tokens": 1000,
+            "output_tokens": 200,
+            "cache_read_tokens": 300,
+            "cache_write_tokens": 0,
+            "total_tokens": 1500,
+            "total": 0.00355,
+            "parts": {
+              "non_cache_input": 0.0014,
+              "cache_read": 0.00015,
+              "cache_write": 0.0,
+              "output": 0.002
+            },
+            "cny_total": 0.025560000000000003,
+            "cny_parts": {
+              "non_cache_input": 0.01008,
+              "cache_read": 0.00108,
+              "cache_write": 0.0,
+              "output": 0.014400000000000001
+            }
+          },
+          {
+            "lane": 1,
+            "records": 3,
+            "priced_records": 1,
+            "unpriced_records": 2,
+            "input_tokens": 90,
+            "desktop_raw_input_tokens": 90,
+            "output_tokens": 22,
+            "cache_read_tokens": 20,
+            "cache_write_tokens": 0,
+            "total_tokens": 135,
+            "total": 0.0,
+            "parts": {
+              "non_cache_input": 0.0,
+              "cache_read": 0.0,
+              "cache_write": 0.0,
+              "output": 0.0
+            },
+            "cny_total": 0.0,
+            "cny_parts": {
+              "non_cache_input": 0.0,
+              "cache_read": 0.0,
+              "cache_write": 0.0,
+              "output": 0.0
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

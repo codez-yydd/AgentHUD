@@ -262,6 +262,21 @@ cargo test --manifest-path crates/agenthud-core/Cargo.toml --offline
 - 输出 JSON：`source`、`currency: "USD"`、`records`、`priced_records`、`unpriced_records`、`total_tokens`、`input_tokens`、`output_tokens`、`cache_read_tokens`、`cache_write_tokens`、已知费用 `total` 与 `parts`（`non_cache_input`、`cache_read`、`cache_write`、`output`）。费用只含已计价记录；与 `cost` 一样，没有任何已计价记录时该费用为 null 而非零；真实零价记录已计价并输出数值 `0`。`--fx RATE` 添加 `fx_rate` 与 `cny`（无已计价记录时总额/分项为 null）；带 `--by-model` 时每组的 `cny` 遵循同一规则，即使总额为 null 也会保留该对象。默认输出绝不包含原始行、模型 ID、会话 ID 或数据库路径；`--by-model` 只在 `models[].model_id` 暴露原始模型 ID，仍不包含原始行、会话 ID 或路径。失败时不打印半份 JSON。
 - `agenthud-core` 默认的 `cli` feature 启用 CLI 的可选 bundled-`rusqlite` 及与桌面一致的 `chrono`（clock）依赖。仅用库的调用方（包括桌面端 path 依赖）会关闭默认 features；价格与共享 Token 纯函数仍不依赖 SQLite 或 chrono。
 
+### 九来源对账测试
+
+默认离线测试使用同一份合成共享夹具（[JSON](crates/agenthud-core/fixtures/usage_reconciliation.json)、[建库/插入助手](crates/agenthud-core/tests/support/usage_reconciliation.rs)）对账九个用量来源。core 集成测试为每个来源启动真实 `agenthud-cli usage` 进程；桌面 `request_logs` 测试在相同的逐来源 SQLite 结构上运行真实的汇总、模型、日趋势与模型日趋势查询。静态预期合并为五个不同分组并列出适用来源（`zcode`/`codex`/`dsh`、`claude`/`kimi`、`opencode`/`minimaxcode`、Copilot events、Gemini events），同时每个来源仍单独创建自己的数据库和 schema。
+
+断言覆盖记录数、总量、输出/缓存读写、无重复无遗漏的模型集合、每个 fixture 时间戳按系统时区推导的本地日期键、费用分项与 CNY、零价/缺价模型、Copilot legacy/去重、Gemini 去重、ZCode 主库索引、默认隐私与源文件字节不变。有意差异被明确核对：桌面查询保留原始 input，CLI 输出 prompt-side input；桌面模型列表/趋势过滤空模型名，CLI 保留 `""` 桶；Copilot `usage_total` 保留 legacy 行，而桌面 `request_logs` 与 CLI 都排除它们。测试仅使用合成数据，不读取真实用户数据库。
+
+```sh
+cargo test --manifest-path crates/agenthud-core/Cargo.toml --offline --test cli usage_nine_sources_reconcile_shared_fixture_with_desktop_contract -- --exact
+cargo test --manifest-path src-tauri/Cargo.toml --offline request_logs::tests::nine_source_shared_fixture_matches_request_logs_summary_models_and_trends -- --exact
+cargo test --manifest-path crates/agenthud-core/Cargo.toml --offline
+cargo test --manifest-path crates/agenthud-core/Cargo.toml --offline --no-default-features --lib
+```
+
+两项对账测试不依赖固定日期标签：可用 `TZ=UTC`、`TZ=America/Los_Angeles`、`TZ=America/New_York`、`TZ=Europe/Berlin`、`TZ=Asia/Kolkata` 与 `TZ=Pacific/Kiritimati` 运行，核对系统时区对应的本地日期键。
+
 ## 从源码构建
 
 桌面端使用 Tauri 2、Rust、React 19、TypeScript、Vite 7、Tailwind CSS 4 和 SQLite。准备 Node.js 20.19+（20.x）或 22.12+、npm、Rust stable 以及 [Tauri 系统依赖](https://v2.tauri.app/start/prerequisites/)。在仓库根目录执行以下命令。

@@ -37,6 +37,11 @@ use std::path::PathBuf;
 
 mod island_usage;
 
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../crates/agenthud-core/tests/support/usage_reconciliation.rs"]
+mod usage_reconciliation;
+
 /// 全部来源（顺序即默认归并的稳定次序，同毫秒按此升序）。pub(crate)：
 /// model_speed（速度页多源聚合）与本模块共用同一份来源清单。
 pub(crate) const SOURCES: [&str; 9] = [
@@ -7036,6 +7041,396 @@ mod tests {
                 let modes = query_codex_modes(&conn, 0, i64::MAX).unwrap();
                 assert_eq!(modes.requests, trend_requests, "{name}");
                 assert_eq!(modes.total_tokens, trend_total, "{name}");
+            }
+        }
+    }
+
+    /// 九来源共享合成 fixture：桌面真实 SQL 聚合（模型、日趋势、模型日趋势、汇总）
+    /// 与 CLI 独立静态预期逐项对账。桌面 raw input 与 CLI prompt-side 的差异、
+    /// 空模型过滤差异、Copilot legacy 仅被 usage_total 包含的差异均显式核对。
+    #[test]
+    fn nine_source_shared_fixture_matches_request_logs_summary_models_and_trends() {
+        let fixture = usage_reconciliation::fixture();
+        let pricing: crate::pricing::PricingConfig = serde_json::from_str(include_str!(
+            "../../crates/agenthud-core/fixtures/pricing.json"
+        ))
+        .unwrap();
+        let usd = &pricing.usd;
+        let fx = fixture["fx_rate"].as_f64().unwrap();
+        let day_keys = [
+            usage_reconciliation::local_day_key(fixture["day1_ms"].as_i64().unwrap()),
+            usage_reconciliation::local_day_key(fixture["day2_ms"].as_i64().unwrap()),
+        ];
+        assert_ne!(
+            day_keys[0], day_keys[1],
+            "day lanes must be distinct local dates"
+        );
+        assert_eq!(fixture["groups"].as_array().unwrap().len(), 5);
+
+        for source in usage_reconciliation::SOURCES {
+            let group = usage_reconciliation::group_for_source(&fixture, source);
+            let expected = &group["expected"];
+            let conn = Connection::open_in_memory().unwrap();
+            usage_reconciliation::create_source_db(&conn, &fixture, source);
+            let from = 0_i64;
+            let to = i64::MAX;
+
+            // 桌面汇总与 CLI top scope 对账；唯一有意的输入口径差异是
+            // desktop raw input vs CLI prompt-side input。
+            let totals = query_source_totals(&conn, source, from, to, None).unwrap();
+            assert_eq!(
+                totals.requests,
+                expected["records"].as_i64().unwrap(),
+                "{source}: desktop requests"
+            );
+            assert_eq!(
+                totals.input_tokens,
+                expected["desktop_raw_input_tokens"].as_i64().unwrap(),
+                "{source}: desktop raw input (intentional difference from CLI prompt)"
+            );
+            assert_eq!(
+                totals.output_tokens,
+                expected["output_tokens"].as_i64().unwrap(),
+                "{source}: desktop output"
+            );
+            assert_eq!(
+                totals.cache_read_tokens,
+                expected["cache_read_tokens"].as_i64().unwrap(),
+                "{source}: desktop cache read"
+            );
+            assert_eq!(
+                totals.cache_write_tokens,
+                expected["cache_write_tokens"].as_i64().unwrap(),
+                "{source}: desktop cache write"
+            );
+            assert_eq!(
+                totals.total_tokens,
+                expected["total_tokens"].as_i64().unwrap(),
+                "{source}: desktop total tokens"
+            );
+            let summary = merge_summaries(&[(source, totals)], usd, fx);
+            assert_eq!(
+                summary.requests,
+                expected["records"].as_i64().unwrap(),
+                "{source}: summary requests"
+            );
+            assert_eq!(
+                summary.input_tokens,
+                expected["desktop_raw_input_tokens"].as_i64().unwrap(),
+                "{source}: summary raw input"
+            );
+            assert_eq!(
+                summary.output_tokens,
+                expected["output_tokens"].as_i64().unwrap(),
+                "{source}: summary output"
+            );
+            assert_eq!(
+                summary.cache_read_tokens,
+                expected["cache_read_tokens"].as_i64().unwrap(),
+                "{source}: summary cache read"
+            );
+            assert_eq!(
+                summary.cache_write_tokens,
+                expected["cache_write_tokens"].as_i64().unwrap(),
+                "{source}: summary cache write"
+            );
+            assert_eq!(
+                summary.total_tokens,
+                expected["total_tokens"].as_i64().unwrap(),
+                "{source}: summary total"
+            );
+            parity_close(summary.cost_usd, expected["total"].as_f64().unwrap());
+            parity_close(summary.cost_cny, expected["cny_total"].as_f64().unwrap());
+
+            // 模型列表：真实桌面查询过滤空模型名；映射后核对集合完全一致，防重复/遗漏。
+            let (rows, _, _) = query_source_model_usage(&conn, source, from, to, usd, fx).unwrap();
+            let expected_models = expected["models"].as_array().unwrap();
+            let expected_by_id: std::collections::BTreeMap<&str, &serde_json::Value> =
+                expected_models
+                    .iter()
+                    .map(|model| (model["model_id"].as_str().unwrap(), model))
+                    .collect();
+            assert_eq!(
+                expected_by_id.len(),
+                expected_models.len(),
+                "{source}: duplicate expected model records"
+            );
+            assert_eq!(
+                rows.len(),
+                expected_by_id.len(),
+                "{source}: desktop model rows vs expected set"
+            );
+            let mut seen_models = std::collections::BTreeSet::new();
+            for row in &rows {
+                assert_eq!(row.source, source);
+                assert!(
+                    !row.model_id.is_empty(),
+                    "{source}: desktop leaked empty model"
+                );
+                assert!(
+                    seen_models.insert(row.model_id.as_str()),
+                    "{source}: duplicate desktop model row {}",
+                    row.model_id
+                );
+                let model = expected_by_id
+                    .get(row.model_id.as_str())
+                    .unwrap_or_else(|| {
+                        panic!("{source}: unexpected desktop model {}", row.model_id)
+                    });
+                assert_eq!(row.requests, model["records"].as_i64().unwrap(), "{source}");
+                assert_eq!(
+                    row.input_tokens,
+                    model["desktop_raw_input_tokens"].as_i64().unwrap(),
+                    "{source}/{}: desktop raw input",
+                    row.model_id
+                );
+                assert_eq!(row.output_tokens, model["output_tokens"].as_i64().unwrap());
+                assert_eq!(
+                    row.cache_read_tokens,
+                    model["cache_read_tokens"].as_i64().unwrap()
+                );
+                assert_eq!(
+                    row.cache_write_tokens,
+                    model["cache_write_tokens"].as_i64().unwrap()
+                );
+                assert_eq!(row.total_tokens, model["total_tokens"].as_i64().unwrap());
+                assert_eq!(
+                    row.has_price,
+                    model["total"].is_number(),
+                    "{source}/{}: has_price",
+                    row.model_id
+                );
+                match model["total"].as_f64() {
+                    Some(total) => {
+                        parity_close(row.cost_usd, total);
+                        parity_close(row.cost_cny, model["cny_total"].as_f64().unwrap());
+                    }
+                    None => {
+                        assert_eq!(
+                            row.cost_usd, 0.0,
+                            "{source}/{}: unpriced cost",
+                            row.model_id
+                        );
+                        assert_eq!(row.cost_cny, 0.0, "{source}/{}: unpriced cny", row.model_id);
+                    }
+                }
+                let denominator = if matches!(source, "claude" | "kimi") {
+                    row.input_tokens + row.cache_read_tokens + row.cache_write_tokens
+                } else {
+                    row.input_tokens
+                };
+                match row.cache_hit_rate {
+                    Some(rate) => {
+                        assert!(denominator > 0, "{source}: hit denominator");
+                        parity_close(rate, row.cache_read_tokens as f64 / denominator as f64);
+                    }
+                    None => assert_eq!(denominator, 0, "{source}: expected zero denominator"),
+                }
+            }
+            for model_id in expected_by_id.keys() {
+                assert!(
+                    seen_models.contains(model_id),
+                    "{source}: desktop omitted model {model_id}"
+                );
+            }
+            assert_eq!(seen_models.len(), expected_by_id.len());
+
+            // 模型筛选清单也排除空模型，计数必须与静态预期一致。
+            let counts = query_source_models_at(&conn, from, to).unwrap();
+            let count_map: std::collections::BTreeMap<&str, i64> = counts
+                .iter()
+                .map(|item| (item.model_id.as_str(), item.count))
+                .collect();
+            assert_eq!(
+                count_map.len(),
+                counts.len(),
+                "{source}: duplicate model counts"
+            );
+            assert_eq!(
+                count_map.len(),
+                expected_by_id.len(),
+                "{source}: model count set"
+            );
+            for (model_id, model) in &expected_by_id {
+                assert_eq!(
+                    count_map.get(model_id).copied(),
+                    Some(model["records"].as_i64().unwrap()),
+                    "{source}: model count for {model_id}"
+                );
+                assert!(!model_id.is_empty());
+            }
+
+            // 日趋势：实际桶键必须对应当前系统时区下每个 fixture 时间戳的本地日期。
+            let bucket_expr = trend_bucket_expr("day").unwrap();
+            let trend = query_source_trend(&conn, source, from, to, bucket_expr, usd).unwrap();
+            let expected_days = expected["days"].as_array().unwrap();
+            assert_eq!(
+                trend.len(),
+                expected_days.len(),
+                "{source}: trend bucket count"
+            );
+            let trend_by_key: std::collections::BTreeMap<&str, &UsageTrendBucket> = trend
+                .iter()
+                .map(|item| (item.bucket.as_str(), item))
+                .collect();
+            assert_eq!(
+                trend_by_key.len(),
+                trend.len(),
+                "{source}: duplicate trend buckets"
+            );
+            for day in expected_days {
+                let lane = day["lane"].as_u64().unwrap() as usize;
+                let key = day_keys.get(lane).unwrap();
+                let item = trend_by_key
+                    .get(key.as_str())
+                    .unwrap_or_else(|| panic!("{source}: no trend bucket for lane {lane} ({key})"));
+                assert_eq!(item.requests, day["records"].as_i64().unwrap());
+                assert_eq!(
+                    item.input_tokens,
+                    day["desktop_raw_input_tokens"].as_i64().unwrap(),
+                    "{source}: daily raw input"
+                );
+                assert_eq!(item.output_tokens, day["output_tokens"].as_i64().unwrap());
+                assert_eq!(
+                    item.cache_read_tokens,
+                    day["cache_read_tokens"].as_i64().unwrap()
+                );
+                assert_eq!(
+                    item.cache_write_tokens,
+                    day["cache_write_tokens"].as_i64().unwrap()
+                );
+                assert_eq!(item.total_tokens, day["total_tokens"].as_i64().unwrap());
+                parity_close(item.cost_usd, day["total"].as_f64().unwrap());
+                // query_source_trend returns single-source USD only; the overview
+                // layer assigns cost_cny = cost_usd * fx after merging sources.
+                assert_eq!(
+                    item.cost_cny, 0.0,
+                    "{source}: raw trend cny before overview"
+                );
+                parity_close(item.cost_usd * fx, day["cny_total"].as_f64().unwrap());
+            }
+
+            // 模型×日趋势过滤空模型名；从静态日预期减去唯一的空模型静态预期。
+            let empty_rows: Vec<_> = usage_reconciliation::group_rows(group)
+                .iter()
+                .filter(|row| row["model_id"].as_str() == Some(""))
+                .collect();
+            assert_eq!(empty_rows.len(), 1, "{source}: one empty-model raw row");
+            let empty_lane = empty_rows[0]["lane"].as_u64().unwrap() as usize;
+            let empty = &expected["empty_model"];
+            let model_trend =
+                query_source_model_usage_trend(&conn, source, from, to, bucket_expr, usd).unwrap();
+            assert_eq!(model_trend.len(), expected_days.len());
+            assert_eq!(
+                model_trend
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<std::collections::BTreeSet<_>>(),
+                day_keys.iter().map(String::as_str).collect(),
+                "{source}: model trend date keys"
+            );
+            for day in expected_days {
+                let lane = day["lane"].as_u64().unwrap() as usize;
+                let item = model_trend
+                    .get(&day_keys[lane])
+                    .unwrap_or_else(|| panic!("{source}: missing model trend lane {lane}"));
+                let subtract_empty = lane == empty_lane;
+                let expected_requests = day["records"].as_i64().unwrap()
+                    - if subtract_empty {
+                        empty["records"].as_i64().unwrap()
+                    } else {
+                        0
+                    };
+                let expected_raw_input = day["desktop_raw_input_tokens"].as_i64().unwrap()
+                    - if subtract_empty {
+                        empty["desktop_raw_input_tokens"].as_i64().unwrap()
+                    } else {
+                        0
+                    };
+                let expected_output = day["output_tokens"].as_i64().unwrap()
+                    - if subtract_empty {
+                        empty["output_tokens"].as_i64().unwrap()
+                    } else {
+                        0
+                    };
+                let expected_read = day["cache_read_tokens"].as_i64().unwrap()
+                    - if subtract_empty {
+                        empty["cache_read_tokens"].as_i64().unwrap()
+                    } else {
+                        0
+                    };
+                let expected_write = day["cache_write_tokens"].as_i64().unwrap()
+                    - if subtract_empty {
+                        empty["cache_write_tokens"].as_i64().unwrap()
+                    } else {
+                        0
+                    };
+                let expected_total = day["total_tokens"].as_i64().unwrap()
+                    - if subtract_empty {
+                        empty["total_tokens"].as_i64().unwrap()
+                    } else {
+                        0
+                    };
+                assert_eq!(
+                    item.requests, expected_requests,
+                    "{source}: model trend requests"
+                );
+                assert_eq!(
+                    item.input_tokens, expected_raw_input,
+                    "{source}: model trend input"
+                );
+                assert_eq!(
+                    item.output_tokens, expected_output,
+                    "{source}: model trend output"
+                );
+                assert_eq!(
+                    item.cache_read_tokens, expected_read,
+                    "{source}: model trend cache read"
+                );
+                assert_eq!(
+                    item.cache_write_tokens, expected_write,
+                    "{source}: model trend cache write"
+                );
+                assert_eq!(
+                    item.total_tokens, expected_total,
+                    "{source}: model trend total tokens"
+                );
+                parity_close(item.cost_usd, day["total"].as_f64().unwrap());
+            }
+
+            // 显式核对事件 source 的镜像/去重/legacy 有意差异：
+            // request_logs 与 CLI 都读过滤后的 model_usage；usage_total 仍包含 Copilot legacy。
+            if matches!(source, "copilot" | "gemini") {
+                let raw_events: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+                    .unwrap();
+                let model_rows: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM model_usage", [], |row| row.get(0))
+                    .unwrap();
+                assert_eq!(
+                    raw_events as usize,
+                    usage_reconciliation::group_rows(group).len(),
+                    "{source}: raw fixture rows"
+                );
+                assert_eq!(
+                    model_rows,
+                    expected["records"].as_i64().unwrap(),
+                    "{source}: filtered model_usage rows"
+                );
+                assert!(
+                    raw_events > model_rows,
+                    "{source}: dedupe/filter must remove rows"
+                );
+                if source == "copilot" {
+                    let total_rows: i64 = conn
+                        .query_row("SELECT COUNT(*) FROM usage_total", [], |row| row.get(0))
+                        .unwrap();
+                    assert_eq!(
+                        total_rows,
+                        model_rows + 1,
+                        "copilot usage_total includes the legacy row excluded from model_usage/CLI"
+                    );
+                }
             }
         }
     }

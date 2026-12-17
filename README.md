@@ -262,6 +262,21 @@ cargo test --manifest-path crates/agenthud-core/Cargo.toml --offline
 - Output JSON: `source`, `currency: "USD"`, `records`, `priced_records`, `unpriced_records`, `total_tokens`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, known-cost `total` and `parts` (`non_cache_input`, `cache_read`, `cache_write`, `output`). Costs cover priced records only and, as with `cost`, are null when no record is priced—never zero; a real zero-price record is priced and yields numeric `0`. `--fx RATE` adds `fx_rate` and `cny` (null totals/parts when no record is priced); with `--by-model`, each group's `cny` follows the same rule and is present even when its totals are null. Default output never includes raw rows, model IDs, session IDs or database paths; `--by-model` exposes only the original model IDs in `models[].model_id` and still no raw rows, session IDs or paths. Failures print no partial JSON.
 - `agenthud-core`'s default `cli` feature enables the CLI's optional bundled-`rusqlite` and desktop-matching `chrono` (clock) dependencies. Library-only consumers (including the desktop path dependency) disable default features; the pricing and shared Token helpers remain pure calculation with no SQLite or chrono requirement.
 
+### Nine-source reconciliation tests
+
+Default offline tests reconcile all nine usage sources against one shared synthetic fixture ([JSON](crates/agenthud-core/fixtures/usage_reconciliation.json), [schema/insert helper](crates/agenthud-core/tests/support/usage_reconciliation.rs)). The core integration test spawns the real `agenthud-cli usage` process for each source; the desktop `request_logs` test runs its actual summary, model, day-trend and model-day-trend queries against the same per-source SQLite schemas. Five distinct expected groups list their applicable sources (`zcode`/`codex`/`dsh`, `claude`/`kimi`, `opencode`/`minimaxcode`, Copilot events, Gemini events), while every source still gets its own database and schema.
+
+Assertions cover records, totals, output/cache read/write, model sets without duplicates or omissions, timezone-derived local date keys for every fixture timestamp, cost parts and CNY, zero/unknown pricing, Copilot legacy/dedupe, Gemini dedupe, ZCode main indexes, default privacy and unchanged source bytes. Intentional differences are explicit: desktop queries keep raw input while the CLI reports prompt-side input; desktop model lists/trends filter the empty model name while the CLI keeps its `""` bucket; Copilot `usage_total` retains legacy rows while both desktop `request_logs` and the CLI exclude them. Tests use synthetic data only and never read real user databases.
+
+```sh
+cargo test --manifest-path crates/agenthud-core/Cargo.toml --offline --test cli usage_nine_sources_reconcile_shared_fixture_with_desktop_contract -- --exact
+cargo test --manifest-path src-tauri/Cargo.toml --offline request_logs::tests::nine_source_shared_fixture_matches_request_logs_summary_models_and_trends -- --exact
+cargo test --manifest-path crates/agenthud-core/Cargo.toml --offline
+cargo test --manifest-path crates/agenthud-core/Cargo.toml --offline --no-default-features --lib
+```
+
+The two reconciliation tests are timezone-independent of fixed labels: run them with `TZ=UTC`, `TZ=America/Los_Angeles`, `TZ=America/New_York`, `TZ=Europe/Berlin`, `TZ=Asia/Kolkata` and `TZ=Pacific/Kiritimati` to verify local date keys.
+
 ## Build from source
 
 The desktop app uses Tauri 2, Rust, React 19, TypeScript, Vite 7, Tailwind CSS 4 and SQLite. Install Node.js 20.19+ on the 20.x line or 22.12+, npm, stable Rust and the [Tauri system dependencies](https://v2.tauri.app/start/prerequisites/). From the repository root, run the following commands.
