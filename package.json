@@ -21,7 +21,8 @@
     "tauri": "tauri",
     "test:report-cache": "node scripts/report-cache-comparison-tests.mjs",
     "test:report-outcomes": "node scripts/report-request-outcomes-tests.mjs",
-    "test:report-weekly": "node scripts/report-weekly-tests.mjs"
+    "test:report-weekly": "node scripts/report-weekly-tests.mjs",
+    "test:reports": "node scripts/report-cache-comparison-tests.mjs && node scripts/report-request-outcomes-tests.mjs && node scripts/report-weekly-tests.mjs && node scripts/report-pipeline-tests.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "2.11.1",

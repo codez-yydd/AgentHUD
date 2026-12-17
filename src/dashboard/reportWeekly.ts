@@ -18,6 +18,7 @@ import {
   formatCacheHitRate,
   formatExactCount,
   formatLocalDate,
+  periodIsUsable,
   reportComparisonPeriod,
   roundedDelta,
   selectCacheComparisonRows,
@@ -28,6 +29,7 @@ import {
   outcomeNotes,
   requestOutcomeCostIsPartial,
   requestOutcomeCostText,
+  selectRequestOutcomeRows,
 } from "./reportRequestOutcomes";
 
 /** 与后端 CACHE_HIT_COMPARISON_SOURCES 对齐的固定显示名白名单。 */
@@ -109,7 +111,8 @@ function cachePeriodDetails(
   const read = cacheMetricText(period.cache_read_tokens, locale);
   const denom = cacheMetricText(period.denominator_tokens, locale);
   return [
-    formatCacheHitRate(period.cache_hit_rate),
+    // 与缓存卡一致：status 不可用时即使旧响应残留命中率也不能展示数字。
+    formatCacheHitRate(periodIsUsable(period) ? period.cache_hit_rate : null),
     t("report.cacheCompare.sample", {
       known: formatExactCount(period.known_samples, locale),
       requests: formatExactCount(period.requests, locale),
@@ -239,7 +242,8 @@ function outcomeLine(
   if (
     !outcome.cost_error &&
     outcome.related_requests !== null &&
-    outcome.related_requests > 0
+    outcome.related_requests > 0 &&
+    outcome.related_unpriced_requests > 0
   ) {
     coverage = ` (${t("report.requestOutcomes.pricedCoverage", {
       priced: formatExactCount(outcome.related_priced_requests, locale),
@@ -302,12 +306,22 @@ export function buildWeeklyReportMarkdown({
   t,
 }: WeeklyReportBuildInput): string {
   const scope = weeklyReportScope(agentVisibility, agentScope);
-  const selection = selectCacheComparisonRows(data, {
+  const cacheSelection = selectCacheComparisonRows(data, {
     agentVisibility,
     agentScope,
     cursorInReport: false,
   });
-  const rows = selection.rows.filter((row) =>
+  // Cache and outcome views share visibility/scope but not the cache no_data
+  // filter: a cache-no-data row can still carry valid failure/retry counts.
+  const outcomeSelection = selectRequestOutcomeRows(data, {
+    agentVisibility,
+    agentScope,
+    cursorInReport: false,
+  });
+  const cacheRows = cacheSelection.rows.filter((row) =>
+    scope.allowedSources.includes(row.source)
+  );
+  const outcomeRows = outcomeSelection.rows.filter((row) =>
     scope.allowedSources.includes(row.source)
   );
   const lines: string[] = [
@@ -334,15 +348,15 @@ export function buildWeeklyReportMarkdown({
     "",
     `## ${t("report.cacheCompare.title")}`,
     "",
-    ...cacheRowsMarkdown(rows, locale, t),
+    ...cacheRowsMarkdown(cacheRows, locale, t),
     "",
     `## ${t("report.weekly.md.outcomesTitle")}`,
     "",
     t("report.weekly.md.outcomesCurrentOnly"),
     "",
-    ...(rows.length === 0
+    ...(outcomeRows.length === 0
       ? [`- ${t("report.requestOutcomes.empty")}`]
-      : rows.flatMap((row) => outcomeLine(row, currency, locale, t))),
+      : outcomeRows.flatMap((row) => outcomeLine(row, currency, locale, t))),
     "",
     t("report.requestOutcomes.footnote"),
     "",

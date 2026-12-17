@@ -305,6 +305,7 @@ npm run tauri dev
 | `npm run dev` | Start the frontend and preview the island with sample data at `http://localhost:1420/island.html` |
 | `npm run build` / `npm run preview` | Type-check and build the frontend / preview the result |
 | `npm run test:subscriptions` | Validate synthetic quota samples and test subscription UI logic |
+| `npm run test:reports` | Run the cache-card, outcome-card, weekly Markdown and cross-surface report regressions on synthetic data |
 | `npm run test:speed` | Check speed calculations |
 | `npm run tauri build` | Build installers for the current platform in `src-tauri/target/release/bundle/` |
 

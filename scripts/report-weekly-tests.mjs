@@ -1,10 +1,19 @@
 // Offline regression tests for the sanitized fixed-range weekly report.
 // Uses synthetic aggregates only (no real DBs/session logs, no network/IPC).
 import assert from "node:assert/strict";
-import { createElement, createRef } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
+import { createRef } from "react";
 import { createServer } from "vite";
 import { desktopSsrServerConfig } from "./desktop-ssr-loader.mjs";
+import {
+  REPORT_TEST_ALL_VISIBLE as allVisible,
+  createRenderer,
+  createTranslator,
+  decodeHtml,
+  makeHit as hit,
+  makeOutcome as outcome,
+  makeSource as source,
+  withTz,
+} from "./report-test-helpers.mjs";
 
 const server = await createServer(desktopSsrServerConfig);
 try {
@@ -18,28 +27,9 @@ try {
   const { zh } = await server.ssrLoadModule("/src/i18n/zh.ts");
   const { en } = await server.ssrLoadModule("/src/i18n/en.ts");
   const dicts = { zh, en };
-  const makeT = (locale) => (key, vars) => {
-    const template = dicts[locale][key];
-    assert.ok(typeof template === "string", `missing ${locale} key ${key}`);
-    return vars
-      ? template.replace(/\{(\w+)\}/g, (raw, name) =>
-          name in vars ? String(vars[name]) : raw
-        )
-      : template;
-  };
+  const makeT = createTranslator(dicts);
   const tZh = makeT("zh");
   const tEn = makeT("en");
-
-  function withTz(zone, fn) {
-    const saved = process.env.TZ;
-    process.env.TZ = zone;
-    try {
-      return fn();
-    } finally {
-      if (saved === undefined) delete process.env.TZ;
-      else process.env.TZ = saved;
-    }
-  }
 
   // ===== Fixed local-calendar period, DST and previous seven days =====
   withTz("America/New_York", () => {
@@ -88,61 +78,6 @@ try {
   );
 
   // ===== Synthetic aggregate (backend-shaped) =====
-  const allVisible = {
-    zai: true,
-    codex: true,
-    claude: true,
-    kimi: true,
-    dsh: true,
-    opencodego: true,
-    minimax: true,
-    cursor: true,
-  };
-  const hit = (rate, opts = {}) => ({
-    requests: opts.requests ?? 20,
-    known_samples: opts.known_samples ?? opts.known ?? opts.requests ?? 20,
-    cache_read_tokens:
-      opts.read !== undefined ? opts.read : rate === null ? null : Math.round((rate ?? 0) * 100),
-    denominator_tokens:
-      opts.denom !== undefined ? opts.denom : rate === null ? null : 100,
-    cache_hit_rate: rate,
-    status: opts.status ?? "ok",
-    missing_fields: opts.missing ?? [],
-    invalid_rows: opts.invalid ?? 0,
-  });
-  const source = (name, basis, status, current, previous, delta = null, extra = {}) => ({
-    source: name,
-    basis,
-    current,
-    previous,
-    delta_percentage_points: delta,
-    status,
-    earliest_ms: new Date(2026, 1, 20).getTime(),
-    history_insufficient: false,
-    ...extra,
-  });
-  const outcome = (overrides = {}) => ({
-    status: "ok",
-    requests: 0,
-    failed_requests: 0,
-    cancelled_requests: 0,
-    retry_requests: 0,
-    retry_attempts: 0,
-    related_requests: 0,
-    related_cost_usd: 0,
-    related_cost_cny: 0,
-    related_priced_requests: 0,
-    related_unpriced_requests: 0,
-    related_invalid_token_rows: 0,
-    cost_error: false,
-    related_partial: false,
-    status_missing: false,
-    retry_missing: false,
-    status_unknown_rows: 0,
-    retry_unknown_rows: 0,
-    ...overrides,
-  });
-
   const zcode = outcome({
     requests: 20,
     failed_requests: 2,
@@ -338,7 +273,8 @@ try {
   assert.ok(zline.includes("含重试请求数: 3"));
   assert.ok(zline.includes("记录的重试次数: 4"));
   assert.ok(zline.includes("相关请求（去重）: 5"));
-  assert.ok(zline.includes("相关请求估算费用: $1.23 (已计价 5/5 条)"));
+  assert.ok(zline.includes("相关请求估算费用: $1.23"));
+  assert.equal(zline.includes("已计价"), false);
 
   const cline = segment(md, "Codex");
   assert.ok(cline.includes("失败: 1*"));
@@ -349,7 +285,8 @@ try {
   assert.ok(cline.includes("部分相关请求缺价或 Token 数据不完整，费用仅含已计价部分。"));
 
   const zeroLine = segment(md, "Claude");
-  assert.ok(zeroLine.includes("相关请求估算费用: $0.00 (已计价 1/1 条)"));
+  assert.ok(zeroLine.includes("相关请求估算费用: $0.00"));
+  assert.equal(zeroLine.includes("已计价"), false);
   assert.equal(/缺价|无法估算/.test(zeroLine), false);
 
   const missingLine = segment(md, "Kimi Code");
@@ -510,31 +447,7 @@ try {
   assert.equal(weekly.weeklyReportActionIsCurrent(4, 4, "preview-a", "preview-b"), false);
 
   // ===== SSR preview exactly renders the same Markdown; entry is manual only =====
-  const renderWithLocale = (locale, component, props) => {
-    const previous = globalThis.localStorage;
-    const values = new Map([["zbar-locale", locale]]);
-    globalThis.localStorage = {
-      getItem: (key) => values.get(String(key)) ?? null,
-      setItem: (key, value) => values.set(String(key), String(value)),
-      removeItem: (key) => values.delete(String(key)),
-    };
-    try {
-      return renderToStaticMarkup(
-        createElement(I18nProvider, null, createElement(component, props))
-      );
-    } finally {
-      if (previous === undefined) delete globalThis.localStorage;
-      else globalThis.localStorage = previous;
-    }
-  };
-  const decodeHtml = (text) =>
-    text
-      .replace(/<!--[\s\S]*?-->/g, "")
-      .replace(/&lt;/g, "<")
-      .replace(/&gt;/g, ">")
-      .replace(/&quot;/g, '"')
-      .replace(/&#x27;/g, "'")
-      .replace(/&amp;/g, "&");
+  const renderWithLocale = createRenderer(I18nProvider);
   const scope = weekly.weeklyReportScope(allVisible, "all");
   const dialogProps = {
     period,

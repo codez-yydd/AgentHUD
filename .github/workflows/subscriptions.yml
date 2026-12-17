@@ -27,6 +27,7 @@ jobs:
       - run: npm run test:remote-isolation
       - run: npm run test:subscriptions
       - run: npm run test:tasks
+      - run: npm run test:reports
       - run: npm run build
       - name: Check iOS quota grouping and account selection
         run: |
@@ -57,6 +58,7 @@ jobs:
             island::notify::tasks:: island::notify::wechat:: island::notify::tests::reminder_targets_are_private \
             island::tests::notify_module_lists_are_normalized main_window::tests:: \
             request_logs::tests::pre_query_import request_logs::tests::only_registered_sync_sources \
+            request_logs::tests::cache_hit_comparison request_logs::tests::request_outcome \
             codex::login:: cli_usage_only cli_quota:: codex_quota_without_logs fixed_30d_live_and_scoped_cache \
             hud_bar::tests::hud_first_frame sync::tests::extended_quota_ \
             sync::tests::personal_cursor_waits_for_an_acknowledgement_from_a_capable_server \

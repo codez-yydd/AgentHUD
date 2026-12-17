@@ -305,6 +305,7 @@ npm run tauri dev
 | `npm run dev` | 启动前端，在 `http://localhost:1420/island.html` 预览带演示数据的灵动岛 |
 | `npm run build` / `npm run preview` | 类型检查并构建前端 / 预览构建结果 |
 | `npm run test:subscriptions` | 校验额度模拟样本和前端订阅逻辑 |
+| `npm run test:reports` | 用脱敏合成数据校验缓存卡、失败重试卡、周报 Markdown 和跨界面一致性 |
 | `npm run test:speed` | 验证速度统计 |
 | `npm run tauri build` | 构建当前平台安装包，输出到 `src-tauri/target/release/bundle/` |
 

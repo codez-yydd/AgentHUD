@@ -123,6 +123,12 @@ export interface CacheComparisonSelectionOptions {
   agentScope: string;
   /** 当前报告是否包含 Cursor 数据；有则明确显示它不参与本对账。 */
   cursorInReport: boolean;
+  /**
+   * Outcome-only views pass true: a source whose cache-hit comparison has no
+   * data may still have useful status/retry aggregates. Cache-hit cards keep
+   * the default (false) and continue to hide no_data rows.
+   */
+  includeCacheNoData?: boolean;
 }
 
 export interface CacheComparisonSelection {
@@ -155,7 +161,7 @@ export function selectCacheComparisonRows(
     if (!agentId) continue;
     if (options.agentVisibility[agentId] !== true) continue;
     if (scope !== "all" && scope !== agentId) continue;
-    if (item.status === "no_data") continue;
+    if (item.status === "no_data" && !options.includeCacheNoData) continue;
     rows.push(item);
   }
   rows.sort(

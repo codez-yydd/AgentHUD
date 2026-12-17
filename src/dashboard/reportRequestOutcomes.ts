@@ -74,17 +74,26 @@ export interface RequestOutcomeSelection {
 }
 
 /**
- * 与缓存对比共用同一来源可见性/Agent 筛选与 Cursor 可用性判断；仅对选择
- * 后的行按后端 request_outcomes 展示。旧响应缺该字段时保留行并标不可用，
- * 不把它当成零。
+ * 与缓存对比共用同一来源可见性/Agent 筛选与 Cursor 可用性判断；但缓存
+ * 对比的 no_data 行仍可能带有有效的状态/重试聚合（例如来源本就不提供缓存
+ * 字段却提供失败重试记录），不能随缓存卡一起被过滤。仅当两边都没有数据
+ * 时才隐藏该来源，旧响应缺 request_outcomes 的行也保持“不可用”说明。
  */
 export function selectRequestOutcomeRows(
   data: CacheHitComparison | null,
   options: RequestOutcomeSelectionOptions
 ): RequestOutcomeSelection {
-  const selected = selectCacheComparisonRows(data, options);
+  const selected = selectCacheComparisonRows(data, {
+    ...options,
+    includeCacheNoData: true,
+  });
   return {
-    rows: selected.rows,
+    rows: selected.rows.filter(
+      (row) =>
+        row.status !== "no_data" ||
+        (row.request_outcomes != null &&
+          row.request_outcomes.status !== "no_data")
+    ),
     cursorUnavailable: selected.cursorUnavailable,
   };
 }
