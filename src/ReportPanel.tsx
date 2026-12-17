@@ -2346,9 +2346,9 @@ export function ReportContent({
     <div className="report-scope flex-1 min-h-0 flex flex-col">
       {/* 工具区：时间范围（主窗口）+ 设备筛选 + 分享/刷新；其他宿主不传
           showRangePicker 时保留默认 90 天口径。
-          近实底面板色阻断滚动内容从半透明 header 后穿出（KPI 卡断片观感）；
-          header 非 sticky，随面板固定仅因 flex 布局。 */}
-      <div className="px-3 pt-2.5 pb-2 border-b border-slate-900/8 shrink-0 bg-[rgb(var(--panel-bg)/0.92)] backdrop-blur-sm">
+          backdrop-blur 会创建独立层叠上下文，工具区整体置于报告内容之上，
+          让设备和日期弹层盖住滚动区里的卡片。 */}
+      <div className="relative z-30 px-3 pt-2.5 pb-2 border-b border-slate-900/8 shrink-0 bg-[rgb(var(--panel-bg)/0.92)] backdrop-blur-sm">
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="flex items-center gap-1.5 flex-1 min-w-0 flex-wrap">
             {syncEnabled ? (
