@@ -1,14 +1,12 @@
 /**
- * 托盘右键菜单壳（tray-menu，仅 macOS）。
+ * 托盘右键菜单壳（macOS / Windows）。
  *
  * 零 React 轻壳（照 session-hud-main.ts 的架构哲学）：菜单是静态少量
  * 单项 + 一块用量面板，无需 React 运行时。职责：
  * - 状态流：启动与每次窗口重新显示时（window focus 事件——Rust 侧
  *   show_tray_menu 在 show 后必调 set_focus，focus 事件必达）invoke
  *   tray_menu_state（轻量文件读）拉版本 / HUD 开关 / 币种；用量页的
- *   汇总与趋势走 tray_menu_usage（后端 async + spawn_blocking，一次
- *   打开 7 个来源库）。拉取失败保持当前显示（防御式，与 pet-main 同
- *   风格）。
+ *   汇总与趋势走 tray_menu_usage，按用户选择的时间和设备查询。
  * - 动作流：快捷入口与底栏 invoke tray_menu_action（open-main /
  *   open-panel / hud-toggle / quit），后端执行后统一 hide 菜单窗口；
  *   开机自启直接走官方 autostart 插件（本地 LaunchAgent/注册表，无需
@@ -59,6 +57,7 @@ import {
   persistTrayMenuAlpha,
 } from "./appearance";
 import { LOCALE_KEY } from "./i18n/locale";
+import { subscribeSyncConfigChanged } from "./syncConfigEvents";
 
 // 禁用 WebView2 默认右键菜单（返回/刷新/打印等原生菜单）；
 // 输入框类元素放行，保留复制/粘贴的原生菜单，与其他窗口入口对齐。
@@ -124,6 +123,7 @@ interface TrayMenuUsage {
 // ===== 文案 =====
 
 type Tab = "actions" | "usage";
+type TrayUsageDevice = { device_id: string; device_name: string };
 type RangeKey = "today" | "7d" | "30d" | "all";
 type MetricKey = "tokens" | "requests" | "cost";
 type Locale = "zh" | "en";
@@ -149,13 +149,17 @@ interface Msg {
   hudBar: string;
   quit: string;
   ranges: Record<RangeKey, string>;
+  deviceLabel: string;
+  allDevices: string;
+  localDevice: string;
+  unavailableDevice: string;
+  deviceListUnavailable: string;
   metrics: Record<MetricKey, string>;
   totalCost: string;
   totalRequests: string;
   tokens: string;
   cacheHit: string;
   costDetail: string;
-  requestsDetail: string;
   input: string;
   output: string;
   cacheWrite: string;
@@ -189,20 +193,24 @@ const MESSAGES: Record<Locale, Msg> = {
     hudBar: "灵动岛",
     quit: "退出",
     ranges: { today: "当天", "7d": "近 7 天", "30d": "近 30 天", all: "全部" },
+    deviceLabel: "设备",
+    allDevices: "全部设备",
+    localDevice: "本机",
+    unavailableDevice: "所选设备（暂不可用）",
+    deviceListUnavailable: "暂时无法读取同步设备列表",
     metrics: { tokens: "Tokens", requests: "请求", cost: "成本" },
     totalCost: "总成本",
     totalRequests: "总请求数",
-    tokens: "真实消耗 Tokens",
+    tokens: "请求 Token",
     cacheHit: "缓存命中率",
     costDetail: "按本机价格折算",
-    requestsDetail: "本机 + 同步设备",
     input: "输入",
     output: "输出",
     cacheWrite: "创建",
     cacheRead: "命中",
     trend: "使用趋势",
     noData: "暂无用量数据",
-    noDataSub: "使用 Agent 后，这里会出现本机请求统计。",
+    noDataSub: "所选设备在这段时间内没有请求记录。",
     errorTitle: "读取用量失败",
     errorSub: "稍后重试，或打开主窗口查看请求日志。",
     retry: "重试",
@@ -226,20 +234,24 @@ const MESSAGES: Record<Locale, Msg> = {
     hudBar: "Dynamic island",
     quit: "Quit",
     ranges: { today: "Today", "7d": "7 days", "30d": "30 days", all: "All" },
+    deviceLabel: "Device",
+    allDevices: "All devices",
+    localDevice: "This device",
+    unavailableDevice: "Selected device (unavailable)",
+    deviceListUnavailable: "Synced devices are temporarily unavailable",
     metrics: { tokens: "Tokens", requests: "Requests", cost: "Cost" },
     totalCost: "Total cost",
     totalRequests: "Requests",
-    tokens: "Tokens used",
+    tokens: "Request tokens",
     cacheHit: "Cache hit",
     costDetail: "local pricing",
-    requestsDetail: "local + synced",
     input: "In",
     output: "Out",
     cacheWrite: "Write",
     cacheRead: "Read",
     trend: "Usage trend",
     noData: "No usage yet",
-    noDataSub: "Stats appear here after your agents start working.",
+    noDataSub: "No requests from the selected devices in this period.",
     errorTitle: "Failed to load usage",
     errorSub: "Try again, or open the main window for request logs.",
     retry: "Retry",
@@ -307,6 +319,10 @@ let locale: Locale = detectLocale();
 let msg: Msg = MESSAGES[locale];
 let activeTab: Tab = readPref(TAB_KEY, TABS, "usage");
 let range: RangeKey = "today";
+let deviceFilter = "all";
+let devices: TrayUsageDevice[] = [];
+let deviceListFailed = false;
+let deviceListReqId = 0;
 let metric: MetricKey = readPref(METRIC_KEY, METRICS, "tokens");
 let trayState: TrayMenuState | null = null;
 let hudEnabled = false;
@@ -317,7 +333,7 @@ let usageError: string | null = null;
 let usageBusy = false;
 /** 请求序号守卫：切档位/重新显示时只认最新一次请求 */
 let usageReqId = 0;
-/** 档位 → 最近一次成功数据（菜单打开期间切档位秒回；focus 时清空） */
+/** 时间档位与设备范围 → 最近一次成功数据。 */
 const usageCache = new Map<string, { data: TrayMenuUsage; at: number }>();
 let refreshTimer: number | null = null;
 
@@ -347,6 +363,7 @@ const alphaRangeEl = byId<HTMLInputElement>("alpha-range");
 const alphaValueEl = byId<HTMLElement>("alpha-value");
 
 const rangeGroupEl = byId<HTMLElement>("range-group");
+const deviceSelectEl = byId<HTMLSelectElement>("usage-device");
 const metricGroupEl = byId<HTMLElement>("metric-group");
 const rangeButtons = Array.from(
   rangeGroupEl.querySelectorAll<HTMLButtonElement>("[data-range]")
@@ -477,7 +494,7 @@ function applyStaticText(): void {
   setText("stat-tokens-label", msg.tokens);
   setText("stat-cache-label", msg.cacheHit);
   setText("stat-cost-detail", msg.costDetail);
-  setText("stat-requests-detail", msg.requestsDetail);
+  setText("usage-device-label", msg.deviceLabel);
   setText("usage-empty-title", msg.noData);
   setText("usage-empty-sub", msg.noDataSub);
   setText("usage-error-title", msg.errorTitle);
@@ -496,6 +513,7 @@ function applyStaticText(): void {
   }
   applyTabState();
   applyRangeState();
+  renderDeviceOptions();
   applyMetricState();
   renderState();
   renderUsage();
@@ -534,10 +552,7 @@ function selectTab(next: Tab): void {
   applyTabState();
   hideChartTooltip();
   if (next === "usage") {
-    if (!usage || usage.range !== range) {
-      usage = usageCache.get(range)?.data ?? null;
-    }
-    renderUsage();
+    void refreshUsageDevices();
     void fetchUsage(false);
   }
 }
@@ -546,11 +561,41 @@ function selectRange(next: RangeKey): void {
   if (range === next) return;
   range = next;
   applyRangeState();
+  refreshSelectedUsage();
+}
+
+function refreshSelectedUsage(force = false): void {
   hideChartTooltip();
-  usage = usageCache.get(next)?.data ?? null;
-  usageError = null;
-  renderUsage();
-  void fetchUsage(false);
+  void fetchUsage(force);
+}
+
+function renderDeviceOptions(): void {
+  const options = [
+    new Option(msg.allDevices, "all"),
+    new Option(msg.localDevice, "local"),
+    ...devices.map((device) =>
+      new Option(`${device.device_name} · ${device.device_id.slice(0, 6)}`, device.device_id)),
+  ];
+  if (!options.some((option) => option.value === deviceFilter)) {
+    options.push(new Option(msg.unavailableDevice, deviceFilter));
+  }
+  deviceSelectEl.replaceChildren(...options);
+  deviceSelectEl.value = deviceFilter;
+  deviceSelectEl.title = deviceListFailed ? msg.deviceListUnavailable : "";
+}
+
+async function refreshUsageDevices(): Promise<void> {
+  const reqId = ++deviceListReqId;
+  try {
+    const available = await invoke<TrayUsageDevice[]>("tray_menu_usage_devices");
+    if (reqId !== deviceListReqId) return;
+    devices = available;
+    deviceListFailed = false;
+  } catch {
+    if (reqId !== deviceListReqId) return;
+    deviceListFailed = true;
+  }
+  renderDeviceOptions();
 }
 
 function selectMetric(next: MetricKey): void {
@@ -655,8 +700,11 @@ function runAction(action: string): void {
 // ===== 用量取数 =====
 
 async function fetchUsage(force: boolean): Promise<void> {
-  const requested = range;
-  const cached = usageCache.get(requested);
+  const requestedRange = range;
+  const requestedDevice = deviceFilter;
+  const cacheKey = `${requestedRange}:${requestedDevice}`;
+  const cached = usageCache.get(cacheKey);
+  const reqId = ++usageReqId;
   if (!force && cached && Date.now() - cached.at < CACHE_TTL_MS) {
     usage = cached.data;
     usageError = null;
@@ -665,27 +713,29 @@ async function fetchUsage(force: boolean): Promise<void> {
     return;
   }
 
-  const reqId = ++usageReqId;
   usageBusy = true;
   usageError = null;
-  if (usage && usage.range !== requested) {
-    usage = cached?.data ?? null;
-  }
+  usage = cached?.data ?? null;
   renderUsage();
 
   try {
     const data = await invoke<TrayMenuUsage>("tray_menu_usage", {
-      range: requested,
+      range: requestedRange,
+      deviceFilter: requestedDevice,
     });
     if (reqId !== usageReqId) return;
     usage = data;
     usageError = null;
-    usageCache.set(requested, { data, at: Date.now() });
+    if (data.failedSources.length === 0) {
+      usageCache.set(cacheKey, { data, at: Date.now() });
+    } else {
+      usageCache.delete(cacheKey);
+    }
   } catch (error) {
     if (reqId !== usageReqId) return;
     usageError = shortError(error);
     // 有上次成功值就继续展示（静默刷新失败不清空）；否则落到错误态
-    usage = cached?.data ?? (usage?.range === requested ? usage : null);
+    usage = cached?.data ?? null;
   } finally {
     if (reqId === usageReqId) {
       usageBusy = false;
@@ -697,25 +747,24 @@ async function fetchUsage(force: boolean): Promise<void> {
 // ===== 用量渲染 =====
 
 function renderUsage(): void {
-  const hasData = usage != null;
-  const noRequests = usage != null && usage.summary.requests === 0;
-  const showBody = usage != null && !noRequests;
-  const showPlaceholder = !hasData && usageError == null;
+  const showBody = usage != null && usage.summary.requests > 0;
+  const noDataError = !showBody && (usageError || failedSourcesMessage());
+  const showPlaceholder = usage == null && !noDataError;
 
   usageBodyEl.hidden = !showBody;
   usageBodyEl.classList.toggle("is-busy", usageBusy && showBody);
   usageLoadingEl.hidden = !showPlaceholder;
-  usageEmptyEl.hidden = !noRequests;
-  usageErrorEl.hidden = !(usageError != null && !hasData);
+  usageEmptyEl.hidden = usage == null || showBody || !!noDataError;
+  usageErrorEl.hidden = !noDataError;
 
-  if (usageError && !hasData) {
-    usageErrorSubEl.textContent = usageError;
+  if (noDataError) {
+    usageErrorSubEl.textContent = noDataError;
   }
 
   if (showBody && usage) {
     renderStats(usage);
     renderChart();
-  } else if (!hasData) {
+  } else {
     clearChart();
   }
   renderWarning();
@@ -726,18 +775,20 @@ function sourceLabel(source: string): string {
   if (source === "remote") {
     return locale === "zh" ? "同步设备" : "synced devices";
   }
+  if (source === "remote_trend") {
+    return locale === "zh" ? "同步趋势与汇总不一致" : "synced trend does not match totals";
+  }
   return source;
 }
 
+function failedSourcesMessage(): string {
+  return usage?.failedSources.length
+    ? `${msg.partial}: ${usage.failedSources.map(sourceLabel).join(", ")}`
+    : "";
+}
+
 function renderWarning(): void {
-  let message = "";
-  if (usage?.failedSources.length) {
-    message = `${msg.partial}: ${usage.failedSources
-      .map(sourceLabel)
-      .join(", ")}`;
-  } else if (usageError && usage) {
-    message = usageError;
-  }
+  const message = failedSourcesMessage() || (usage && usageError) || "";
   chartWarningEl.hidden = !message;
   chartWarningEl.title = message;
 }
@@ -751,6 +802,7 @@ function renderStats(data: TrayMenuUsage): void {
       ? compact(summary.requests)
       : formatInt(summary.requests);
   statTokensEl.textContent = compact(summary.totalTokens);
+  statTokensEl.title = formatInt(summary.totalTokens);
   statCacheEl.textContent = percent(summary.cacheHitRate);
   statTokensDetailEl.textContent = `${msg.input} ${compact(
     summary.inputTokens
@@ -1160,6 +1212,10 @@ function visibleNavItems(): HTMLElement[] {
 function bindEvents(): void {
   tabActionsEl.addEventListener("click", () => selectTab("actions"));
   tabUsageEl.addEventListener("click", () => selectTab("usage"));
+  deviceSelectEl.addEventListener("change", () => {
+    deviceFilter = deviceSelectEl.value;
+    refreshSelectedUsage();
+  });
 
   for (const button of rangeButtons) {
     button.addEventListener("click", () => {
@@ -1205,8 +1261,7 @@ function bindEvents(): void {
       hideWindow();
       return;
     }
-    // 透明度滑块自己吃方向键（range 原生调值），不参与菜单的焦点导航
-    if (event.target instanceof HTMLInputElement) return;
+    if (event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement) return;
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
     const items = visibleNavItems();
     if (items.length === 0) return;
@@ -1276,10 +1331,9 @@ function onShown(): void {
   usageReqId += 1;
   usageBusy = false;
   usageError = null;
-  usage = usageCache.get(range)?.data ?? null;
-  renderUsage();
   if (activeTab === "usage") {
-    void fetchUsage(true);
+    void refreshUsageDevices();
+    refreshSelectedUsage(true);
   }
   void refreshState();
   void refreshAutostart();
@@ -1293,6 +1347,21 @@ function main(): void {
   syncMenuAlpha();
   applyStaticText();
   bindEvents();
+  subscribeSyncConfigChanged(() => {
+    usageReqId++;
+    deviceListReqId++;
+    usageCache.clear();
+    usage = null;
+    usageError = null;
+    devices = [];
+    deviceListFailed = false;
+    renderDeviceOptions();
+    renderUsage();
+    if (activeTab === "usage" && document.hasFocus()) {
+      void refreshUsageDevices();
+      refreshSelectedUsage(true);
+    }
+  });
 
   // 外观同步流：主面板语言/主题切换后广播 zbar://appearance-changed
   // （无 payload，接收方重读 localStorage 自行对比）。语言变化：重读词典

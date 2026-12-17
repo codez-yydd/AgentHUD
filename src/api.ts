@@ -281,9 +281,12 @@ export async function remoteUsage(
      *  不是 UI 侧 AgentId——OpenCode 面板 id 是 opencodego、MiniMax Code 是
      *  minimax，这里要传 "opencode" / "minimaxcode"。 */
     source?: string;
+    /** Ask compatible servers to clip hourly trend buckets to the query edges. */
+    exactTrend?: boolean;
   } = {}
 ): Promise<RemoteUsage> {
   return invoke<RemoteUsage>("remote_usage", {
+    ...(options.exactTrend ? { exactTrend: true } : {}),
     req: {
       from_ms: fromMs,
       to_ms: toMs,

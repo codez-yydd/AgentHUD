@@ -905,8 +905,8 @@ fn remote_bucket_key(
 }
 
 /// 远端单次查询上限与「全部」档最大分片数。
-const REMOTE_USAGE_MAX_WINDOW_MS: i64 = 399 * 86_400_000;
-const REMOTE_USAGE_MAX_CHUNKS: usize = 5;
+const REMOTE_USAGE_MAX_WINDOW_MS: i64 = 120 * 86_400_000;
+const REMOTE_USAGE_MAX_CHUNKS: usize = 17;
 
 /// 指定远端设备筛选归一：None / 空串 / 纯空白 = 未选择具体设备。
 fn normalized_remote_device(device: Option<&str>) -> Option<&str> {
@@ -996,10 +996,16 @@ fn remote_usage_windows(from_ms: i64, to_ms: i64) -> Vec<(i64, i64)> {
     windows
 }
 
-/// 合并同步服务上其他设备的用量：summary 累加 overall；成本按 by_model
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UsageDeviceScope<'a> {
+    All,
+    Local,
+    Remote(&'a str),
+}
+
+/// 合并所选同步设备的用量：summary 累加 overall；成本按 by_model
 /// 逐模型乘价；命中率分子分母按来源口径累计。服务端单次查询有 400 天
-/// 上限，「全部」档按 399 天从近到远分片；趋势标签兼容新版 epoch 毫秒
-/// 与旧版 "MM-DD"/"HH:00"。
+/// 上限，「全部」档按 120 天从近到远分片；小时桶按本地时间合并。
 fn merge_remote_usage(
     summary: &mut RequestLogSummary,
     codex_modes: &mut CodexModeBreakdown,
@@ -1011,10 +1017,17 @@ fn merge_remote_usage(
     bucket: &str,
     pricing: &BTreeMap<String, crate::pricing::ModelPrice>,
     failed_sources: &mut Vec<String>,
+    scope: UsageDeviceScope<'_>,
 ) {
+    if scope == UsageDeviceScope::Local {
+        return;
+    }
     let cfg = match crate::sync::load_sync_config() {
         Ok(cfg) => cfg,
-        Err(_) => return,
+        Err(_) => {
+            failed_sources.push("remote".to_string());
+            return;
+        }
     };
     merge_remote_usage_with_fetch(
         summary,
@@ -1028,7 +1041,8 @@ fn merge_remote_usage(
         pricing,
         failed_sources,
         &cfg,
-        |req, cfg| crate::sync::fetch_remote_usage_with_config(req, cfg),
+        scope,
+        |req, cfg| crate::sync::fetch_hud_remote_usage_with_config(req, cfg),
     );
 }
 
@@ -1045,6 +1059,7 @@ fn merge_remote_usage_with_fetch<F>(
     pricing: &BTreeMap<String, crate::pricing::ModelPrice>,
     failed_sources: &mut Vec<String>,
     cfg: &crate::sync::SyncConfig,
+    scope: UsageDeviceScope<'_>,
     mut fetch: F,
 ) where
     F: FnMut(
@@ -1052,29 +1067,39 @@ fn merge_remote_usage_with_fetch<F>(
         &crate::sync::SyncConfig,
     ) -> Result<crate::sync::RemoteUsage, String>,
 {
-    // 未开启同步 / 无 token：保持静默本机口径，不产生远端失败误报。
-    if !cfg.enabled || cfg.device_token.is_empty() {
+    if scope == UsageDeviceScope::Local {
         return;
     }
-    let Some(exclude_device) =
-        crate::today_usage::remote_usage_exclusion(cfg.enabled, &cfg.device_token, &cfg.device_id)
-    else {
-        // 开启同步但无法可靠排除本机：不发请求，沿用远端失败的弱降级提示。
-        failed_sources.push("remote".to_string());
+    if !cfg.enabled || cfg.device_token.is_empty() {
+        if matches!(scope, UsageDeviceScope::Remote(_)) {
+            failed_sources.push("remote".to_string());
+        }
         return;
+    }
+    let (exclude_device, devices) = match scope {
+        UsageDeviceScope::Local => return,
+        UsageDeviceScope::All => {
+            let Some(exclude_device) = crate::today_usage::remote_usage_exclusion(
+                cfg.enabled, &cfg.device_token, &cfg.device_id,
+            ) else {
+                failed_sources.push("remote".to_string());
+                return;
+            };
+            (exclude_device, "")
+        }
+        UsageDeviceScope::Remote(device) => ("", device),
     };
-    // 服务端单次查询有 400 天上限（历史数据可能更早）：「全部」档按
-    // 399 天一段从近到远分片，遇到空窗口即停；7d/30d/当天仍是单次。
-    // 分片是半开区间，边界不重叠、不会双计。
+    // UTC 小时桶裁剪后归入本机日期。每片低于服务端 3000 桶上限。
     let windows = remote_usage_windows(from_ms, to_ms);
+    let mut empty_windows = 0;
 
     for (from, to) in windows {
         let request = crate::sync::RemoteUsageRequest {
             from_ms: from,
             to_ms: to,
-            bucket: bucket.to_string(),
+            bucket: "hour".to_string(),
             exclude_device: exclude_device.to_string(),
-            devices: String::new(),
+            devices: devices.to_string(),
             source: String::new(),
         };
         let remote = match fetch(request, cfg) {
@@ -1085,14 +1110,18 @@ fn merge_remote_usage_with_fetch<F>(
                 break;
             }
         };
-        // 空窗口 = 已经早于远端最早数据，停止向更早翻
-        if remote.overall.requests == 0
+        if !remote.overall.incomplete
+            && remote.overall.requests == 0
             && remote.overall.total_tokens == 0
             && remote.by_model.is_empty()
-            && remote.trend.is_empty()
         {
-            break;
+            empty_windows += 1;
+            if from_ms == 0 && empty_windows >= 4 {
+                break;
+            }
+            continue;
         }
+        empty_windows = 0;
 
         summary.requests += remote.overall.requests;
         summary.input_tokens += remote.overall.input_tokens;
@@ -1137,14 +1166,24 @@ fn merge_remote_usage_with_fetch<F>(
             );
         }
 
+        let mut chart_rows = Vec::new();
+        let mut trend_totals = (0i64, 0i64);
         for item in remote.trend {
-            let Some(key) = remote_bucket_key(&item.label, bucket, from, to) else {
-                continue;
-            };
-            let entry = trend.entry(key.clone()).or_insert_with(|| UsageTrendBucket {
-                bucket: key,
-                ..Default::default()
-            });
+            let key = crate::remote_time::parse_remote_absolute_ms(&item.label)
+                .filter(|ms| *ms < to && ms.saturating_add(3_600_000) > from)
+                .and_then(|ms| crate::local_day::local_naive_at(ms.max(from)))
+                .map(|dt| {
+                    dt.format(if bucket == "hour" { "%Y-%m-%dT%H" } else { "%Y-%m-%d" })
+                        .to_string()
+                })
+                .or_else(|| {
+                    if bucket == "hour" && parse_legacy_hour(&item.label).is_some() {
+                        remote_bucket_key(&item.label, "hour", from, to)
+                    } else {
+                        None
+                    }
+                });
+            let Some(key) = key else { continue; };
             let requests = if item.requests != 0 {
                 item.requests
             } else {
@@ -1155,9 +1194,22 @@ fn merge_remote_usage_with_fetch<F>(
             } else {
                 item.by_model.iter().map(|model| model.total_tokens).sum()
             };
+            trend_totals.0 = trend_totals.0.saturating_add(requests);
+            trend_totals.1 = trend_totals.1.saturating_add(tokens);
+            chart_rows.push((key, requests, tokens, item.by_model));
+        }
+        if !remote.overall.incomplete && trend_totals != (remote.overall.requests, remote.overall.total_tokens) {
+            failed_sources.push("remote_trend".into());
+            continue;
+        }
+        for (key, requests, tokens, models) in chart_rows {
+            let entry = trend.entry(key.clone()).or_insert_with(|| UsageTrendBucket {
+                bucket: key,
+                ..Default::default()
+            });
             entry.requests += requests;
             entry.total_tokens += tokens;
-            for model in &item.by_model {
+            for model in &models {
                 let source = if model.source.is_empty() {
                     "zcode"
                 } else {
@@ -1377,14 +1429,21 @@ fn query_source_trend(
 /// 打开各来源库完成（避免 summary/trend 两个命令重复打开 SQLite 库），
 /// 有同步配置时再并入服务端其他设备（分片查询，见 merge_remote_usage）。
 /// 单个来源打开 / 查询失败只记日志并计入 failed_sources，其余来源照常返回。
-pub fn collect_usage_overview(from_ms: i64, to_ms: i64, bucket: &str) -> UsageOverview {
+pub(crate) fn collect_usage_overview(
+    from_ms: i64,
+    to_ms: i64,
+    bucket: &str,
+    scope: UsageDeviceScope<'_>,
+) -> UsageOverview {
     let Some(bucket_expr) = trend_bucket_expr(bucket) else {
         return UsageOverview::default();
     };
-    if crate::codex::sessions_dir().is_ok() {
-        if let Err(error) = crate::codex::import_incremental() {
-            eprintln!("[agenthud-request-logs] Codex 用量导入失败: {error}");
-        }
+    let sources = match scope {
+        UsageDeviceScope::All | UsageDeviceScope::Local => SOURCES.as_slice(),
+        UsageDeviceScope::Remote(_) => &[],
+    };
+    if !sources.is_empty() {
+        refresh_log_sources(sources);
     }
     let pricing = crate::load_pricing().unwrap_or_default();
     let fx = crate::load_fx_rate();
@@ -1393,7 +1452,7 @@ pub fn collect_usage_overview(from_ms: i64, to_ms: i64, bucket: &str) -> UsageOv
     let mut failed_sources: Vec<String> = Vec::new();
     let mut codex_modes = CodexModeBreakdown::default();
 
-    for source in SOURCES {
+    for &source in sources {
         let conn = match open_source(source) {
             Ok(Some(conn)) => conn,
             Ok(None) => continue,
@@ -1457,6 +1516,7 @@ pub fn collect_usage_overview(from_ms: i64, to_ms: i64, bucket: &str) -> UsageOv
         bucket,
         &pricing.usd,
         &mut failed_sources,
+        scope,
     );
     summary.cost_cny = summary.cost_usd * fx;
     summary.cache_hit_rate = (hit_denominator > 0)
@@ -7410,11 +7470,11 @@ mod tests {
             vec![(100, 100 + W), (100 + W, 101 + W)]
         );
 
-        // from > 0 向前推进，最多 5 片。
-        let forward = remote_usage_windows(100, 100 + 6 * W);
+        let max = REMOTE_USAGE_MAX_CHUNKS as i64;
+        let forward = remote_usage_windows(100, 100 + (max + 1) * W);
         assert_eq!(forward.len(), REMOTE_USAGE_MAX_CHUNKS);
         assert_eq!(forward[0], (100, 100 + W));
-        assert_eq!(forward[4], (100 + 4 * W, 100 + 5 * W));
+        assert_eq!(forward.last(), Some(&(100 + (max - 1) * W, 100 + max * W)));
 
         // from <= 0 从 to 向 0 回退，方向与边界不变。
         assert_eq!(
@@ -7673,6 +7733,7 @@ mod tests {
     fn merge_remote_usage_gates_exclusion_and_uses_same_config() {
         fn run(
             cfg: &crate::sync::SyncConfig,
+            scope: UsageDeviceScope<'_>,
         ) -> (
             usize,
             Option<crate::sync::RemoteUsageRequest>,
@@ -7699,6 +7760,7 @@ mod tests {
                 &pricing,
                 &mut failed_sources,
                 cfg,
+                scope,
                 |req, used_cfg| {
                     assert!(std::ptr::eq(used_cfg, cfg));
                     calls.set(calls.get() + 1);
@@ -7713,7 +7775,7 @@ mod tests {
             ("disabled", remote_sync_config(false, "token", "dev-1")),
             ("no token", remote_sync_config(true, "", "dev-1")),
         ] {
-            let (calls, req, failed) = run(&cfg);
+            let (calls, req, failed) = run(&cfg, UsageDeviceScope::All);
             assert_eq!(calls, 0, "{label}: must skip remote");
             assert!(req.is_none());
             assert!(failed.is_empty(), "{label}: disabled sync must not misreport failure");
@@ -7722,21 +7784,82 @@ mod tests {
             ("missing id", remote_sync_config(true, "token", "")),
             ("blank id", remote_sync_config(true, "token", " \t\n ")),
         ] {
-            let (calls, req, failed) = run(&cfg);
+            let (calls, req, failed) = run(&cfg, UsageDeviceScope::All);
             assert_eq!(calls, 0, "{label}: cannot exclude local device");
             assert!(req.is_none());
             assert_eq!(failed, vec!["remote".to_string()]);
         }
 
         let valid = remote_sync_config(true, "token", " dev-1 ");
-        let (calls, req, failed) = run(&valid);
+        let (calls, req, failed) = run(&valid, UsageDeviceScope::All);
         assert_eq!(calls, 1);
         assert!(failed.is_empty());
         let req = req.expect("valid config should query remote usage");
-        assert_eq!(req.bucket, "day");
+        assert_eq!(req.bucket, "hour");
         assert_eq!(req.exclude_device, " dev-1 ");
         assert_eq!(req.devices, "");
         assert_eq!(req.source, "");
+
+        let (calls, req, failed) = run(&valid, UsageDeviceScope::Local);
+        assert_eq!(calls, 0);
+        assert!(req.is_none());
+        assert!(failed.is_empty());
+
+        let missing_local = remote_sync_config(true, "token", "");
+        let (calls, req, failed) = run(&missing_local, UsageDeviceScope::Remote("windows"));
+        assert_eq!(calls, 1);
+        assert!(failed.is_empty());
+        let req = req.expect("a remote device does not need a local device ID");
+        assert_eq!(req.devices, "windows");
+        assert!(req.exclude_device.is_empty());
+
+        let disabled = remote_sync_config(false, "", "dev-1");
+        let (calls, req, failed) = run(&disabled, UsageDeviceScope::Remote("windows"));
+        assert_eq!(calls, 0);
+        assert!(req.is_none());
+        assert_eq!(failed, ["remote"]);
+    }
+
+    #[test]
+    fn tray_remote_daily_trend_uses_local_days_and_checks_exact_coverage() {
+        let from = crate::today_usage::local_day_start(1_798_000_000_000);
+        let hour = 3_600_000;
+        let run = |trend_tokens| {
+            let mut summary = RequestLogSummary::default();
+            let mut modes = CodexModeBreakdown::default();
+            let mut trend = BTreeMap::new();
+            let mut failures = Vec::new();
+            merge_remote_usage_with_fetch(
+                &mut summary, &mut modes, &mut trend, &mut 0, &mut 0,
+                from, from + 2 * hour, "day", &BTreeMap::new(), &mut failures,
+                &remote_sync_config(true, "token", "self"),
+                UsageDeviceScope::All,
+                |req, _| {
+                    assert_eq!(req.bucket, "hour");
+                    assert_eq!((req.from_ms, req.to_ms), (from, from + 2 * hour));
+                    Ok(serde_json::from_value(serde_json::json!({
+                        "from_ms": req.from_ms,
+                        "to_ms": req.to_ms,
+                        "overall": { "requests": 2, "total_tokens": 60 },
+                        "by_model": [],
+                        "trend": [
+                            {"label": from.to_string(), "requests": 1, "total_tokens": 20},
+                            {"label": (from + hour).to_string(), "requests": 1, "total_tokens": trend_tokens}
+                        ],
+                    })).unwrap())
+                },
+            );
+            (summary, trend, failures)
+        };
+        let (summary, trend, failures) = run(40);
+        let local_day = crate::local_day::local_naive_at(from).unwrap().format("%Y-%m-%d").to_string();
+        assert_eq!(summary.total_tokens, 60);
+        assert_eq!(trend[&local_day].total_tokens, summary.total_tokens);
+        assert!(failures.is_empty());
+        let (summary, trend, failures) = run(50);
+        assert_eq!(summary.total_tokens, 60);
+        assert!(trend.is_empty());
+        assert_eq!(failures, ["remote_trend"]);
     }
 
     fn parity_case<'a>(fixture: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {

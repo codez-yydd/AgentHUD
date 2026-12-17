@@ -579,6 +579,8 @@ export const en: typeof zh = {
     "report.refresh": "Refresh report",
     // Range selection reuses the shared RangePicker (range.* dict)
     "report.allDevices": "All devices",
+    "report.deviceUnavailable": "Usage for the selected device is unavailable. Refresh or choose another device.",
+    "report.unavailableDeviceOption": "Selected device (unavailable)",
     "report.emptyTitle": "No usage in this range",
     "report.emptyHint":
       "Make sure agents are enabled and had requests within the selected range.",
@@ -668,7 +670,7 @@ export const en: typeof zh = {
     "report.cacheCompare.empty":
       "No usable cache data for this source and range",
     "report.cacheCompare.deviceUnavailable":
-      "A remote device is selected: reliable per-source cache hit rates are unavailable, so comparison is disabled",
+      "Choose Local to compare cache hit rates.",
     "report.cacheCompare.sample": "Valid requests {known}/{requests}",
     "report.cacheCompare.readLabel": "Cache reads",
     "report.cacheCompare.inputTotalLabel": "Input total",
@@ -712,7 +714,7 @@ export const en: typeof zh = {
     "report.requestOutcomes.empty":
       "No usable failure or retry records for this source and range",
     "report.requestOutcomes.deviceUnavailable":
-      "A remote device is selected: reliable per-source status and retry records are unavailable, so this analysis is hidden",
+      "Choose Local to review failures and retries.",
     "report.requestOutcomes.total": "Total requests",
     "report.requestOutcomes.failed": "Failed",
     "report.requestOutcomes.cancelled": "Cancelled",
@@ -1720,10 +1722,10 @@ export const en: typeof zh = {
     "dashboard.overview.agent.all": "All agents",
     // Multi-device sync off: scope control is disabled, explain why
     "dashboard.overview.syncDisabledHint":
-      "Multi-device sync is off, so only this machine's data is shown. Turn on sync to merge other devices (same scope as the menu-bar title).",
+      "Multi-device sync is off, so only this machine's data is shown. Turn on sync to include other devices.",
     // Remote fetch failed while in All-devices scope: degraded to local-only
     "dashboard.overview.remoteDegraded":
-      "Other devices' data could not be fetched this time; showing this machine only",
+      "The sync server returned incomplete usage. Refresh before comparing totals.",
     // Progressive render: local data is visible while remote devices still merge
     "dashboard.overview.remoteMerging": "Merging remote…",
     // Marker next to tokens-in-range when the row includes other devices' usage
@@ -1808,9 +1810,9 @@ export const en: typeof zh = {
     // Column tooltips in weekly / cumulative modes
     "dashboard.overview.heatWeekTotal": "This week",
     "dashboard.overview.heatCumTotal": "Cumulative to week",
-    // Cursor and other devices only cover the last 90 days
+    // A custom date range can extend synced history.
     "dashboard.overview.heatFootnote":
-      "The last 90 days include Cursor and other devices; earlier cells are local-only (excluding Cursor).",
+      "Synced usage covers 90 days by default and extends with an earlier custom date range. Cursor covers the last 90 days on this machine.",
 
     // ===== Overview page: agent table =====
     "dashboard.overview.agentTitle": "Agent usage",
@@ -1839,7 +1841,7 @@ export const en: typeof zh = {
     // Monthly quota second-line label (provider monthly window, e.g. OpenCode Go)
     "dashboard.overview.monthlyShort": "Mo",
     "dashboard.overview.costFootnote":
-      "Same source as the menu bar: this machine + other devices (when sync is on), estimated with this machine's price table (USD price × current FX rate); not a billable amount. Cursor details are not uploaded, so Cursor counts are local-only.",
+      "Costs use this machine's price table and the current exchange rate. Cursor usage comes from this machine.",
 
     // ===== Overview page: model usage table =====
     "dashboard.overview.modelTitle": "Model usage",

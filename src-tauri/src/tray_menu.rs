@@ -44,9 +44,8 @@
 //!   可用高度夹取（小屏上内容区滚动，底栏始终可见）。
 //! - tray_menu_state：轻量状态（版本 / HUD 停靠条开关 / 展示币种）。只做
 //!   文件读，秒回；重查询全部放 tray_menu_usage。
-//! - tray_menu_usage：用量页一次取数（本机 7 个请求来源 + 同步服务上的
-//!   其他设备的汇总/趋势 + 失败来源），内部 spawn_blocking 跑 SQLite 与
-//!   远端 HTTP，不在主线程阻塞。
+//! - tray_menu_usage：按时间和设备筛选取用量汇总、趋势与失败来源，
+//!   内部 spawn_blocking 跑 SQLite 与远端 HTTP。
 //! - tray_menu_action：菜单项动作分发。主窗口入口先收起菜单，再提交后台
 //!   开窗请求。悬浮面板和灵动岛的切换仍在主线程执行。
 //!
@@ -465,10 +464,20 @@ fn resolve_range_at(range: &str, now: i64) -> (&'static str, i64, i64, &'static 
 /// 7 个来源库的 SQLite 查询与价格文件读不能跑在主线程（与 get_trend /
 /// get_request_logs 同款卸载方式）。
 #[tauri::command]
-pub async fn tray_menu_usage(range: String) -> Result<TrayMenuUsage, String> {
+pub async fn tray_menu_usage(
+    range: String,
+    device_filter: Option<String>,
+) -> Result<TrayMenuUsage, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        use crate::request_logs::UsageDeviceScope;
+        let scope = match device_filter.as_deref() {
+            None | Some("all") => UsageDeviceScope::All,
+            Some("local") => UsageDeviceScope::Local,
+            Some(device) if is_single_usage_device(device) => UsageDeviceScope::Remote(device),
+            Some(_) => return Err("无效的设备筛选".into()),
+        };
         let (range, from_ms, to_ms, bucket) = resolve_range(&range);
-        let overview = crate::request_logs::collect_usage_overview(from_ms, to_ms, bucket);
+        let overview = crate::request_logs::collect_usage_overview(from_ms, to_ms, bucket, scope);
         let summary = overview.summary;
         Ok(TrayMenuUsage {
             range: range.to_string(),
@@ -508,6 +517,31 @@ pub async fn tray_menu_usage(range: String) -> Result<TrayMenuUsage, String> {
     })
     .await
     .map_err(|e| format!("托盘菜单用量查询任务失败: {e}"))?
+}
+
+fn is_single_usage_device(device: &str) -> bool {
+    !device.is_empty() && device == device.trim() && !device.contains(',')
+}
+
+#[tauri::command]
+pub async fn tray_menu_usage_devices() -> Result<Vec<crate::sync::DeviceInfo>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let cfg = crate::sync::load_sync_config()?;
+        if !cfg.enabled {
+            return Ok(Vec::new());
+        }
+        let mut devices = crate::sync::fetch_devices_with_config(&cfg)?;
+        devices.retain(|device| {
+            device.device_id != cfg.device_id
+                && device.device_id != "all"
+                && device.device_id != "local"
+                && is_single_usage_device(&device.device_id)
+                && device.record_count.unwrap_or_default() > 0
+        });
+        Ok(devices)
+    })
+    .await
+    .map_err(|e| format!("托盘菜单设备列表任务失败: {e}"))?
 }
 
 /// 菜单项动作分发。除 HUD 开关外，先收起菜单再执行动作。

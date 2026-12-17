@@ -474,6 +474,28 @@
         height: 24px;
         font-size: 11.5px;
       }
+      .usage-device-filter {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        color: var(--m-text-2);
+        font-size: 11px;
+      }
+      .usage-device-filter select {
+        flex: 1;
+        min-width: 0;
+        height: 28px;
+        padding-inline: 7px;
+        border: 1px solid var(--m-border);
+        border-radius: 7px;
+        background: var(--m-card);
+        color: var(--m-text);
+        font: inherit;
+        color-scheme: light;
+      }
+      html.dark .usage-device-filter select {
+        color-scheme: dark;
+      }
       .usage-body {
         flex: 1;
         min-height: 0;
@@ -1103,6 +1125,14 @@
             <button type="button" class="seg" role="tab" data-range="all" aria-selected="false">全部</button>
           </div>
 
+          <label class="usage-device-filter">
+            <span id="usage-device-label">设备</span>
+            <select id="usage-device" data-nav>
+              <option value="all">全部设备</option>
+              <option value="local">本机</option>
+            </select>
+          </label>
+
           <div class="usage-body" id="usage-body" hidden>
             <div class="stats">
               <div class="stat">
@@ -1113,7 +1143,6 @@
               <div class="stat">
                 <div class="stat-label" id="stat-requests-label">总请求数</div>
                 <div class="stat-value" id="stat-requests">—</div>
-                <div class="stat-detail" id="stat-requests-detail">本机请求明细</div>
               </div>
               <div class="stat">
                 <div class="stat-label" id="stat-tokens-label">真实消耗 Tokens</div>
@@ -1177,7 +1206,7 @@
               </svg>
             </span>
             <div class="state-title" id="usage-empty-title">暂无用量数据</div>
-            <div class="state-sub" id="usage-empty-sub">使用 Agent 后，这里会出现本机请求统计。</div>
+            <div class="state-sub" id="usage-empty-sub">所选设备在这段时间内没有请求记录。</div>
           </div>
 
           <div class="usage-state" id="usage-error" hidden>

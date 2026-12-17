@@ -13,6 +13,7 @@ try {
     "/src/dashboard/ReportCacheComparisonCard.tsx"
   );
   const { I18nProvider } = await server.ssrLoadModule("/src/i18n/index.tsx");
+  const { mergeRemoteUsageDays, remoteTrendMatchesOverall } = await server.ssrLoadModule("/src/merge.ts");
 
   function withTz(zone, fn) {
     const saved = process.env.TZ;
@@ -24,6 +25,36 @@ try {
       else process.env.TZ = saved;
     }
   }
+
+  withTz("Asia/Shanghai", () => {
+    const start = new Date(2026, 3, 1).getTime();
+    const midnight = new Date(2026, 3, 2).getTime();
+    const end = midnight + 3_600_000;
+    const model = amount => ({
+      source: "codex", provider_id: "local", model_id: "example",
+      requests: 1, input_tokens: amount, output_tokens: 0, total_tokens: amount,
+      cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0,
+    });
+    const point = (time, amount) => ({
+      label: String(time), requests: 1, total_tokens: amount, by_model: [model(amount)],
+    });
+    const response = (from_ms, to_ms, ...points) => ({
+      from_ms, to_ms, trend: points,
+      overall: { requests: points.length, total_tokens: points.reduce((sum, p) => sum + p.total_tokens, 0) },
+      by_model: points.flatMap(p => p.by_model),
+    });
+    const chunks = [
+      response(start, midnight, point(start, 18), point(midnight - 3_600_000, 22)),
+      response(midnight, end, point(midnight, 44)),
+    ];
+    assert.ok(chunks.every(remoteTrendMatchesOverall));
+    const daily = mergeRemoteUsageDays(start, end, chunks);
+    assert.deepEqual(daily.trend.map(row => [row.label, row.total_tokens]), [[String(start), 40], [String(midnight), 44]]);
+    assert.equal(daily.by_model[0].total_tokens, 84);
+    assert.equal(daily.overall.total_tokens, 84);
+    const extra = { ...chunks[0], trend: [point(start - 3_600_000, 50), ...chunks[0].trend] };
+    assert.equal(remoteTrendMatchesOverall(extra), false, "reject legacy buckets with usage outside the interval");
+  });
 
   // ===== Local natural-day previous periods: cross-year, DST, includes today =====
   {
@@ -496,7 +527,7 @@ try {
   assert.doesNotMatch(scoped, /data-source="zai"/);
   assert.doesNotMatch(scoped, /data-source="claude"/);
   const remote = renderWithLocale("zh", { ...baseProps, deviceUnavailable: true });
-  assert.match(remote, /当前选择了其他设备：无法按来源取得可靠的缓存命中率，暂不对比/);
+  assert.match(remote, /选择「本机」可查看缓存命中率对比/);
   assert.doesNotMatch(remote, /data-source="zai"/);
   assert.doesNotMatch(remote, /40\.00%/);
 

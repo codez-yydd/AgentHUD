@@ -52,11 +52,14 @@ import {
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import {
   mergeByModel,
+  mergeRemoteUsageDays,
+  remoteTrendMatchesOverall,
   mergeStats,
   mergeTrend,
   modelCost,
   remoteToStats,
 } from "./merge";
+import { remoteHourlyWindows } from "./remoteUsageRange";
 import { BrandIcon, type BrandIconName } from "./BrandIcon";
 import {
   displayModelName,
@@ -1197,8 +1200,10 @@ export function ReportContent({
   const [cacheComparisonRefresh, setCacheComparisonRefresh] = useState(0);
   const [cacheComparisonState, setCacheComparisonState] =
     useState<CacheComparisonState | null>(null);
-  const comparisonRemoteDevice =
-    deviceFilter !== "all" && deviceFilter !== "local";
+  const specificDeviceSelected = deviceFilter !== "all" && deviceFilter !== "local";
+  const comparisonUsesLocal =
+    deviceFilter === "local" ||
+    (deviceFilter === "all" && syncConfig != null && !syncEnabled);
   // The same IPC also returns status/retry costs, so a pricing change must hide
   // the previous key's cost immediately (not briefly show an old estimate).
   const comparisonPricingKey = useMemo(
@@ -1372,7 +1377,6 @@ export function ReportContent({
 
     // 每次加载/手动刷新都重新核对同步配置；共享读取自带 5s 超时与失败兜底。
     const configPromise = readSyncConfigCached({ refresh: true });
-    let handoff = false;
 
     const startDeviceListFetch = (
       identity: string
@@ -1507,24 +1511,18 @@ export function ReportContent({
         setStale(false);
       }
       const plan = compareRemotePlan(config, requestedFilter);
-      if (!plan.resetToLocal) setRemoteDegraded(plan.degraded);
       const specific =
         requestedFilter !== "all" && requestedFilter !== "local";
-      let forceLocal = false;
+      let deviceUnavailable = specific && !plan.useRemote;
       if (specific && plan.useRemote) {
-        // 手选具体设备先确认它在当前同步身份的可用列表；缺失/失败/超时回落本机，
-        // 不向服务发旧设备查询，页面也不保留上一身份结果。all/local 不等列表。
+        // 确认设备属于当前同步身份。清单不可用时保留筛选，等待用户重试。
         const devices = await deviceListPromise;
         if (reqId !== loadReqId.current) return null;
-        if (
-          !remoteDeviceOptionAvailable(
-            devices,
-            config?.device_id,
-            requestedFilter
-          )
-        ) {
-          forceLocal = true;
-        }
+        deviceUnavailable = !remoteDeviceOptionAvailable(
+          devices,
+          config?.device_id,
+          requestedFilter,
+        );
       }
       const remoteOptions = (source: string) =>
         requestedFilter === "all"
@@ -1535,13 +1533,22 @@ export function ReportContent({
         id: "zai" | "codex" | "claude" | "kimi" | "dsh" | "opencodego" | "minimax"
       ) =>
         agentVisibility[id]
-          ? safe(() =>
-              remoteUsage(fromMs, toMs, bucket, {
+          ? safe(async () => {
+              const options = {
                 ...remoteOptions(REPORT_SOURCE_REGISTRY[id].remoteSource),
-              })
-            )
+                exactTrend: true,
+              };
+              const parts: RemoteUsage[] = [];
+              for (const [from, to] of remoteHourlyWindows(fromMs, toMs)) {
+                if (reqId !== loadReqId.current) return null;
+                const result = await remoteUsage(from, to, "hour", options);
+                if (!remoteTrendMatchesOverall(result)) throw new Error("Remote usage trend differs from totals");
+                parts.push(result);
+              }
+              return bucket === "day" ? mergeRemoteUsageDays(fromMs, toMs, parts) : parts[0] ?? null;
+            })
           : Promise.resolve(null);
-      const remotePromise = plan.useRemote && !forceLocal
+      const remotePromise = plan.useRemote && !deviceUnavailable
         ? Promise.all([
             remoteUsageFor("zai"),
             remoteUsageFor("codex"),
@@ -1552,7 +1559,8 @@ export function ReportContent({
             remoteUsageFor("minimax"),
           ] as const)
         : null;
-      return { config, plan, remotePromise, forceLocal };
+      const degraded = plan.degraded || (!config && requestedFilter === "all");
+      return { plan, remotePromise, deviceUnavailable, degraded };
     })();
 
     try {
@@ -1560,20 +1568,16 @@ export function ReportContent({
       if (!localOutcome) return;
       const configOutcome = await configTask;
       if (!configOutcome) return;
-      const { plan, forceLocal } = configOutcome;
-      if (plan.resetToLocal || forceLocal) {
-        // 同步不可用时具体设备筛选恢复本机，避免用旧口径写空/错结果。
+      const { plan, deviceUnavailable, degraded } = configOutcome;
+      if (deviceUnavailable) {
         setReport(null);
         setStale(false);
         setRemoteDegraded(false);
-        setLocalLoading(true);
-        setSyncing(true);
-        handoff = true;
-        setDeviceFilter("local");
+        setError(t("report.deviceUnavailable"));
         return;
       }
       const wantRemote = plan.useRemote;
-      setRemoteDegraded(plan.degraded);
+      setRemoteDegraded(degraded);
       if (!wantRemote) {
         // 本地阶段即终态：miss ID 的 all 仅本机，并展示既有弱提示。
         if (!localPublished) {
@@ -1588,6 +1592,17 @@ export function ReportContent({
       const [rz, rc, rcl, rk, rd, ro, rm] = await (configOutcome.remotePromise ??
         Promise.resolve([null, null, null, null, null, null, null] as const));
       if (reqId !== loadReqId.current) return;
+      const remoteResults = [rz, rc, rcl, rk, rd, ro, rm].filter(
+        (_response, index) =>
+          agentVisibility[(["zai", "codex", "claude", "kimi", "dsh", "opencodego", "minimax"] as const)[index]]
+      );
+      if (!wantLocal && remoteResults.length > 0 && remoteResults.every((result) => result == null)) {
+        setReport(null);
+        setStale(false);
+        setError(t("report.deviceUnavailable"));
+        return;
+      }
+      setRemoteDegraded(remoteResults.some((result) => result == null));
       const built = assembleReport({
         fromMs,
         toMs,
@@ -1618,7 +1633,7 @@ export function ReportContent({
         setSyncing(false);
       }
     } finally {
-      if (!handoff && reqId === loadReqId.current) {
+      if (reqId === loadReqId.current) {
         setSyncing(false);
         setLocalLoading(false);
       }
@@ -1646,7 +1661,7 @@ export function ReportContent({
   useEffect(() => {
     if (!showRangePicker) return;
     if (
-      comparisonRemoteDevice ||
+      !comparisonUsesLocal ||
       !comparisonPeriod ||
       allowedComparisonSources.length === 0
     ) {
@@ -1692,7 +1707,7 @@ export function ReportContent({
     };
   }, [
     showRangePicker,
-    comparisonRemoteDevice,
+    comparisonUsesLocal,
     comparisonPeriod,
     allowedComparisonSources,
     loadedPricing,
@@ -2279,11 +2294,11 @@ export function ReportContent({
     cacheComparisonState?.key === cacheComparisonKey;
   const cacheComparisonActive =
     showRangePicker &&
-    !comparisonRemoteDevice &&
+    comparisonUsesLocal &&
     comparisonPeriod !== null &&
     allowedComparisonSources.length > 0;
   const cacheComparisonWaiting =
-    !comparisonRemoteDevice && (loadedPricing == null || localLoading);
+    comparisonUsesLocal && (loadedPricing == null || localLoading);
   const cacheComparisonData =
     cacheComparisonActive &&
     cacheComparisonKeyMatches &&
@@ -2304,6 +2319,18 @@ export function ReportContent({
     !cacheComparisonWaiting &&
     cacheComparisonState?.error === true;
   const reportAgentIds = report ? report.agents.map((agent) => agent.id) : [];
+  const remoteDeviceOptions = selectableRemoteDevices(remoteDevices, syncConfig?.device_id).map(
+    (device) => ({
+      value: device.device_id,
+      label: t("common.deviceOption", {
+        name: device.device_name,
+        id: device.device_id.slice(0, 6),
+      }),
+    }),
+  );
+  if (specificDeviceSelected && !remoteDeviceOptions.some((option) => option.value === deviceFilter)) {
+    remoteDeviceOptions.push({ value: deviceFilter, label: t("report.unavailableDeviceOption") });
+  }
   const cacheComparisonCard = showRangePicker ? (
     <ReportCacheComparison
       data={cacheComparisonData}
@@ -2313,12 +2340,8 @@ export function ReportContent({
       agentScope={agentScope}
       reportAgentIds={reportAgentIds}
       agentMeta={REPORT_CACHE_COMPARISON_META}
-      deviceUnavailable={comparisonRemoteDevice}
-      scopeNote={
-        syncEnabled
-          ? t("report.cacheCompare.localScopeRemote")
-          : t("report.cacheCompare.localScope")
-      }
+      deviceUnavailable={!comparisonUsesLocal}
+      scopeNote={t(comparisonUsesLocal ? "report.cacheCompare.localScope" : "report.cacheCompare.localScopeRemote")}
       period={comparisonPeriod}
     />
   ) : null;
@@ -2331,12 +2354,8 @@ export function ReportContent({
       agentScope={agentScope}
       reportAgentIds={reportAgentIds}
       agentMeta={REPORT_CACHE_COMPARISON_META}
-      deviceUnavailable={comparisonRemoteDevice}
-      scopeNote={
-        syncEnabled
-          ? t("report.cacheCompare.localScopeRemote")
-          : t("report.cacheCompare.localScope")
-      }
+      deviceUnavailable={!comparisonUsesLocal}
+      scopeNote={t(comparisonUsesLocal ? "report.cacheCompare.localScope" : "report.cacheCompare.localScopeRemote")}
       period={comparisonPeriod}
       currency={currency}
     />
@@ -2351,48 +2370,32 @@ export function ReportContent({
       <div className="relative z-30 px-3 pt-2.5 pb-2 border-b border-slate-900/8 shrink-0 bg-[rgb(var(--panel-bg)/0.92)] backdrop-blur-sm">
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="flex items-center gap-1.5 flex-1 min-w-0 flex-wrap">
-            {syncEnabled ? (
-              /* 设备筛选：改用共用 DropdownMenu（原生弹层在 WebView2 暗色下
-                  选中项灰底难读）；title 与选项文案与原 select 一致 */
-              <DropdownMenu
-                className="flex-1 min-w-0"
-                title={t("stats.deviceFilter")}
-                ariaLabel={t("stats.deviceFilter")}
-                options={[
-                  { value: "all", label: t("report.allDevices") },
-                  {
-                    value: "local",
-                    label: syncConfig?.device_name
-                      ? t("stats.deviceLocalName", { name: syncConfig.device_name })
-                      : t("stats.deviceLocal"),
-                  },
-                  // 过滤口径见 selectableRemoteDevices：排除本机 + 零记录设备
-                  ...selectableRemoteDevices(
-                    remoteDevices,
-                    syncConfig?.device_id,
-                  ).map((device) => ({
-                    value: device.device_id,
-                    label: t("common.deviceOption", {
-                      name: device.device_name,
-                      id: device.device_id.slice(0, 6),
-                    }),
-                  })),
-                ]}
-                value={deviceFilter}
-                onChange={(next) => {
-                  if (next !== deviceFilter) {
-                    // 立即移除上一范围的展示，并使在途响应失效，等新口径完成再替换。
-                    loadReqId.current++;
-                    setReport(null);
-                    setStale(false);
-                    setRemoteDegraded(false);
-                  }
-                  setDeviceFilter(next);
-                }}
-              />
-            ) : (
-              <span />
-            )}
+            <DropdownMenu
+              className="flex-1 min-w-0"
+              title={t("stats.deviceFilter")}
+              ariaLabel={t("stats.deviceFilter")}
+              options={[
+                { value: "all", label: t("report.allDevices") },
+                {
+                  value: "local",
+                  label: syncConfig?.device_name
+                    ? t("stats.deviceLocalName", { name: syncConfig.device_name })
+                    : t("stats.deviceLocal"),
+                },
+                ...remoteDeviceOptions,
+              ]}
+              value={deviceFilter}
+              onChange={(next) => {
+                if (next === deviceFilter) return;
+                // 立即移除上一范围的展示，并使在途响应失效。
+                loadReqId.current++;
+                setReport(null);
+                setStale(false);
+                setError(null);
+                setRemoteDegraded(false);
+                setDeviceFilter(next);
+              }}
+            />
             {showRangePicker && (
               <CustomRangeMenu
                 value={customRange}
@@ -2479,7 +2482,7 @@ export function ReportContent({
       )}
       {remoteDegraded && !error && (
         <div className="px-3 pt-2">
-          <div className="db-hintbar">{t("dashboard.compare.remoteDegraded")}</div>
+          <div className="db-hintbar">{t("dashboard.overview.remoteDegraded")}</div>
         </div>
       )}
 
@@ -2492,7 +2495,7 @@ export function ReportContent({
                 : t("report.loadingRemote")
             }
           />
-        ) : !report || report.agents.length === 0 ? (
+        ) : error && report === null ? null : !report || report.agents.length === 0 ? (
           report?.warnings.length ? null : (
             <div className="page-stack">
               {cacheComparisonCard}

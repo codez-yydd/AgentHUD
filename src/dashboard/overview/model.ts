@@ -68,17 +68,22 @@ export const RANGE_DAYS: Record<OverviewRange, number> = {
 
 /** 页面统一取数窗口（天）：本地 SQLite 型来源一次取满一年，指标卡 / 趋势图 /
  *  Agent 表按 USAGE_WINDOW_DAYS 从这个窗口里切片（口径不变，避免重复请求），
- *  热力图则铺满最近 52 个自然周。「切换范围」仍然只重新聚合、不重新取数。 */
+ *  热力图则铺满最近 52 个自然周。自定义日期可扩展远端取数范围。 */
 export const WINDOW_DAYS = 365;
 
 /** 指标卡 / 趋势图 / Agent 表的使用窗口（天）：口径与改动前一致（近 90 天），
  *  数据从 365 天取数结果里切片。 */
 export const USAGE_WINDOW_DAYS = 90;
 
-/** Cursor 与远端（其他设备）合并的取数窗口（天）：cursor events 全年分页
- *  太慢、远端 hour 桶 × 全年体积太大，维持 90 天。90 天之前的格子 = 纯本机
- *  口径（不含 Cursor、不含其他设备）。 */
+/** 远端预设范围初始加载 90 天，自定义范围可扩展至一年。 */
 export const REMOTE_WINDOW_DAYS = 90;
+
+export function overviewRemoteStart(now: number, requestedFromMs?: number): number {
+  const recent = startOfLocalDay(addLocalDays(now, -(REMOTE_WINDOW_DAYS - 1)));
+  if (requestedFromMs == null || !Number.isFinite(requestedFromMs)) return recent;
+  const earliest = startOfLocalDay(addLocalDays(now, -(WINDOW_DAYS - 1)));
+  return Math.max(earliest, Math.min(recent, startOfLocalDay(requestedFromMs)));
+}
 
 /** 热力图显示的自然周数（52 周 ≈ 一年，与 365 天取数窗口同量级；
  *  52 周最多覆盖 364 天，恒落在取数窗口内）。 */
@@ -397,7 +402,8 @@ export function addRemoteTrendDays(
   into: Map<string, DayAgg>
 ): void {
   for (const { bucket, startMs } of resolveRemoteHourBuckets(remote)) {
-    const key = dayKeyOf(startMs);
+    if (startMs >= remote.to_ms || startMs + 3_600_000 <= remote.from_ms) continue;
+    const key = dayKeyOf(Math.max(startMs, remote.from_ms));
     if (!windowKeys.has(key)) continue;
     const day = into.get(key) ?? emptyDay();
     let output = 0;

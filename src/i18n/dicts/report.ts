@@ -9,6 +9,8 @@ export const report = {
   "report.refresh": "刷新报告",
   // 时间范围选择复用共享 RangePicker（range.* 词典）
   "report.allDevices": "全部设备",
+  "report.deviceUnavailable": "暂时无法读取所选设备的用量，请刷新重试或选择其他设备。",
+  "report.unavailableDeviceOption": "所选设备（暂不可用）",
   "report.emptyTitle": "当前范围暂无用量",
   "report.emptyHint": "请确认 Agent 已开启，并在所选时间范围内产生过请求。",
 
@@ -102,7 +104,7 @@ export const report = {
   "report.cacheCompare.empty":
     "当前来源与区间没有可用的缓存数据",
   "report.cacheCompare.deviceUnavailable":
-    "当前选择了其他设备：无法按来源取得可靠的缓存命中率，暂不对比",
+    "选择「本机」可查看缓存命中率对比。",
   "report.cacheCompare.sample": "有效请求 {known}/{requests}",
   "report.cacheCompare.readLabel": "缓存读取",
   "report.cacheCompare.inputTotalLabel": "输入总量",
@@ -142,7 +144,7 @@ export const report = {
   "report.requestOutcomes.empty":
     "当前来源与区间没有可用的失败或重试记录",
   "report.requestOutcomes.deviceUnavailable":
-    "当前选择了其他设备：无法按来源取得可靠的状态与重试记录，暂不分析",
+    "选择「本机」可查看失败与重试记录。",
   "report.requestOutcomes.total": "总请求数",
   "report.requestOutcomes.failed": "失败",
   "report.requestOutcomes.cancelled": "取消",

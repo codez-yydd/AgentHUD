@@ -136,6 +136,8 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
   const { locale, t } = useI18n();
   const editor = usePageLayoutEditor("dashboard", "overview");
   const [exportOpen, setExportOpen] = useState(false);
+  const [range, setRange] = useState<OverviewRange>("today");
+  const [customRange, setCustomRange] = useState<CustomRangeValue | null>(null);
   const {
     data,
     loading,
@@ -147,10 +149,9 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
     syncEnabled,
     syncReady,
     remotePending,
-  } = useOverviewData(agentVisibility, !editor.layout.cards["overview.quota"]?.hidden);
-  const [range, setRange] = useState<OverviewRange>("today");
-  /** 自定义区间（非空 = 自定义模式，优先于预设档；选预设即清空） */
-  const [customRange, setCustomRange] = useState<CustomRangeValue | null>(null);
+  } = useOverviewData(
+    agentVisibility, !editor.layout.cards["overview.quota"]?.hidden, customRange?.fromMs
+  );
   /** Agent 筛选（"all" 或具体 agent id）：偏好持久化，切换只重新聚合 */
   const [agentFilter, setAgentFilter] = useState<OverviewAgentFilter>(
     () => loadOverviewAgentFilter()

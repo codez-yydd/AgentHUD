@@ -2533,8 +2533,14 @@ async fn disconnect_device() -> Result<(), String> {
 /// 拉取远端聚合数据（其他设备）。
 /// 在前端 30s 后台刷新链路上（每轮 × 4 个范围），必须卸载主线程。
 #[tauri::command]
-async fn remote_usage(req: RemoteUsageRequest) -> Result<RemoteUsage, String> {
-    tauri::async_runtime::spawn_blocking(move || sync::fetch_remote_usage(req))
+async fn remote_usage(req: RemoteUsageRequest, exact_trend: Option<bool>) -> Result<RemoteUsage, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if exact_trend.unwrap_or(false) {
+            sync::fetch_hud_remote_usage(req)
+        } else {
+            sync::fetch_remote_usage(req)
+        }
+    })
         .await
         .map_err(|e| format!("远端用量任务失败: {e}"))?
 }
@@ -2978,7 +2984,7 @@ fn toggle_panel(app: &AppHandle, click_pos: Option<(f64, f64)>) {
 /// 采集今日（自然日）的总花费（已按币种偏好折算成展示币种的数值）+
 /// 总 token + 来源明细。只读 DB/同步服务；共享缓存、种子与事件由
 /// `refresh_today_usage` 在提交批次时统一写入/发布。
-fn collect_today_usage() -> crate::today_usage::TodayUsageCollected {
+fn collect_today_usage() -> (crate::today_usage::TodayUsageCollected, i64, f64) {
     let now_ms = crate::today_usage::now_ms();
     let today_start = crate::today_usage::local_day_start(now_ms);
 
@@ -3067,13 +3073,11 @@ fn collect_today_usage() -> crate::today_usage::TodayUsageCollected {
 
     // Cursor：合并今日用量（events 带 120s 缓存；未配置/未登录/失败静默降级，
     // 不影响 ZCode 部分展示，口径与前端汇总页一致：ZCode + Cursor 合计）
-    if let Ok((cursor_cost_usd, cursor_tokens)) =
-        cursor::fetch_cursor_usage_totals(today_start, now_ms)
-    {
-        total += cursor_tokens;
-        cost += cursor_cost_usd;
-        crate::today_usage::add_source_tokens(&mut by_source, "cursor", cursor_tokens);
-    }
+    let (cursor_cost_usd, cursor_tokens) =
+        cursor::fetch_cursor_usage_totals(today_start, now_ms).unwrap_or_default();
+    total += cursor_tokens;
+    cost += cursor_cost_usd;
+    crate::today_usage::add_source_tokens(&mut by_source, "cursor", cursor_tokens);
 
     // Codex：合并今日用量（本地导入库；未安装/失败静默降级，
     // 不影响 ZCode/Cursor 部分展示，口径与前端汇总页一致）
@@ -3115,13 +3119,17 @@ fn collect_today_usage() -> crate::today_usage::TodayUsageCollected {
     }
 
     let display_cost = to_display(cost);
-    crate::today_usage::TodayUsageCollected {
-        day_start: today_start,
-        tokens: by_source,
-        total_tokens: total,
-        display_cost,
-        is_usd,
-    }
+    (
+        crate::today_usage::TodayUsageCollected {
+            day_start: today_start,
+            tokens: by_source,
+            total_tokens: total,
+            display_cost,
+            is_usd,
+        },
+        total.saturating_sub(cursor_tokens),
+        to_display(cost - cursor_cost_usd).max(0.0),
+    )
 }
 
 /// 刷新今日（自然日）用量：先取批次序号再采集；采集、提交与发布分离，
@@ -3131,13 +3139,13 @@ fn collect_today_usage() -> crate::today_usage::TodayUsageCollected {
 /// `set_title`；函数保留是因为「采集 + 推岛」这套副作用仍需要 30 秒一轮。
 fn refresh_today_usage(app: &AppHandle) {
     let batch = crate::today_usage::begin_collection();
-    let collected = collect_today_usage();
+    let (collected, tray_tokens, tray_cost) = collect_today_usage();
     let _ = crate::today_usage::commit_collection(
         batch,
         collected,
         crate::today_usage::now_ms,
         |summary| {
-            update_tray_tooltip(app, summary);
+            update_tray_tooltip(app, tray_tokens, tray_cost, &summary.currency);
             let _ = app.emit("zbar://island-today-usage", summary.clone());
         },
     );
@@ -3158,23 +3166,23 @@ fn compact_tokens(tokens: i64) -> String {
 /// 托盘 tooltip：把今日花费 / token 挂到图标上，不点开也能看到。
 /// 菜单栏文字是刻意去掉的（macOS 上常驻文字会占菜单栏宽度），tooltip 是
 /// 零占位的替代；今日还没用量时回落到静态文案，避免「今日 ¥0.00」的噪音。
-fn update_tray_tooltip(app: &AppHandle, summary: &crate::today_usage::TodayUsageTotals) {
+fn update_tray_tooltip(app: &AppHandle, tokens: i64, cost: f64, currency: &str) {
     let Some(tray) = app.tray_by_id("main") else {
         return;
     };
-    if summary.tokens <= 0 {
+    if tokens <= 0 {
         let _ = tray.set_tooltip(Some("AgentHUD · 多 Agent 用量监控"));
         return;
     }
-    let cost = if summary.currency == "USD" {
-        format!("${:.2}", summary.cost)
+    let cost = if currency == "USD" {
+        format!("${cost:.2}")
     } else {
-        format!("¥{:.2}", summary.cost)
+        format!("¥{cost:.2}")
     };
     let _ = tray.set_tooltip(Some(&format!(
-        "AgentHUD · 今日 {} · {} tokens",
+        "AgentHUD · 今日请求 {} · {} tokens",
         cost,
-        compact_tokens(summary.tokens)
+        compact_tokens(tokens)
     )));
 }
 
@@ -4542,6 +4550,8 @@ pub fn run() {
             tray_menu::tray_menu_state,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             tray_menu::tray_menu_usage,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            tray_menu::tray_menu_usage_devices,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             tray_menu::tray_menu_action,
             model_speed::get_model_speed,

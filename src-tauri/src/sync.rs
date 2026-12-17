@@ -1799,9 +1799,7 @@ pub fn fetch_remote_usage(req: RemoteUsageRequest) -> Result<RemoteUsage, String
     fetch_remote_usage_inner(req, false)
 }
 
-/// HUD 滚动 24h 专用：仅小时请求显式 opt in clip_trend=1，要求服务端
-/// 精确裁剪 [from_ms, to_ms)；今日 day 查询和普通入口不带该参数。
-#[allow(dead_code)]
+/// 为需要精确区间的小时趋势启用 clip_trend=1。
 pub(crate) fn fetch_hud_remote_usage(req: RemoteUsageRequest) -> Result<RemoteUsage, String> {
     fetch_remote_usage_inner(req, true)
 }
@@ -1815,7 +1813,7 @@ pub(crate) fn fetch_remote_usage_with_config(
     fetch_remote_usage_inner_with_config(req, cfg, false)
 }
 
-/// HUD 专用同配置入口：保留小时请求的 clip_trend=1 裁剪语义。
+/// 复用已读取的同步配置查询精确裁剪的小时趋势。
 pub(crate) fn fetch_hud_remote_usage_with_config(
     req: RemoteUsageRequest,
     cfg: &SyncConfig,
@@ -1841,10 +1839,10 @@ fn fetch_remote_usage_inner_with_config(
     }
     let base = &cfg.server_url;
     let token = &cfg.device_token;
-    let url = remote_usage_url(base, &req, allow_clip_trend);
+    let url = remote_usage_url(base, &req, allow_clip_trend)?;
 
     let resp: RemoteUsage = agent_with_timeouts(2, 5)
-        .get(&url)
+        .get(url.as_str())
         .set("Authorization", &format!("Bearer {token}"))
         .call()
         .map_err(map_http_err("查询远端数据"))?
@@ -1857,25 +1855,28 @@ fn remote_usage_url(
     base: &str,
     req: &RemoteUsageRequest,
     allow_clip_trend: bool,
-) -> String {
-    let mut url = format!(
-        "{base}/usage?from_ms={}&to_ms={}&bucket={}",
-        req.from_ms, req.to_ms, req.bucket
-    );
-    // 旧服务端忽略未知参数时仍按旧整桶查询；仅 HUD 小时请求启用，
-    // 公共入口/今日 day 查询不改变请求协议。
-    if allow_clip_trend && req.bucket == "hour" {
-        url.push_str("&clip_trend=1");
+) -> Result<tauri::Url, String> {
+    let mut url = tauri::Url::parse(&format!("{base}/usage"))
+        .map_err(|_| "同步服务地址无效".to_string())?;
+    {
+        let mut query = url.query_pairs_mut();
+        query.append_pair("from_ms", &req.from_ms.to_string());
+        query.append_pair("to_ms", &req.to_ms.to_string());
+        query.append_pair("bucket", &req.bucket);
+        // 兼容旧服务端的整桶行为。启用裁剪的客户端会核对趋势与汇总。
+        if allow_clip_trend && req.bucket == "hour" {
+            query.append_pair("clip_trend", "1");
+        }
+        if !req.source.is_empty() {
+            query.append_pair("source", &req.source);
+        }
+        if !req.devices.is_empty() {
+            query.append_pair("devices", &req.devices);
+        } else if !req.exclude_device.is_empty() {
+            query.append_pair("exclude_device", &req.exclude_device);
+        }
     }
-    if !req.source.is_empty() {
-        url.push_str(&format!("&source={}", req.source));
-    }
-    if !req.devices.is_empty() {
-        url.push_str(&format!("&devices={}", req.devices));
-    } else if !req.exclude_device.is_empty() {
-        url.push_str(&format!("&exclude_device={}", req.exclude_device));
-    }
-    url
+    Ok(url)
 }
 
 // ===== 远端逐条请求明细（请求日志页「全部设备」口径）=====
@@ -2291,7 +2292,10 @@ pub fn fetch_remote_agent_quota_snapshots(
 /// 仅检查 device_token（未注册/已断开即空列表）；暂停态（enabled=false 但
 /// 凭证仍在）依旧可查——主窗口同步页在暂停时也要展示设备表。
 pub fn fetch_devices() -> Result<Vec<DeviceInfo>, String> {
-    let cfg = load_sync_config()?;
+    fetch_devices_with_config(&load_sync_config()?)
+}
+
+pub(crate) fn fetch_devices_with_config(cfg: &SyncConfig) -> Result<Vec<DeviceInfo>, String> {
     if cfg.device_token.is_empty() {
         return Ok(Vec::new());
     }
@@ -3687,20 +3691,30 @@ mod tests {
             source: "codex".into(),
         };
         assert_eq!(
-            remote_usage_url("https://sync.test", &request("hour"), false),
+            remote_usage_url("https://sync.test", &request("hour"), false)
+                .unwrap().as_str(),
             "https://sync.test/usage?from_ms=10&to_ms=20&bucket=hour\
              &source=codex&exclude_device=dev-1"
         );
         assert_eq!(
-            remote_usage_url("https://sync.test", &request("hour"), true),
+            remote_usage_url("https://sync.test", &request("hour"), true)
+                .unwrap().as_str(),
             "https://sync.test/usage?from_ms=10&to_ms=20&bucket=hour\
              &clip_trend=1&source=codex&exclude_device=dev-1"
         );
         assert_eq!(
-            remote_usage_url("https://sync.test", &request("day"), true),
+            remote_usage_url("https://sync.test", &request("day"), true)
+                .unwrap().as_str(),
             "https://sync.test/usage?from_ms=10&to_ms=20&bucket=day\
              &source=codex&exclude_device=dev-1"
         );
+        let mut specific = request("day");
+        specific.devices = "pc&source=other".into();
+        let url = remote_usage_url("https://sync.test", &specific, false).unwrap();
+        let pairs: std::collections::BTreeMap<_, _> = url.query_pairs().collect();
+        assert_eq!(pairs.get("devices").unwrap(), "pc&source=other");
+        assert_eq!(pairs.get("source").unwrap(), "codex");
+        assert!(!pairs.contains_key("exclude_device"));
     }
 
     #[test]

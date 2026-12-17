@@ -4,7 +4,7 @@
  *
  * 设计要点：
  *  - 本地 SQLite 型来源一次取满 365 天（热力图要铺满 52 周）；指标卡 /
- *    趋势图 / Agent 表仍按 90 天口径切片，Cursor 与远端合并维持 90 天窗口
+ *    Cursor 仍查询近 90 天，其他设备可随自定义范围扩展。
  *    （见 model.ts 的窗口常量）——切换页头时间范围只重新聚合、不重新取数；
  *  - 用量与菜单栏标题同口径，不按展示开关过滤（未安装的 CLI 静默
  *    回落 0，不占表行），本机 = 全部 USAGE_AGENT_IDS；「全部设备」再叠加
@@ -91,7 +91,6 @@ import {
 } from "../syncConfig";
 import {
   QUOTA_LOOKBACK_DAYS,
-  REMOTE_WINDOW_DAYS,
   USAGE_AGENT_IDS,
   USAGE_WINDOW_DAYS,
   WINDOW_DAYS,
@@ -103,12 +102,15 @@ import {
   buildDayKeys,
   loadOverviewScope,
   mergeDayMaps,
+  overviewRemoteStart,
   saveOverviewScope,
   startOfLocalDay,
   type DayAgg,
   type OverviewScope,
   type UsageAgentId,
 } from "./model";
+import { remoteHourlyWindows } from "../../remoteUsageRange";
+import { remoteTrendMatchesOverall } from "../../merge";
 
 /** 日桶粒度（趋势/热力图/指标卡共用；不随范围切换，避免重复取数） */
 const TREND_BUCKET: TrendBucket = "day";
@@ -476,7 +478,7 @@ async function loadAgentDays(
  * 来源名沿用对比页的域映射（remoteSourceOf：zai→zcode、opencodego→opencode、
  * minimax→minimaxcode，其余同名）；未登记远端来源的 Agent（Cursor 明细不上传）
  * 返回 null，调用方直接跳过。
- * 窗口固定 90 天（远端 hour 桶 × 全年体积太大）：更早的格子为纯本机口径。
+ * 每段最多 90 天。自定义范围更长时，按相邻本地日期分段查询。
  * 价格表由调用方统一读取后传入（与模型用量表共用同一份，不重复请求）。
  */
 async function loadRemoteAgentDays(
@@ -490,14 +492,18 @@ async function loadRemoteAgentDays(
 ): Promise<Map<string, DayAgg> | null> {
   const source = remoteSourceOf(id);
   if (!source) return null;
-  const remote = await remoteUsage(fromMs, toMs, "hour", {
-    excludeDevice,
-    source,
-  });
   const days = new Map<string, DayAgg>();
-  addRemoteTrendDays(remote, pricing, fxRate, windowKeys, days);
-  if (id === "codex" && remote.codex_modes == null
-      && !remote.trend.some((bucket) => bucket.codex_modes != null)) {
+  let codexModesUnavailable = false;
+  for (const [from, to] of remoteHourlyWindows(fromMs, toMs)) {
+    const remote = await remoteUsage(from, to, "hour", { excludeDevice, source, exactTrend: true });
+    if (!remoteTrendMatchesOverall(remote)) throw new Error("Remote usage trend differs from totals");
+    addRemoteTrendDays(remote, pricing, fxRate, windowKeys, days);
+    if (id === "codex" && remote.codex_modes == null &&
+        !remote.trend.some(bucket => bucket.codex_modes != null)) {
+      codexModesUnavailable = true;
+    }
+  }
+  if (codexModesUnavailable) {
     for (const day of days.values()) {
       if (day.requests > 0 || day.total > 0) day.codexModesUnavailableOnServer = true;
     }
@@ -613,18 +619,16 @@ export async function loadOverview(
   quotaSources: ReadonlySet<UsageAgentId>,
   reusable?: OverviewRaw,
   readHistory: (fromMs: number, toMs: number) => Promise<AgentQuotaSnapshot[]> =
-    (fromMs, toMs) => getAgentQuotaHistory(fromMs, toMs, "latestPerSource")
+    (fromMs, toMs) => getAgentQuotaHistory(fromMs, toMs, "latestPerSource"),
+  requestedFromMs?: number,
 ): Promise<void> {
   const now = Date.now();
   const toMs = now;
   const windowStartMs = startOfLocalDay(addLocalDays(now, -(WINDOW_DAYS - 1)));
   const dayKeys = buildDayKeys(windowStartMs, WINDOW_DAYS);
   // 指标卡 / 趋势 / 表格与远端合并共用的 90 天切片（口径与改动前一致）
-  const usageKeys = dayKeys.slice(-USAGE_WINDOW_DAYS);
-  const usageKeySet = new Set(usageKeys);
-  const remoteStartMs = startOfLocalDay(
-    addLocalDays(now, -(REMOTE_WINDOW_DAYS - 1))
-  );
+  const usageKeySet = new Set(dayKeys);
+  const remoteStartMs = overviewRemoteStart(now, requestedFromMs);
 
   // 汇率仅用于 Cursor / 远端成本的按日人民币折算（其余来源的成本由后端算好）
   const fxPromise = loadFxRate().catch(() => 7.2);
@@ -786,7 +790,11 @@ export function overviewQuotaSources(visibility: AgentVisibility, showQuota: boo
   return new Set<UsageAgentId>(showQuota ? CLI_QUOTA_SOURCES.filter(id => visibility[id]) : []);
 }
 
-export function useOverviewData(visibility: AgentVisibility, showQuota: boolean): OverviewDataState {
+export function useOverviewData(
+  visibility: AgentVisibility,
+  showQuota: boolean,
+  customFromMs?: number,
+): OverviewDataState {
   const cliSources = useMemo(() => overviewQuotaSources(visibility, showQuota), [visibility, showQuota]);
   const requested = useRef(cliSources);
   const subscriptions = useLocalQuotaHistory(
@@ -828,6 +836,7 @@ export function useOverviewData(visibility: AgentVisibility, showQuota: boolean)
   );
   const [nonce, setNonce] = useState(0);
   const [scope, setScopeState] = useState<OverviewScope>(() => loadOverviewScope());
+  const remoteFromMs = scope === "all" ? customFromMs : undefined;
   // 请求序号：并发触发时只应用最新一次请求的结果
   const reqIdRef = useRef(0);
   // 手动刷新标记：手动刷新永远强制重取（跳过缓存），并让刷新按钮转圈
@@ -935,7 +944,7 @@ export function useOverviewData(visibility: AgentVisibility, showQuota: boolean)
           }
           setRemotePending(false);
           setLoading(false);
-        }, !hasVisible, requested.current, reusable?.data, subscriptions.readHistory);
+        }, !hasVisible, requested.current, reusable?.data, subscriptions.readHistory, remoteFromMs);
       } catch (e) {
         if (isCurrent()) {
           setError(shortError(e));
@@ -948,7 +957,7 @@ export function useOverviewData(visibility: AgentVisibility, showQuota: boolean)
     return () => {
       cancelled = true;
     };
-  }, [nonce, subscriptions.readHistory]);
+  }, [nonce, subscriptions.readHistory, remoteFromMs]);
 
   const reloadUsage = useCallback(() => {
     reqIdRef.current++;

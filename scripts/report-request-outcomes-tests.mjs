@@ -409,7 +409,7 @@ try {
   assert.doesNotMatch(scoped, /data-source="claude"/);
 
   const remote = renderWithLocale("zh", { ...baseProps, deviceUnavailable: true });
-  assert.match(htmlText(remote), /当前选择了其他设备：无法按来源取得可靠的状态与重试记录，暂不分析/);
+  assert.match(htmlText(remote), /选择「本机」可查看失败与重试记录/);
   assert.doesNotMatch(remote, /data-source="zai"|\$1\.23/);
 
   const cursorMarkup = renderWithLocale("zh", {

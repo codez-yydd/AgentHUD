@@ -73,7 +73,7 @@ try {
   } = await server.ssrLoadModule("/src/hudToken.ts");
   const [
     { agentQuotasFrom, overviewLedger, codexQuotaFromRate, overviewQuotaSources, loadOverview },
-    { providerQuotaFrom, zaiQuotaFrom, nextProviderQuotaResetAt }, { changedLoginSources }, { buildAgentRows, scopeView },
+    { providerQuotaFrom, zaiQuotaFrom, nextProviderQuotaResetAt }, { changedLoginSources }, { buildAgentRows, scopeView, summarize },
     { reusableLocalTotals, loadLocalTokenTotals }, { matchingCodexAnalysis, providerRefreshFailed, providerRefreshTargets, localizeCockpitSeries }, { codexSampleInfo },
   ] = await Promise.all([
     "/src/dashboard/overview/useOverviewData.ts", "/src/dashboard/overview/useAccountQuota.ts",
@@ -1399,6 +1399,7 @@ try {
   const api = await server.ssrLoadModule("/src/api.ts");
   const requests = new Map();
   const remoteCalls = [];
+  let auditDevice;
   const cli = ["codex", "claude", "kimi"];
   try {
     globalThis.window = { __TAURI_INTERNALS__: { invoke: async (command, args) => {
@@ -1420,6 +1421,30 @@ try {
         return true;
       }
       if (command === "load_fx_rate") return 7;
+      if (auditDevice) {
+        const april = new Date(2026, 3, 8, 12).getTime();
+        const october = new Date(2026, 9, 1, 12).getTime();
+        const counts = { mac: [80, 5], windows: [20, 40] };
+        if (command === "get_codex_usage") return {
+          trend: counts[auditDevice].map((total_tokens, index) => ({
+            label: index === 0 ? "04-08" : "10-01",
+            total_tokens, requests: 1, cost_usd: 0, cost_cny: 0,
+          })),
+        };
+        if (command === "remote_usage") {
+          remoteCalls.push(args);
+          const peer = args.req.exclude_device === "mac" ? "windows" : "mac";
+          const trend = args.req.source === "codex"
+            ? [april, october].filter(ts => ts >= args.req.from_ms && ts < args.req.to_ms)
+              .map(ts => ({ label: String(ts), requests: 1, total_tokens: counts[peer][ts === april ? 0 : 1], by_model: [] }))
+            : [];
+          return { from_ms: args.req.from_ms, to_ms: args.req.to_ms,
+            overall: { requests: trend.length, total_tokens: trend.reduce((n, point) => n + point.total_tokens, 0) },
+            by_model: [], trend };
+        }
+        if (command === "get_cursor_usage_events") return { daily: [], by_model_daily: [] };
+        if (command.endsWith("_usage")) return { trend: [] };
+      }
       if (command === "get_trend") return [];
       if (command === "get_cursor_usage" || command === "get_cursor_usage_events") return partial;
       if (command === "remote_usage") {
@@ -1495,11 +1520,11 @@ try {
       server_url: "",
       device_name: "This Mac",
     };
-    const runOverview = async (config) => {
+    const runOverview = async (config, requestedFromMs) => {
       let result;
       await loadOverview(Promise.resolve(config), (payload) => {
         result = payload.data;
-      }, false, new Set());
+      }, false, new Set(), undefined, undefined, requestedFromMs);
       return result;
     };
     remoteCalls.length = 0;
@@ -1520,6 +1545,30 @@ try {
       true
     );
     assert.equal(usableOverview.remoteDegraded, false);
+
+    const now = Date.now;
+    try {
+      Date.now = () => new Date(2026, 11, 18, 13).getTime();
+      const custom = { fromMs: new Date(2026, 3, 1).getTime(), toMs: new Date(2026, 11, 19).getTime() };
+      for (const device_id of ["mac", "windows"]) {
+        auditDevice = device_id;
+        remoteCalls.length = 0;
+        const overview = await runOverview({ ...syncConfig, device_id }, custom.fromMs);
+        const shards = remoteCalls.filter(({ req }) => req.source === "codex");
+        assert.equal(shards.length, 3);
+        assert.equal(shards[0].req.from_ms, custom.fromMs);
+        assert.equal(shards.at(-1).req.to_ms, Date.now());
+        assert.ok(shards.every(({ req, exactTrend }, i) =>
+          exactTrend && req.bucket === "hour" && req.exclude_device === device_id &&
+          (i === 0 || req.from_ms === shards[i - 1].req.to_ms)));
+        assert.equal(summarize(scopeView(overview, "all"), "today", custom).rangeTokens, 145);
+        assert.equal(summarize(scopeView(overview, "local"), "today", custom).rangeTokens,
+          device_id === "mac" ? 85 : 60);
+      }
+    } finally {
+      auditDevice = undefined;
+      Date.now = now;
+    }
   } finally {
     if (previousWindow === undefined) delete globalThis.window;
     else globalThis.window = previousWindow;

@@ -143,10 +143,10 @@ export const dashboard = {
   "dashboard.overview.agent.all": "全部 Agent",
   // 未启用多设备同步：范围控件禁用，说明为何只能看本机口径
   "dashboard.overview.syncDisabledHint":
-    "未启用多设备同步，当前仅显示本机数据。开启同步后可合并其他设备（与菜单栏标题同口径）。",
+    "未启用多设备同步，当前仅显示本机数据。开启同步后可合并其他设备。",
   // 「全部设备」下远端取数失败：降级为本机口径的弱提示（不清空已有数据）
   "dashboard.overview.remoteDegraded":
-    "其他设备数据本次未能获取，当前仅本机口径",
+    "同步用量未完整返回，当前合计可能偏低。请刷新后再对账。",
   // 渐进渲染：本机数据已可见、远端（其他设备）仍在后台合并的页头弱标记
   "dashboard.overview.remoteMerging": "远端合并中…",
   // Agent 表范围内 Token 旁的标记：该行数值含其他设备贡献
@@ -229,9 +229,9 @@ export const dashboard = {
   // 每周 / 累计模式的列级 tooltip
   "dashboard.overview.heatWeekTotal": "本周合计",
   "dashboard.overview.heatCumTotal": "截至本周累计",
-  // 口径脚注：Cursor 与其他设备只覆盖近 90 天（更早的格子仅本机来源）
+  // 口径脚注：远端范围可以随自定义日期扩展。
   "dashboard.overview.heatFootnote":
-    "近 90 天含 Cursor 与其他设备，更早仅本机（不含 Cursor）。",
+    "同步用量默认覆盖近 90 天，选择更早的自定义日期可扩展范围。Cursor 仅统计本机近 90 天。",
 
   // ===== 用量总览页：Agent 统计表 =====
   "dashboard.overview.agentTitle": "Agent 用量",
@@ -263,7 +263,7 @@ export const dashboard = {
   // 月额度第二行标签（provider 通道 monthly 窗口，如 OpenCode Go；短词）
   "dashboard.overview.monthlyShort": "月",
   "dashboard.overview.costFootnote":
-    "与菜单栏同源：本机 + 其他设备（同步开启时）按本机价格表估算（美元价 × 当前汇率），不代表账单金额。Cursor 明细不上传，仅本机口径。",
+    "按本机价格表和当前汇率估算费用。Cursor 用量仅来自本机。",
 
   // ===== 用量总览页：模型用量表 =====
   "dashboard.overview.modelTitle": "模型用量",

@@ -8,6 +8,8 @@ import type {
   ModelStat,
   OverallStat,
   PricingConfig,
+  RemoteModelStat,
+  RemoteOverall,
   RemoteUsage,
   RemoteTrendBucket,
   Stats,
@@ -20,6 +22,57 @@ import { lookupPrice } from "./modelName";
 /** 空的同步结果不应让仅有订阅额度的面板显示零花费。 */
 export function hasRemoteUsage({ overall }: RemoteUsage): boolean {
   return overall.requests > 0 || overall.total_tokens > 0;
+}
+
+export function remoteTrendMatchesOverall({ overall, trend }: RemoteUsage): boolean {
+  if (overall.incomplete) return true;
+  return trend.reduce((sum, point) => sum + point.requests, 0) === overall.requests &&
+    trend.reduce((sum, point) => sum + point.total_tokens, 0) === overall.total_tokens;
+}
+
+const USAGE_SUM_FIELDS = [
+  "requests", "input_tokens", "output_tokens", "cache_read_tokens",
+  "cache_write_tokens", "reasoning_tokens", "total_tokens",
+] as const;
+
+/** Fold disjoint exact hourly responses into local dates for the usage report. */
+export function mergeRemoteUsageDays(
+  fromMs: number, toMs: number, chunks: RemoteUsage[],
+): RemoteUsage {
+  const overall: RemoteOverall = {
+    requests: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0,
+    cache_write_tokens: 0, reasoning_tokens: 0, total_tokens: 0,
+  };
+  const byModel = new Map<string, RemoteModelStat>();
+  const days = new Map<number, RemoteTrendBucket>();
+  for (const chunk of chunks) {
+    for (const key of USAGE_SUM_FIELDS) overall[key] += chunk.overall[key] ?? 0;
+    if (chunk.overall.incomplete) overall.incomplete = true;
+    for (const model of chunk.by_model) {
+      const key = JSON.stringify([model.source, model.provider_id, model.model_id]);
+      const previous = byModel.get(key);
+      if (!previous) byModel.set(key, { ...model });
+      else for (const field of USAGE_SUM_FIELDS) previous[field] += model[field] ?? 0;
+    }
+    for (const { bucket, startMs } of resolveRemoteHourBuckets(chunk)) {
+      if (startMs >= chunk.to_ms || startMs + 3_600_000 <= chunk.from_ms) continue;
+      const date = new Date(Math.max(chunk.from_ms, startMs));
+      date.setHours(0, 0, 0, 0);
+      const day = date.getTime();
+      const point = days.get(day) ?? { label: String(day), by_model: [], total_tokens: 0, requests: 0 };
+      point.requests += bucket.requests;
+      point.total_tokens += bucket.total_tokens;
+      for (const model of bucket.by_model) point.by_model.push(model);
+      days.set(day, point);
+    }
+  }
+  return {
+    from_ms: fromMs,
+    to_ms: toMs,
+    overall,
+    by_model: [...byModel.values()],
+    trend: [...days.entries()].sort(([a], [b]) => a - b).map(([, day]) => day),
+  };
 }
 
 /** 单个模型的花费（按 input/output/cache_read 三段计价，价格表只存美元价）。
