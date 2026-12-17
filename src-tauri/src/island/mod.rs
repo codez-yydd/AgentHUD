@@ -790,6 +790,28 @@ fn cursor_near_window(window: (i32, i32, u32, u32), cursor: (i32, i32)) -> bool 
     cx >= x - margin && cx <= x + w + margin && cy >= y - margin && cy <= y + h + margin
 }
 
+/// 左键按下期间沿用首次采样的命中结果。游戏内按下时继续穿透，岛上按下时
+/// 保留 WebView 的后续鼠标消息，直到拖拽会话接管或用户松手。
+#[cfg(target_os = "windows")]
+fn automatic_mouse_through(
+    press_through: &mut Option<bool>,
+    outside: bool,
+    mouse_down: bool,
+    dragging: bool,
+    menu_open: bool,
+) -> bool {
+    if !mouse_down {
+        *press_through = None;
+    }
+    if dragging || menu_open {
+        return false;
+    }
+    if mouse_down {
+        return *press_through.get_or_insert(outside);
+    }
+    outside
+}
+
 /// 按光标位置动态开关 `WS_EX_TRANSPARENT`：光标在胶囊上可交互，落在透明留白
 /// 或窗口外时点击穿到下面的应用。
 ///
@@ -822,7 +844,7 @@ fn start_mouse_through_watcher(app: AppHandle) {
             let mut scale = 0.0f64;
             let mut rect = (0i32, 0i32, 0u32, 0u32);
             let mut scale_age = SCALE_TICKS;
-            let mut outside_ticks = 0u8;
+            let mut press_through = None;
             // 首拍固定 16ms：启动/重建后第一轮判定不等慢档，避免「开局迟钝」。
             let mut tick_ms = TICK_ACTIVE_MS;
 
@@ -837,7 +859,7 @@ fn start_mouse_through_watcher(app: AppHandle) {
                     hwnd = app
                         .get_webview_window(ISLAND_WINDOW_LABEL)
                         .and_then(|win| win.hwnd().ok());
-                    outside_ticks = 0;
+                    press_through = None;
                     scale = 0.0;
                     scale_age = SCALE_TICKS;
                     if hwnd.is_none() {
@@ -854,6 +876,7 @@ fn start_mouse_through_watcher(app: AppHandle) {
                 };
 
                 if !unsafe { IsWindowVisible(h) }.as_bool() {
+                    press_through = None;
                     tick_ms = TICK_HIDDEN_MS;
                     continue;
                 }
@@ -891,12 +914,13 @@ fn start_mouse_through_watcher(app: AppHandle) {
                 if !cfg.enabled {
                     // 总开关关闭：窗口通常已隐藏；即便还有一帧残留，也没有
                     // 需要 16ms 响应的交互。
+                    press_through = None;
                     tick_ms = TICK_HIDDEN_MS;
                     continue;
                 }
                 // 显式可穿透期间由 passthrough 模块的钩子接管。
                 if cfg.passthrough {
-                    outside_ticks = 0;
+                    press_through = None;
                     tick_ms = TICK_IDLE_MS;
                     continue;
                 }
@@ -916,11 +940,6 @@ fn start_mouse_through_watcher(app: AppHandle) {
                         }
                     }
                 }
-                // 左键按着时不切换穿透：用户可能正在胶囊上按下准备拖拽，
-                // 中途把窗口切成 WS_EX_TRANSPARENT 会让 WebView 丢掉
-                // pointerup/pointermove，看起来就是「按住了却拖不动」。
-                // （拖拽会话建立前同样要拦住——从按下到 begin 回执之间
-                // 还有一次 IPC 往返。）
                 let Some(cursor) = cursor_physical(&app) else {
                     tick_ms = TICK_IDLE_MS;
                     continue;
@@ -932,21 +951,14 @@ fn start_mouse_through_watcher(app: AppHandle) {
                 // 菜单点不动；这时 want 恒为 false，窗口保持可交互。菜单一关，
                 // 前端报 false，下一拍就回到原来的矩形判定。
                 let menu_open = CONTEXT_MENU_OPEN.load(Ordering::Relaxed);
-                // 拖拽期间保持可交互：拖拽由 Rust 轮询光标推进，但松手和点击
-                // 语义还留在窗口上，中间切成穿透会丢掉 pointerup。
-                let outside = !dragging
-                    && !mouse_down
-                    && should_mouse_through(now_rect, scale, Some(body), cursor, menu_open);
-
-                // 光标移进胶囊：立刻恢复可交互（宁可慢一拍穿透，也不能让用户
-                // 点胶囊时把点击漏给下面的应用）。移出去要连续两拍才真正穿透，
-                // 快速掠过留白时不至于一闪一闪。
-                outside_ticks = if outside {
-                    outside_ticks.saturating_add(1)
-                } else {
-                    0
-                };
-                let want = outside && outside_ticks >= 2;
+                let outside = should_mouse_through(now_rect, scale, Some(body), cursor, false);
+                let want = automatic_mouse_through(
+                    &mut press_through,
+                    outside,
+                    mouse_down,
+                    dragging,
+                    menu_open,
+                );
                 match passthrough::set_automatic_mouse_through(h, want) {
                     Ok(true) if debug => eprintln!("[zbar-island] mouse-through {want}"),
                     Err(error) if debug => eprintln!("[zbar-island] mouse-through: {error}"),
@@ -5256,6 +5268,27 @@ mod tests {
         assert!(!should_mouse_through((1000, 0, 690, 650), s, body, (1100, 120), true));
         // 菜单关闭（menu_open=false）后同一坐标恢复原判定：没有永久关掉穿透
         assert!(should_mouse_through(win, s, body, (1100, 120), false));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn automatic_mouse_through_keeps_a_game_press_outside_the_island() {
+        let mut press = None;
+        assert!(automatic_mouse_through(&mut press, true, false, false, false));
+        assert!(automatic_mouse_through(&mut press, true, true, false, false));
+        assert!(automatic_mouse_through(&mut press, false, true, false, false));
+        assert!(!automatic_mouse_through(&mut press, false, false, false, false));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn automatic_mouse_through_preserves_island_press_drag_and_menu() {
+        let mut press = None;
+        assert!(!automatic_mouse_through(&mut press, false, true, false, false));
+        assert!(!automatic_mouse_through(&mut press, true, true, false, false));
+        assert!(!automatic_mouse_through(&mut press, true, false, true, false));
+        assert!(automatic_mouse_through(&mut press, true, false, false, false));
+        assert!(!automatic_mouse_through(&mut press, true, false, false, true));
     }
 
     /// 自适应穿透轮询：任意交互条件 → 16ms；全静止可见 → 120ms；不可见 → 200ms。
