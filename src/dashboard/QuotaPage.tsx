@@ -59,14 +59,15 @@ import {
   windowLabel,
 } from "./quota/format";
 import type { AgentVisibility } from "../agentVisibility";
+import { visibleInterval } from "../visibleInterval";
 import { quotaTone } from "./quota/tone";
 
 /** 页面内计时器：每 intervalMs 触发一次时间重算（倒计时 / 相对时间跟随） */
 function useNow(intervalMs: number): number {
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
-    const timer = window.setInterval(() => setNowMs(Date.now()), intervalMs);
-    return () => window.clearInterval(timer);
+    const update = () => setNowMs(Date.now());
+    return visibleInterval(update, intervalMs, update);
   }, [intervalMs]);
   return nowMs;
 }

@@ -345,6 +345,7 @@ const usageCache = new Map<string, { data: TrayMenuUsage; at: number }>();
 const usageReads = trayUsageRequests<TrayMenuUsage>();
 const deviceReads = trayUsageRequests<TrayUsageDevice[]>();
 let usageDay: number | undefined;
+let menuActive = false;
 let refreshTimer: number | null = null;
 
 // ===== DOM 引用 =====
@@ -564,7 +565,8 @@ function selectTab(next: Tab): void {
   if (next === "usage") {
     void refreshUsageDevices();
     void fetchUsage(false);
-  }
+    if (menuActive) startRefreshTimer();
+  } else stopRefreshTimer();
 }
 
 function selectRange(next: RangeKey): void {
@@ -1382,7 +1384,15 @@ function bindEvents(): void {
   });
 
   window.addEventListener("focus", onShown);
-  window.addEventListener("blur", stopRefreshTimer);
+  const pause = () => {
+    menuActive = false;
+    stopRefreshTimer();
+  };
+  window.addEventListener("blur", pause);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) pause();
+    else if (document.hasFocus()) onShown();
+  });
 }
 
 function hideWindow(): void {
@@ -1408,11 +1418,13 @@ function stopRefreshTimer(): void {
 function startRefreshTimer(): void {
   stopRefreshTimer();
   refreshTimer = window.setInterval(() => {
-    if (activeTab === "usage") void fetchUsage(true);
+    if (menuActive && !document.hidden && activeTab === "usage") void fetchUsage(true);
   }, REFRESH_MS);
 }
 
 function onShown(): void {
+  if (menuActive || document.hidden) return;
+  menuActive = true;
   usageReads.clear();
   deviceReads.clear();
   deviceListReqId++;
@@ -1443,7 +1455,7 @@ function onShown(): void {
   }
   void refreshState();
   void refreshAutostart();
-  startRefreshTimer();
+  if (activeTab === "usage") startRefreshTimer();
 }
 
 // ===== 启动 =====
@@ -1466,7 +1478,7 @@ function main(): void {
     deviceListFailed = false;
     renderDeviceOptions();
     renderUsage();
-    if (activeTab === "usage" && document.hasFocus()) {
+    if (activeTab === "usage" && menuActive && !document.hidden && document.hasFocus()) {
       void refreshUsageDevices();
       refreshSelectedUsage(true);
     }
@@ -1512,7 +1524,7 @@ function main(): void {
 
   // 页面在窗口已显示后才加载时 focus 事件可能已错过：补一次
   if (document.hasFocus()) {
-    window.setTimeout(onShown, 0);
+    window.setTimeout(() => { if (document.hasFocus()) onShown(); }, 0);
   }
 }
 

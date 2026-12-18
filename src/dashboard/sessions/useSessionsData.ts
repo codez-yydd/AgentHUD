@@ -1,5 +1,6 @@
 /** 列表与曲线共享同一份快照，窗口可见时每 15 秒刷新。 */
 import { useCallback, useEffect, useRef, useState } from "react";
+import { visibleInterval } from "../../visibleInterval";
 import { getLiveSessions } from "../../api";
 import type {
   RequestLogSource,
@@ -33,6 +34,7 @@ export function useSessionsFeed(windowHours: number, includeTasks: boolean, toda
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [lastUpdatedAt, setLastUpdatedAt] = useState<number | null>(null);
+  const lastStart = useRef(0);
   const pending = useRef(false);
   const requestId = useRef(0);
   /** 是否已有可用数据（决定首载骨架还是后台刷新态；避免把 feed 放进依赖） */
@@ -40,6 +42,7 @@ export function useSessionsFeed(windowHours: number, includeTasks: boolean, toda
 
   const reload = useCallback(() => {
     const id = ++requestId.current;
+    lastStart.current = Date.now();
     pending.current = true;
     if (hasData.current) setRefreshing(true);
     else setLoading(true);
@@ -84,26 +87,38 @@ export function useSessionsFeed(windowHours: number, includeTasks: boolean, toda
     };
     let midnight: number | undefined;
     const scheduleMidnight = () => {
+      window.clearTimeout(midnight);
       const next = new Date();
       next.setHours(24, 0, 0, 0);
       midnight = window.setTimeout(() => {
-        if (document.visibilityState === "visible") checkDay();
+        if (document.hidden) return;
+        checkDay();
         scheduleMidnight();
       }, Math.max(100, next.getTime() - Date.now() + 50));
     };
-    if (today) scheduleMidnight();
-    const timer = window.setInterval(() => {
-      if (document.visibilityState !== "visible") return;
-      if (today) checkDay();
-      // A slow scan must be able to finish even when it spans several ticks.
-      else if (!pending.current) reload();
-    }, REFRESH_MS);
-    if (today) document.addEventListener("visibilitychange", checkDay);
+    const visibility = () => {
+      if (document.hidden) window.clearTimeout(midnight);
+      else {
+        checkDay();
+        scheduleMidnight();
+      }
+    };
+    if (today) {
+      if (!document.hidden) scheduleMidnight();
+      document.addEventListener("visibilitychange", visibility);
+    }
+    const refresh = () => {
+      if (!pending.current) reload();
+    };
+    // Keep the calendar check for system clock and timezone changes.
+    const stop = visibleInterval(today ? checkDay : refresh, REFRESH_MS, () => {
+      if (!today && Date.now() - lastStart.current >= REFRESH_MS) refresh();
+    });
     return () => {
       requestId.current++;
-      window.clearInterval(timer);
+      stop();
       window.clearTimeout(midnight);
-      document.removeEventListener("visibilitychange", checkDay);
+      document.removeEventListener("visibilitychange", visibility);
     };
   }, [reload, today]);
 

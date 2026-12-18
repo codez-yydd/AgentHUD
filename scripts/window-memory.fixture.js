@@ -3377,7 +3377,53 @@ async function checkPanelIdleRelease(shell) {
   }
 }
 
+async function checkVisibleInterval() {
+  const { visibleInterval } = await import("../src/visibleInterval");
+  const schedule = window.setInterval;
+  const cancel = window.clearInterval;
+  const active = new Set();
+  window.setInterval = (...args) => {
+    const id = schedule(...args);
+    active.add(id);
+    return id;
+  };
+  window.clearInterval = id => {
+    active.delete(id);
+    cancel(id);
+  };
+  let ticks = 0;
+  let resumes = 0;
+  const start = () => visibleInterval(() => ticks++, 1000, () => resumes++, {
+    delayMs: 50, run: () => ticks++,
+  });
+  let stop;
+  try {
+    stop = start();
+    assert(!active.size, "Hidden mount scheduled a poll");
+    show(true);
+    show(true);
+    assert(active.size === 1 && resumes === 1, "Duplicate resume");
+    stop();
+    stop = start();
+    show(false);
+    assert(!active.size, "Hidden page retained an interval");
+    show(true);
+    await pause(100);
+    assert(!ticks && resumes === 2 && active.size === 1, "Startup timer survived a hide");
+    stop();
+    show(false);
+    show(true);
+    assert(!active.size && resumes === 2, "Disposed poll restarted");
+  } finally {
+    stop?.();
+    show(false);
+    window.setInterval = schedule;
+    window.clearInterval = cancel;
+  }
+}
+
 async function run() {
+  await checkVisibleInterval();
   if (dashboard) await import("../src/dashboard-main");
   else await import("../src/main");
   await pause(2600);

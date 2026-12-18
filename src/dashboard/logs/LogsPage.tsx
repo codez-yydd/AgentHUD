@@ -49,6 +49,7 @@
  *    纯本机口径（failed_sources 里给 "remote"），有数据才用一行 .db-hintbar
  *    弱提示，不清空表格、不打断。
  */
+import { visibleInterval } from "../../visibleInterval";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useI18n, type MessageKey } from "../../i18n";
 import { EmptyState } from "../../layout";
@@ -875,21 +876,19 @@ function LogsPageContent({
   //  - 「实时」档（1 秒）只重取明细（rowsOnly）：模型清单很少变，每秒重取
   //    纯属浪费——手动刷新与其它档位照旧带清单；叠加守卫在 reload 内部
   //    （silent 轮在途时跳过，见 useLogsData）；
-  //  - document.hidden 时跳过本次，避免后台空转查询——macOS WKWebView 里
+  //  - document.hidden 时暂停定时器，避免后台空转查询——macOS WKWebView 里
   //    窗口被其它窗口完全遮住 / 窗口被 hide 同样置 hidden，隐藏期间整页
   //    不刷新，恢复可见由下方 visibilitychange 补刷 effect 立即补一次；
   //  - 间隔变化即重建定时器（依赖 refreshMs），切「关闭」由 cleanup 清掉，
   //    页面卸载（切到其他页）时同样清理。
   useEffect(() => {
     if (refreshMs <= 0) return;
-    const timer = window.setInterval(() => {
-      if (document.hidden) return;
+    return visibleInterval(() => {
       reload({
         silent: true,
         rowsOnly: refreshMs === REFRESH_MS_REALTIME,
       });
     }, refreshMs);
-    return () => window.clearInterval(timer);
   }, [refreshMs, reload]);
 
   // 恢复可见补刷：窗口被完全遮住 / 隐藏（macOS WKWebView 里同样置

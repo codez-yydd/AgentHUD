@@ -9,6 +9,7 @@ import {
   useState,
 } from "react";
 import type { ReactNode } from "react";
+import { visibleInterval } from "./visibleInterval";
 import { emit, listen } from "@tauri-apps/api/event";
 import type {
   AgentQuotaDeltaMap,
@@ -977,39 +978,15 @@ function isDocHidden(): boolean {
   return document.visibilityState === "hidden";
 }
 
-/**
- * 隐藏感知的定时刷新轮（内存压降专项）：隐藏态跳过 tick，变可见时立即补
- * 一轮。隐藏窗口里照常发起 IPC 拉取 + 解析 + 写盘是纯浪费；且隐藏页的
- * interval 被浏览器节流，恢复后最长要等一个周期才有新数据，故监听
- * visibilitychange 在变可见时主动补一次（无既有补刷 effect 的轮次用：
- * quota / accountQuotas / accountTodayDeltas / agentQuotaDeltas /
- * providerQuota 120s 轮；zai/cursor 范围轮已由挂载层 visibilitychange
- * 全量补刷覆盖，不重复挂监听）。
- */
+/** 隐藏时撤销周期和启动定时器，恢复时只补一次，重新计算下一轮。 */
 function useHiddenAwareTimer(
   tick: () => void,
   intervalMs: number,
   firstDelayMs: number
 ): void {
-  useEffect(() => {
-    const run = () => {
-      if (isDocHidden()) return;
-      tick();
-    };
-    const onVisible = () => {
-      if (document.visibilityState === "visible") tick();
-    };
-    const first = setTimeout(run, firstDelayMs);
-    const timer = setInterval(run, intervalMs);
-    document.addEventListener("visibilitychange", onVisible);
-    return () => {
-      clearTimeout(first);
-      clearInterval(timer);
-      document.removeEventListener("visibilitychange", onVisible);
-    };
-    // tick 由调用方保证随依赖重建（与原各 effect 依赖数组等价），intervalMs
-    // / firstDelayMs 是调用点常量
-  }, [tick, intervalMs, firstDelayMs]);
+  useEffect(() => visibleInterval(tick, intervalMs, tick, {
+    delayMs: firstDelayMs, run: tick,
+  }), [tick, intervalMs, firstDelayMs]);
 }
 
 /**
@@ -2979,8 +2956,6 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, range
       });
     };
     const tick = (initial = false) => {
-      // 窗口隐藏时跳过本轮刷新（内存压降专项，恢复可见由下方补刷 effect 兜底）
-      if (isDocHidden()) return;
       for (const [provider, has] of Object.entries(
         credentialPresenceRef.current
       )) {
@@ -2999,27 +2974,9 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, range
       }
     };
     // 延后首刷（5.5s）错峰：等 App 层 presence 批量探测完成，首轮才有目标
-    const first = setTimeout(() => tick(true), 5_500);
-    const timer = setInterval(tick, 120_000);
-    return () => {
-      clearTimeout(first);
-      clearInterval(timer);
-    };
-  }, [refreshProviderQuota]);
-
-  // 窗口恢复可见时补刷全部已有凭证的 provider 额度：隐藏期间 setInterval
-  // 常被节流，恢复后立即补齐（与现有 visibilitychange 补刷同款思路，独立监听）
-  useEffect(() => {
-    const onVisible = () => {
-      if (document.visibilityState !== "visible") return;
-      for (const [provider, has] of Object.entries(
-        credentialPresenceRef.current
-      )) {
-        if (has) void refreshProviderQuota(provider);
-      }
-    };
-    document.addEventListener("visibilitychange", onVisible);
-    return () => document.removeEventListener("visibilitychange", onVisible);
+    return visibleInterval(tick, 120_000, tick, {
+      delayMs: 5_500, run: () => tick(true),
+    });
   }, [refreshProviderQuota]);
 
   // 首显、恢复可见、设备和配置变更由上面的范围轮负责。这里只处理用户
