@@ -50,6 +50,7 @@ import { useNow } from "./nowClock";
 import { ModelUsageExportModal } from "./ModelUsageExport";
 import {
   percentageQuotaWindows,
+  summaryCredentialGroup,
   summaryQuotaHasContent,
   summaryQuotaShowsEmpty,
 } from "./dashboard/summaryQuota";
@@ -135,6 +136,7 @@ function cacheHitPctCursor(
 
 /** 单个 agent 在汇总页的展示单元。以后加新 agent 往数组里追加一项即可。 */
 interface AgentSummary {
+  credentialGroup?: ReturnType<typeof summaryCredentialGroup>;
   id: AgentId;
   name: string;
   /** 占比条 / 圆点颜色（hex，避免 Tailwind 动态类名失效） */
@@ -705,19 +707,15 @@ function AccountQuotaGroup({
   );
 }
 
-/** Kimi 凭证体系额度分组：~/.agenthud/credentials/kimi.json 全部凭证
- *  （应用内网页登录 / 手动 API Key）逐条展示，含 error/expired 条目
- *  （失败原因由卡片内提示行表达）。与 zai 多账号分组的关键差异：Kimi 的
- *  CLI 登录态与凭证体系是两个独立来源，CLI 可用时上方指标行被 CLI 占用
- *  （直连或后端回退），凭证额度只有这里可见，故 1 条即分组（zai 需 ≥2）；
- *  仅 CLI 可用且无凭证时 entries 为空、不渲染。单条复用 Kimi 页
- *  「其他账号」区同款 QuotaEntryCard，不做账号切换（凭证在凭证页管理）。
- *  compact（任务 Q）：分组里不画环，标题行 + 单行窗口行，压高度。 */
-function KimiCredentialGroup({ entries }: { entries: ProviderQuotaEntry[] }) {
+export function SummaryCredentialGroup({ entries, provider, accent }: {
+  entries: ProviderQuotaEntry[];
+  provider: string;
+  accent: string;
+}) {
   return (
     <div className="space-y-1.5 p-qs__creds">
       {entries.map((entry) => (
-        <QuotaEntryCard key={entry.credentialId} entry={entry} accent={AGENT_COLOR.kimi} compact />
+        <QuotaEntryCard key={entry.credentialId} entry={entry} provider={provider} accent={accent} compact />
       ))}
     </div>
   );
@@ -1257,6 +1255,7 @@ export function SummaryTab({
     },
     {
       id: "gemini",
+      credentialGroup: summaryCredentialGroup("gemini", providerQuota.gemini?.entries, now),
       name: "Gemini CLI",
       color: AGENT_COLOR.gemini,
       tintBg: "rgba(66, 133, 244, 0.07)",
@@ -1289,6 +1288,7 @@ export function SummaryTab({
       // （它要画「剩余 %」进度条），但把今日实际用量摆出来对用户是有信息量的。
       // 因无 plan_type 可作徽标，徽标退回最近使用的模型名。
       id: "dsh",
+      credentialGroup: summaryCredentialGroup("deepseek", providerQuota.deepseek?.entries, now),
       name: "DeepSeek Harness",
       color: AGENT_COLOR.dsh,
       tintBg: "rgba(77, 107, 254, 0.07)",
@@ -1318,6 +1318,7 @@ export function SummaryTab({
       // 无 CLI 时本机没有会话日志可统计，cost/tokens 双 0 → 该卡片被
       // activeAgents 过滤掉（此时只剩额度区那一行展示套餐用量）。
       id: "opencodego",
+      credentialGroup: summaryCredentialGroup("opencodego", providerQuota.opencodego?.entries, now),
       name: "OpenCode",
       color: AGENT_COLOR.opencodego,
       tintBg: "rgba(249, 115, 22, 0.07)",
@@ -1351,6 +1352,7 @@ export function SummaryTab({
       // 用量也不进 metrics。既没存过 Key 也没有本地用量时 cost/tokens 双 0 →
       // 该卡片被 activeAgents 过滤掉，只剩额度区那一行。
       id: "minimax",
+      credentialGroup: summaryCredentialGroup("minimax", providerQuota.minimax?.entries, now),
       name: "MiniMax Code",
       color: AGENT_COLOR.minimax,
       tintBg: "rgba(0, 185, 107, 0.07)",
@@ -1728,7 +1730,7 @@ export function SummaryTab({
                   <span className="p-qs__name" title={a.name}>
                     {a.name}
                   </span>
-                  {a.badge && (
+                  {a.badge && (!a.credentialGroup || a.badgeIsModel) && (
                     <span className="p-tag" title={a.badgeTitle ?? a.badge}>
                       {a.badge}
                     </span>
@@ -1822,7 +1824,14 @@ export function SummaryTab({
                         ))}
                       </div>
                     )}
-                    <KimiCredentialGroup entries={kimiCredentialEntries} />
+                    <SummaryCredentialGroup entries={kimiCredentialEntries} provider="kimi" accent={a.color} />
+                  </>
+                ) : a.credentialGroup ? (
+                  <>
+                    {a.id === "dsh" && dshToday && (
+                      <div className="p-qs__empty">{dshUsageSummary}</div>
+                    )}
+                    <SummaryCredentialGroup {...a.credentialGroup} accent={a.color} />
                   </>
                 ) : a.metrics.length > 0 ? (
                   <div className="p-qs__rows">

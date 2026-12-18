@@ -1,9 +1,10 @@
 import {
   MINIMAX_UNAVAILABLE_KEY,
   MINIMAX_WEEKLY_UNLIMITED_KEY,
+  opencodeGoCredentialSource,
   preferredPlanEntry,
 } from "../agentQuota";
-import type { ProviderQuotaWindow } from "../types";
+import type { ProviderQuotaEntry, ProviderQuotaWindow } from "../types";
 
 interface SummaryQuotaContent {
   metrics: unknown[];
@@ -32,4 +33,21 @@ export function percentageQuotaWindows(
       window.key !== MINIMAX_UNAVAILABLE_KEY &&
       window.usedPercent != null
   );
+}
+
+/** 单账号沿用摘要。OpenCode 本地统计跨账号，只在没有可用官方读数时回退。 */
+export function summaryCredentialGroup(
+  provider: "opencodego" | "minimax" | "gemini" | "deepseek",
+  entries: ProviderQuotaEntry[] = [],
+  nowMs = Date.now()
+) {
+  if (entries.length < 2) return;
+  if (provider === "opencodego") {
+    const preferred = preferredPlanEntry(provider, entries, nowMs);
+    entries = entries.filter(entry => {
+      const source = opencodeGoCredentialSource(entry.credentialId);
+      return source === "official" || (source === "local" && preferred?.credentialId === "local");
+    });
+  }
+  if (entries.length >= 2) return { provider, entries };
 }

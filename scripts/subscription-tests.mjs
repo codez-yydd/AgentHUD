@@ -37,7 +37,7 @@ try {
   } = await server.ssrLoadModule("/src/todayDeltaCache.ts");
   const { dateStr } = await server.ssrLoadModule("/src/format.ts");
   const {
-    percentageQuotaWindows, summaryQuotaHasContent, summaryQuotaShowsEmpty,
+    percentageQuotaWindows, summaryCredentialGroup, summaryQuotaHasContent, summaryQuotaShowsEmpty,
   } = await server.ssrLoadModule("/src/dashboard/summaryQuota.ts");
   const {
     isExpiredQuotaWindow, isResetOnlyQuotaAgent, nextQuotaExpiryAt,
@@ -370,7 +370,7 @@ try {
   const hudMainSource = readFileSync(
     new URL("../src/hud-main.ts", import.meta.url),
     "utf8"
-  );
+  ).replace(/\r\n/g, "\n");
   const paintStart = hudMainSource.indexOf("function paintChart(");
   const paintEnd = hudMainSource.indexOf("\n}\n", paintStart);
   assert.ok(paintStart >= 0 && paintEnd > paintStart);
@@ -3457,7 +3457,7 @@ try {
     assert.equal(claudeSpending({}, translate), null);
   }
   const [
-    { I18nProvider }, { QuotaEntryCard }, { CursorPanelContent }, { cursorSummaryQuota },
+    { I18nProvider }, { QuotaEntryCard }, { CursorPanelContent }, { cursorSummaryQuota, SummaryCredentialGroup },
     { InstrumentCard }, { AgentTable },
   ] = await Promise.all([
     server.ssrLoadModule("/src/i18n/index.tsx"),
@@ -4109,6 +4109,29 @@ try {
     credentialId, label: credentialId === "local" ? "Grok CLI 账号" : "Grok manual",
     status, updatedAt: 1000, windows: [], ...extras,
   });
+  // Summary must keep separate plan windows and avoid counting the local estimate twice.
+  const goAccounts = [estimate, { ...manualA, label: "Go Alpha", updatedAt: Date.now() },
+    { ...manualB, label: "Go Beta", updatedAt: Date.now() }];
+  const goGroup = summaryCredentialGroup("opencodego", goAccounts);
+  assert.deepEqual(goGroup.entries.map(e => e.credentialId), ["account-a", "account-b"]);
+  assert.equal(summaryCredentialGroup("opencodego", [estimate, manualA]), undefined);
+  assert.deepEqual(summaryCredentialGroup("opencodego", [estimate, expired]).entries, [estimate, expired]);
+  assert.deepEqual(summaryCredentialGroup("opencodego", [manualA, expired]).entries, [manualA, expired]);
+  for (const provider of ["gemini", "minimax", "deepseek"]) {
+    assert.equal(summaryCredentialGroup(provider, [manualA]), undefined);
+    assert.deepEqual(summaryCredentialGroup(provider, [manualA, manualB]).entries, [manualA, manualB]);
+  }
+  const groupHtml = renderWithLocale(SummaryCredentialGroup, { ...goGroup, accent: "#f80" }, "zh");
+  assert.equal(groupHtml.split('data-quota-source="official"').length - 1, 2);
+  assert.match(groupHtml, /Go Alpha.*90%.*Go Beta.*80%.*70%/s);
+  const miniGroup = summaryCredentialGroup("minimax", [
+    { ...miniUnlimitedManual, label: "Mini Alpha", updatedAt: Date.now() },
+    { ...plan("local", { weekly: 25 }), label: "Mini Beta", updatedAt: Date.now() },
+  ]);
+  const miniHtml = renderWithLocale(SummaryCredentialGroup, { ...miniGroup, accent: "#0b7" }, "zh");
+  assert.match(miniHtml, /Mini Alpha.*data-minimax-weekly-unlimited.*Mini Beta.*75%/s);
+  assert.equal(miniHtml.split("data-minimax-weekly-unlimited").length - 1, 1);
+
   const renderGrokCard = (entry, locale) => renderWithLocale(QuotaEntryCard, {
     provider: "grok", accent: "#1d9bf0", entry,
   }, locale);
