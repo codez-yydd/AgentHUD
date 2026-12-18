@@ -3000,135 +3000,58 @@ fn collect_today_usage() -> (crate::today_usage::TodayUsageCollected, i64, f64) 
     let now_ms = crate::today_usage::now_ms();
     let today_start = crate::today_usage::local_day_start(now_ms);
 
-    let stats = db::query_stats(today_start, now_ms);
+    // 先完成本机增量导入，再核对上传游标。云端不可用时保留本机统计。
+    let mut local = local_agents::stats(local_agents::all(), today_start, now_ms);
+    for (source, result) in [
+        ("zcode", db::query_stats(today_start, now_ms)),
+        ("codex", codex::query_stats(today_start, now_ms)),
+        ("claude", claude::query_stats(today_start, now_ms)),
+    ] {
+        if let Ok(stats) = result {
+            local.push((source, stats));
+        }
+    }
+    let synced = combined_usage::tray_usage(&[(today_start, now_ms)], None)
+        .ok()
+        .flatten();
     let pricing = load_pricing().unwrap_or_default();
     // 货币偏好决定面板 / 灵动岛显示 ¥ 还是 $；人民币花费 = 美元花费 × 当前汇率
     let is_usd = pricing::load_currency() == "usd";
     let fx = load_fx_rate();
     let to_display = |cost_usd: f64| if is_usd { cost_usd } else { cost_usd * fx };
 
-    // 本机数据
-    let mut total = stats.as_ref().map(|s| s.overall.total_tokens).unwrap_or(0);
-    let mut cost = stats
-        .as_ref()
-        .map(|s| {
-            s.by_model
-                .iter()
-                .map(|m| cost_for(m, &pricing.usd))
-                .sum::<f64>()
-        })
-        .unwrap_or(0.0);
-
-    // 今日各来源 token（键 = HUD source）。停靠条消费
-    // 分来源明细（判断「既没有订阅额度、今日也没有用量」的 agent 该不该
-    // 出现在条上，见 today_usage 模块）。本机直读与远端都往这里累加，
-    // 查询失败的来源不写键 = 0，语义正好是"今日没用过"。
-    let mut by_source: BTreeMap<String, i64> = BTreeMap::new();
-    if let Ok(stats) = &stats {
-        crate::today_usage::add_source_tokens(&mut by_source, "zai", stats.overall.total_tokens);
+    let mut total = 0;
+    let mut cost = 0.0;
+    let mut by_source = BTreeMap::new();
+    for (source, stats) in local {
+        if synced.is_some() && request_logs::is_remote_source(source) {
+            continue;
+        }
+        total += stats.overall.total_tokens;
+        for model in &stats.by_model {
+            cost += cost_for_source(model, &pricing.usd, source);
+        }
+        today_usage::add_source_tokens(&mut by_source, source, stats.overall.total_tokens);
     }
-
-    // 多设备同步：合并远端（其他设备）今日数据
-    let cfg = sync::load_sync_config().unwrap_or_default();
-    // 无法可靠排除本机（缺/空白 device_id）时跳过远端，避免本机副本双计。
-    if let Some(exclude_device) =
-        crate::today_usage::remote_usage_exclusion(cfg.enabled, &cfg.device_token, &cfg.device_id)
-    {
-        let req = sync::RemoteUsageRequest {
-            from_ms: today_start,
-            to_ms: now_ms,
-            bucket: "day".to_string(),
-            exclude_device: exclude_device.to_string(),
-            devices: String::new(),
-            source: String::new(),
-        };
-        // 远端请求失败时静默降级（服务器不可达不影响菜单栏显示）
-        if let Ok(remote) = sync::fetch_remote_usage_with_config(req, &cfg) {
-            total += remote.overall.total_tokens;
-            // 远端不含花费，按 pricing 自算
-            cost += remote
-                .by_model
-                .iter()
-                .map(|m| {
-                    cost_for_source(
-                        &db::ModelStat {
-                            model_id: m.model_id.clone(),
-                            provider_id: m.provider_id.clone(),
-                            requests: m.requests,
-                            input_tokens: m.input_tokens,
-                            output_tokens: m.output_tokens,
-                            cache_read_tokens: m.cache_read_tokens,
-                            cache_write_tokens: m.cache_write_tokens,
-                            reasoning_tokens: m.reasoning_tokens,
-                            total_tokens: m.total_tokens,
-                            // 远端数据不带速度指标，仅用于计费
-                            speed: Default::default(),
-                        },
-                        &pricing.usd,
-                        &m.source,
-                    )
-                })
-                .sum::<f64>();
-            // 同一份远端聚合按 source 归到各 Agent（服务端 source 名 →
-            // HUD source：zcode→zai、opencode→opencodego、
-            // minimaxcode→minimax），供停靠条做「今日是否用过量」判定；
-            // HUD 不展示的来源（未来新增）忽略即可。
-            for model in &remote.by_model {
-                crate::today_usage::add_source_tokens(
-                    &mut by_source,
-                    &model.source,
-                    model.total_tokens,
-                );
+    if let Some(usage) = synced {
+        for chunk in usage.chunks {
+            total += chunk.overall.total_tokens;
+            for model in &chunk.by_model {
+                let source = if model.source.is_empty() { "zcode" } else { &model.source };
+                cost += cost_for_source(model, &pricing.usd, source);
+                today_usage::add_source_tokens(&mut by_source, source, model.total_tokens);
             }
         }
     }
 
-    // Cursor：合并今日用量（events 带 120s 缓存；未配置/未登录/失败静默降级，
-    // 不影响 ZCode 部分展示，口径与前端汇总页一致：ZCode + Cursor 合计）
+    // 托盘只统计请求日志来源，灵动岛另外保留 Cursor 实时用量。
+    let tray_tokens = total;
+    let tray_cost = to_display(cost);
     let (cursor_cost_usd, cursor_tokens) =
         cursor::fetch_cursor_usage_totals(today_start, now_ms).unwrap_or_default();
     total += cursor_tokens;
     cost += cursor_cost_usd;
-    crate::today_usage::add_source_tokens(&mut by_source, "cursor", cursor_tokens);
-
-    // Codex：合并今日用量（本地导入库；未安装/失败静默降级，
-    // 不影响 ZCode/Cursor 部分展示，口径与前端汇总页一致）
-    if let Ok(stats) = codex::query_stats(today_start, now_ms) {
-        total += stats.overall.total_tokens;
-        cost += stats
-            .by_model
-            .iter()
-            .map(|m| cost_for(m, &pricing.usd))
-            .sum::<f64>();
-        crate::today_usage::add_source_tokens(&mut by_source, "codex", stats.overall.total_tokens);
-    }
-
-    // Claude：合并今日用量（本地导入库；未安装/失败静默降级，同上）
-    if let Ok(stats) = claude::query_stats(today_start, now_ms) {
-        total += stats.overall.total_tokens;
-        cost += stats
-            .by_model
-            .iter()
-            .map(|m| cost_for_source(m, &pricing.usd, "claude"))
-            .sum::<f64>();
-        crate::today_usage::add_source_tokens(&mut by_source, "claude", stats.overall.total_tokens);
-    }
-
-    // 注册表内的本地读取型 agent（kimi/dsh/opencode/未来新增）：合并今日用量。
-    // 口径与上面 ZCode 段完全一致（token 合计 + by_model 按价格表 cost_for 计费）；
-    // 单源查询失败静默跳过（未安装该 agent 时的常态）。新增 agent 只要注册表
-    // 加一行就自动计入，不必再改这里。
-    for (source, stats) in local_agents::stats(local_agents::all(), today_start, now_ms) {
-        total += stats.overall.total_tokens;
-        cost += stats
-            .by_model
-            .iter()
-            .map(|m| cost_for_source(m, &pricing.usd, source))
-            .sum::<f64>();
-        // 后端来源名 → HUD source（opencode → opencodego、minimaxcode →
-        // minimax）；注册表未来新增但 HUD 不展示的来源会被忽略。
-        crate::today_usage::add_source_tokens(&mut by_source, source, stats.overall.total_tokens);
-    }
+    today_usage::add_source_tokens(&mut by_source, "cursor", cursor_tokens);
 
     let display_cost = to_display(cost);
     (
@@ -3139,8 +3062,8 @@ fn collect_today_usage() -> (crate::today_usage::TodayUsageCollected, i64, f64) 
             display_cost,
             is_usd,
         },
-        total.saturating_sub(cursor_tokens),
-        to_display(cost - cursor_cost_usd).max(0.0),
+        tray_tokens,
+        tray_cost,
     )
 }
 

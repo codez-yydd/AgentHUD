@@ -8,6 +8,27 @@ use crate::sync::{
     RemoteUsageRecordsRequest, RemoteUsageRequest, SyncConfig,
 };
 
+impl crate::Billable for RemoteModelStat {
+    fn model_id(&self) -> &str {
+        &self.model_id
+    }
+    fn input_tokens(&self) -> i64 {
+        self.input_tokens
+    }
+    fn output_tokens(&self) -> i64 {
+        self.output_tokens
+    }
+    fn cache_read_tokens(&self) -> i64 {
+        self.cache_read_tokens
+    }
+    fn cache_write_tokens(&self) -> i64 {
+        self.cache_write_tokens
+    }
+    fn total_tokens(&self) -> i64 {
+        self.total_tokens
+    }
+}
+
 const HOUR_MS: i64 = 3_600_000;
 const PAGE_SIZE: usize = 5_000;
 
@@ -27,8 +48,8 @@ struct PendingRow {
 
 #[derive(Serialize)]
 pub(crate) struct CombinedUsage {
-    chunks: Vec<RemoteUsage>,
-    pending_incomplete: bool,
+    pub(crate) chunks: Vec<RemoteUsage>,
+    pub(crate) pending_incomplete: bool,
 }
 
 pub(crate) fn query(
@@ -60,7 +81,7 @@ pub(crate) fn query(
     let since = upload_cursor(source, &cfg).ok_or("此用量来源不支持同步")?;
     let mut chunks = Vec::with_capacity(windows.len());
     for &(start, end) in windows {
-        chunks.extend(cloud_chunks(&cfg, source, start, end)?);
+        chunks.extend(cloud_chunks(&cfg, source, start, end, "")?);
     }
 
     let pending = pending_chunks(&cfg, source, since, from, to, windows);
@@ -71,6 +92,78 @@ pub(crate) fn query(
         chunks,
         pending_incomplete,
     })
+}
+
+/// The tray can request all synced sources in one HTTP call per window.
+/// Keep the cursor snapshot stable until all pending identities are checked.
+pub(crate) fn tray_usage(
+    windows: &[(i64, i64)],
+    device: Option<&str>,
+) -> Result<Option<CombinedUsage>, String> {
+    let _guard = sync::USAGE_SYNC_LOCK.read().map_err(|e| e.to_string())?;
+    let cfg = sync::load_sync_config()?;
+    tray_usage_with(&cfg, windows, device, cloud_chunks, pending_chunks)
+}
+
+fn tray_usage_with(
+    cfg: &SyncConfig,
+    windows: &[(i64, i64)],
+    device: Option<&str>,
+    mut cloud: impl FnMut(&SyncConfig, &str, i64, i64, &str) -> Result<Vec<RemoteUsage>, String>,
+    mut pending: impl FnMut(
+        &SyncConfig,
+        &str,
+        i64,
+        i64,
+        i64,
+        &[(i64, i64)],
+    ) -> Result<Vec<RemoteUsage>, String>,
+) -> Result<Option<CombinedUsage>, String> {
+    if !cfg.enabled || cfg.device_token.is_empty() {
+        return if device.is_none() {
+            Ok(None)
+        } else {
+            Err("设备同步不可用".into())
+        };
+    }
+    if device.is_none() && cfg.device_id.trim().is_empty() {
+        return Err("同步设备身份缺失".into());
+    }
+    let mut chunks = Vec::new();
+    let mut empty = 0;
+    for &(start, end) in windows {
+        let part = cloud(cfg, "", start, end, device.unwrap_or_default())?;
+        if part
+            .iter()
+            .all(|c| c.overall.requests == 0 && c.overall.total_tokens == 0)
+        {
+            empty += 1;
+            if empty >= 4 {
+                break;
+            }
+        } else {
+            empty = 0;
+            chunks.extend(part);
+        }
+    }
+    let mut pending_incomplete = false;
+    if device.is_none() && !windows.is_empty() {
+        let from = windows.iter().map(|w| w.0).min().unwrap();
+        let to = windows.iter().map(|w| w.1).max().unwrap();
+        for source in crate::request_logs::SOURCES {
+            let Some(since) = upload_cursor(source, cfg) else {
+                continue;
+            };
+            match pending(cfg, source, since, from, to, windows) {
+                Ok(rows) => chunks.extend(rows),
+                Err(_) => pending_incomplete = true,
+            }
+        }
+    }
+    Ok(Some(CombinedUsage {
+        chunks,
+        pending_incomplete,
+    }))
 }
 
 fn upload_cursor(source: &str, cfg: &SyncConfig) -> Option<i64> {
@@ -113,8 +206,9 @@ fn cloud_chunks(
     source: &str,
     from: i64,
     to: i64,
+    device: &str,
 ) -> Result<Vec<RemoteUsage>, String> {
-    let usage = cloud_usage(cfg, source, from, to, "")?;
+    let usage = cloud_usage(cfg, source, from, to, device)?;
     if trend_matches_totals(&usage) {
         return Ok(vec![usage]);
     }
@@ -137,7 +231,7 @@ fn cloud_chunks(
         let chunk = if start == from && end == to {
             usage.clone()
         } else {
-            cloud_usage(cfg, source, start, end, "")?
+            cloud_usage(cfg, source, start, end, device)?
         };
         chunks.push(if is_edge && !chunk.overall.incomplete {
             exact_edge(chunk)
@@ -311,6 +405,8 @@ fn aggregate_pending(
     let mut models = BTreeMap::new();
     let mut hours: BTreeMap<i64, (BTreeMap<_, RemoteModelStat>, RemoteTrendBucket)> =
         BTreeMap::new();
+    let mut codex_modes =
+        (source == "codex").then(BTreeMap::<String, crate::codex::ModeUsage>::new);
     for row in candidates {
         if uploaded.contains(&(row.local_rowid, row.started_at)) {
             continue;
@@ -345,6 +441,11 @@ fn aggregate_pending(
             let mode = hour.codex_modes.entry(tier.to_string()).or_default();
             mode.requests += 1;
             mode.total_tokens += row.total_tokens;
+            if let Some(modes) = &mut codex_modes {
+                let total = modes.entry(tier.to_string()).or_default();
+                total.requests += 1;
+                total.total_tokens += row.total_tokens;
+            }
         }
         let key = (row.provider_id.clone(), row.model_id.clone());
         add_model(models.entry(key.clone()).or_default(), source, row);
@@ -363,7 +464,7 @@ fn aggregate_pending(
         overall,
         by_model: models.into_values().collect(),
         trend,
-        codex_modes: (source == "codex").then(BTreeMap::new),
+        codex_modes,
     }
 }
 
@@ -401,6 +502,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tray_scopes_keep_cloud_and_pending_records_separate() {
+        let mut cfg = SyncConfig::default();
+        let windows = [(20, 30), (10, 20)];
+        let run = |cfg: &SyncConfig, device: Option<&str>| {
+            let mut calls = Vec::new();
+            let mut sources = Vec::new();
+            let result = tray_usage_with(
+                cfg,
+                &windows,
+                device,
+                |_, source, a, b, target| {
+                    assert_eq!(source, "");
+                    calls.push((a, b, target.to_string()));
+                    Ok(vec![])
+                },
+                |_, source, _, a, b, w| {
+                    assert_eq!((a, b), (10, 30));
+                    assert_eq!(w, windows);
+                    sources.push(source.to_string());
+                    if source == "codex" {
+                        Err("unavailable".into())
+                    } else {
+                        Ok(vec![])
+                    }
+                },
+            );
+            (result, calls, sources)
+        };
+        assert!(run(&cfg, None).0.unwrap().is_none());
+        assert!(run(&cfg, Some("mac")).0.is_err());
+        cfg.enabled = true;
+        cfg.device_token = "token".into();
+        cfg.device_id.clear();
+        let (result, calls, sources) = run(&cfg, None);
+        assert!(result.is_err() && calls.is_empty() && sources.is_empty());
+        let (result, calls, sources) = run(&cfg, Some("mac"));
+        assert!(!result.unwrap().unwrap().pending_incomplete);
+        assert_eq!(calls, [(20, 30, "mac".into()), (10, 20, "mac".into())]);
+        assert!(sources.is_empty());
+        cfg.device_id = "windows".into();
+        let (result, calls, sources) = run(&cfg, None);
+        assert!(result.unwrap().unwrap().pending_incomplete);
+        assert_eq!(calls, [(20, 30, "".into()), (10, 20, "".into())]);
+        assert_eq!(
+            sources,
+            [
+                "zcode",
+                "codex",
+                "claude",
+                "kimi",
+                "dsh",
+                "opencode",
+                "minimaxcode"
+            ]
+        );
+    }
+
+    #[test]
     fn only_unacknowledged_records_contribute_to_pending_usage() {
         let row = |local_rowid, started_at, tokens| PendingRow {
             local_rowid,
@@ -433,6 +592,7 @@ mod tests {
         assert_eq!(usage.trend[0].total_tokens, 30);
         assert_eq!(usage.trend[0].codex_modes["fast"].total_tokens, 30);
         assert_eq!(usage.by_model[0].requests, 2);
+        assert_eq!(usage.codex_modes.unwrap()["fast"].total_tokens, 30);
     }
 
     #[test]

@@ -405,7 +405,7 @@ try {
 
   // Wiring guards: every desktop entrance must consume shared identity/scope
   // and explicit invalidation rather than reintroducing per-page stale reads.
-  const source = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+  const source = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8").replaceAll("\r\n", "\n");
   const compareHook = source("src/dashboard/compare/useCompareData.ts");
   assert.match(compareHook, /readSyncConfigCached\(\{ refresh: true \}\)/);
   assert.doesNotMatch(compareHook, /getSyncConfig\(/);

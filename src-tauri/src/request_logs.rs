@@ -1003,126 +1003,29 @@ pub(crate) enum UsageDeviceScope<'a> {
     Remote(&'a str),
 }
 
-/// 合并所选同步设备的用量：summary 累加 overall；成本按 by_model
-/// 逐模型乘价；命中率分子分母按来源口径累计。服务端单次查询有 400 天
-/// 上限，「全部」档按 120 天从近到远分片；小时桶按本地时间合并。
-fn merge_remote_usage(
-    summary: &mut RequestLogSummary,
-    codex_modes: &mut CodexModeBreakdown,
-    trend: &mut BTreeMap<String, UsageTrendBucket>,
-    hit_numerator: &mut i64,
-    hit_denominator: &mut i64,
-    from_ms: i64,
-    to_ms: i64,
-    bucket: &str,
-    pricing: &BTreeMap<String, crate::pricing::ModelPrice>,
-    failed_sources: &mut Vec<String>,
-    scope: UsageDeviceScope<'_>,
-) {
-    if scope == UsageDeviceScope::Local {
-        return;
+/// Only read local ledgers in full when the cloud has not already covered them.
+fn tray_local_source(scope: UsageDeviceScope<'_>, synced: bool, source: &str) -> bool {
+    match scope {
+        UsageDeviceScope::Local => true,
+        UsageDeviceScope::Remote(_) => false,
+        UsageDeviceScope::All => !synced || !is_remote_source(source),
     }
-    let cfg = match crate::sync::load_sync_config() {
-        Ok(cfg) => cfg,
-        Err(_) => {
-            failed_sources.push("remote".to_string());
-            return;
-        }
-    };
-    merge_remote_usage_with_fetch(
-        summary,
-        codex_modes,
-        trend,
-        hit_numerator,
-        hit_denominator,
-        from_ms,
-        to_ms,
-        bucket,
-        pricing,
-        failed_sources,
-        &cfg,
-        scope,
-        |req, cfg| crate::sync::fetch_hud_remote_usage_with_config(req, cfg),
-    );
 }
 
 #[allow(clippy::too_many_arguments)]
-fn merge_remote_usage_with_fetch<F>(
+fn merge_remote_usage(
+    chunks: Vec<crate::sync::RemoteUsage>,
     summary: &mut RequestLogSummary,
     codex_modes: &mut CodexModeBreakdown,
     trend: &mut BTreeMap<String, UsageTrendBucket>,
     hit_numerator: &mut i64,
     hit_denominator: &mut i64,
-    from_ms: i64,
-    to_ms: i64,
     bucket: &str,
     pricing: &BTreeMap<String, crate::pricing::ModelPrice>,
     failed_sources: &mut Vec<String>,
-    cfg: &crate::sync::SyncConfig,
-    scope: UsageDeviceScope<'_>,
-    mut fetch: F,
-) where
-    F: FnMut(
-        crate::sync::RemoteUsageRequest,
-        &crate::sync::SyncConfig,
-    ) -> Result<crate::sync::RemoteUsage, String>,
-{
-    if scope == UsageDeviceScope::Local {
-        return;
-    }
-    if !cfg.enabled || cfg.device_token.is_empty() {
-        if matches!(scope, UsageDeviceScope::Remote(_)) {
-            failed_sources.push("remote".to_string());
-        }
-        return;
-    }
-    let (exclude_device, devices) = match scope {
-        UsageDeviceScope::Local => return,
-        UsageDeviceScope::All => {
-            let Some(exclude_device) = crate::today_usage::remote_usage_exclusion(
-                cfg.enabled, &cfg.device_token, &cfg.device_id,
-            ) else {
-                failed_sources.push("remote".to_string());
-                return;
-            };
-            (exclude_device, "")
-        }
-        UsageDeviceScope::Remote(device) => ("", device),
-    };
-    // UTC 小时桶裁剪后归入本机日期。每片低于服务端 3000 桶上限。
-    let windows = remote_usage_windows(from_ms, to_ms);
-    let mut empty_windows = 0;
-
-    for (from, to) in windows {
-        let request = crate::sync::RemoteUsageRequest {
-            from_ms: from,
-            to_ms: to,
-            bucket: "hour".to_string(),
-            exclude_device: exclude_device.to_string(),
-            devices: devices.to_string(),
-            source: String::new(),
-        };
-        let remote = match fetch(request, cfg) {
-            Ok(remote) => remote,
-            Err(e) => {
-                eprintln!("[agenthud-request-logs] 远端用量查询失败，已跳过: {e}");
-                failed_sources.push("remote".to_string());
-                break;
-            }
-        };
-        if !remote.overall.incomplete
-            && remote.overall.requests == 0
-            && remote.overall.total_tokens == 0
-            && remote.by_model.is_empty()
-        {
-            empty_windows += 1;
-            if from_ms == 0 && empty_windows >= 4 {
-                break;
-            }
-            continue;
-        }
-        empty_windows = 0;
-
+) {
+    for remote in chunks {
+        let (from, to) = (remote.from_ms, remote.to_ms);
         summary.requests += remote.overall.requests;
         summary.input_tokens += remote.overall.input_tokens;
         summary.output_tokens += remote.overall.output_tokens;
@@ -1144,16 +1047,7 @@ fn merge_remote_usage_with_fetch<F>(
                 codex_modes.requests += model.requests;
                 codex_modes.total_tokens += model.total_tokens;
             }
-            let tokens = ModelTokens {
-                model_id: model.model_id.clone(),
-                input_tokens: model.input_tokens,
-                output_tokens: model.output_tokens,
-                cache_read_tokens: model.cache_read_tokens,
-                cache_write_tokens: model.cache_write_tokens,
-                total_tokens: model.total_tokens,
-                billing: None,
-            };
-            summary.cost_usd += crate::cost_for_source(&tokens, pricing, source);
+            summary.cost_usd += crate::cost_for_source(model, pricing, source);
             *hit_numerator += model.cache_read_tokens;
             *hit_denominator += cache_denominator(
                 source,
@@ -1221,7 +1115,7 @@ fn merge_remote_usage_with_fetch<F>(
                         input_tokens: model.input_tokens,
                         output_tokens: model.output_tokens,
                         cache_read_tokens: model.cache_read_tokens,
-                        cache_write_tokens: 0,
+                        cache_write_tokens: model.cache_write_tokens.unwrap_or_default(),
                         total_tokens: model.total_tokens,
                         billing: None,
                     },
@@ -1231,6 +1125,7 @@ fn merge_remote_usage_with_fetch<F>(
                 entry.input_tokens += model.input_tokens;
                 entry.output_tokens += model.output_tokens;
                 entry.cache_read_tokens += model.cache_read_tokens;
+                entry.cache_write_tokens += model.cache_write_tokens.unwrap_or_default();
             }
         }
     }
@@ -1427,7 +1322,7 @@ fn query_source_trend(
 
 /// 托盘菜单「用量」页的一次取数：本机各请求级来源的汇总 + 趋势一次
 /// 打开各来源库完成（避免 summary/trend 两个命令重复打开 SQLite 库），
-/// 有同步配置时再并入服务端其他设备（分片查询，见 merge_remote_usage）。
+/// 全部设备使用完整云端历史、未上传记录及仅本机支持的来源。
 /// 单个来源打开 / 查询失败只记日志并计入 failed_sources，其余来源照常返回。
 pub(crate) fn collect_usage_overview(
     from_ms: i64,
@@ -1452,7 +1347,24 @@ pub(crate) fn collect_usage_overview(
     let mut failed_sources: Vec<String> = Vec::new();
     let mut codex_modes = CodexModeBreakdown::default();
 
+    let synced = match scope {
+        UsageDeviceScope::Local => None,
+        _ => {
+            let device = match scope {
+                UsageDeviceScope::Remote(id) => Some(id),
+                _ => None,
+            };
+            crate::combined_usage::tray_usage(&remote_usage_windows(from_ms, to_ms), device)
+                .unwrap_or_else(|_| {
+                    failed_sources.push("remote".into());
+                    None
+                })
+        }
+    };
     for &source in sources {
+        if !tray_local_source(scope, synced.is_some(), source) {
+            continue;
+        }
         let conn = match open_source(source) {
             Ok(Some(conn)) => conn,
             Ok(None) => continue,
@@ -1505,19 +1417,22 @@ pub(crate) fn collect_usage_overview(
 
     let mut summary = merge_summaries(&totals, &pricing.usd, fx);
     let (mut hit_numerator, mut hit_denominator) = cache_counts(&totals);
-    merge_remote_usage(
-        &mut summary,
-        &mut codex_modes,
-        &mut trend,
-        &mut hit_numerator,
-        &mut hit_denominator,
-        from_ms,
-        to_ms,
-        bucket,
-        &pricing.usd,
-        &mut failed_sources,
-        scope,
-    );
+    if let Some(usage) = synced {
+        if usage.pending_incomplete {
+            failed_sources.push("remote".into());
+        }
+        merge_remote_usage(
+            usage.chunks,
+            &mut summary,
+            &mut codex_modes,
+            &mut trend,
+            &mut hit_numerator,
+            &mut hit_denominator,
+            bucket,
+            &pricing.usd,
+            &mut failed_sources,
+        );
+    }
     summary.cost_cny = summary.cost_usd * fx;
     summary.cache_hit_rate = (hit_denominator > 0)
         .then(|| hit_numerator as f64 / hit_denominator as f64);
@@ -7514,17 +7429,6 @@ mod tests {
         }
     }
 
-    fn empty_remote_usage() -> crate::sync::RemoteUsage {
-        crate::sync::RemoteUsage {
-            from_ms: 0,
-            to_ms: 0,
-            overall: crate::sync::RemoteOverall::default(),
-            by_model: Vec::new(),
-            trend: Vec::new(),
-            codex_modes: None,
-        }
-    }
-
     #[test]
     fn remote_records_scope_validation_covers_id_device_and_sync_matrix() {
         let invalid_all = [
@@ -7730,94 +7634,18 @@ mod tests {
     }
 
     #[test]
-    fn merge_remote_usage_gates_exclusion_and_uses_same_config() {
-        fn run(
-            cfg: &crate::sync::SyncConfig,
-            scope: UsageDeviceScope<'_>,
-        ) -> (
-            usize,
-            Option<crate::sync::RemoteUsageRequest>,
-            Vec<String>,
-        ) {
-            let calls = std::cell::Cell::new(0usize);
-            let captured = std::cell::RefCell::new(None);
-            let mut summary = RequestLogSummary::default();
-            let mut codex_modes = CodexModeBreakdown::default();
-            let mut trend = BTreeMap::new();
-            let mut hit_numerator = 0;
-            let mut hit_denominator = 0;
-            let pricing = BTreeMap::new();
-            let mut failed_sources = Vec::new();
-            merge_remote_usage_with_fetch(
-                &mut summary,
-                &mut codex_modes,
-                &mut trend,
-                &mut hit_numerator,
-                &mut hit_denominator,
-                0,
-                10,
-                "day",
-                &pricing,
-                &mut failed_sources,
-                cfg,
-                scope,
-                |req, used_cfg| {
-                    assert!(std::ptr::eq(used_cfg, cfg));
-                    calls.set(calls.get() + 1);
-                    *captured.borrow_mut() = Some(req);
-                    Ok(empty_remote_usage())
-                },
+    fn tray_cloud_history_replaces_synced_ledgers_only() {
+        for source in SOURCES {
+            assert!(tray_local_source(UsageDeviceScope::Local, false, source));
+            assert!(tray_local_source(UsageDeviceScope::All, false, source));
+            assert_eq!(
+                tray_local_source(UsageDeviceScope::All, true, source),
+                matches!(source, "copilot" | "gemini"),
             );
-            (calls.get(), captured.into_inner(), failed_sources)
+            for synced in [false, true] {
+                assert!(!tray_local_source(UsageDeviceScope::Remote("mac"), synced, source));
+            }
         }
-
-        for (label, cfg) in [
-            ("disabled", remote_sync_config(false, "token", "dev-1")),
-            ("no token", remote_sync_config(true, "", "dev-1")),
-        ] {
-            let (calls, req, failed) = run(&cfg, UsageDeviceScope::All);
-            assert_eq!(calls, 0, "{label}: must skip remote");
-            assert!(req.is_none());
-            assert!(failed.is_empty(), "{label}: disabled sync must not misreport failure");
-        }
-        for (label, cfg) in [
-            ("missing id", remote_sync_config(true, "token", "")),
-            ("blank id", remote_sync_config(true, "token", " \t\n ")),
-        ] {
-            let (calls, req, failed) = run(&cfg, UsageDeviceScope::All);
-            assert_eq!(calls, 0, "{label}: cannot exclude local device");
-            assert!(req.is_none());
-            assert_eq!(failed, vec!["remote".to_string()]);
-        }
-
-        let valid = remote_sync_config(true, "token", " dev-1 ");
-        let (calls, req, failed) = run(&valid, UsageDeviceScope::All);
-        assert_eq!(calls, 1);
-        assert!(failed.is_empty());
-        let req = req.expect("valid config should query remote usage");
-        assert_eq!(req.bucket, "hour");
-        assert_eq!(req.exclude_device, " dev-1 ");
-        assert_eq!(req.devices, "");
-        assert_eq!(req.source, "");
-
-        let (calls, req, failed) = run(&valid, UsageDeviceScope::Local);
-        assert_eq!(calls, 0);
-        assert!(req.is_none());
-        assert!(failed.is_empty());
-
-        let missing_local = remote_sync_config(true, "token", "");
-        let (calls, req, failed) = run(&missing_local, UsageDeviceScope::Remote("windows"));
-        assert_eq!(calls, 1);
-        assert!(failed.is_empty());
-        let req = req.expect("a remote device does not need a local device ID");
-        assert_eq!(req.devices, "windows");
-        assert!(req.exclude_device.is_empty());
-
-        let disabled = remote_sync_config(false, "", "dev-1");
-        let (calls, req, failed) = run(&disabled, UsageDeviceScope::Remote("windows"));
-        assert_eq!(calls, 0);
-        assert!(req.is_none());
-        assert_eq!(failed, ["remote"]);
     }
 
     #[test]
@@ -7829,25 +7657,18 @@ mod tests {
             let mut modes = CodexModeBreakdown::default();
             let mut trend = BTreeMap::new();
             let mut failures = Vec::new();
-            merge_remote_usage_with_fetch(
-                &mut summary, &mut modes, &mut trend, &mut 0, &mut 0,
-                from, from + 2 * hour, "day", &BTreeMap::new(), &mut failures,
-                &remote_sync_config(true, "token", "self"),
-                UsageDeviceScope::All,
-                |req, _| {
-                    assert_eq!(req.bucket, "hour");
-                    assert_eq!((req.from_ms, req.to_ms), (from, from + 2 * hour));
-                    Ok(serde_json::from_value(serde_json::json!({
-                        "from_ms": req.from_ms,
-                        "to_ms": req.to_ms,
-                        "overall": { "requests": 2, "total_tokens": 60 },
-                        "by_model": [],
-                        "trend": [
-                            {"label": from.to_string(), "requests": 1, "total_tokens": 20},
-                            {"label": (from + hour).to_string(), "requests": 1, "total_tokens": trend_tokens}
-                        ],
-                    })).unwrap())
-                },
+            let chunk = serde_json::from_value(serde_json::json!({
+                "from_ms": from, "to_ms": from + 2 * hour,
+                "overall": { "requests": 2, "total_tokens": 60 },
+                "by_model": [],
+                "trend": [
+                    {"label": from.to_string(), "requests": 1, "total_tokens": 20},
+                    {"label": (from + hour).to_string(), "requests": 1, "total_tokens": trend_tokens}
+                ],
+            })).unwrap();
+            merge_remote_usage(
+                vec![chunk], &mut summary, &mut modes, &mut trend, &mut 0, &mut 0,
+                "day", &BTreeMap::new(), &mut failures,
             );
             (summary, trend, failures)
         };
