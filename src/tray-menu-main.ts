@@ -58,6 +58,7 @@ import {
   persistTrayMenuAlpha,
 } from "./appearance";
 import { LOCALE_KEY } from "./i18n/locale";
+import { trayUsageRequests } from "./trayUsageRequests";
 import { subscribeSyncConfigChanged } from "./syncConfigEvents";
 
 // 禁用 WebView2 默认右键菜单（返回/刷新/打印等原生菜单）；
@@ -341,6 +342,9 @@ let usageBusy = false;
 let usageReqId = 0;
 /** 时间档位与设备范围 → 最近一次成功数据。 */
 const usageCache = new Map<string, { data: TrayMenuUsage; at: number }>();
+const usageReads = trayUsageRequests<TrayMenuUsage>();
+const deviceReads = trayUsageRequests<TrayUsageDevice[]>();
+let usageDay: number | undefined;
 let refreshTimer: number | null = null;
 
 // ===== DOM 引用 =====
@@ -593,7 +597,8 @@ function renderDeviceOptions(): void {
 async function refreshUsageDevices(): Promise<void> {
   const reqId = ++deviceListReqId;
   try {
-    const available = await invoke<TrayUsageDevice[]>("tray_menu_usage_devices");
+    const available = await deviceReads.run("devices", () =>
+      invoke<TrayUsageDevice[]>("tray_menu_usage_devices"));
     if (reqId !== deviceListReqId) return;
     devices = available;
     deviceListFailed = false;
@@ -709,9 +714,16 @@ async function fetchUsage(force: boolean): Promise<void> {
   const requestedRange = range;
   const requestedDevice = deviceFilter;
   const cacheKey = `${requestedRange}:${requestedDevice}`;
+  // Relative ranges change at local midnight, even while the menu stays open.
+  const day = new Date().setHours(0, 0, 0, 0);
+  if (usageDay !== day) {
+    usageDay = day;
+    usageReads.clear();
+    usageCache.clear();
+  }
   const cached = usageCache.get(cacheKey);
   const reqId = ++usageReqId;
-  if (!force && cached && Date.now() - cached.at < CACHE_TTL_MS) {
+  if (!force && !usageReads.has(cacheKey) && cached && Date.now() - cached.at < CACHE_TTL_MS) {
     usage = cached.data;
     usageError = null;
     usageBusy = false;
@@ -725,10 +737,11 @@ async function fetchUsage(force: boolean): Promise<void> {
   renderUsage();
 
   try {
-    const data = await invoke<TrayMenuUsage>("tray_menu_usage", {
-      range: requestedRange,
-      deviceFilter: requestedDevice,
-    });
+    const data = await usageReads.run(cacheKey, () =>
+      invoke<TrayMenuUsage>("tray_menu_usage", {
+        range: requestedRange,
+        deviceFilter: requestedDevice,
+      }));
     if (reqId !== usageReqId) return;
     usage = data;
     usageError = null;
@@ -1400,6 +1413,9 @@ function startRefreshTimer(): void {
 }
 
 function onShown(): void {
+  usageReads.clear();
+  deviceReads.clear();
+  deviceListReqId++;
   // 事件可能因窗口隐藏/页面重载错过：每次显示再校一次主题与语言偏好
   applyHudTheme();
   // 主题可能换了（亮/暗缺省透明度不同），同时兜住其他窗口写入的新值
@@ -1440,6 +1456,9 @@ function main(): void {
   subscribeSyncConfigChanged(() => {
     usageReqId++;
     deviceListReqId++;
+    usageReads.clear();
+    deviceReads.clear();
+    usageBusy = false;
     usageCache.clear();
     usage = null;
     usageError = null;

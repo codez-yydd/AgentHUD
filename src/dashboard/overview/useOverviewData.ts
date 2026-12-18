@@ -495,7 +495,8 @@ async function loadRemoteAgentDays(
   deviceId: string,
   pricing: PricingConfig | null,
   fxRate: number,
-  windowKeys: Set<string>
+  windowKeys: Set<string>,
+  isCurrent: () => boolean,
 ): Promise<{ days: Map<string, DayAgg>; pendingDays: Map<string, DayAgg> | null; lastSyncAt?: number; degraded: boolean } | null> {
   const source = remoteSourceOf(id);
   if (!source) return null;
@@ -506,7 +507,7 @@ async function loadRemoteAgentDays(
     if (windowKeys.has(key)) days.set(key, emptyDay());
   }
   let codexModesUnavailable = false;
-  const result = await loadSynchronizedUsage(source, fromMs, toMs, { allDeviceId: deviceId });
+  const result = await loadSynchronizedUsage(source, fromMs, toMs, { allDeviceId: deviceId }, isCurrent);
   for (const remote of result.chunks) {
     addRemoteTrendDays(remote, pricing, fxRate, windowKeys, days);
     if (id === "codex" && remote.codex_modes == null &&
@@ -636,6 +637,7 @@ export async function loadOverview(
   readHistory: (fromMs: number, toMs: number) => Promise<AgentQuotaSnapshot[]> =
     (fromMs, toMs) => getAgentQuotaHistory(fromMs, toMs, "latestPerSource"),
   requestedFromMs?: number,
+  isCurrent: () => boolean = () => true,
 ): Promise<void> {
   const now = Date.now();
   const toMs = now;
@@ -693,10 +695,12 @@ export async function loadOverview(
   }
 
   // 额度快照：失败静默，单元格回落 "--"
+  if (!isCurrent()) return;
   // Read after the usage calls so new login periods and first samples are visible.
   const history = quotaSources.size
     ? await readHistory(quotaFromMs, Date.now() + 1).catch(() => [])
     : [];
+  if (!isCurrent()) return;
   const quotas = agentQuotasFrom(history.filter(row => quotaSources.has(row.source)));
 
   // An old historical row cannot stand in for the current login's live response.
@@ -754,6 +758,7 @@ export async function loadOverview(
 
   const remoteTask = (async () => {
     const config = await syncPromise;
+    if (!isCurrent()) return;
     const remotePlan = compareRemotePlan(config, "all");
     if (!remotePlan.useRemote) {
       state.remotePerAgent = [];
@@ -773,7 +778,8 @@ export async function loadOverview(
             deviceId,
             pricing,
             fxRate,
-            usageKeySet
+            usageKeySet,
+            isCurrent,
           )
         )),
       }))
@@ -803,6 +809,7 @@ export async function loadOverview(
   })();
 
   await remoteTask.catch(() => { state.remoteDegraded = true; });
+  if (!isCurrent()) return;
   publish({ data: { ...state }, fatalError: null, partial: false });
 }
 
@@ -966,7 +973,7 @@ export function useOverviewData(
           }
           setRemotePending(false);
           setLoading(false);
-        }, !hasVisible, requested.current, reusable?.data, subscriptions.readHistory, remoteFromMs);
+        }, !hasVisible, requested.current, reusable?.data, subscriptions.readHistory, remoteFromMs, isCurrent);
       } catch (e) {
         if (isCurrent()) {
           setError(shortError(e));

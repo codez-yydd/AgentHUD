@@ -393,7 +393,7 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
             type="button"
             className="db-btn"
             onClick={reload}
-            disabled={loading}
+            disabled={loading || (effectiveScope === "all" && remotePending)}
             title={
               lastUpdatedAt != null
                 ? t("dashboard.refreshLastAt", { time: timeText(lastUpdatedAt) })

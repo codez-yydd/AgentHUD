@@ -330,6 +330,32 @@ try {
     now: () => 6_000,
   }), false, "specific query waits at most timeout and falls back safely");
 
+  {
+    // Coalesce only while pending, within one tray opening and identity.
+    const { trayUsageRequests } = await server.ssrLoadModule("/src/trayUsageRequests.ts");
+    const pending = trayUsageRequests();
+    const finishes = [];
+    const begin = key => pending.run(key, () => new Promise(resolve => finishes.push(resolve)));
+    const first = begin("today:all");
+    assert.equal(begin("today:all"), first);
+    const week = begin("7d:all");
+    const specific = begin("today:other");
+    assert.equal(finishes.length, 3);
+    pending.clear();
+    const replacement = begin("today:all");
+    finishes[0]("old");
+    assert.equal(await first, "old");
+    assert.equal(begin("today:all"), replacement);
+    assert.equal(finishes.length, 4);
+    finishes[1]("week");
+    finishes[2]("device");
+    finishes[3]("new");
+    assert.deepEqual(await Promise.all([week, specific, replacement]), ["week", "device", "new"]);
+    assert.equal(pending.has("today:all"), false);
+    await assert.rejects(pending.run("today:all", async () => { throw Error("offline"); }), /offline/);
+    assert.equal(await pending.run("today:all", async () => "retry"), "retry");
+  }
+
   // Shared sync-config invalidation: listeners installed once; each local
   // broadcast clears shared cache exactly once and notifies every subscriber.
   const previousWindow = globalThis.window;
@@ -397,6 +423,33 @@ try {
     fakeWindow.dispatchEvent(new Event(SYNC_CONFIG_CHANGED_LOCAL_EVENT));
     assert.equal(firstCalls, 2);
     assert.equal(secondCalls, 2);
+
+    // A range/account change while waiting must stop subsequent history batches.
+    const { loadSynchronizedUsage } = await server.ssrLoadModule("/src/remoteUsageRange.ts");
+    for (const scope of [{ allDeviceId: "self" }, { deviceId: "other" }]) {
+      let current = false;
+      let calls = 0;
+      let invalidate = true;
+      fakeWindow.__TAURI_INTERNALS__.invoke = async (command) => {
+        calls++;
+        if (invalidate) current = false;
+        if (command === "get_combined_usage") return { chunks: [], cloud_chunk_count: 0, pending_incomplete: false };
+        assert.equal(command, "remote_usage");
+        return { overall: { requests: 0, total_tokens: 0 }, trend: [] };
+      };
+      const query = () => loadSynchronizedUsage("codex", Date.UTC(2025, 0, 1), Date.UTC(2026, 0, 1), scope, () => current);
+      await assert.rejects(query(), { name: "AbortError" });
+      assert.equal(calls, 0);
+      current = true;
+      await assert.rejects(query(), { name: "AbortError" });
+      assert.equal(calls, 1);
+      current = true;
+      invalidate = false;
+      calls = 0;
+      const result = await query();
+      assert.equal(result.pending_incomplete, false);
+      assert.equal(calls, "allDeviceId" in scope ? 2 : 5);
+    }
   } finally {
     clearSyncConfigCache();
     if (previousWindow === undefined) delete globalThis.window;

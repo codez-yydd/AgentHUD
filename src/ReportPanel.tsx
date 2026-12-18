@@ -1560,6 +1560,7 @@ export function ReportContent({
       ) =>
         safe(() => loadSynchronizedUsageBuckets(
           REPORT_SOURCE_REGISTRY[id].remoteSource, fromMs, specific ? toMs : usageToMs, bucket, scope,
+          () => reqId === loadReqId.current,
         ));
       // Imports performed by the local usage commands must finish before the
       // all-device query scans for records that still need to be uploaded.
@@ -2489,7 +2490,7 @@ export function ReportContent({
                 setCacheComparisonRefresh((value) => value + 1);
                 void load();
               }}
-              disabled={localLoading}
+              disabled={localLoading || syncing}
               className="toolbar-btn"
               title={t("report.refresh")}
               aria-label={t("report.refresh")}

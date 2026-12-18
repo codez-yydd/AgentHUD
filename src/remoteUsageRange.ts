@@ -23,7 +23,14 @@ export async function loadSynchronizedUsage(
   fromMs: number,
   toMs: number,
   scope: SynchronizedUsageScope,
+  isCurrent?: () => boolean,
 ): Promise<{ chunks: RemoteUsage[]; pending: RemoteUsage[] | null; lastSyncAt?: number; pending_incomplete: boolean }> {
+  // Already dispatched IPC cannot be cancelled. Stop before the next batch
+  // and before decoding or merging data from a superseded range or account.
+  const checkCurrent = () => {
+    if (isCurrent && !isCurrent()) throw new DOMException("Usage request superseded", "AbortError");
+  };
+  checkCurrent();
   const windows = remoteHourlyWindows(fromMs, toMs);
   const verify = (chunk: RemoteUsage) => {
     if (chunk.overall.incomplete || !remoteTrendMatchesOverall(chunk)) {
@@ -39,6 +46,7 @@ export async function loadSynchronizedUsage(
     // The tray can select ranges longer than the overview's one-year window.
     for (let i = 0; i < windows.length; i += 4) {
       const result = await fetchCombinedUsage(source, scope.allDeviceId, windows.slice(i, i + 4));
+      checkCurrent();
       chunks.push(...result.chunks.map(verify));
       if (result.last_sync_at != null) lastSyncAt = result.last_sync_at;
       const boundary = result.cloud_chunk_count;
@@ -52,9 +60,11 @@ export async function loadSynchronizedUsage(
   }
   const chunks: RemoteUsage[] = [];
   for (const [from, to] of windows) {
-    chunks.push(verify(await remoteUsage(from, to, "hour", {
+    const chunk = await remoteUsage(from, to, "hour", {
       source, devices: scope.deviceId, exactTrend: true,
-    })));
+    });
+    checkCurrent();
+    chunks.push(verify(chunk));
   }
   return { chunks, pending: [], pending_incomplete: false };
 }
@@ -65,8 +75,9 @@ export async function loadSynchronizedUsageBuckets(
   toMs: number,
   bucket: TrendBucket,
   scope: SynchronizedUsageScope,
+  isCurrent?: () => boolean,
 ) {
-  const { chunks, pending, pending_incomplete, lastSyncAt } = await loadSynchronizedUsage(source, fromMs, toMs, scope);
+  const { chunks, pending, pending_incomplete, lastSyncAt } = await loadSynchronizedUsage(source, fromMs, toMs, scope, isCurrent);
   return {
     usage: mergeRemoteUsageBuckets(fromMs, toMs, chunks, bucket),
     degraded: pending_incomplete,
