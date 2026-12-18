@@ -31,7 +31,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 
 use crate::pricing::ModelPrice;
-use crate::request_logs::{query_source, RequestLogRow, SOURCES};
+use crate::request_logs::{open_source, visit_log_rows, RequestLogRow, SOURCES};
 
 /// A per-process link between the local notification and the exact indexed
 /// transcript. It is deliberately unstable across launches and never persisted.
@@ -585,6 +585,37 @@ fn codex_metadata() -> Result<HashMap<String, crate::codex_quota_analysis::Quota
     Ok(metadata)
 }
 
+fn session_groups(
+    conn: &rusqlite::Connection,
+    source: &str,
+    from: i64,
+    now: i64,
+    kimi: &mut HashMap<String, metadata::Info>,
+) -> Result<HashMap<String, Vec<RequestLogRow>>, String> {
+    let mut groups: HashMap<String, Vec<RequestLogRow>> = HashMap::new();
+    // Kimi 别名需要读文件，等 SQLite 游标释放后再按原始顺序归并。
+    let mut pending = Vec::new();
+    visit_log_rows(conn, source, from, now, None, -1, |mut row| {
+        if source == "kimi" {
+            pending.push(row);
+        } else {
+            let id = row.session_id.take().unwrap_or_default();
+            groups.entry(id).or_default().push(row);
+        }
+    })?;
+    let mut aliases = HashMap::new();
+    for mut row in pending {
+        let id = row.session_id.take().unwrap_or_default();
+        let canonical = aliases.entry(id.clone()).or_insert_with(|| {
+            let (key, info) = metadata::kimi_info(&id);
+            kimi.insert(key.clone(), info);
+            key
+        });
+        groups.entry(canonical.clone()).or_default().push(row);
+    }
+    Ok(groups)
+}
+
 /// 实时会话账本的同步实现：近 window 小时内出现过的会话，按最近活动倒序。
 ///
 /// 单个会话的累计值覆盖**整个查询窗口**（不是只算活跃那几分钟），否则一个
@@ -600,58 +631,43 @@ pub fn collect_live_sessions(
     let pricing = crate::load_pricing().unwrap_or_default();
     let fx = crate::load_fx_rate();
 
-    let mut groups: HashMap<(String, String), Vec<RequestLogRow>> = HashMap::new();
+    let mut sessions = Vec::new();
     let mut failed_sources: Vec<String> = Vec::new();
-    let mut details = HashMap::new();
+    // 每个来源聚合完成后立即释放其明细，只保留跨来源的会话结果。
     for source in SOURCES {
         if let Some(import) = crate::request_logs::import_fn_for_source(source) {
             if let Err(error) = import() {
                 eprintln!("[agenthud-session-inspect] {source}: {error}");
             }
         }
-        match query_source(source, from, now, None, -1) {
-            Ok((_totals, rows)) => {
-                if rows.is_empty() {
-                    continue;
+        let mut kimi = HashMap::new();
+        let result = open_source(source).and_then(|conn| match conn {
+            Some(conn) => session_groups(&conn, source, from, now, &mut kimi),
+            None => Ok(HashMap::new()),
+        });
+        let groups = result.unwrap_or_else(|error| {
+            eprintln!("[agenthud-session-inspect] 来源 {source} 会话查询失败，已跳过: {error}");
+            failed_sources.push(source.to_string());
+            HashMap::new()
+        });
+        let (titles, mut metadata) = if source == "codex" {
+            let titles = codex_titles();
+            let metadata = codex_metadata().unwrap_or_else(|_| {
+                if !failed_sources.iter().any(|s| s == "codex") {
+                    failed_sources.push("codex".to_owned());
                 }
-                let mut meta = metadata::Metadata::load(source, from, now);
-                let mut aliases = HashMap::new();
-                for row in rows {
-                    let mut session_id = row.session_id.clone().unwrap_or_default();
-                    if source == "kimi" {
-                        session_id = aliases
-                            .entry(session_id.clone())
-                            .or_insert_with(|| {
-                                let (id, info) = metadata::kimi_info(&session_id);
-                                meta.kimi.insert(id.clone(), info);
-                                id
-                            })
-                            .clone();
-                    }
-                    groups
-                        .entry((row.source.clone(), session_id))
-                        .or_default()
-                        .push(row);
-                }
-                details.insert(source, meta);
-            }
-            Err(error) => {
-                eprintln!("[agenthud-session-inspect] 来源 {source} 会话查询失败，已跳过: {error}");
-                failed_sources.push(source.to_string());
-            }
+                HashMap::new()
+            });
+            (titles, metadata)
+        } else {
+            Default::default()
+        };
+        if groups.is_empty() {
+            continue;
         }
-    }
-
-    let titles = codex_titles();
-    let mut metadata = codex_metadata().unwrap_or_else(|_| {
-        if !failed_sources.iter().any(|s| s == "codex") {
-            failed_sources.push("codex".to_owned());
-        }
-        HashMap::new()
-    });
-    let mut sessions: Vec<LiveSession> = groups
-        .into_iter()
-        .filter_map(|((source, session_id), mut rows)| {
+        let mut meta = metadata::Metadata::load(source, from, now);
+        meta.kimi = kimi;
+        for (session_id, mut rows) in groups {
             rows.sort_by_key(|row| row.started_at);
             let mut limit = None;
             let mut title = None;
@@ -675,11 +691,10 @@ pub fn collect_live_sessions(
                 }
             }
             if rows.is_empty() {
-                return None;
+                continue;
             }
-            let meta = details.get_mut(source.as_str())?;
             let mut session = aggregate(
-                &source,
+                source,
                 &session_id,
                 &rows,
                 &pricing.usd,
@@ -688,13 +703,13 @@ pub fn collect_live_sessions(
                 &meta.background,
                 include_tasks,
             );
-            let info = meta.info(&source, &session_id, &session.model_id);
+            let info = meta.info(source, &session_id, &session.model_id);
             session.title = title.or(info.title);
             session.project = session.project.or(info.project);
             session.context_limit = limit.or(info.limit);
-            Some(session)
-        })
-        .collect();
+            sessions.push(session);
+        }
+    }
     if include_tasks {
         lineage::attach(&mut sessions);
     }
@@ -753,6 +768,34 @@ pub async fn get_live_sessions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_scan_matches_full_logs_with_ties_and_missing_ids() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE model_usage(started_at INTEGER, model_id TEXT, provider_id TEXT,
+             input_tokens INTEGER, output_tokens INTEGER, cache_read_input_tokens INTEGER,
+             cache_creation_input_tokens INTEGER, computed_total_tokens INTEGER,
+             reasoning_tokens INTEGER, session_id TEXT);
+             INSERT INTO model_usage VALUES
+             (9,'m','p',1,2,0,0,3,0,'s'),(10,'a','p',1,2,0,0,3,0,'s'),
+             (10,'b','p',2,3,0,0,5,0,'s'),(11,'m','p',1,2,0,0,3,0,NULL),
+             (12,'m','p',1,2,0,0,3,0,''),(13,'m','p',1,2,0,0,3,0,'s');",
+        ).unwrap();
+        let (_, logs) = crate::request_logs::query_source_at(&conn, "codex", 10, 13, None, -1).unwrap();
+        let groups = session_groups(&conn, "codex", 10, 13, &mut HashMap::new()).unwrap();
+        assert_eq!(groups.len(), 2);
+        for id in ["s", ""] {
+            let expected: Vec<_> = logs.iter()
+                .filter(|r| r.session_id.as_deref().unwrap_or_default() == id)
+                .map(|r| &r.row_key)
+                .collect();
+            assert_eq!(expected.len(), 2);
+            assert_eq!(groups[id].iter().map(|r| &r.row_key).collect::<Vec<_>>(), expected);
+        }
+        conn.execute("UPDATE model_usage SET session_id = x'ff' WHERE started_at = 10", []).unwrap();
+        assert!(session_groups(&conn, "codex", 10, 13, &mut HashMap::new()).is_err());
+    }
 
     #[test]
     fn daily_window_uses_calendar_midnight_and_preserves_rolling_windows() {

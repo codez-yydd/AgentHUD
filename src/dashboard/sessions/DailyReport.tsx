@@ -9,6 +9,8 @@ import { TaskTimeline } from "./TaskTimelinePanel";
 import { dailyAgent, dailyCost, dailyDate, dailyMarkdown, dailyNotes, dailySummary, dailyTime } from "./dailySummary";
 import "./daily.css";
 
+const PAGE_SIZE = 50;
+
 export function DailyReport({ feed, currency, stale, renderContext }: {
   feed: SessionFeed;
   currency: Currency;
@@ -20,10 +22,12 @@ export function DailyReport({ feed, currency, stale, renderContext }: {
   const [selected, select] = useState<number>();
   const [context, setContext] = useState<LiveSession>();
   const [preview, setPreview] = useState(false);
+  const [projectLimit, setProjectLimit] = useState(PAGE_SIZE);
+  const [taskLimit, setTaskLimit] = useState(PAGE_SIZE);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<{ content: string; text: string }>();
   const detail = useRef<HTMLDivElement>(null);
-  const markdown = useMemo(() => dailyMarkdown(d, currency, t), [d, currency, t]);
+  const markdown = useMemo(() => preview ? dailyMarkdown(d, currency, t) : "", [preview, d, currency, t]);
   const notes = dailyNotes(d, currency, t);
   const current = selected == null ? undefined : d.tasks[selected - 1];
   const members = current?.group.members.map(m => m.session) ?? [];
@@ -38,7 +42,7 @@ export function DailyReport({ feed, currency, stale, renderContext }: {
     });
   };
   const exportReport = async (copy: boolean) => {
-    if (busy || stale || !d.total.requests || d.date !== dailyDate(Date.now())) return;
+    if (!markdown || busy || stale || !d.total.requests || d.date !== dailyDate(Date.now())) return;
     setStatus(undefined);
     setBusy(true);
     try {
@@ -99,16 +103,20 @@ export function DailyReport({ feed, currency, stale, renderContext }: {
         </div>
         <Card title={t("dashboard.daily.projects")} sub={t("dashboard.daily.projectHint")}>
           <div className="db-daily__list">
-            {d.projects.map(p => <div className="db-daily__row" key={p.index}>
+            {d.projects.slice(0, projectLimit).map(p => <div className="db-daily__row" key={p.index}>
               <span title={p.path}>{p.path ? t("dashboard.daily.project", { n: p.index }) + " · " +
                 (p.path.split(/[\\/]/).filter(Boolean).pop() || p.path) : t("dashboard.daily.unknown")}</span>
               <span className="num">{t("dashboard.daily.usage", { requests: p.usage.requests, tokens: tokens(p.usage.tokens), cost: money(p.usage) })}</span>
             </div>)}
           </div>
+          {projectLimit < d.projects.length && <button type="button" className="db-btn"
+            onClick={() => setProjectLimit(limit => limit + PAGE_SIZE)}>
+            {t("projects.loadMore", { loaded: projectLimit, total: d.projects.length })}
+          </button>}
         </Card>
         {!!d.tasks.length && <Card title={t("dashboard.daily.tasks")} sub={t("dashboard.daily.inspect")}>
           <div className="db-daily__list">
-            {d.tasks.map(({ group, index, usage, failures, retries, cacheDrop, projects }) => (
+            {d.tasks.slice(0, taskLimit).map(({ group, index, usage, failures, retries, cacheDrop, projects }) => (
               <button type="button" className="db-daily__row" aria-pressed={index === selected}
                 key={group.key} onClick={() => open(index)}>
                 <span>
@@ -125,6 +133,10 @@ export function DailyReport({ feed, currency, stale, renderContext }: {
               </button>
             ))}
           </div>
+          {taskLimit < d.tasks.length && <button type="button" className="db-btn"
+            onClick={() => setTaskLimit(limit => limit + PAGE_SIZE)}>
+            {t("projects.loadMore", { loaded: taskLimit, total: d.tasks.length })}
+          </button>}
         </Card>}
         {current && <div className="db-daily__detail" tabIndex={-1} ref={detail}>
           <Card title={t("dashboard.daily.task", { n: current.index })}

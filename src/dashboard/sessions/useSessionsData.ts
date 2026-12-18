@@ -33,12 +33,14 @@ export function useSessionsFeed(windowHours: number, includeTasks: boolean, toda
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [lastUpdatedAt, setLastUpdatedAt] = useState<number | null>(null);
+  const pending = useRef(false);
   const requestId = useRef(0);
   /** 是否已有可用数据（决定首载骨架还是后台刷新态；避免把 feed 放进依赖） */
   const hasData = useRef(false);
 
   const reload = useCallback(() => {
     const id = ++requestId.current;
+    pending.current = true;
     if (hasData.current) setRefreshing(true);
     else setLoading(true);
     setError(null);
@@ -57,6 +59,7 @@ export function useSessionsFeed(windowHours: number, includeTasks: boolean, toda
       })
       .finally(() => {
         if (id !== requestId.current) return;
+        pending.current = false;
         setLoading(false);
         setRefreshing(false);
       });
@@ -92,7 +95,8 @@ export function useSessionsFeed(windowHours: number, includeTasks: boolean, toda
     const timer = window.setInterval(() => {
       if (document.visibilityState !== "visible") return;
       if (today) checkDay();
-      else reload();
+      // A slow scan must be able to finish even when it spans several ticks.
+      else if (!pending.current) reload();
     }, REFRESH_MS);
     if (today) document.addEventListener("visibilitychange", checkDay);
     return () => {

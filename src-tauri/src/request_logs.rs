@@ -4258,6 +4258,21 @@ pub(crate) fn query_source_at(
     if totals.requests == 0 {
         return Ok((totals, Vec::new()));
     }
+    let mut rows = Vec::new();
+    visit_log_rows(conn, source, from_ms, to_ms, model, limit, |row| rows.push(row))?;
+    Ok((totals, rows))
+}
+
+/// 会话视图只需要明细。复用日志的筛选与解码，跳过总量和模型统计。
+pub(crate) fn visit_log_rows(
+    conn: &Connection,
+    source: &str,
+    from_ms: i64,
+    to_ms: i64,
+    model: Option<&str>,
+    limit: i64,
+    mut visit: impl FnMut(RequestLogRow),
+) -> Result<(), String> {
     let sql = format!(
         "SELECT {} FROM model_usage {WHERE_LOG} ORDER BY started_at DESC LIMIT ?4",
         select_list(conn, source)
@@ -4269,10 +4284,11 @@ pub(crate) fn query_source_at(
         .query_map(params![from_ms, to_ms, model, limit], |row| {
             row_to_log(row, source)
         })
-        .map_err(|e| format!("读取 {source} 请求日志失败: {e}"))?
-        .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("读取 {source} 请求日志失败: {e}"))?;
-    Ok((totals, rows))
+    for row in rows {
+        visit(row.map_err(|e| format!("读取 {source} 请求日志失败: {e}"))?);
+    }
+    Ok(())
 }
 
 /// 单来源的模型计数（get_request_log_models 用；库不存在返回空）

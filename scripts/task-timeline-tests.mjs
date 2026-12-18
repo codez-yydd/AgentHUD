@@ -983,6 +983,19 @@ try {
         { ...base, source: "gemini", project: null },
       ],
     };
+    const largeFeed = { ...feed, sessions: Array.from({ length: 125 }, (_, i) => ({
+      ...base, session_id: "id-" + i, title: "title-" + i, project: "/path-" + i,
+    })) };
+    const initial = renderWithLocale("en", createElement(DailyReport, {
+      feed: largeFeed, currency: "usd", stale: false, renderContext: () => null,
+    }));
+    assert.equal(initial.match(/db-daily__row/g)?.length, 100);
+    assert.equal(initial.match(/50\/125/g)?.length, 2);
+    assert.doesNotMatch(initial, /db-daily__preview/);
+    const large = dailySummary(largeFeed);
+    assert.equal(large.total.requests, 250);
+    assert.equal(large.tasks.length, 125);
+    assert.equal(large.projectCount, 125);
     const d = dailySummary(feed);
     assert.equal(d.tasks.length, 1);
     assert.equal(d.projectCount, 2);
@@ -1002,6 +1015,10 @@ try {
     assert.equal(dailyCost(partial.total, "usd"), "—");
     assert.equal(dailySummary({ ...feed, sessions: [] }).tasks.length, 0);
     const testT = (key, values) => key + " " + JSON.stringify(values ?? {});
+    const largeMd = dailyMarkdown(large, "usd", testT);
+    assert.ok(largeMd.includes('dashboard.daily.task {"n":125}'));
+    assert.ok(largeMd.includes('dashboard.daily.project {"n":125}'));
+    assert.doesNotMatch(largeMd, /title-|path-|id-/);
     const md = dailyMarkdown(d, "usd", testT);
     assert.ok(md.includes("2026-12-19") && md.includes("$4.00"));
     assert.doesNotMatch(md, /private|demo|child/);
