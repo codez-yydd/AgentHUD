@@ -301,7 +301,7 @@ Rust 和 React。许可证见 [第三方声明](../THIRD_PARTY_NOTICES.md)。
 | 控制 | 音量 / 静音、亮度、Wi-Fi / 蓝牙、主窗口与 Clash Verge。Windows 上亮度可填 Twinkle Tray 可执行文件，走 Twinkle 命令行（`--All --Set`），留空或失败回退 DDC/CI → WMI；显示订阅流量、上传 / 下载速率、出口 IP / 地区，支持切换代理模式（规则 / 全局 / 直连）、系统代理和 TUN |
 | 剪贴板 | 默认保留最近 10 条文本/图片，支持设置上限、钉住、全文搜索、原图复制和 OCR。历史仅存于内存 |
 | 截图 | 区域/窗口/全屏/延时截图、滚动长截图、标注器、贴图窗口、本地 OCR/二维码、录屏（MP4 最长 1 小时 / GIF 最长 5 分钟，可裁剪）、PNG/JPG 保存、自动复制/贴图、历史打开/编辑/复制/贴图/删除；详见「截图工作台」 |
-| 媒体 | Windows SMTC、网易云本地播放日志和自定义播放日志；主页媒体卡与收起态 music 共用，播放控制由系统媒体会话提供 |
+| 媒体 | Windows SMTC、网易云本地播放日志和自定义播放日志；主页媒体卡与收起态 music 共用，播放控制优先走系统媒体会话；网易云日志在没有任何 SMTC 会话时用标准媒体键兜底（播放/暂停、上一首、下一首），存在其他 SMTC 会话时仍只读，自定义播放日志始终只读 |
 | 歌词 | 网易云公开接口按曲名+歌手取 LRC 与翻译；收起态 music 优先显示当前歌词并跑马灯滚动 |
 | 翻译 | 输入或粘贴文本、翻译成简体中文、复制译文；默认显示，可在右键「显示板块」或设置「外观与交互 → 板块」切换 |
 | 实时字幕 | 系统声音（Windows WASAPI loopback）/ 麦克风 → Silero VAD 断句 → Parakeet 日语 0.6B INT8 定稿 + 滚动草稿 → OpenAI 兼容流式中文翻译；收起胶囊显示最新一句（7s 回退、280ms 淡入，优先于其它收起视图，左右竖条不显示）、主页四动作开关（聆听中高亮）、翻译页历史（≤80 行、草稿行、滚轮上翻、回到最新、清空）、设置页模型下载与聆听状态；约 630MB 模型首次自动下载（HF / hf-mirror / GitHub Release），支持断点续传与取消；见「数据链路 → 实时字幕」 |
@@ -543,6 +543,11 @@ Rust 和 React。许可证见 [第三方声明](../THIRD_PARTY_NOTICES.md)。
 - **媒体**：`island/media.rs` 每 1.5s 读 Windows SMTC 与已启用的本地播放日志；
   更新经 `zbar://island-media` 广播。SMTC 封面只广播 `coverId`，岛按 ID 调用 `island_media_cover` 取二进制图片，换图后释放旧 URL。播放日志仍可提供封面 URL。
   日志与系统会话共用播放器优先级；同优先级时优先显示正在播放的系统会话。
+  只有选择结果是网易云日志且 SMTC `GetSessions()` 明确枚举到 0 个会话时，才开放
+  `canToggle` / `canPrev` / `canNext` 并用 `keybd_event` 发送标准媒体键
+  （`VK_MEDIA_PLAY_PAUSE` / `VK_MEDIA_NEXT_TRACK` / `VK_MEDIA_PREV_TRACK`）；
+  发键后等待约 250ms 再立即刷新广播。存在其他 SMTC 会话或会话查询失败时不发媒体键，
+  继续只读。自定义播放日志不享受该兜底，始终只读。
 - **音频峰值**：`island/audio_peak.rs` 独立采样线程持有 Core Audio
   `IAudioMeterInformation`（Windows，约 60Hz），命令 `island_audio_peak`
   读原子值、微秒级返回 0–1；无设备 / 非 Windows 固定 0。前端 music 视图
@@ -707,7 +712,9 @@ src-tauri/capabilities/pin.json
 在「灵动岛设置 → 媒体与歌词」中开启「读取网易云本地播放日志」。网易云音乐 3.x 使用
 `%LOCALAPPDATA%\NetEase\CloudMusic\cloudmusic.elog`。AgentHUD 在本机读取当前曲目、播放状态和进度。
 同一首歌同时出现在网易云日志和系统媒体会话时，日志可补全缺失的时间轴和歌曲信息。
-日志来源的播放按钮取决于当前播放器是否提供可用的系统媒体会话。
+Windows 上没有任何 SMTC 会话时，网易云日志来源用标准媒体键兜底控制播放/暂停、上一首、
+下一首；如果存在任何其他 SMTC 会话（或无法确认会话数），网易云日志仍只读、不可控，
+系统会话照常优先。
 日志格式参考 [netease-cloudmusic-detector](https://github.com/Coooookies/netease-cloudmusic-detector)。
 
 「其他播放器的播放日志」支持播放器或桥接程序输出的 UTF-8 `.json` 和 `.jsonl` 文件，可填写最多 16 个绝对路径。
@@ -719,7 +726,7 @@ JSON 文件覆盖写入一条状态，JSONL 每行追加一条状态。以下示
 
 - `appId`、`title`、`playing`、`updatedAt` 为必填字段，其余可省略。`position` 和 `duration` 以秒为单位。
 - 记录超过 60 秒后失效。输出程序可定期刷新记录，并在停止时写入同一 `appId`、空 `title` 和 `playing: false`。
-- 自定义日志提供只读的「正在播放」状态。QQ 音乐、Spotify、酷狗等播放器也可通过其 Windows 系统媒体会话直接识别，具体取决于客户端版本与设置。
+- 自定义日志提供只读的「正在播放」状态，即使没有任何 SMTC 会话也不会用媒体键兜底。QQ 音乐、Spotify、酷狗等播放器也可通过其 Windows 系统媒体会话直接识别，具体取决于客户端版本与设置。
 
 ### settings.json（设置文档）
 
