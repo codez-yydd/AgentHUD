@@ -3,6 +3,7 @@ import { formatTokensLocale } from "../../format";
 import { useI18n } from "../../i18n";
 import type { Currency, LiveSession, TaskCostBreakdown, TaskRequest, TaskRetryStats } from "../../types";
 import { costOf } from "../overview/derive";
+import { TaskInsightsPanel } from "./TaskInsightsPanel";
 import type { TaskGroup } from "./taskTimeline";
 import {
   estimatedCost,
@@ -47,12 +48,14 @@ function BreakdownParts({ breakdown, currency }: {
   );
 }
 
-export function TaskCosts({ costs, currency, missing, taskMembers, onPickRequest, initiallyOpen = false }: {
+export function TaskCosts({ costs, currency, missing, taskMembers, selected, onInspect, onPickRequest, initiallyOpen = false }: {
   costs: Breakdown;
   currency: Currency;
   missing: boolean;
   taskMembers?: TaskGroup["members"];
   onPickRequest?: (session: LiveSession, request: TaskRequest) => void;
+  selected?: LiveSession;
+  onInspect?: (session: LiveSession, tools: boolean) => void;
   initiallyOpen?: boolean;
 }) {
   const { t, locale } = useI18n();
@@ -123,6 +126,10 @@ export function TaskCosts({ costs, currency, missing, taskMembers, onPickRequest
           )}
           <BreakdownParts breakdown={breakdown} currency={currency} />
         </div>
+      )}
+      {selected && taskMembers && top && onPickRequest && onInspect && (
+        <TaskInsightsPanel members={taskMembers} selected={selected} top={top}
+          totalUsd={total.cost_usd} currency={currency} onPick={onPickRequest} onInspect={onInspect} />
       )}
       {showRetryStats && retry && (
         <div

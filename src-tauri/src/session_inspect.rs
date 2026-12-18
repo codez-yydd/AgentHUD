@@ -22,6 +22,7 @@
 #[cfg(test)]
 mod fixture;
 mod lineage;
+mod insights;
 pub(crate) use lineage::read_meta as read_codex_meta;
 
 mod metadata;
@@ -149,6 +150,8 @@ pub struct LiveSession {
     /// zero count); omitted for non-task lists and older IPC payloads.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_stats: Option<TaskRetryStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub insights: Option<insights::TaskInsights>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub task_models: Vec<TaskModel>,
     pub title: Option<String>,
@@ -320,6 +323,8 @@ fn aggregate(
     };
     let mut top_requests = Vec::with_capacity(if task { lineage::TOP_LIMIT } else { 0 });
     let mut retry_stats = TaskRetryStats::default();
+    let mut insights = task.then(insights::TaskInsights::default);
+    let mut previous = None;
     for (index, row) in rows.iter().enumerate() {
         let prompt = prompt_tokens(row);
         agg.requests += 1;
@@ -342,6 +347,15 @@ fn aggregate(
         };
         let unpriced = i64::from(tokens > 0 && cost.is_none());
         let cost_usd = cost.unwrap_or_default();
+        if let Some(stats) = &mut insights {
+            if row.status.as_deref() == Some("error") {
+                stats.failures += 1;
+                stats.failed_usd += cost_usd;
+                stats.failed_cny = stats.failed_usd * fx;
+                stats.unpriced_failures += i64::from(cost.is_none());
+                stats.last_failure = Some(lineage::task_request(row, prompt, cost, fx, None));
+            }
+        }
         if task && row.retry_count > 0 {
             retry_stats.requests += 1;
             retry_stats.retries += row.retry_count.max(0);
@@ -412,6 +426,12 @@ fn aggregate(
         // 判定——否则一次失败会被误读成"水位骤降 = 一次压缩"；请求数与
         // token 累计不受影响
         if prompt > 0 {
+            if let Some(stats) = &mut insights {
+                if let Some((prior, prior_prompt, prior_cost)) = previous {
+                    stats.compare_models((prior, prior_prompt, prior_cost), (row, prompt, cost), fx);
+                }
+                previous = Some((row, prompt, cost));
+            }
             points.push(ContextPoint {
                 ts: row.started_at,
                 prompt_tokens: prompt,
@@ -447,6 +467,9 @@ fn aggregate(
             breakdown.apply_fx(fx);
         }
     }
+    if let Some(stats) = &mut insights {
+        stats.compare_phases(&points);
+    }
     recent_requests.reverse();
     let retry_stats = if task {
         retry_stats.cost_cny = retry_stats.cost_usd * fx;
@@ -469,6 +492,7 @@ fn aggregate(
         recent_requests,
         top_requests,
         retry_stats,
+        insights,
         task_models: models.into_values().collect(),
         points: downsample(points, MAX_CONTEXT_POINTS),
         context_limit: None,
@@ -930,6 +954,57 @@ mod tests {
         assert_eq!(session.requests, 102);
         assert_eq!(session.recent_requests.len(), 100);
         close(session.cost_usd, 98.0 * 0.0028 + 0.000001);
+    }
+
+    #[test]
+    fn insights_use_full_ledger_without_double_counting_retries_or_background_context() {
+        let prices = BTreeMap::from([("claude-sonnet".into(), ModelPrice {
+            output: 10.0, ..Default::default()
+        })]);
+        let mut rows: Vec<_> = (1..=605)
+            .map(|ts| make_session_row("codex", ts, 100, 50, 0, 10)).collect();
+        rows[0].status = Some("error".into());
+        rows[0].retry_count = 5;
+        rows[1].model_id = "missing".into();
+        rows[1].status = Some("error".into());
+        rows[2].status = Some("cancelled".into());
+        rows[3].input_tokens = 999_999;
+        rows[3].model_id = "background".into();
+        let background = std::collections::HashSet::from([rows[3].row_key.clone()]);
+        let run = |task| aggregate("codex", "s", &rows, &prices, 7.0, 1_000, &background, task);
+        let normal = run(false);
+        assert!(normal.insights.is_none());
+        let task = run(true);
+        assert_eq!(normal.cost_usd, task.cost_usd);
+        assert_eq!(task.points.len(), MAX_CONTEXT_POINTS);
+        assert_eq!(task.recent_requests.len(), 100);
+        let stats = task.insights.unwrap();
+        assert_eq!((stats.failures, stats.unpriced_failures), (2, 1));
+        close(stats.failed_usd, 0.0001);
+        close(stats.failed_cny, 0.0007);
+        assert_eq!(stats.switches, 2);
+        let json = serde_json::to_value(stats).unwrap();
+        assert_eq!(json["last_failure"]["ts"], 2);
+        assert_eq!(json["last_switch"][1]["ts"], 3);
+        assert_eq!(json["phases"][0]["samples"], 302);
+        assert_eq!(json["phases"][0]["mean_prompt"], 100.0);
+    }
+
+    #[test]
+    fn insights_compare_equal_halves_and_weight_cache_by_prompt() {
+        let mut rows = vec![];
+        for (i, (input, cache)) in [(100,100), (300,0), (1000,1000), (200,50), (200,250)]
+            .into_iter().enumerate() {
+            rows.push(make_session_row("codex", i as i64 + 1, input, cache, 0, 0));
+        }
+        let run = |n| serde_json::to_value(aggregate("codex", "s", &rows[..n],
+            &BTreeMap::new(), 7.0, 100, &Default::default(), true).insights).unwrap();
+        assert!(run(3)["phases"].is_null());
+        let data = run(5);
+        assert_eq!(data["phases"][0]["cache_ratio"], 0.25);
+        assert_eq!(data["phases"][1]["start"], 4);
+        assert!(data["phases"][1]["cache_ratio"].is_null());
+        assert_eq!(data["switches"], 0);
     }
 
     #[test]

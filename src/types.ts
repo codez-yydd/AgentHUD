@@ -1880,9 +1880,29 @@ export interface TaskRetryStats {
   unpriced_requests: number;
 }
 
+export interface TaskPhase {
+  start: number;
+  end: number;
+  samples: number;
+  mean_prompt: number;
+  cache_ratio: number | null;
+}
+
+export interface TaskInsights {
+  failures: number;
+  unpriced_failures: number;
+  failed_usd: number;
+  failed_cny: number;
+  last_failure: TaskRequest | null;
+  switches: number;
+  last_switch: [TaskRequest, TaskRequest] | null;
+  phases: [TaskPhase, TaskPhase] | null;
+}
+
 /** 一个会话的账本行：同来源同 session_id 的全部请求聚合（窗口内）。
  *  单个会话的累计值覆盖整个查询窗口，不是只算"活跃那几分钟"。 */
 export interface LiveSession {
+  insights?: TaskInsights;
   task_key?: string;
   task_models?: TaskModel[];
   unpriced_requests: number;

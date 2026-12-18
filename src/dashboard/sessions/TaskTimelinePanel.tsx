@@ -55,6 +55,7 @@ export function TaskTimeline({
   const activePick = useRef<HTMLButtonElement>(null);
   const detailTitle = useRef<HTMLHeadingElement>(null);
   const selectedRequestRow = useRef<HTMLTableRowElement>(null);
+  const toolsButton = useRef<HTMLButtonElement>(null);
   const requestStatus = useRef<HTMLParagraphElement>(null);
   const linkedKey = match?.task.key;
   useEffect(() => {
@@ -95,7 +96,7 @@ export function TaskTimeline({
   const requests = chosen.recent_requests ?? [];
   const renderRequest = (row: TaskRequest, selected: boolean) => (
     <tr
-      key={row.row_key}
+      key={JSON.stringify([row.row_key, row.ts])}
       ref={selected ? selectedRequestRow : undefined}
       tabIndex={selected ? -1 : undefined}
       className={selected ? "db-task__request--selected" : undefined}
@@ -187,6 +188,16 @@ export function TaskTimeline({
             currency={currency}
             missing={task.missing}
             taskMembers={task.members}
+            selected={chosen}
+            onInspect={(session, tools) => {
+              onDismiss();
+              setSelection({ key: task.key, id: session.session_id });
+              setToolsOpen(tools);
+              if (tools) requestAnimationFrame(() => {
+                toolsButton.current?.focus({ preventScroll: true });
+                toolsButton.current?.scrollIntoView({ block: "center" });
+              });
+            }}
             onPickRequest={(session, request) => {
               onDismiss();
               setToolsOpen(false);
@@ -260,7 +271,7 @@ export function TaskTimeline({
             onClick={() => setToolsOpen(false)}>
             {t("dashboard.sessions.tools.requests")}
           </button>
-          <button type="button" aria-pressed={toolsOpen}
+          <button ref={toolsButton} type="button" aria-pressed={toolsOpen}
             className={`db-seg__btn${toolsOpen ? " db-seg__btn--active" : ""}`}
             onClick={() => {
               setSelection({ key: task.key, id: chosen.session_id });

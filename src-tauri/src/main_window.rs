@@ -36,6 +36,7 @@
 
 use crate::webview_args::MergedRendererBuilder;
 use serde::Serialize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
@@ -58,7 +59,7 @@ static MAIN_WINDOW_OPEN: Mutex<()> = Mutex::new(());
 
 /// 面板 → 主窗口的跳页事件（风格沿 zbar://appearance-changed）：
 /// open_main_window 带 page 参数时，开窗/聚焦后 emit_to 主窗口 WebView，
-/// 由 DashboardApp.tsx 监听并 setView（payload 为下方白名单内的页 id）
+/// 由 DashboardApp.tsx 监听并 setView（payload 为带序号的页面或提醒）
 const DASHBOARD_NAVIGATE_EVENT: &str = "zbar://dashboard-navigate";
 
 /// 主窗口可跳转页白名单（与 src/dashboard/DashboardApp.tsx 的 View 枚举
@@ -102,7 +103,16 @@ pub(crate) enum Destination {
     },
 }
 
-fn emit_dashboard_navigate(app: &AppHandle, page: Option<&Destination>) {
+// Allocate before dispatch so a delayed worker cannot replace a newer click.
+static LATEST_NAVIGATION: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct Navigation {
+    revision: u64,
+    page: Destination,
+}
+
+fn emit_dashboard_navigate(app: &AppHandle, page: Option<&Navigation>) {
     if let Some(page) = page {
         let _ = app.emit_to(MAIN_WINDOW_LABEL, DASHBOARD_NAVIGATE_EVENT, page);
     }
@@ -114,17 +124,17 @@ fn emit_dashboard_navigate(app: &AppHandle, page: Option<&Destination>) {
 /// [`take_pending_dashboard_page`] 原子取走并清空——无论 emit 是否被前端
 /// 收到，导航意图都不会丢。静态 Mutex 即可：page 是单值低频写入，后台开窗路径写入、
 /// 前端命令线程读取，锁内无任何阻塞操作。
-static PENDING_PAGE: Mutex<Option<Destination>> = Mutex::new(None);
+static PENDING_PAGE: Mutex<Option<Navigation>> = Mutex::new(None);
 
 /// 记录最近一次打开的页面，未指定页面时清空旧值。
-fn set_pending_page(page: Option<&Destination>) {
+fn set_pending_page(page: Option<&Navigation>) {
     if let Ok(mut guard) = PENDING_PAGE.lock() {
         *guard = page.cloned();
     }
 }
 
 /// 取走待补发跳页（原子取出并清空，避免重复消费）
-fn take_pending_page() -> Option<Destination> {
+fn take_pending_page() -> Option<Navigation> {
     PENDING_PAGE
         .lock()
         .ok()
@@ -134,7 +144,7 @@ fn take_pending_page() -> Option<Destination> {
 /// 前端启动补发命令：DashboardApp 挂载完成后调用，取走冷建时暂存的跳页
 /// 意图（None = 无待补发，emit 路径已生效或本次打开不带 page）。
 #[tauri::command]
-pub(crate) fn take_pending_dashboard_page() -> Option<Destination> {
+pub(crate) fn take_pending_dashboard_page() -> Option<Navigation> {
     take_pending_page()
 }
 
@@ -150,6 +160,10 @@ pub async fn open_main_window(app: AppHandle, page: Option<String>) -> Result<()
 }
 
 pub(crate) async fn open_destination(app: AppHandle, page: Option<Destination>) -> Result<(), String> {
+    let page = page.map(|page| Navigation {
+        revision: LATEST_NAVIGATION.fetch_add(1, Ordering::SeqCst) + 1,
+        page,
+    });
     let task = tauri::async_runtime::spawn_blocking(move || {
         open_main_window_from_worker(&app, page.as_ref())
     });
@@ -170,10 +184,13 @@ pub fn open_main_window_from_tray(app: &AppHandle, page: Option<&str>) {
     });
 }
 
-fn open_main_window_from_worker(app: &AppHandle, page: Option<&Destination>) -> Result<(), String> {
+fn open_main_window_from_worker(app: &AppHandle, page: Option<&Navigation>) -> Result<(), String> {
     let _open = MAIN_WINDOW_OPEN
         .lock()
         .map_err(|e| format!("无法锁定主窗口打开流程: {e}"))?;
+    if page.is_some_and(|nav| nav.revision != LATEST_NAVIGATION.load(Ordering::SeqCst)) {
+        return Err("已有更新的主窗口跳转".into());
+    }
     set_pending_page(page);
     // 普通应用策略让主窗口进入 macOS 的 Command+Tab 和 Dock。
     #[cfg(target_os = "macos")]
@@ -343,15 +360,15 @@ mod tests {
         use super::{set_pending_page, take_pending_page, Destination};
         let page = Destination::Page("tasks".into());
         assert_eq!(serde_json::to_value(&page).unwrap(), "tasks");
-        set_pending_page(Some(&page));
+        set_pending_page(Some(&super::Navigation { revision: 1, page }));
         let task = Destination::Task {
             source: "claude".into(),
             task_key: Some("abcdeffedcba0123".into()),
             time: Some(123),
         };
-        set_pending_page(Some(&task));
+        set_pending_page(Some(&super::Navigation { revision: 2, page: task }));
         assert_eq!(serde_json::to_value(take_pending_page()).unwrap(),
-            serde_json::json!({"source":"claude","task_key":"abcdeffedcba0123","time":123}));
+            serde_json::json!({"revision":2,"page":{"source":"claude","task_key":"abcdeffedcba0123","time":123}}));
         assert!(take_pending_page().is_none());
     }
 

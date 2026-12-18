@@ -402,6 +402,12 @@ export function locateTaskRequest(session: LiveSession, target: TaskRequestTarge
     if (recent.length === 0) {
       const top = (session.top_requests ?? []).filter(matches);
       if (top.length === 1) return { kind: "outsideRecent", row: top[0] } as const;
+      if (!top.length) {
+        const stats = session.insights;
+        const evidence = [stats?.last_failure, ...(stats?.last_switch ?? [])];
+        const row = evidence.find(candidate => candidate && matches(candidate));
+        if (row) return { kind: "outsideRecent", row } as const;
+      }
     }
   }
   return { kind: "unavailable" } as const;
@@ -453,4 +459,26 @@ export function taskRetryStats(members: TaskGroup["members"]): TaskRetryBuckets 
     addRetryStats(total, session.retry_stats);
   }
   return { main, agents, total, supported };
+}
+
+/** A failed request may also have retried. Its cost is already in the ledger. */
+export function taskHighlights(members: TaskGroup["members"], top: TaskTopRequests, totalUsd: number) {
+  const ranked = top.items.reduce((sum, item) => sum + item.rankUsd, 0);
+  const share = !top.partialCandidates && !top.missingPrices && totalUsd > 0 &&
+    ranked > 0 && ranked <= totalUsd * (1 + 1e-9) ? Math.min(1, ranked / totalUsd) : null;
+  let failures = 0, unknown = 0, usd = 0, cny = 0;
+  let last: { session: LiveSession; row: TaskRequest } | undefined;
+  let agent: LiveSession | undefined;
+  for (const { session, depth } of members) {
+    const stats = session.insights;
+    if (!stats) return null;
+    failures += stats.failures;
+    unknown += stats.unpriced_failures;
+    usd += stats.failed_usd;
+    cny += stats.failed_cny;
+    const row = stats.last_failure;
+    if (row && (!last || row.ts > last.row.ts)) last = { session, row };
+    if (depth && session.cost_usd > (agent?.cost_usd ?? 0)) agent = session;
+  }
+  return { share, failures, unknown, usd, cny, last, agent: top.missingPrices ? undefined : agent };
 }

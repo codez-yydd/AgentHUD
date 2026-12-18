@@ -10,7 +10,7 @@ try {
   const {
     groupTasks, trackPosition, targetName, toolTracks, locateReminder, reminderWindow,
     isTaskReminder, taskCosts, estimatedCost, taskRequestCost, taskRequestCount,
-    taskTopRequests, requestBreakdown, taskRetryStats, resolveTaskSession, locateTaskRequest, stamp,
+    taskHighlights, taskTopRequests, requestBreakdown, taskRetryStats, resolveTaskSession, locateTaskRequest, stamp,
   } = await server.ssrLoadModule(
     "/src/dashboard/sessions/taskTimeline.ts"
   );
@@ -575,6 +575,41 @@ try {
     onDismiss() {},
     onOpen() {},
   }));
+
+  // Cost evidence spans all members, while phases and model changes stay
+  // attached to the selected session. Older payloads must not imply zero.
+  {
+    const failure = { ...root.recent_requests[2], row_key: "old-failure", ts: 1 };
+    const switchRow = { ...failure, row_key: "next", ts: 2, model_id: "after" };
+    const stats = {
+      failures: 1, unpriced_failures: 1, failed_usd: 0, failed_cny: 0,
+      switches: 1, last_switch: [failure, switchRow], last_failure: failure,
+      phases: [0.9, 0.5].map((cache_ratio, i) => ({
+        samples: 3, start: i + 1, end: i + 2, mean_prompt: 100 * (i + 1), cache_ratio,
+      })),
+    };
+    const members = codex.members.map(({ session, depth }) =>
+      ({ session: { ...session, insights: stats }, depth }));
+    const top = { items: [{ rankUsd: 1 }], missingPrices: false, partialCandidates: false };
+    assert.equal(taskHighlights(codex.members, top, 2), null);
+    assert.equal(taskHighlights(members, top, 2).share, 0.5);
+    assert.equal(taskHighlights(members, { ...top, missingPrices: true }, 2).share, null);
+    assert.equal(taskHighlights(members, { ...top, partialCandidates: true }, 2).share, null);
+    assert.equal(taskHighlights(members, top, 2).failures, 4);
+    assert.equal(locateTaskRequest(members[0].session, failure).kind, "outsideRecent");
+    assert.equal(locateTaskRequest(members[0].session, switchRow).kind, "outsideRecent");
+    assert.equal(locateTaskRequest(members[0].session, { ...switchRow, ts: 3 }).kind, "unavailable");
+    const render = locale => renderWithLocale(locale, createElement(TaskTimeline, {
+      sessions: members.map(m => m.session), currency: "usd", generatedAt: 2000, windowHours: 6,
+      onDismiss() {}, onOpen() {},
+    }));
+    assert.match(render("zh"), /失败 4 次，已知费用 —/);
+    assert.match(render("zh"), /-40.0 个百分点/);
+    assert.match(render("en"), /Show latest failure/);
+    assert.match(render("en"), /90.0% → 50.0%/);
+    assert.match(render("en"), /after/);
+    assert.match(render("en"), /Failed or retried · 3 of the last 5 requests/);
+  }
 
   const topMarkup = renderTop("usd", "zh");
   assert.match(topMarkup, /db-task-cost__top-title/);

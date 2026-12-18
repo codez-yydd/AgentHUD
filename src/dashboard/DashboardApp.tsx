@@ -93,7 +93,7 @@ type View =
 
 /** 面板 → 主窗口跳页事件（Rust 侧 open_main_window(page) 在开窗/聚焦后
  *  emit_to 本窗，见 main_window.rs；事件名风格沿 zbar://appearance-changed，
- *  两侧字面量需保持一致）。payload 为下方合法页 id */
+ *  两侧字面量需保持一致）。兼容旧版直接发送的页 id */
 const DASHBOARD_NAVIGATE_EVENT = "zbar://dashboard-navigate";
 
 /** 跳页 payload 的合法值（与 View 枚举同源；与 Rust 侧 DASHBOARD_PAGES
@@ -293,11 +293,21 @@ export function DashboardApp() {
   // Task reminders deep-link into the Sessions tab, including on cold start.
   const [route, setView] = useState<View | "tasks" | TaskReminder>("overview");
   const navigationRevision = useRef(0);
+  const lastNativeRevision = useRef(0);
   const [taskVisit, setTaskVisit] = useState(0);
   const reminder = typeof route === "object" ? route : undefined;
   const view = typeof route === "object" || route === "tasks" ? "sessions" : route;
   const openRoute = (page: unknown) => {
+    // A native click can arrive via both the event and the cold-start slot.
+    const native = page && typeof page === "object" && "revision" in page && "page" in page ? page : null;
+    if (native) page = native.page;
     if (!isTaskReminder(page) && !(typeof page === "string" && NAVIGATABLE_VIEWS.includes(page))) return;
+    if (native) {
+      const { revision } = native;
+      if (typeof revision !== "number" || !Number.isSafeInteger(revision) ||
+          revision <= lastNativeRevision.current) return;
+      lastNativeRevision.current = revision;
+    }
     navigationRevision.current++;
     if (page === "tasks" || typeof page === "object") setTaskVisit(n => n + 1);
     setView(page as View | "tasks" | TaskReminder);
@@ -355,46 +365,36 @@ export function DashboardApp() {
     };
   }, [setLocale]);
 
-  // 面板入口跳页（如窄窗「价格设置」按钮 → 本窗定价页）：监听 Rust 侧
-  // zbar://dashboard-navigate，payload 合法才 setView（Rust 侧已按白名单
-  // 过滤，这里兜底校验，非法/缺省忽略）。窗口已存在（未关闭）时 WebView
-  // 存活、本监听已注册，事件可达（appearance-changed 同款前提）；导航是
-  // 离散意图，无需外观同步那套同值守卫。冷建（关闭即销毁后的常态）时
-  // 本监听尚未注册，事件可能被丢，由下方挂载补发兜住。监听失败静默：
-  // 入口退化为只开窗。
+  // Subscribe before draining the cold-start slot so a click between the two
+  // paths is neither lost nor applied twice.
+  const [listening, setListening] = useState(false);
   useEffect(() => {
     let dispose: (() => void) | undefined;
     let cancelled = false;
     listen<unknown>(DASHBOARD_NAVIGATE_EVENT, (event) => {
       if (!cancelled) openRoute(event.payload);
-    })
-      .then((unlisten) => {
-        if (cancelled) unlisten();
-        else dispose = unlisten;
-      })
-      .catch(() => {
-        /* 静默：保持当前页 */
-      });
+    }).then((unlisten) => {
+      if (cancelled) unlisten();
+      else dispose = unlisten;
+    }).catch(() => {}).finally(() => {
+      if (!cancelled) setListening(true);
+    });
     return () => {
       cancelled = true;
       dispose?.();
     };
   }, []);
 
-  // Rust 在 show 前写入目标页。首次显示时再领取，避免直达日志等页面
-  // 先挂载总览并发出全年查询。领取期间收到的新导航优先。
   useEffect(() => {
-    if (!shown) return;
+    if (!shown || !listening) return;
     const revision = navigationRevision.current;
     takePendingDashboardPage()
       .then((page) => {
         if (revision === navigationRevision.current) openRoute(page);
       })
-      .catch(() => {
-        /* 非 Tauri 调试或领取失败时保持当前页 */
-      })
+      .catch(() => {})
       .finally(() => setNavigationReady(true));
-  }, [shown]);
+  }, [shown, listening]);
 
   // 命令面板快捷键：Ctrl/⌘ + K 开关（面板里再按一次即收起）。必须
   // preventDefault——Chromium 默认把 Ctrl+K 当成地址栏搜索，不拦会让焦点跑掉
@@ -432,7 +432,7 @@ export function DashboardApp() {
         onClose={() => setPaletteOpen(false)}
         items={paletteItems}
         onRun={(id) => {
-          setView(id as View);
+          openRoute(id);
           setPaletteOpen(false);
         }}
       />
@@ -441,7 +441,7 @@ export function DashboardApp() {
         <aside className="db-sidebar">
           {/* macOS 壳顶：红绿灯行 + 品牌行（win 下 CSS 隐藏） */}
           <SidebarShellTop />
-          <DashboardNavigation view={view} onNavigate={setView} />
+          <DashboardNavigation view={view} onNavigate={openRoute} />
 
           {/* 底部：复用面板的语言/主题快捷切换（只换按钮样式类，读写同一套
               localStorage 偏好与同一广播，行为与面板一致）；ThemeToggle 换
@@ -491,7 +491,7 @@ export function DashboardApp() {
                 <SettingsPage
                   agentVisibility={agentVisibility}
                   onAgentVisibilityChange={setAgentVisible}
-                  onOpenAccounts={() => setView("accounts")}
+                  onOpenAccounts={() => openRoute("accounts")}
                 />
               )}
             </Suspense>
