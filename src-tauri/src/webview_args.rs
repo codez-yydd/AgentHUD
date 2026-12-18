@@ -69,3 +69,108 @@ pub(crate) fn set_idle(window: &tauri::WebviewWindow, idle: bool) {
     #[cfg(not(windows))]
     let _ = (window, idle);
 }
+
+/// A hidden HWND can leave WebView2 reporting document.hidden=false. Mirror the
+/// actual top-level window on the UI thread, including queued show/hide pairs.
+/// Never infer visibility from focus (a pinned panel may be unfocused).
+#[cfg(windows)]
+pub(crate) fn sync_visibility(window: &tauri::WebviewWindow) {
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+    let Ok(hwnd) = window.hwnd() else { return };
+    let raw = hwnd.0 as isize;
+    let _ = window.with_webview(move |view| unsafe {
+        let hwnd = windows::Win32::Foundation::HWND(raw as _);
+        let visible = IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool();
+        let controller = view.controller();
+        let mut current = windows::core::BOOL::default();
+        if controller.IsVisible(&mut current).is_err() || current.as_bool() != visible {
+            let _ = controller.SetIsVisible(visible);
+        }
+    });
+}
+
+/// Only the dashboard and panel opt in. The native minimize/restore path
+/// delivers WM_SIZE even when there is no matching focus transition.
+#[cfg(windows)]
+pub(crate) fn track_visibility(window: &tauri::WebviewWindow) {
+    sync_visibility(window);
+    let app = window.app_handle().clone();
+    let label = window.label().to_owned();
+    window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Resized(_)) {
+            if let Some(win) = app.get_webview_window(&label) {
+                sync_visibility(&win);
+            }
+        }
+    });
+}
+
+/// Run alone on a Windows desktop with WebView2 installed. The blank page
+/// reports its own visibility, independently of the native window flags.
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "requires Windows desktop and a dedicated Tauri event loop"]
+fn native_window_visibility() {
+    use std::{sync::mpsc, time::Duration};
+    let profile = tempfile::tempdir().unwrap();
+    let path = profile.path().to_owned();
+    let (result, done) = mpsc::channel();
+    let app = tauri::Builder::default()
+        .any_thread()
+        .setup(move |app| {
+            let (title, titles) = mpsc::channel();
+            let win = WebviewWindowBuilder::new(
+                app,
+                "visibility-test",
+                tauri::WebviewUrl::External("about:blank".parse()?),
+            )
+            .data_directory(path)
+            .visible(false)
+            .focused(false)
+            .focusable(false)
+            .skip_taskbar(true)
+            .position(-14000.0, -14000.0)
+            .on_document_title_changed(move |_, value| {
+                let _ = title.send(value);
+            })
+            .build()?;
+            track_visibility(&win);
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let check = || -> Result<(), String> {
+                    let expect = |step: &str, hidden: bool| {
+                        for i in 0..50 {
+                            let tag = format!("{step}-{i}:");
+                            win.eval(format!("document.title = '{tag}' + document.hidden"))
+                                .map_err(|e| e.to_string())?;
+                            if titles.recv_timeout(Duration::from_millis(100)).ok()
+                                == Some(format!("{tag}{hidden}"))
+                            {
+                                return Ok(());
+                            }
+                            std::thread::sleep(Duration::from_millis(30));
+                        }
+                        Err(format!("{step}: expected document.hidden={hidden}"))
+                    };
+                    expect("prewarm", true)?;
+                    crate::panel::show(&win);
+                    expect("show", false)?;
+                    win.minimize().map_err(|e| e.to_string())?;
+                    expect("minimize", true)?;
+                    win.unminimize().map_err(|e| e.to_string())?;
+                    expect("restore", false)?;
+                    crate::panel::hide(&win);
+                    expect("hide", true)?;
+                    crate::panel::show(&win);
+                    expect("reopen", false)
+                };
+                let _ = result.send(check());
+                handle.exit(0);
+            });
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .unwrap();
+    app.run_return(|_, _| {});
+    done.recv().unwrap().unwrap();
+}

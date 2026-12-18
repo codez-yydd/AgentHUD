@@ -144,6 +144,8 @@ pub fn ensure_panel_window(app: &AppHandle) -> Result<(), String> {
         let _ = win.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
         crate::tune_panel_vibrancy(&win);
     }
+    #[cfg(windows)]
+    crate::webview_args::track_visibility(&win);
     crate::webview_args::set_idle(&win, true);
     Ok(())
 }
@@ -155,10 +157,14 @@ pub(crate) fn show(win: &tauri::WebviewWindow) {
     if win.show().is_err() && matches!(win.is_visible(), Ok(false)) {
         crate::webview_args::set_idle(win, true);
     }
+    #[cfg(windows)]
+    crate::webview_args::sync_visibility(win);
 }
 
 pub(crate) fn hide(win: &tauri::WebviewWindow) {
     if win.hide().is_ok() {
+        #[cfg(windows)]
+        crate::webview_args::sync_visibility(win);
         crate::webview_args::set_idle(win, true);
     }
 }

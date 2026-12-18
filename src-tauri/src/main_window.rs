@@ -219,6 +219,8 @@ fn open_main_window_from_worker(app: &AppHandle, page: Option<&Navigation>) -> R
         crate::webview_args::set_idle(&win, false);
         let _ = win.show();
         let _ = win.unminimize();
+        #[cfg(windows)]
+        crate::webview_args::sync_visibility(&win);
         let _ = win.set_focus();
         emit_dashboard_navigate(app, page);
         return Ok(());
@@ -312,6 +314,8 @@ fn ensure_main_window(app: &AppHandle, visible: bool) -> Result<(), String> {
         .build()
         .map_err(|e| format!("创建主窗口失败: {e}"))?;
 
+    #[cfg(windows)]
+    crate::webview_args::track_visibility(&_window);
     if !visible {
         crate::webview_args::set_idle(&_window, true);
     }
