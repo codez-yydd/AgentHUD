@@ -1950,6 +1950,7 @@ export interface LiveSession {
 
 /** 实时会话账本的一次取数结果 */
 export interface SessionFeed {
+  day_start?: number;
   include_tasks: boolean;
   sessions: LiveSession[];
   /** 查询失败的来源名（库损坏 / 权限；未安装不算） */

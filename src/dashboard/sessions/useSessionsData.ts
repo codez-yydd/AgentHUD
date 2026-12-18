@@ -27,7 +27,7 @@ export interface SessionsFeedState {
   reload: () => void;
 }
 
-export function useSessionsFeed(windowHours: number, includeTasks: boolean): SessionsFeedState {
+export function useSessionsFeed(windowHours: number, includeTasks: boolean, today = false): SessionsFeedState {
   const [feed, setFeed] = useState<SessionFeed | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -42,9 +42,10 @@ export function useSessionsFeed(windowHours: number, includeTasks: boolean): Ses
     if (hasData.current) setRefreshing(true);
     else setLoading(true);
     setError(null);
-    getLiveSessions(windowHours, includeTasks)
+    getLiveSessions(windowHours, includeTasks, today)
       .then((next) => {
         if (id !== requestId.current) return;
+        if (today && next.day_start == null) throw new Error("Daily session data unavailable");
         hasData.current = true;
         setFeed(next);
         setLastUpdatedAt(next.generated_at);
@@ -59,17 +60,51 @@ export function useSessionsFeed(windowHours: number, includeTasks: boolean): Ses
         setLoading(false);
         setRefreshing(false);
       });
-  }, [windowHours, includeTasks]);
+  }, [windowHours, includeTasks, today]);
 
   useEffect(() => {
     reload();
+    // Keep the daily preview stable until explicit refresh or local midnight.
+    const calendar = () => {
+      const date = new Date();
+      return date.toDateString() + "/" + date.setHours(0, 0, 0, 0);
+    };
+    let day = calendar();
+    const checkDay = () => {
+      const next = calendar();
+      if (next !== day) {
+        day = next;
+        hasData.current = false;
+        setFeed(null);
+        reload();
+      }
+    };
+    let midnight: number | undefined;
+    const scheduleMidnight = () => {
+      const next = new Date();
+      next.setHours(24, 0, 0, 0);
+      midnight = window.setTimeout(() => {
+        if (document.visibilityState === "visible") checkDay();
+        scheduleMidnight();
+      }, Math.max(100, next.getTime() - Date.now() + 50));
+    };
+    if (today) scheduleMidnight();
     const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") reload();
+      if (document.visibilityState !== "visible") return;
+      if (today) checkDay();
+      else reload();
     }, REFRESH_MS);
-    return () => window.clearInterval(timer);
-  }, [reload]);
+    if (today) document.addEventListener("visibilitychange", checkDay);
+    return () => {
+      requestId.current++;
+      window.clearInterval(timer);
+      window.clearTimeout(midnight);
+      document.removeEventListener("visibilitychange", checkDay);
+    };
+  }, [reload, today]);
 
-  const current = feed?.window_hours === windowHours && (!includeTasks || feed.include_tasks) ? feed : null;
+  const current = feed?.window_hours === windowHours && (feed.day_start != null) === today &&
+    (!includeTasks || feed.include_tasks) ? feed : null;
   return {
     feed: current,
     loading: loading || (!current && !error),

@@ -1,4 +1,5 @@
 /** 实时会话、任务时间线与上下文趋势使用相同的窗口统计口径。 */
+import { DailyReport } from "./DailyReport";
 import { TaskTimeline } from "./TaskTimelinePanel";
 import { estimatedCost, projectName, reminderWindow, targetName } from "./taskTimeline";
 import { useMemo, useState } from "react";
@@ -613,19 +614,21 @@ function ContextPanel({
   );
 }
 
-export function SessionsPage({ initialTab = "live", reminder }: {
+export function SessionsPage({ initialTab = "live", reminder, onOpenQuota }: {
+  onOpenQuota?: () => void;
   initialTab?: "live" | "tasks";
   reminder?: TaskReminder;
 }) {
   const { t, locale } = useI18n();
-  const [tab, setTab] = useState<"live" | "tasks" | "context">(initialTab);
+  const [tab, setTab] = useState<"live" | "tasks" | "context" | "daily">(initialTab);
   const [windowHours, setWindowHours] = useState(() => reminderWindow(reminder, Date.now()));
   const [landing, setLanding] = useState(reminder);
   const [stateFilter, setStateFilter] = useState<StateFilter>("all");
   const [sourceFilter, setSourceFilter] = useState<string>("all");
   const [target, setTarget] = useState<SessionTarget | null>(null);
+  const daily = tab === "daily";
   const { feed, loading, refreshing, error, lastUpdatedAt, reload } =
-    useSessionsFeed(windowHours, tab === "tasks");
+    useSessionsFeed(windowHours, tab === "tasks" || daily, daily);
   const { currency } = useCurrencyPref();
 
   const sessions = useMemo(() => feed?.sessions ?? [], [feed]);
@@ -698,9 +701,12 @@ export function SessionsPage({ initialTab = "live", reminder }: {
   return (
     <div className="db-page">
       <header className="db-page__header">
-        <PageTitleWithDesc title={t("dashboard.sessions")} desc={t("dashboard.sessions.desc")} />
+        <PageTitleWithDesc title={t("dashboard.sessions")} desc={t(daily ? "dashboard.daily.scope" : "dashboard.sessions.desc")} />
         <div className="db-page__actions">
-          <DropdownMenu
+          {daily && onOpenQuota && (
+            <button type="button" className="db-btn" onClick={onOpenQuota}>{t("dashboard.quota")}</button>
+          )}
+          {!daily && <DropdownMenu
             label={t("dashboard.sessions.window")}
             ariaLabel={t("dashboard.sessions.window")}
             options={WINDOWS.map((hours) => ({
@@ -709,7 +715,7 @@ export function SessionsPage({ initialTab = "live", reminder }: {
             }))}
             value={String(windowHours)}
             onChange={(value) => setWindowHours(Number(value))}
-          />
+          />}
           {/* 刷新：「刷新于 …」不再常驻页头，时间收进原生提示（title 与
               aria-label 同值）；还没有成功取过数时只显示「刷新」 */}
           <button
@@ -741,6 +747,7 @@ export function SessionsPage({ initialTab = "live", reminder }: {
           [
             ["live", "dashboard.sessions.tabLive"],
             ["tasks", "dashboard.sessions.tabTasks"],
+            ["daily", "dashboard.daily.title"],
             ["context", "dashboard.sessions.tabContext"],
           ] as const
         ).map(([value, key]) => (
@@ -772,7 +779,7 @@ export function SessionsPage({ initialTab = "live", reminder }: {
         </div>
       )}
 
-      <div className="db-metrics db-sessions__metrics">
+      {!daily && <div className="db-metrics db-sessions__metrics">
         <Metric
           label={t("dashboard.sessions.metricRunning")}
           value={String(running.length)}
@@ -796,7 +803,7 @@ export function SessionsPage({ initialTab = "live", reminder }: {
           sub={unpriced ? t("dashboard.sessions.cost.missing", { n: unpriced })
             : currency.toUpperCase() + " · " + t("dashboard.sessions.metricSources") + " " + activeSources}
         />
-      </div>
+      </div>}
 
       {loading && feed == null ? (
         <Card>
@@ -806,6 +813,12 @@ export function SessionsPage({ initialTab = "live", reminder }: {
             ))}
           </div>
         </Card>
+      ) : daily ? (
+        feed && <DailyReport key={feed.generated_at} feed={feed} currency={currency}
+          stale={!!error || refreshing}
+          renderContext={(members, focus, pick) => (
+            <ContextPanel sessions={members} target={{source: focus.source, sessionId: focus.session_id}} onPick={pick} now={now} />
+          )} />
       ) : isEmpty && !(tab === "tasks" && landing) ? (
         <EmptyState
           title={t("dashboard.sessions.emptyTitle")}

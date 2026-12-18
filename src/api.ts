@@ -913,18 +913,20 @@ export async function getReferenceTable(): Promise<ReferenceTable> {
  *  windowHours 缺省 / 非法由后端夹到 1~72，默认 6。 */
 export async function getLiveSessions(
   windowHours?: number,
-  includeTasks = false
+  includeTasks = false,
+  today = false,
 ): Promise<SessionFeed> {
   return invoke<SessionFeed>("get_live_sessions", {
     includeTasks,
+    today,
     windowHours: windowHours ?? null,
   });
 }
 
 export function getSessionTools(
-  source: string, sessionId: string, windowHours: number, generatedAt: number
+  source: string, sessionId: string, windowHours: number, generatedAt: number, today = false
 ): Promise<SessionToolFeed> {
-  return invoke<SessionToolFeed>("get_session_tools", { source, sessionId, windowHours, generatedAt });
+  return invoke<SessionToolFeed>("get_session_tools", { source, sessionId, windowHours, generatedAt, today });
 }
 
 // ===== 多智谱账号切换 =====

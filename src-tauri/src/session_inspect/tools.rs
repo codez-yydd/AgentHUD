@@ -886,6 +886,7 @@ pub(crate) async fn get_session_tools(
     session_id: String,
     window_hours: i64,
     generated_at: i64,
+    today: Option<bool>,
 ) -> Result<ToolFeed, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let root = match source.as_str() {
@@ -895,7 +896,7 @@ pub(crate) async fn get_session_tools(
         };
         let conn = crate::request_logs::open_source(&source).ok()??;
         let to = generated_at.min(super::now_ms());
-        let from = to.saturating_sub(super::clamp_window(Some(window_hours)) * 3_600_000);
+        let from = super::session_start(to, super::clamp_window(Some(window_hours)), today.unwrap_or(false));
         read_indexed(&conn, &root, &source, &session_id, from, to)
     })
     .await

@@ -466,6 +466,7 @@ export function DashboardApp() {
                   key={route === "tasks" || reminder ? taskVisit : "sessions"}
                   initialTab={route === "tasks" || reminder ? "tasks" : "live"}
                   reminder={reminder}
+                  onOpenQuota={() => openRoute("quota")}
                 />
               ) : view === "speed" ? (
                 <SpeedPage />

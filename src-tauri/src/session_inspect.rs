@@ -201,6 +201,8 @@ pub struct SessionFeed {
     pub generated_at: i64,
     /// 本次生效的窗口小时数（夹取后的真实值）
     pub window_hours: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub day_start: Option<i64>,
 }
 
 /// 上下文曲线上的一个点（一次请求）
@@ -213,6 +215,15 @@ pub struct ContextPoint {
     /// 这一轮的缓存读占比（0~1；分母同上，无有效分母 → None）
     pub cache_ratio: Option<f64>,
     pub model_id: String,
+}
+
+// The ledger and tool evidence must start at the same local calendar boundary.
+fn session_start(now: i64, hours: i64, today: bool) -> i64 {
+    if today {
+        crate::local_day::local_day_start(now)
+    } else {
+        now.saturating_sub(hours * 3_600_000)
+    }
 }
 
 /// 当前时刻（毫秒）
@@ -581,10 +592,11 @@ fn codex_metadata() -> Result<HashMap<String, crate::codex_quota_analysis::Quota
 pub fn collect_live_sessions(
     window_hours: Option<i64>,
     include_tasks: bool,
+    today: bool,
 ) -> Result<SessionFeed, String> {
     let now = now_ms();
     let hours = clamp_window(window_hours);
-    let from = now.saturating_sub(hours * 3_600_000);
+    let from = session_start(now, hours, today);
     let pricing = crate::load_pricing().unwrap_or_default();
     let fx = crate::load_fx_rate();
 
@@ -700,6 +712,7 @@ pub fn collect_live_sessions(
         failed_sources,
         generated_at: now,
         window_hours: hours,
+        day_start: today.then_some(from),
     })
 }
 
@@ -728,9 +741,10 @@ fn downsample(points: Vec<ContextPoint>, target: usize) -> Vec<ContextPoint> {
 pub async fn get_live_sessions(
     window_hours: Option<i64>,
     include_tasks: Option<bool>,
+    today: Option<bool>,
 ) -> Result<SessionFeed, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        collect_live_sessions(window_hours, include_tasks.unwrap_or(false))
+        collect_live_sessions(window_hours, include_tasks.unwrap_or(false), today.unwrap_or(false))
     })
     .await
     .map_err(|e| format!("实时会话任务失败: {e}"))?
@@ -739,6 +753,17 @@ pub async fn get_live_sessions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daily_window_uses_calendar_midnight_and_preserves_rolling_windows() {
+        for now in [1_773_002_400_000, 1_793_520_000_000, 1_798_000_000_000] {
+            let start = crate::local_day::local_day_start(now);
+            assert_eq!(session_start(now, 6, true), start);
+            assert_eq!(session_start(start, 72, true), start);
+            assert!(session_start(start - 1, 24, true) < start);
+            assert_eq!(session_start(now, 6, false), now - 6 * 3_600_000);
+        }
+    }
 
     /// included 源（input 已含缓存读）：prompt = input + cache_write
     #[test]

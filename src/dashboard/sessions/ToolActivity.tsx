@@ -67,7 +67,8 @@ export function ReadComparison({ summary }: { summary: SessionReadComparison }) 
   );
 }
 
-export function ToolActivity({ session, generatedAt, windowHours }: {
+export function ToolActivity({ session, generatedAt, windowHours, today = false }: {
+  today?: boolean;
   session: LiveSession;
   generatedAt: number;
   windowHours: number;
@@ -77,12 +78,12 @@ export function ToolActivity({ session, generatedAt, windowHours }: {
   const { source, session_id } = session;
   useEffect(() => {
     let current = true;
-    getSessionTools(source, session_id, windowHours, generatedAt).then(
+    getSessionTools(source, session_id, windowHours, generatedAt, today).then(
       result => { if (current) setFeed(result); },
       () => { if (current) setFeed(null); }
     );
     return () => { current = false; };
-  }, [source, session_id, windowHours, generatedAt]);
+  }, [source, session_id, windowHours, generatedAt, today]);
 
   if (!feed) {
     return <p className="db-sessions__detail-sub" role="status">

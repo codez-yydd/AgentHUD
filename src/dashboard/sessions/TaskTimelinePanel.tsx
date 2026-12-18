@@ -31,9 +31,10 @@ function elapsed(ms: number) {
 }
 
 export function TaskTimeline({
-  sessions, currency, onOpen, generatedAt, windowHours, reminder, onDismiss,
+  sessions, currency, onOpen, generatedAt, windowHours, reminder, onDismiss, today = false,
 }: {
   sessions: LiveSession[];
+  today?: boolean;
   reminder?: TaskReminder;
   onDismiss: () => void;
   generatedAt: number;
@@ -183,7 +184,7 @@ export function TaskTimeline({
         {costs && (
           <TaskCosts
             key={task.key}
-            initiallyOpen={match != null}
+            initiallyOpen={today || match != null}
             costs={costs}
             currency={currency}
             missing={task.missing}
@@ -255,7 +256,7 @@ export function TaskTimeline({
               )}
             </h4>
             <p className="db-sessions__detail-sub num">
-              {toolsOpen ? t("dashboard.sessions.tools.period", { hours: windowHours }) : (
+              {toolsOpen ? (today ? t("dashboard.daily.tools") : t("dashboard.sessions.tools.period", { hours: windowHours })) : (
                 <>{t("dashboard.sessions.tasks.recent", { shown: requests.length, total: chosen.requests })}
                   {" · "}{stamp(chosen.started_at)} – {stamp(chosen.last_at)}</>
               )}
@@ -293,7 +294,7 @@ export function TaskTimeline({
         {toolsOpen ? (
           <ToolActivity
             key={`${chosen.source}/${chosen.session_id}/${windowHours}`}
-            session={chosen} generatedAt={generatedAt} windowHours={windowHours}
+            session={chosen} today={today} generatedAt={generatedAt} windowHours={windowHours}
           />
         ) : (
           <div className="db-task__requests" key={`${task.key}/${chosen.session_id}`}>

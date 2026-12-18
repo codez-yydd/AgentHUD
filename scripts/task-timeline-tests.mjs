@@ -959,6 +959,62 @@ try {
   assert.equal(readComparisonOf("claude", { calls: [], partial: false, read_comparison: readSummary }), readSummary);
   assert.equal(readComparisonOf("claude", { calls: [], partial: false }), undefined);
 
+  // Daily summaries use the same ledger as the timeline. Parent and worker
+  // are one task, but each request contributes once to agent and project totals.
+  {
+    const { dailyDate, dailySummary, dailyMarkdown, dailyCost } =
+      await server.ssrLoadModule("/src/dashboard/sessions/dailySummary.ts");
+    const { DailyReport } = await server.ssrLoadModule("/src/dashboard/sessions/DailyReport.tsx");
+    const now = new Date(2026, 11, 19, 0, 1).getTime();
+    assert.equal(dailyDate(now), "2026-12-19");
+    assert.equal(dailyDate(now - 61000), "2026-12-18");
+    const base = {
+      ...row("private-id", null, now - 2000, now - 100), title: "private-title",
+      project: "/private-dir/demo", model_id: "private-model", unpriced_requests: 0,
+      insights: { failures: 1, unpriced_failures: 0, failed_usd: 0.2, failed_cny: 1.4,
+        phases: [{ cache_ratio: 0.7 }, { cache_ratio: 0.6 }] },
+      retry_stats: { requests: 1, retries: 5 },
+    };
+    const feed = {
+      generated_at: now, day_start: now - 60000, window_hours: 6, include_tasks: true,
+      failed_sources: [], sessions: [
+        base, { ...base, session_id: "child", parent_session_id: base.session_id },
+        { ...base, source: "kimi", project: "/another-private-dir/demo" },
+        { ...base, source: "gemini", project: null },
+      ],
+    };
+    const d = dailySummary(feed);
+    assert.equal(d.tasks.length, 1);
+    assert.equal(d.projectCount, 2);
+    assert.equal(d.agents.length, 3);
+    assert.equal(d.total.usd, 4);
+    assert.equal(d.total.tokens, 1600);
+    assert.equal(d.total.requests, 8);
+    assert.equal(d.tasks[0].usage.requests, 4);
+    assert.equal(d.drops, 1);
+    assert.equal(d.failed.requests, 2);
+    assert.equal(d.retries, 2);
+    assert.equal(d.share.pct, "50.0");
+    assert.equal(dailyCost(d.total, "cny"), "¥28.00");
+    assert.equal(dailySummary({ ...feed, failed_sources: ["codex"] }).share, null);
+    const partial = dailySummary({ ...feed, sessions: [{ ...base, unpriced_requests: 2 }] });
+    assert.equal(partial.share, null);
+    assert.equal(dailyCost(partial.total, "usd"), "—");
+    assert.equal(dailySummary({ ...feed, sessions: [] }).tasks.length, 0);
+    const testT = (key, values) => key + " " + JSON.stringify(values ?? {});
+    const md = dailyMarkdown(d, "usd", testT);
+    assert.ok(md.includes("2026-12-19") && md.includes("$4.00"));
+    assert.doesNotMatch(md, /private|demo|child/);
+    for (const locale of ["zh", "en"]) {
+      const text = renderWithLocale(locale, createElement(DailyReport, {
+        feed, currency: "usd", stale: false, renderContext: () => null,
+      }));
+      assert.match(text, /private-title/);
+      assert.match(text, /50.0%/);
+      assert.match(text, locale === "zh" ? /预览脱敏日报/ : /Preview sanitized report/);
+      assert.doesNotMatch(text, /dashboard[.]daily[.]|NaN|undefined/);
+    }
+  }
   console.log("Task grouping, costs, top/recent requests, retries, tool intervals, Read comparison, quota changes and reminder navigation passed.");
 } finally {
   await server.close();
