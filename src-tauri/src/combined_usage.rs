@@ -50,6 +50,47 @@ struct PendingRow {
 pub(crate) struct CombinedUsage {
     pub(crate) chunks: Vec<RemoteUsage>,
     pub(crate) pending_incomplete: bool,
+    // The first N chunks are confirmed cloud history. Remaining chunks are
+    // local rows left after the upload-identity check, even in overlapping hours.
+    pub(crate) cloud_chunk_count: usize,
+    pub(crate) last_sync_at: i64,
+    pub(crate) cloud_from_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct UsageEvidence {
+    cloud_tokens: i64,
+    cloud_requests: i64,
+    pending_tokens: i64,
+    pending_requests: i64,
+    pending_incomplete: bool,
+    last_sync_at: i64,
+    cloud_from_ms: i64,
+}
+
+impl CombinedUsage {
+    pub(crate) fn evidence(&self) -> UsageEvidence {
+        let (cloud, pending) = self.chunks.split_at(self.cloud_chunk_count);
+        let sum = |rows: &[RemoteUsage]| {
+            rows.iter().fold((0, 0), |(tokens, requests), row| {
+                (
+                    tokens + row.overall.total_tokens,
+                    requests + row.overall.requests,
+                )
+            })
+        };
+        let (cloud_tokens, cloud_requests) = sum(cloud);
+        let (pending_tokens, pending_requests) = sum(pending);
+        UsageEvidence {
+            cloud_tokens,
+            cloud_requests,
+            pending_tokens,
+            pending_requests,
+            pending_incomplete: self.pending_incomplete,
+            last_sync_at: self.last_sync_at,
+            cloud_from_ms: self.cloud_from_ms,
+        }
+    }
 }
 
 pub(crate) fn query(
@@ -84,6 +125,7 @@ pub(crate) fn query(
         chunks.extend(cloud_chunks(&cfg, source, start, end, "")?);
     }
 
+    let cloud_chunk_count = chunks.len();
     let pending = pending_chunks(&cfg, source, since, from, to, windows);
     let pending_incomplete = pending.is_err();
     // A failed local reconciliation must not discard confirmed cloud history.
@@ -91,6 +133,9 @@ pub(crate) fn query(
     Ok(CombinedUsage {
         chunks,
         pending_incomplete,
+        cloud_chunk_count,
+        last_sync_at: cfg.last_sync_at,
+        cloud_from_ms: from,
     })
 }
 
@@ -131,7 +176,9 @@ fn tray_usage_with(
     }
     let mut chunks = Vec::new();
     let mut empty = 0;
+    let mut cloud_from_ms = windows.first().map_or(0, |w| w.0);
     for &(start, end) in windows {
+        cloud_from_ms = cloud_from_ms.min(start);
         let part = cloud(cfg, "", start, end, device.unwrap_or_default())?;
         if part
             .iter()
@@ -146,6 +193,7 @@ fn tray_usage_with(
             chunks.extend(part);
         }
     }
+    let cloud_chunk_count = chunks.len();
     let mut pending_incomplete = false;
     if device.is_none() && !windows.is_empty() {
         let from = windows.iter().map(|w| w.0).min().unwrap();
@@ -163,6 +211,9 @@ fn tray_usage_with(
     Ok(Some(CombinedUsage {
         chunks,
         pending_incomplete,
+        cloud_chunk_count,
+        last_sync_at: cfg.last_sync_at,
+        cloud_from_ms,
     }))
 }
 
@@ -500,6 +551,66 @@ fn add_model(model: &mut RemoteModelStat, source: &str, row: &PendingRow) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_separates_confirmed_pending_and_unverified_sources() {
+        let cfg = SyncConfig {
+            enabled: true,
+            device_id: "here".into(),
+            device_token: "test".into(),
+            last_sync_at: 123,
+            ..Default::default()
+        };
+        let chunk = |tokens| RemoteUsage {
+            from_ms: 1,
+            to_ms: 10,
+            overall: RemoteOverall {
+                requests: 1,
+                total_tokens: tokens,
+                ..Default::default()
+            },
+            by_model: vec![],
+            trend: vec![],
+            codex_modes: None,
+        };
+        let result = tray_usage_with(
+            &cfg,
+            &[(1, 10)],
+            None,
+            |_, _, _, _, _| Ok(vec![chunk(10), chunk(20)]),
+            |_, source, _, _, _, _| match source {
+                "codex" => Ok(vec![chunk(7)]),
+                "claude" => Err("missing".into()),
+                _ => Ok(vec![]),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let proof = result.evidence();
+        assert_eq!((proof.cloud_tokens, proof.cloud_requests), (30, 2));
+        assert_eq!((proof.pending_tokens, proof.pending_requests), (7, 1));
+        assert!(proof.pending_incomplete);
+        assert_eq!(proof.last_sync_at, 123);
+    }
+
+    #[test]
+    fn tray_exposes_actual_history_boundary_after_empty_windows() {
+        let cfg = SyncConfig {
+            enabled: true,
+            device_token: "test".into(),
+            ..Default::default()
+        };
+        let usage = tray_usage_with(
+            &cfg,
+            &[(50, 60), (40, 50), (30, 40), (20, 30), (10, 20)],
+            Some("other"),
+            |_, _, _, _, _| Ok(vec![]),
+            |_, _, _, _, _, _| unreachable!(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(usage.evidence().cloud_from_ms, 20);
+    }
 
     #[test]
     fn tray_scopes_keep_cloud_and_pending_records_separate() {

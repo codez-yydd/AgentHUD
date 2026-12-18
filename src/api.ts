@@ -301,7 +301,7 @@ export async function fetchCombinedUsage(
   source: string,
   deviceId: string,
   windows: [number, number][],
-): Promise<{ chunks: RemoteUsage[]; pending_incomplete: boolean }> {
+): Promise<{ chunks: RemoteUsage[]; pending_incomplete: boolean; cloud_chunk_count?: number; last_sync_at?: number }> {
   return invoke("get_combined_usage", { source, deviceId, windows });
 }
 

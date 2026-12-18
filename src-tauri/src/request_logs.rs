@@ -214,6 +214,7 @@ pub struct UsageTrendBucket {
 /// 库不存在（未安装/未用过）不算。
 #[derive(Debug, Clone, Default)]
 pub struct UsageOverview {
+    pub evidence: Option<crate::combined_usage::UsageEvidence>,
     pub summary: RequestLogSummary,
     pub trend: Vec<UsageTrendBucket>,
     pub failed_sources: Vec<String>,
@@ -1417,6 +1418,7 @@ pub(crate) fn collect_usage_overview(
 
     let mut summary = merge_summaries(&totals, &pricing.usd, fx);
     let (mut hit_numerator, mut hit_denominator) = cache_counts(&totals);
+    let evidence = synced.as_ref().map(|usage| usage.evidence());
     if let Some(usage) = synced {
         if usage.pending_incomplete {
             failed_sources.push("remote".into());
@@ -1448,6 +1450,7 @@ pub(crate) fn collect_usage_overview(
         .collect();
     trend.sort_by(|a, b| a.bucket.cmp(&b.bucket));
     UsageOverview {
+        evidence,
         summary,
         trend,
         failed_sources,

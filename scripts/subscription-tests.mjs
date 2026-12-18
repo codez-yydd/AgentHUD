@@ -1434,6 +1434,7 @@ try {
           remoteCalls.push(args);
           return {
             pending_incomplete: false,
+            cloud_chunk_count: args.windows.length - 1,
             chunks: args.windows.map(([from_ms, to_ms]) => {
               const trend = args.source === "codex"
                 ? [april, october].filter(ts => ts >= from_ms && ts < to_ms)
@@ -1563,6 +1564,10 @@ try {
         assert.equal(shards.at(-1)[1], Date.now());
         assert.ok(shards.every(([from], i) => i === 0 || from === shards[i - 1][1]));
         assert.equal(summarize(scopeView(overview, "all"), "today", custom).rangeTokens, 145);
+        const evidence = overview.remotePerAgent.find(row => row.id === "codex");
+        assert.equal(evidence.pendingDays.get("10-01").total, 45);
+        assert.equal(evidence.pendingDays.has("04-08"), false);
+        assert.deepEqual(overviewLedger(overview).remotePerAgent, []);
         assert.equal(summarize(scopeView(overview, "local"), "today", custom).rangeTokens,
           device_id === "mac" ? 85 : 60);
       }

@@ -418,6 +418,7 @@ pub struct TrayUsagePoint {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrayMenuUsage {
+    evidence: Option<crate::combined_usage::UsageEvidence>,
     /// 归一后的档位："today" | "7d" | "30d" | "all"
     pub range: String,
     /// 查询区间（本地自然日边界，半开 [fromMs, toMs)）；all 时 fromMs = 0，
@@ -480,6 +481,7 @@ pub async fn tray_menu_usage(
         let overview = crate::request_logs::collect_usage_overview(from_ms, to_ms, bucket, scope);
         let summary = overview.summary;
         Ok(TrayMenuUsage {
+            evidence: overview.evidence,
             range: range.to_string(),
             from_ms,
             to_ms,
@@ -559,6 +561,7 @@ pub fn tray_menu_action(app: AppHandle, action: String) -> Result<(), String> {
     }
     match action.as_str() {
         "open-main" => crate::main_window::open_main_window_from_tray(&app, None),
+        "open-main-sync" => crate::main_window::open_main_window_from_tray(&app, Some("sync")),
         "open-main-logs" => crate::main_window::open_main_window_from_tray(&app, Some("logs")),
         "open-main-pricing" => crate::main_window::open_main_window_from_tray(&app, Some("pricing")),
         "open-main-settings" => {

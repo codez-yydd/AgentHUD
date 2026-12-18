@@ -1,0 +1,109 @@
+import { getSyncConfig, listRemoteDevices, remoteUsage } from "./api";
+import { remoteDeviceListIdentity } from "./dashboard/remoteScope";
+
+export type UsageCount = { tokens: number; requests: number };
+export type PendingUsage = { lastSyncAt?: number; pending: UsageCount | null; incomplete: boolean };
+export type EvidenceRow = PendingUsage & { combined: UsageCount };
+export type DeviceQuery = { from: number; to: number; source?: string; expected: UsageCount };
+
+const zero = () => ({ tokens: 0, requests: 0 });
+const valid = (n: number) => Number.isSafeInteger(n) && n >= 0;
+const validCount = (c: UsageCount) => valid(c.tokens) && valid(c.requests);
+const minus = (a: UsageCount, b: UsageCount) => ({
+  tokens: a.tokens - b.tokens, requests: a.requests - b.requests,
+});
+const add = (a: UsageCount, b: UsageCount) => {
+  a.tokens += b.tokens;
+  a.requests += b.requests;
+};
+
+// Each successful remote source replaces its ledger slice. Anything outside
+// those slices (local-only providers or a failed source) remains local.
+export function splitUsage(total: UsageCount, rows: EvidenceRow[]) {
+  const pending = zero(), cloud = zero();
+  let incomplete = false;
+  for (const row of rows) {
+    if (!row.pending || !validCount(row.pending)) return null;
+    const confirmed = minus(row.combined, row.pending);
+    if (!validCount(confirmed)) return null;
+    add(cloud, confirmed);
+    add(pending, row.pending);
+    incomplete ||= row.incomplete;
+  }
+  const local = minus(minus(total, cloud), pending);
+  if (!validCount(total) || !validCount(local)) return null;
+  return { cloud, pending, local, incomplete };
+}
+
+export type DeviceUsage = { name: string; local: boolean; usage: UsageCount };
+
+// Device record_count is lifetime data. Only count contributors after their
+// aggregates reproduce both numbers in the exact cloud slice being displayed.
+export async function checkDeviceUsage(query: DeviceQuery, current: () => boolean,
+  api = { getSyncConfig, listRemoteDevices, remoteUsage }): Promise<DeviceUsage[]> {
+  const config = await api.getSyncConfig();
+  const identity = remoteDeviceListIdentity(config);
+  if (!current() || !identity || !config.device_id?.trim() || !valid(query.from) ||
+      !valid(query.to) || query.to <= query.from) throw Error("Invalid usage scope");
+  const devices = await api.listRemoteDevices();
+  if (!current() || identity !== remoteDeviceListIdentity(await api.getSyncConfig())) {
+    throw Error("Device list changed");
+  }
+  const ids = new Set<string>();
+  const rows: DeviceUsage[] = [];
+  const sum = zero();
+  for (const device of devices) {
+    const id = device.device_id;
+    if (!id || id.trim() !== id || id.includes(",") || ids.has(id)) throw Error("Invalid device");
+    ids.add(id);
+    const usage = zero();
+    for (let from = query.from; from < query.to;) {
+      if (!current()) throw Error("Expired scope");
+      const to = Math.min(from + 365 * 86400000, query.to);
+      const part = await api.remoteUsage(from, to, "day", { source: query.source, devices: id });
+      const count = { tokens: part.overall.total_tokens, requests: part.overall.requests };
+      if (part.from_ms !== from || part.to_ms !== to || part.overall.incomplete || !validCount(count)) {
+        throw Error("Incomplete device total");
+      }
+      add(usage, count);
+      from = to;
+    }
+    if (usage.requests || usage.tokens) {
+      rows.push({ name: device.device_name, local: id === config.device_id, usage });
+      add(sum, usage);
+    }
+  }
+  if (!current() || sum.tokens !== query.expected.tokens || sum.requests !== query.expected.requests ||
+      identity !== remoteDeviceListIdentity(await api.getSyncConfig()) || !current()) {
+    throw Error("Device totals changed");
+  }
+  return rows.sort((a, b) => b.usage.tokens - a.usage.tokens);
+}
+
+export const evidenceText = {
+  zh: {
+    title: "用量来源", local: "本机日志", cloud: "云端已确认", pending: "本机待上传", extra: "仅本机计入",
+    syncing: "正在核对用量", ready: "已合并", partial: "部分数据未核实", selected: "指定设备", unavailable: "无法核对来源拆分",
+    thisDevice: "本机", since: "云端查询起点", last: "本机上次成功同步", never: "暂无成功记录", sync: "查看同步状态", retry: "重新加载",
+    pendingError: "部分待上传记录无法核实，仅计入已确认部分。", failed: "云端读取失败",
+    devices: "核对设备明细", checking: "正在核对设备…", contributors: "有云端用量的设备",
+    changed: "设备明细不可用或与当前快照不符，请重新加载。", unit: "次请求", cached: "上次快照",
+    note: "云端已含上传过的本机记录。其他设备尚未上传的用量不可见。",
+    fallback: "本机独有来源或云端查询失败时采用的本机记录。", disabled: "当前仅统计本机。",
+  },
+  en: {
+    title: "Usage sources", local: "Local records", cloud: "Confirmed cloud", pending: "Pending upload", extra: "Local contribution",
+    syncing: "Checking usage", ready: "Merged", partial: "Partial data", selected: "Selected device", unavailable: "Breakdown unavailable",
+    thisDevice: "This device", since: "Cloud history checked from", last: "Last successful sync on this device", never: "No successful sync recorded", sync: "Sync status", retry: "Reload",
+    pendingError: "Some pending records could not be verified. Only confirmed amounts are included.", failed: "Cloud query failed",
+    devices: "Check devices", checking: "Checking devices…", contributors: "Devices with cloud usage",
+    changed: "Device totals are unavailable or differ from this snapshot. Reload to check again.", unit: "requests", cached: "Previous snapshot",
+    note: "Cloud totals include uploads from this device. Other devices’ pending usage is unavailable.",
+    fallback: "Local-only sources or local records used after a cloud query failed.", disabled: "Only local records are included.",
+  },
+};
+
+export function evidenceCount(count: UsageCount, locale: "zh" | "en") {
+  return count.tokens.toLocaleString(locale) + " Token · " +
+    count.requests.toLocaleString(locale) + " " + evidenceText[locale].unit;
+}

@@ -514,6 +514,10 @@
         border-radius: 7px;
         font-size: 11px;
       }
+      #usage-evidence { line-height: 1.5; overflow-wrap: anywhere; }
+      #usage-evidence button { font-size: 11px; color: var(--m-text); padding: 3px 4px; cursor: pointer; text-decoration: underline; }
+      #usage-evidence dd { text-align: right; }
+      #usage-devices-result { white-space: pre-line; }
       .usage-codex-modes summary {
         cursor: pointer;
       }
@@ -1156,6 +1160,15 @@
               </div>
             </div>
 
+            <details class="usage-codex-modes" id="usage-evidence">
+              <summary data-nav id="usage-evidence-title"></summary>
+              <dl id="usage-evidence-rows"></dl>
+              <p id="usage-evidence-note"></p>
+              <button type="button" data-nav id="usage-check"></button>
+              <p id="usage-devices-result" role="status"></p>
+              <button type="button" data-nav id="usage-reload"></button>
+              <button type="button" data-nav data-action="open-main-sync" id="usage-sync"></button>
+            </details>
             <details class="usage-codex-modes" id="usage-codex-modes" hidden>
               <summary id="usage-codex-modes-title">Codex 请求模式</summary>
               <dl id="usage-codex-mode-rows"></dl>

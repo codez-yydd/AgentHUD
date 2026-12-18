@@ -23,7 +23,7 @@ export async function loadSynchronizedUsage(
   fromMs: number,
   toMs: number,
   scope: SynchronizedUsageScope,
-): Promise<{ chunks: RemoteUsage[]; pending_incomplete: boolean }> {
+): Promise<{ chunks: RemoteUsage[]; pending: RemoteUsage[] | null; lastSyncAt?: number; pending_incomplete: boolean }> {
   const windows = remoteHourlyWindows(fromMs, toMs);
   const verify = (chunk: RemoteUsage) => {
     if (chunk.overall.incomplete || !remoteTrendMatchesOverall(chunk)) {
@@ -34,13 +34,21 @@ export async function loadSynchronizedUsage(
   if ("allDeviceId" in scope) {
     const chunks: RemoteUsage[] = [];
     let pending_incomplete = false;
+    let lastSyncAt: number | undefined;
+    let pending: RemoteUsage[] | null = [];
     // The tray can select ranges longer than the overview's one-year window.
     for (let i = 0; i < windows.length; i += 4) {
       const result = await fetchCombinedUsage(source, scope.allDeviceId, windows.slice(i, i + 4));
       chunks.push(...result.chunks.map(verify));
+      if (result.last_sync_at != null) lastSyncAt = result.last_sync_at;
+      const boundary = result.cloud_chunk_count;
+      if (boundary == null || !Number.isInteger(boundary) || boundary < 0 || boundary > result.chunks.length) {
+        // Older IPC versions have no trustworthy split. Keep the totals usable.
+        pending = null;
+      } else pending?.push(...result.chunks.slice(boundary));
       pending_incomplete ||= result.pending_incomplete;
     }
-    return { chunks, pending_incomplete };
+    return { chunks, pending, pending_incomplete, lastSyncAt };
   }
   const chunks: RemoteUsage[] = [];
   for (const [from, to] of windows) {
@@ -48,7 +56,7 @@ export async function loadSynchronizedUsage(
       source, devices: scope.deviceId, exactTrend: true,
     })));
   }
-  return { chunks, pending_incomplete: false };
+  return { chunks, pending: [], pending_incomplete: false };
 }
 
 export async function loadSynchronizedUsageBuckets(
@@ -58,9 +66,17 @@ export async function loadSynchronizedUsageBuckets(
   bucket: TrendBucket,
   scope: SynchronizedUsageScope,
 ) {
-  const { chunks, pending_incomplete } = await loadSynchronizedUsage(source, fromMs, toMs, scope);
+  const { chunks, pending, pending_incomplete, lastSyncAt } = await loadSynchronizedUsage(source, fromMs, toMs, scope);
   return {
     usage: mergeRemoteUsageBuckets(fromMs, toMs, chunks, bucket),
     degraded: pending_incomplete,
+    evidence: {
+      lastSyncAt,
+      pending: pending && pending.reduce((sum, part) => ({
+        tokens: sum.tokens + part.overall.total_tokens,
+        requests: sum.requests + part.overall.requests,
+      }), { tokens: 0, requests: 0 }),
+      incomplete: pending_incomplete,
+    },
   };
 }

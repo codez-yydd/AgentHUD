@@ -1,3 +1,4 @@
+import { checkDeviceUsage, evidenceCount, evidenceText, splitUsage, type UsageCount } from "./usageEvidence";
 /**
  * 托盘右键菜单壳（macOS / Windows）。
  *
@@ -109,6 +110,11 @@ interface TrayUsagePoint {
 
 /** tray_menu_usage 返回 */
 interface TrayMenuUsage {
+  evidence?: {
+    cloud_tokens: number; cloud_requests: number;
+    pending_tokens: number; pending_requests: number;
+    pending_incomplete: boolean; last_sync_at: number; cloud_from_ms: number;
+  } | null;
   range: string;
   fromMs: number;
   toMs: number;
@@ -746,7 +752,82 @@ async function fetchUsage(force: boolean): Promise<void> {
 
 // ===== 用量渲染 =====
 
+let deviceCheck = 0;
+function renderEvidence(data: TrayMenuUsage) {
+  const e = data.evidence;
+  const text = evidenceText[locale];
+  const total = { tokens: data.summary.totalTokens, requests: data.summary.requests };
+  const split = splitUsage(total, e ? [{
+    combined: { tokens: e.cloud_tokens + e.pending_tokens, requests: e.cloud_requests + e.pending_requests },
+    pending: { tokens: e.pending_tokens, requests: e.pending_requests }, incomplete: e.pending_incomplete,
+  }] : []);
+  const state = usageBusy ? text.syncing : usageError ? text.cached :
+    !split || e === undefined ? text.unavailable : data.failedSources.length ? text.partial :
+    !e ? text.local : deviceFilter === "all" ? text.ready : text.selected;
+  setText("usage-evidence-title", text.title + " · " + state);
+  const rows = byId<HTMLElement>("usage-evidence-rows");
+  rows.replaceChildren();
+  const line = (label: string, count: UsageCount) => {
+    const row = document.createElement("div");
+    const term = document.createElement("dt");
+    const value = document.createElement("dd");
+    term.textContent = label;
+    value.textContent = evidenceCount(count, locale);
+    row.append(term, value);
+    rows.append(row);
+  };
+  const note: string[] = [];
+  const check = byId<HTMLButtonElement>("usage-check");
+  check.hidden = true;
+  check.disabled = false;
+  setText("usage-devices-result", "");
+  if (!usageBusy && !usageError && split && e !== undefined) {
+    if (e) {
+      line(text.cloud, split.cloud);
+      if (data.range === "all" && e.cloud_from_ms > 0) {
+        note.push(text.since + " · " + new Date(e.cloud_from_ms).toLocaleString(locale));
+      }
+      if (deviceFilter === "all") {
+        line(text.pending, split.pending);
+        line(text.extra, split.local);
+        note.push(text.note);
+        if (e.pending_incomplete) note.push(text.pendingError);
+        check.hidden = !split.cloud.requests || !(e.cloud_from_ms || data.fromMs);
+      }
+      note.push(text.last + " · " + (e.last_sync_at > 0 ? new Date(e.last_sync_at).toLocaleString(locale) : text.never));
+    } else {
+      line(text.local, total);
+      note.push(text.disabled);
+      if (data.failedSources.includes("remote")) note.push(text.failed);
+    }
+  }
+  setText("usage-evidence-note", note.join(" "));
+  setText("usage-reload", text.retry);
+  setText("usage-sync", text.sync);
+  check.textContent = text.devices;
+  check.onclick = async () => {
+    if (!split || check.hidden || !(e?.cloud_from_ms || data.fromMs)) return;
+    const id = ++deviceCheck;
+    const current = () => deviceCheck === id && usage === data;
+    check.disabled = true;
+    setText("usage-devices-result", text.checking);
+    try {
+      const list = await checkDeviceUsage({
+        from: e?.cloud_from_ms ?? data.fromMs,
+        to: data.toMs, expected: split.cloud,
+      }, current);
+      if (current()) setText("usage-devices-result", [text.contributors + " · " + list.length,
+        ...list.map(d => (d.name || "—") + (d.local ? " · " + text.thisDevice : "") + " · " + evidenceCount(d.usage, locale))].join("\n"));
+    } catch {
+      if (current()) setText("usage-devices-result", text.changed);
+    } finally {
+      if (current()) check.disabled = false;
+    }
+  };
+}
+
 function renderUsage(): void {
+  deviceCheck++;
   const showBody = usage != null && usage.summary.requests > 0;
   const noDataError = !showBody && (usageError || failedSourcesMessage());
   const showPlaceholder = usage == null && !noDataError;
@@ -762,6 +843,7 @@ function renderUsage(): void {
   }
 
   if (showBody && usage) {
+    renderEvidence(usage);
     renderStats(usage);
     renderChart();
   } else {
@@ -1238,6 +1320,14 @@ function bindEvents(): void {
   btnSettingsEl.addEventListener("click", () => runAction("open-main-settings"));
   btnOpenMainEl.addEventListener("click", () => runAction("open-main"));
   btnQuitEl.addEventListener("click", () => runAction("quit"));
+  byId("usage-reload").addEventListener("click", () => void fetchUsage(true));
+  byId("usage-evidence").addEventListener("toggle", event => {
+    if (!(event.currentTarget as HTMLDetailsElement).open) {
+      deviceCheck++;
+      byId<HTMLButtonElement>("usage-check").disabled = false;
+      setText("usage-devices-result", "");
+    }
+  });
   usageRetryEl.addEventListener("click", () => void fetchUsage(true));
 
   rowAutostartEl.addEventListener("click", () => void toggleAutostart());

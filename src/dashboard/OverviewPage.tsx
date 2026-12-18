@@ -47,11 +47,14 @@ import {
   buildModelRows,
   costOf,
   heatSeries,
+  rangeKeys,
   scopeView,
   summarize,
   trendSeries,
 } from "./overview/derive";
 import { useCurrencyPref } from "./settings/currencyPref";
+import { UsageSources } from "./UsageSources";
+import { remoteSourceOf } from "./compare/model";
 import { useOverviewData } from "./overview/useOverviewData";
 import {
   USAGE_AGENT_IDS,
@@ -147,6 +150,7 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
     scope,
     setScope,
     syncEnabled,
+    lastSyncAt,
     syncReady,
     remotePending,
   } = useOverviewData(
@@ -190,8 +194,32 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
     // Agent 筛选视图切片：指标卡 / 趋势 / 热力图 / 模型表跟随；Agent 表保留
     // 跨 Agent 分解对比口径，仍取 scoped
     const filtered = agentView(scoped, agentFilter);
+    const keys = rangeKeys(filtered, range, customRange);
+    const start = filtered.dayKeys.indexOf(keys[0]);
+    const from = addLocalDays(filtered.windowStartMs, Math.max(0, start));
+    const to = Math.min(data.usageToMs ?? 0, addLocalDays(from, keys.length));
+    const selected = (id: string) => agentFilter === "all" || agentFilter === id;
+    const evidence = effectiveScope === "local" ? [] : data.remotePerAgent
+      .filter(entry => selected(entry.id)).map(entry => {
+        const sum = (days: typeof entry.days) => {
+          let tokens = 0, requests = 0;
+          for (const key of keys) {
+            const day = days.get(key);
+            if (day) { tokens += day.total; requests += day.requests; }
+          }
+          return { tokens, requests };
+        };
+        return {
+          combined: sum(entry.days),
+          lastSyncAt: entry.lastSyncAt,
+          pending: entry.pendingDays ? sum(entry.pendingDays) : null,
+          incomplete: !!entry.pendingIncomplete,
+        };
+      });
     return {
       summary: summarize(filtered, range, customRange),
+      evidence, from, to,
+      failed: (data.failedRemoteAgents ?? []).filter(selected).map(agentLabel),
       trend: trendSeries(filtered, range, customRange),
       heat: heatSeries(filtered),
       rows: buildAgentRows(scoped, range, customRange),
@@ -435,6 +463,19 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
         </div>
       )}
 
+      {view && data && !hardError && !editor.editing && (
+        <UsageSources
+          key={JSON.stringify([view.from, view.to, agentFilter, effectiveScope, remotePending])}
+          total={{ tokens: view.summary.rangeTokens, requests: view.summary.rangeRequests }}
+          from={view.from} to={view.to} rows={view.evidence}
+          source={agentFilter === "all" ? undefined : remoteSourceOf(agentFilter)}
+          scope={agentFilter !== "all" && !remoteSourceOf(agentFilter) ? "local" : effectiveScope}
+          busy={!syncReady || remotePending} stale={!!error} lastSyncAt={lastSyncAt}
+          partial={!!data.failures.length || !!data.cursorIncomplete ||
+            (effectiveScope === "all" && remoteDegraded && (agentFilter === "all" || !!view.failed.length || !data.remotePerAgent.length))}
+          failed={effectiveScope === "all" ? view.failed : []} reload={reload}
+        />
+      )}
       {editor.editing && <LayoutEditorBar editor={editor} />}
 
       {hardError ? (

@@ -1,0 +1,22 @@
+.db-usage-sources {
+  flex: none;
+  margin: 6px 0 10px;
+  padding: 7px 12px;
+  border: 1px solid var(--db-border);
+  border-radius: 9px;
+  background: var(--db-card-solid);
+  color: var(--db-text-dim);
+  font-size: 12px;
+  line-height: 1.65;
+}
+.db-usage-sources summary { cursor: pointer; color: var(--db-text); }
+.db-usage-sources summary span, .db-usage-sources button { color: var(--db-accent); }
+.db-usage-sources button { cursor: pointer; margin: 5px 16px 0 0; }
+.db-usage-sources button:hover { text-decoration: underline; }
+.db-usage-sources button:disabled { opacity: .6; cursor: default; }
+.db-usage-sources dl { margin: 5px 0; max-height: 156px; overflow: auto; }
+.db-usage-sources dl div { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 0 12px; }
+.db-usage-sources dt { overflow-wrap: anywhere; }
+.db-usage-sources dd { margin: 0; color: var(--db-text); font-variant-numeric: tabular-nums; }
+.db-usage-sources p[role=status] { color: var(--db-quota-warn); }
+.db-usage-sources strong { display: block; margin-top: 5px; }

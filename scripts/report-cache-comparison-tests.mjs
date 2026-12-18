@@ -16,6 +16,46 @@ try {
   const { assembleReport } = await server.ssrLoadModule("/src/ReportPanel.tsx");
   const { mergeRemoteUsageBuckets, mergeStats, remoteTrendMatchesOverall } = await server.ssrLoadModule("/src/merge.ts");
 
+  const { splitUsage, checkDeviceUsage } = await server.ssrLoadModule("/src/usageEvidence.ts");
+  {
+    const count = (tokens, requests) => ({ tokens, requests });
+    const partial = { combined: count(108, 5), pending: count(8, 1), incomplete: true };
+    assert.deepEqual(splitUsage(count(130, 7), [partial]), {
+      cloud: count(100, 4), pending: count(8, 1), local: count(22, 2), incomplete: true,
+    });
+    assert.equal(splitUsage(count(100, 5), [partial]), null);
+    assert.equal(splitUsage(count(130, 7), [{ ...partial, pending: null }]), null);
+    assert.equal(splitUsage(count(130, 7), [{ ...partial, pending: count(1, 6) }]), null);
+    assert.deepEqual(splitUsage(count(12, 1), []).local, count(12, 1));
+    const query = { from: 10, to: 20, source: "codex", expected: count(100, 4) };
+    let config = { enabled: true, device_id: "self", device_token: "one", server_url: "test" };
+    const api = {
+      getSyncConfig: async () => config,
+      listRemoteDevices: async () => ["self","other","inactive"].map(device_id =>
+        ({ device_id, device_name: device_id, record_count: 30 })),
+      remoteUsage: async (from_ms, to_ms, bucket, { devices, source }) => {
+        assert.equal(source, "codex");
+        assert.equal(bucket, "day");
+        const n = { self: 3, other: 1, inactive: 0 }[devices];
+        return { from_ms, to_ms, overall: { requests: n, total_tokens: n * 25 } };
+      },
+    };
+    const rows = await checkDeviceUsage(query, () => true, api);
+    assert.deepEqual(rows.map(r => [r.name,r.usage.tokens]), [["self",75],["other",25]]);
+    await assert.rejects(checkDeviceUsage(query, () => false, api));
+    await assert.rejects(checkDeviceUsage({ ...query, expected: count(100, 5) }, () => true, api));
+    await assert.rejects(checkDeviceUsage({ ...query, expected: count(99, 4) }, () => true, api));
+    await assert.rejects(checkDeviceUsage(query, () => true, { ...api,
+      listRemoteDevices: async () => [{ device_id: "bad,id" }],
+    }));
+    await assert.rejects(checkDeviceUsage(query, () => true, { ...api,
+      listRemoteDevices: async () => {
+        config = { ...config, device_token: "new" };
+        return api.listRemoteDevices();
+      },
+    }));
+  }
+
   function withTz(zone, fn) {
     const saved = process.env.TZ;
     process.env.TZ = zone;

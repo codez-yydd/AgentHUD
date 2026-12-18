@@ -118,6 +118,8 @@ import {
   type CacheComparisonAgentMeta,
 } from "./dashboard/ReportCacheComparisonCard";
 import { ReportRequestOutcomes } from "./dashboard/ReportRequestOutcomesCard";
+import { UsageSources } from "./dashboard/UsageSources";
+import type { EvidenceRow } from "./usageEvidence";
 import { ReportWeeklyReport } from "./dashboard/ReportWeeklyReport";
 import {
   allowedCacheComparisonSources,
@@ -217,6 +219,11 @@ interface LoadedSource {
 }
 
 interface ReportData {
+  // Only attached to the live result, never to the local cache or report export.
+  evidence?: {
+    rows: Partial<Record<ReportAgentSourceId, EvidenceRow | null>>;
+    toMs: number;
+  };
   from_ms: number;
   to_ms: number;
   bucket: TrendBucket;
@@ -1628,7 +1635,17 @@ export function ReportContent({
           minimax: rm?.usage ?? null,
         },
       });
-      setReport(built.data);
+      const evidenceRow = (result: typeof rz): EvidenceRow | null => result && ({
+        ...result.evidence,
+        combined: { tokens: result.usage.overall.total_tokens, requests: result.usage.overall.requests },
+      });
+      setReport({ ...built.data, evidence: {
+        toMs: specificDeviceSelected ? toMs : usageToMs,
+        rows: {
+          zai: evidenceRow(rz), codex: evidenceRow(rc), claude: evidenceRow(rcl),
+          kimi: evidenceRow(rk), dsh: evidenceRow(rd), opencodego: evidenceRow(ro), minimax: evidenceRow(rm),
+        },
+      } });
       setStale(false);
     } catch (e) {
       // 远端装配失败不推翻已渲染的本地数据，仅在本地无内容时提示
@@ -1783,9 +1800,10 @@ export function ReportContent({
 
   // ===== 按日聚合（所选 agent，全部=合并） =====
   // dailyMap = 报告范围切片（KPI / 活跃度 / 热力图 / 趋势图共用同一范围）。
-  const dailyMap = useMemo(() => {
+  const { dailyMap, displayed } = useMemo(() => {
     const map = new Map<string, DayTotals>();
-    if (!report) return map;
+    const displayed = new Map<ReportAgentSourceId, { tokens: number; requests: number }>();
+    if (!report) return { dailyMap: map, displayed };
     const startDay = startOfLocalDay(report.from_ms);
     const endDay = reportEndDayStart(report.to_ms);
     for (const agent of filteredAgents) {
@@ -1798,6 +1816,10 @@ export function ReportContent({
         );
         if (dayStart == null || dayStart < startDay || dayStart > endDay) continue;
         const key = localDateStr(dayStart);
+        const counts = displayed.get(agent.id) ?? { tokens: 0, requests: 0 };
+        counts.tokens += point.total_tokens;
+        counts.requests += point.requests;
+        displayed.set(agent.id, counts);
         const previous = map.get(key) ?? emptyDayTotals();
         previous.tokens += point.total_tokens;
         previous.requests += point.requests;
@@ -1806,7 +1828,7 @@ export function ReportContent({
         map.set(key, previous);
       }
     }
-    return map;
+    return { dailyMap: map, displayed };
   }, [report, filteredAgents]);
 
   /** 单 agent 在报告范围内是否有用量（胶囊过滤与回退共用，范围切片口径）。
@@ -1840,6 +1862,24 @@ export function ReportContent({
     }
     return { tokens, costCny, costUsd, requests, activeDays };
   }, [dailyMap]);
+
+  const evidenceRows: EvidenceRow[] = [];
+  const failedCloud: string[] = [];
+  const selectedMeta = agentScope === "all" ? null : REPORT_SOURCE_REGISTRY[agentScope];
+  const selectedSource = selectedMeta && "remoteSource" in selectedMeta ? selectedMeta.remoteSource : undefined;
+  for (const id of REPORT_AGENT_IDS) {
+    if (agentScope !== "all" && id !== agentScope) continue;
+    const row = report?.evidence?.rows[id];
+    if (row === null) failedCloud.push(REPORT_SOURCE_REGISTRY[id].label);
+    else if (row) {
+      const visible = displayed.get(id);
+      // Never describe a mismatch between an aggregate and its plotted buckets
+      // as additional local usage.
+      const matches = row.combined.tokens === (visible?.tokens ?? 0) &&
+        row.combined.requests === (visible?.requests ?? 0);
+      evidenceRows.push(matches ? row : { ...row, pending: null });
+    }
+  }
 
   // ===== 活跃度汇总（日均请求 / 峰值 / 日均 Token / 连续天数） =====
   const activity = useMemo(() => {
@@ -2524,6 +2564,19 @@ export function ReportContent({
               )}
             </div>
 
+            {showRangePicker && (
+              <UsageSources
+                key={JSON.stringify([report.from_ms, report.evidence?.toMs, agentScope, deviceFilter, syncing, localLoading])}
+                total={kpi} rows={evidenceRows} from={report.from_ms} to={report.evidence?.toMs ?? report.to_ms}
+                source={selectedSource} lastSyncAt={syncConfig?.last_sync_at}
+                scope={specificDeviceSelected ? "device" : deviceFilter === "local" || !syncEnabled ||
+                  (selectedMeta && !selectedSource) ? "local" : "all"}
+                busy={syncing || localLoading} stale={stale || !!error}
+                partial={!!report.warnings.length || (remoteDegraded && (agentScope === "all" || !report.evidence)) ||
+                  (deviceFilter !== "local" && syncEnabled && !report.evidence)}
+                failed={failedCloud} reload={() => void load()}
+              />
+            )}
             {/* Agent 筛选行：仅列出实际有数据的 agent（0/1 个时筛选无意义隐藏）；
                 纯前端过滤（useMemo），切换不发请求 */}
             {activeReportAgents.length > 1 && (

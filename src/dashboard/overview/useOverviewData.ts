@@ -196,6 +196,7 @@ export function overviewLedger(data: OverviewRaw): OverviewRaw {
     ...data,
     perAgent,
     remotePerAgent: [],
+    failedRemoteAgents: [],
     merged: mergeDayMaps(perAgent.map(row => row.days)),
     cursorByModelByDay: new Map(),
     cursorIncomplete: false,
@@ -256,6 +257,9 @@ export interface QuotaInfo {
 export interface AgentDays {
   id: UsageAgentId;
   days: Map<string, DayAgg>;
+  pendingDays?: Map<string, DayAgg> | null;
+  pendingIncomplete?: boolean;
+  lastSyncAt?: number;
 }
 
 /** Cursor 单日按模型的聚合（后端 events 按日拆分，不并入 DayAgg.byModel，
@@ -298,6 +302,8 @@ export interface OverviewRaw {
   cursorByModelByDay: Map<string, Map<string, CursorModelAgg>>;
   /** 同步覆盖范围内各 Agent 去重后的按日用量。 */
   remotePerAgent: AgentDays[];
+  usageToMs?: number;
+  failedRemoteAgents?: UsageAgentId[];
   /** 各 Agent 的当前额度剩余（取不到则无键；额度不合并远端） */
   quotas: Map<UsageAgentId, QuotaInfo>;
   /** USD→CNY 汇率（本机配置，用于 Cursor 与远端成本的按日人民币折算） */
@@ -334,6 +340,7 @@ export interface OverviewDataState {
   setScope: (scope: OverviewScope) => void;
   /** 多设备同步是否已启用（未启用时范围控件禁用并脚注说明） */
   syncEnabled: boolean;
+  lastSyncAt?: number;
   /** 同步配置是否已读到（或已超时回退）：未就绪前不闪「未启用同步」提示 */
   syncReady: boolean;
   /** 全设备用量仍在加载（页头标记用）。 */
@@ -489,7 +496,7 @@ async function loadRemoteAgentDays(
   pricing: PricingConfig | null,
   fxRate: number,
   windowKeys: Set<string>
-): Promise<{ days: Map<string, DayAgg>; degraded: boolean } | null> {
+): Promise<{ days: Map<string, DayAgg>; pendingDays: Map<string, DayAgg> | null; lastSyncAt?: number; degraded: boolean } | null> {
   const source = remoteSourceOf(id);
   if (!source) return null;
   const days = new Map<string, DayAgg>();
@@ -512,7 +519,11 @@ async function loadRemoteAgentDays(
       if (day.requests > 0 || day.total > 0) day.codexModesUnavailableOnServer = true;
     }
   }
-  return { days, degraded: result.pending_incomplete };
+  const pendingDays = result.pending ? new Map<string, DayAgg>() : null;
+  if (pendingDays && result.pending) {
+    for (const chunk of result.pending) addRemoteTrendDays(chunk, null, fxRate, windowKeys, pendingDays);
+  }
+  return { days, pendingDays, lastSyncAt: result.lastSyncAt, degraded: result.pending_incomplete };
 }
 
 function clampPct(v: number): number {
@@ -711,6 +722,7 @@ export async function loadOverview(
 
   // 远端完成后替换远端用量字段，不改动本机中间态。
   const state: OverviewRaw = {
+    usageToMs: toMs,
     dayKeys,
     windowStartMs,
     merged: mergeDayMaps(perAgent.map((entry) => entry.days)),
@@ -769,18 +781,23 @@ export async function loadOverview(
     // 远端结果：只有真正带来数据的 Agent 才登记（远端无该来源数据时不算失败，
     // Cursor 未登记远端来源直接跳过）；任一源请求失败即置 remoteDegraded
     const remotePerAgent: AgentDays[] = [];
+    const failed: UsageAgentId[] = [];
     let remoteDegraded = false;
     for (const { id, value, error } of remoteResults) {
       if (value == null) {
         // 请求失败（error 有值）→ 降级弱提示；未登记远端来源的 Agent（Cursor）
         // 返回 null 且无错误，不是失败
-        if (error) remoteDegraded = true;
+        if (error) { remoteDegraded = true; failed.push(id); }
         continue;
       }
       remoteDegraded ||= value.degraded;
-      if (value.days.size > 0) remotePerAgent.push({ id, days: value.days });
+      if (value.days.size > 0) remotePerAgent.push({
+        id, days: value.days, pendingDays: value.pendingDays, pendingIncomplete: value.degraded,
+        lastSyncAt: value.lastSyncAt,
+      });
     }
     remotePerAgent.sort((a, b) => orderOf(a.id) - orderOf(b.id));
+    state.failedRemoteAgents = failed;
     state.remotePerAgent = remotePerAgent;
     state.remoteDegraded = remoteDegraded;
   })();
@@ -1034,6 +1051,7 @@ export function useOverviewData(
     scope,
     setScope,
     syncEnabled,
+    lastSyncAt: syncConfig?.last_sync_at,
     syncReady,
     remotePending,
   };
