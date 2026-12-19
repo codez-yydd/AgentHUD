@@ -171,7 +171,7 @@ export function SpeedHudSettings() {
       for (const v of missing) {
         if (stopDownloads.current) break;
         if (alive.current) setDownloading(vendorLabel(v,locale));
-        await installSpeedCharacter(v.packId);
+        await installSpeedCharacter(v.packId, locale);
       }
     } catch (e) {
       if (alive.current) setError(t("speedHud.error", { msg:String(e) }));

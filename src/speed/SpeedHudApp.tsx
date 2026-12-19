@@ -258,12 +258,12 @@ export function SpeedHudApp() {
     // Let the initial snapshot arrive before downloading the idle default.
     const timer = window.setTimeout(() => {
       setFailed(null);
-      installSpeedCharacter(missingId).then(() => {
+      installSpeedCharacter(missingId, locale).then(() => {
         if (!cancelled) rescan(v => v+1);
       }).catch(() => { if (!cancelled) setFailed(missingId); });
     }, 350);
     return () => { cancelled = true; window.clearTimeout(timer); };
-  }, [missingId, attempt]);
+  }, [missingId, attempt, locale]);
   const downloadFailed = !!missingId && failed === missingId;
   const pinned = !!config?.pin;
   const accent = choice.vendor.accent;

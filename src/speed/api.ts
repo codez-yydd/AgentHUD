@@ -88,8 +88,8 @@ export async function onSpeedHudConfig(cb: (config: SpeedHudConfig) => void): Pr
 
 export { IS_TAURI };
 
-export async function installSpeedCharacter(id: string): Promise<void> {
-  return invoke("install_speed_character", { id });
+export async function installSpeedCharacter(id: string, locale: "zh" | "en"): Promise<void> {
+  return invoke("install_speed_character", { id, locale });
 }
 
 export async function onPackChange(callback: () => void): Promise<UnlistenFn> {
