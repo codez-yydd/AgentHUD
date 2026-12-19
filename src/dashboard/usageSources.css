@@ -33,3 +33,11 @@
 }
 .db-usage-breakdown section { padding: 7px 8px; border-top: 1px solid var(--db-border); }
 .db-usage-breakdown b { color: var(--db-text); }
+.db-audit-summary {
+  margin-top: 8px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--db-accent) 7%, transparent);
+  font-variant-numeric: tabular-nums;
+}
+.db-audit-summary [aria-pressed=true] { font-weight: 600; text-decoration: underline; }

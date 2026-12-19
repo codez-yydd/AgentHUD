@@ -47,7 +47,8 @@ try {
   }
   const { mergeRemoteUsageBuckets, mergeStats, remoteTrendMatchesOverall } = await server.ssrLoadModule("/src/merge.ts");
 
-  const { splitUsage, checkDeviceUsage, auditDeviceUsage, deviceAuditBatch, sourceBreakdown, evidenceDelta } =
+  const { splitUsage, checkDeviceUsage, auditDeviceUsage, deviceAuditBatch, sourceBreakdown, evidenceDelta,
+    summarizeAudits, auditMarkdown } =
     await server.ssrLoadModule("/src/usageEvidence.ts");
   {
     const count = (tokens, requests) => ({ tokens, requests });
@@ -90,6 +91,27 @@ try {
     assert.equal(sources[1].split, null);
     const mismatch = await auditDeviceUsage({ ...query, expected: count(101, 3) }, () => true, api);
     assert.deepEqual(mismatch, { actual: count(100, 4), delta: count(-1, 1), devices: null });
+    const record = result => ({ result, checkedAt: 50 });
+    const matching = record({ actual: count(100, 4), delta: count(0, 0),
+      devices: [{ name: "PRIVATE_DEVICE", usage: count(100, 4), local: true }] });
+    const audits = new Map([["", record(mismatch)], ["a", matching], ["b", record(mismatch)],
+      ["c", record("error")], ["d", matching]]);
+    const evidence = ["a", "b", "c", "d", "e", "f"].map(source => ({
+      ...partial, source, label: "Agent " + source, incomplete: source === "d",
+      pending: source === "f" ? null : partial.pending,
+    }));
+    const summary = summarizeAudits(evidence, audits);
+    assert.deepEqual([summary.matched, summary.mismatched, summary.errors, summary.unchecked, summary.unknown],
+      [2, 1, 1, 1, 1]);
+    assert.deepEqual(summary.issues.map(item => item.source), ["b", "c", "d", "f"]);
+    assert.deepEqual(summary.issues.filter(item => item.retry).map(item => item.source), ["b", "c"]);
+    for (const locale of ["zh", "en"]) {
+      const md = auditMarkdown(locale, 10, 20, summary, ["Agent g"], audits.get(""), query.expected);
+      assert.match(md, /Agent b.*-1 Token.*\+1/);
+      assert.match(md, /Agent g/);
+      assert.match(md, /1970-01-01T00:00:00.050Z/);
+      assert.doesNotMatch(md, /PRIVATE_DEVICE|self-device|device_token|undefined/);
+    }
     assert.equal(evidenceDelta(mismatch.delta, "en"), "-1 Token · +1 requests");
     assert.equal((await auditDeviceUsage({ ...query, expected: count(100, 3) }, () => true, api)).devices, null);
     await assert.rejects(auditDeviceUsage({ ...query, identity: "old" }, () => true, api));

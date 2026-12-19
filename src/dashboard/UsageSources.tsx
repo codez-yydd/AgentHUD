@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { openMainWindow } from "../api";
+import { openMainWindow, saveReport } from "../api";
 import { useI18n } from "../i18n";
 import {
-  deviceAuditBatch, evidenceCount, evidenceDelta, evidenceText, sourceBreakdown, splitUsage,
-  type DeviceAudit, type EvidenceRow, type UsageCount,
+  auditMarkdown, auditSummaryText, deviceAuditBatch, evidenceCount, evidenceDelta, evidenceText, summarizeAudits, splitUsage,
+  type AuditRecord, type EvidenceRow, type UsageCount,
 } from "../usageEvidence";
 import "./usageSources.css";
 
@@ -32,12 +32,33 @@ export function UsageSources(props: Props) {
   const degraded = partial || !!failed.length || split?.incomplete;
   const state = busy ? text.syncing : stale ? text.cached : !split ? text.unavailable :
     degraded ? text.partial : scope === "local" ? text.local : scope === "device" ? text.selected : text.ready;
-  const [audits, setAudits] = useState<Map<string, DeviceAudit | "error">>(() => new Map());
+  const [audits, setAudits] = useState<Map<string, AuditRecord>>(() => new Map());
+  const [onlyIssues, setOnlyIssues] = useState(false);
+  const [saveState, setSaveState] = useState<"saving" | "saved" | "saveError">();
   const [checking, setChecking] = useState<string>();
   const [batch, setBatch] = useState("");
-  const sources = sourceBreakdown(rows);
+  const summary = summarizeAudits(rows, audits);
+  const { sources, issues } = summary;
+  const aggregate = audits.get("");
+  const rechecks: { target?: string; expected: UsageCount }[] = issues.flatMap(item =>
+    item.retry && item.split ? [{ target: item.source, expected: item.split.cloud }] : []);
+  if (aggregate && split && (aggregate.result === "error" || !aggregate.result.devices)) {
+    rechecks.push({ expected: split.cloud });
+  }
   const generation = useRef(0);
   useEffect(() => () => { generation.current++; }, []);
+  const save = async () => {
+    if (saveState === "saving" || checking !== undefined) return;
+    const id = generation.current;
+    setSaveState("saving");
+    try {
+      const markdown = auditMarkdown(locale, from, to, summary, failed, aggregate, split?.cloud);
+      await saveReport(markdown, "AgentHUD-usage-audit-" + Date.now() + ".md");
+      if (generation.current === id) setSaveState("saved");
+    } catch {
+      if (generation.current === id) setSaveState("saveError");
+    }
+  };
   const line = (label: string, count: UsageCount) =>
     <div><dt>{label}</dt><dd>{evidenceCount(count, locale)}</dd></div>;
   const cancel = () => {
@@ -49,11 +70,9 @@ export function UsageSources(props: Props) {
     if (!props.identity || checking !== undefined || !queries.length) return;
     const id = ++generation.current;
     const current = () => id === generation.current;
-    setAudits(previous => {
-      const next = new Map(previous);
-      for (const query of queries) next.delete(query.target ?? "");
-      return next;
-    });
+    setSaveState(undefined);
+    // Keep previous records until their replacements arrive. Cancellation
+    // and early failure must not erase results for untouched sources.
     // Keep checks sequential. Stop on the first invalid scope or network error.
     const audit = deviceAuditBatch();
     for (const [index, { target, expected }] of queries.entries()) {
@@ -63,10 +82,12 @@ export function UsageSources(props: Props) {
       try {
         const result = await audit({ from, to, source: target, expected, identity: props.identity }, current);
         if (!current()) return;
-        setAudits(previous => new Map(previous).set(key, result));
+        const checkedAt = Date.now();
+        setAudits(previous => new Map(previous).set(key, { result, checkedAt }));
       } catch {
         if (!current()) return;
-        setAudits(previous => new Map(previous).set(key, "error"));
+        const checkedAt = Date.now();
+        setAudits(previous => new Map(previous).set(key, { result: "error", checkedAt }));
         break;
       }
     }
@@ -76,7 +97,8 @@ export function UsageSources(props: Props) {
   const controls = (target: string | undefined, expected: UsageCount, label?: string) => {
     if (scope !== "all" || !props.identity || to <= from) return null;
     const key = target ?? "";
-    const result = audits.get(key);
+    const record = audits.get(key);
+    const result = record?.result;
     const loading = checking === key;
     const action = label ? text.check + " · " + label : text.devices;
     return <>
@@ -85,6 +107,7 @@ export function UsageSources(props: Props) {
         {loading ? text.cancel : action}
       </button>
       {loading && <span role="status" className="ml-2">{text.checking}</span>}
+      {record && <small>{text.checkedAt} · {new Date(record.checkedAt).toLocaleString(locale)}</small>}
       {result === "error" ? <p role="status">{text.changed}</p> : result && (
         result.devices ? <>
           <strong role="status">{text.match} · {text.contributors} · {result.devices.length}</strong>
@@ -104,7 +127,7 @@ export function UsageSources(props: Props) {
     </>;
   };
   return <details className="db-usage-sources" onToggle={e => {
-    if (!e.currentTarget.open) { cancel(); setAudits(new Map()); }
+    if (!e.currentTarget.open) { cancel(); setAudits(new Map()); setOnlyIssues(false); setSaveState(undefined); }
   }}>
     <summary>{text.title} · <span>{state}</span></summary>
     {!busy && !stale && split && <>
@@ -122,6 +145,25 @@ export function UsageSources(props: Props) {
     </>}
     {!busy && !stale && scope !== "local" && <>
       {!!failed.length && <p role="status">{text.failed} · {failed.join(", ")}</p>}
+      {scope === "all" && (audits.size > 0 || issues.length > 0 || failed.length > 0) && (
+        <div className="db-audit-summary">
+          {!!sources.length && <div role="status">{auditSummaryText(summary, locale)}</div>}
+          {!!summary.mismatched && <dl>{issues.map(item => {
+            const result = item.record?.result;
+            return result && result !== "error" && !result.devices ?
+              <div key={item.source}><dt>{item.label}</dt><dd>{evidenceDelta(result.delta, locale)}</dd></div> : null;
+          })}</dl>}
+          {!source && !!sources.length && <button type="button" aria-pressed={onlyIssues} disabled={checking !== undefined}
+            onClick={() => setOnlyIssues(value => !value)}>
+            {onlyIssues ? text.showAll : text.onlyIssues + " (" + issues.length + ")"}
+          </button>}
+          {!!rechecks.length && <button type="button" disabled={checking !== undefined}
+            onClick={() => void check(rechecks)}>{text.recheck} ({rechecks.length})</button>}
+          <button type="button" disabled={checking !== undefined || saveState === "saving"}
+            onClick={() => void save()}>{saveState === "saving" ? text.saving : text.exportAudit}</button>
+          {saveState && saveState !== "saving" && <span role="status">{text[saveState]}</span>}
+        </div>
+      )}
       {!!sources.length && !source && <div className="db-usage-breakdown">
         <header>
           <strong>{text.breakdown}</strong>
@@ -132,7 +174,8 @@ export function UsageSources(props: Props) {
               {batch ? text.cancel + " · " + batch : text.checkSources}
             </button>}
         </header>
-        {sources.map(item => <section key={item.source}>
+        {onlyIssues && !issues.length && !checking && <p>{text.noIssues}</p>}
+        {sources.filter(item => !onlyIssues || item.issue || item.source === checking).map(item => <section key={item.source}>
           <b>{item.label}</b>
           {!item.split ? <p role="status">{text.unknown}</p> : <>
             <dl>

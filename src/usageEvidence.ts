@@ -41,6 +41,31 @@ export type DeviceAudit = {
   delta: UsageCount;
   devices: DeviceUsage[] | null;
 };
+export type AuditRecord = { result: DeviceAudit | "error"; checkedAt: number };
+
+type AuditStatus = "unchecked" | "match" | "mismatch" | "checkError" | "unknown";
+
+// An aggregate check overlaps every individual source. Keep it out of
+// per-source counts, even if the source deltas happen to cancel out.
+export function summarizeAudits(rows: EvidenceRow[], audits: ReadonlyMap<string, AuditRecord>) {
+  const sources = sourceBreakdown(rows).map(item => {
+    const record = audits.get(item.source);
+    const result = record?.result;
+    const status: AuditStatus = !item.split ? "unknown" : !result ? "unchecked" :
+      result === "error" ? "checkError" : result.devices ? "match" : "mismatch";
+    const retry = status === "mismatch" || status === "checkError";
+    return { ...item, record, status, retry, issue: retry || !item.split || item.split.incomplete };
+  });
+  return {
+    sources,
+    matched: sources.filter(item => item.status === "match").length,
+    mismatched: sources.filter(item => item.status === "mismatch").length,
+    errors: sources.filter(item => item.status === "checkError").length,
+    unchecked: sources.filter(item => item.status === "unchecked").length,
+    unknown: sources.filter(item => item.status === "unknown").length,
+    issues: sources.filter(item => item.issue),
+  };
+}
 
 export function sourceBreakdown(rows: EvidenceRow[]) {
   return rows.flatMap(row => {
@@ -116,6 +141,11 @@ export async function checkDeviceUsage(query: DeviceQuery, current: () => boolea
 
 export const evidenceText = {
   zh: {
+    auditTitle: "跨设备用量核对报告", aggregate: "全部来源合计", unchecked: "未核对", checkError: "核对失败",
+    onlyIssues: "仅看异常", showAll: "显示全部", recheck: "复核异常项", noIssues: "当前没有异常项",
+    exportAudit: "导出核对报告", saving: "正在保存…", saved: "报告已保存", saveError: "保存失败，请重试",
+    range: "查询区间（起点含、终点不含）", checkedAt: "核对时间", source: "来源", status: "状态",
+    auditNote: "仅对比已确认的云端用量。总计与各来源独立核对，不重复相加。未核对的来源不代表一致。",
     breakdown: "按来源核对", check: "核对", match: "一致", mismatch: "存在差异", cancel: "取消核对",
     actual: "设备合计", delta: "设备合计 − 云端快照", lastSeen: "最近活动", checkSources: "逐项核对设备",
     mismatchHint: "同步进度可能已变化。请重新加载后再核对，当前统计未改动。",
@@ -130,6 +160,11 @@ export const evidenceText = {
     fallback: "本机独有来源或云端查询失败时采用的本机记录。", disabled: "当前仅统计本机。",
   },
   en: {
+    auditTitle: "Cross-device usage audit", aggregate: "All sources combined", unchecked: "Unchecked", checkError: "Check failed",
+    onlyIssues: "Issues only", showAll: "Show all", recheck: "Recheck issues", noIssues: "No issues found",
+    exportAudit: "Export audit", saving: "Saving…", saved: "Report saved", saveError: "Save failed. Try again.",
+    range: "Range (start inclusive, end exclusive)", checkedAt: "Checked at", source: "Source", status: "Status",
+    auditNote: "Only confirmed cloud usage is compared. Aggregate and source checks are independent. Unchecked sources are not verified.",
     breakdown: "Check by source", check: "Check", match: "Matched", mismatch: "Mismatch", cancel: "Cancel check",
     actual: "Device total", delta: "Device total − cloud snapshot", lastSeen: "Last activity", checkSources: "Check each source",
     mismatchHint: "Sync may have advanced. Reload and check again. Displayed totals are unchanged.",
@@ -153,4 +188,40 @@ export function evidenceCount(count: UsageCount, locale: "zh" | "en") {
 export function evidenceDelta(count: UsageCount, locale: "zh" | "en") {
   const signed = (n: number) => n.toLocaleString(locale, { signDisplay: "exceptZero" });
   return signed(count.tokens) + " Token · " + signed(count.requests) + " " + evidenceText[locale].unit;
+}
+
+type AuditSummary = ReturnType<typeof summarizeAudits>;
+export function auditSummaryText(summary: AuditSummary, locale: "zh" | "en") {
+  const t = evidenceText[locale];
+  return [t.match + " " + summary.matched, t.mismatch + " " + summary.mismatched,
+    t.checkError + " " + summary.errors, t.unchecked + " " + summary.unchecked,
+    ...(summary.unknown ? [t.unknown + " " + summary.unknown] : [])].join(" · ");
+}
+
+// Export only counts, dates and registry labels. Device names, IDs, sync
+// configuration and raw errors must never enter the diagnostic document.
+export function auditMarkdown(locale: "zh" | "en", from: number, to: number,
+  summary: AuditSummary, failed: string[], aggregate?: AuditRecord, expected?: UsageCount) {
+  const t = evidenceText[locale];
+  const date = (ms: number) => new Date(ms).toISOString();
+  const cell = (s: string) => s.replace(/[\r\n|]/g, " ");
+  const lines = ["# " + t.auditTitle, "", t.range + " · " + date(from) + " — " + date(to), "",
+    auditSummaryText(summary, locale), "", t.auditNote, ""];
+  if (failed.length) lines.push(t.failed + " · " + failed.map(cell).join(", "), "");
+  const table = (values: string[]) => lines.push("| " + values.map(cell).join(" | ") + " |");
+  table([t.source, t.status, t.cloud, t.actual, t.delta, t.pending, t.checkedAt]);
+  table(Array(7).fill("---"));
+  const addRow = (name: string, status: string, record?: AuditRecord, cloud?: UsageCount, pending?: UsageCount) => {
+    const result = record?.result === "error" ? undefined : record?.result;
+    table([name, status, cloud ? evidenceCount(cloud, locale) : "—",
+      result ? evidenceCount(result.actual, locale) : "—", result ? evidenceDelta(result.delta, locale) : "—",
+      pending ? evidenceCount(pending, locale) : "—", record ? date(record.checkedAt) : "—"]);
+  };
+  if (aggregate) addRow(t.aggregate, aggregate.result === "error" ? t.checkError :
+    aggregate.result.devices ? t.match : t.mismatch, aggregate, expected);
+  for (const item of summary.sources) {
+    addRow(item.label, t[item.status] + (item.split?.incomplete ? " · " + t.pendingError : ""),
+      item.record, item.split?.cloud, item.split?.pending);
+  }
+  return lines.join("\n") + "\n";
 }
