@@ -1,7 +1,9 @@
 import { useMemo, useState } from "react";
 import { useI18n } from "../i18n";
 import { evidenceCount, evidenceDelta, evidenceText, type UsageCount } from "../usageEvidence";
-import { compareAudits, type AuditSample } from "./auditHistory";
+import { analyzeAudits, auditStats, compareAudits, type AuditSample } from "./auditHistory";
+import { analysisText, auditSourceLabel, historyMarkdown } from "./auditAnalysis";
+import { saveReport } from "../api";
 
 const labels = {
   zh: {
@@ -29,16 +31,39 @@ export function AuditHistoryPanel({ history, source, names, clear, busy }: {
 }) {
   const { locale } = useI18n();
   const text = labels[locale], t = evidenceText[locale];
+  const a = analysisText[locale];
   const [filter, setFilter] = useState(source ?? "*");
   const [onlyRecovered, setOnlyRecovered] = useState(false);
   const [confirm, setConfirm] = useState(false);
   const [open, setOpen] = useState(false);
+  const [metric, setMetric] = useState<keyof UsageCount>("tokens");
+  const [series, setSeries] = useState("");
+  const [save, setSave] = useState<"saving" | "saved" | "saveError">();
   const entries = useMemo(() => open ? compareAudits(history) : [], [history, open]);
-  const visible = entries.filter(item => (filter === "*" || item.row.source === filter) &&
-    (!onlyRecovered || item.recovered));
-  const name = (id: string) => id ? names.get(id) ?? id : t.aggregate;
+  const scoped = entries.filter(item => filter === "*" || item.row.source === filter);
+  const visible = onlyRecovered ? scoped.filter(item => item.recovered) : scoped;
+  const stats = auditStats(filter === "*" ? scoped.filter(item => item.row.source) : scoped);
+  const { ranking, trends } = analyzeAudits(scoped);
+  const selected = trends.find(item => item.key === series) ?? trends[0];
+  const peak = Math.max(1, ...selected?.points.map(item => Math.abs(item.after?.[metric] ?? 0)) ?? []);
+  const name = (id: string) => names.get(id) ?? auditSourceLabel(id, locale);
   const date = (ms: number) => new Date(ms).toLocaleString(locale);
   const difference = (value: UsageCount | null) => value ? evidenceDelta(value, locale) : t.checkError;
+  const exportHistory = async () => {
+    if (!visible.length || busy || save === "saving") return;
+    setSave("saving");
+    try {
+      await saveReport(historyMarkdown(visible, locale), "AgentHUD-audit-history-" + Date.now() + ".md");
+      setSave("saved");
+    } catch {
+      setSave("saveError");
+    }
+  };
+  const selectSource = (value: string) => {
+    setFilter(value);
+    setSeries("");
+    setSave(undefined);
+  };
   return <details className="db-audit-history" onToggle={event => {
     setOpen(event.currentTarget.open);
     setConfirm(false);
@@ -47,18 +72,62 @@ export function AuditHistoryPanel({ history, source, names, clear, busy }: {
     {open && <>
       <small>{text.note}</small>
       <div className="db-audit-tools">
-        <select aria-label={t.source} value={filter} onChange={e => setFilter(e.target.value)}>
+        <select aria-label={t.source} value={filter} onChange={e => selectSource(e.target.value)}>
           <option value="*">{text.all}</option>
-          {Array.from(new Set(history.map(row => row.source))).map(id =>
+          {Array.from(new Set([...(source ? [source] : []), ...history.map(row => row.source)])).map(id =>
             <option key={id} value={id}>{name(id)}</option>)}
         </select>
         <label><input type="checkbox" checked={onlyRecovered}
-          onChange={e => setOnlyRecovered(e.target.checked)} /> {text.only}</label>
+          onChange={e => { setOnlyRecovered(e.target.checked); setSave(undefined); }} /> {text.only}</label>
+        <button type="button" disabled={busy || !visible.length || save === "saving"} onClick={() => void exportHistory()}>
+          {save === "saving" ? a.saving : a.export + " (" + visible.length + ")"}
+        </button>
+        {save && save !== "saving" && <span role="status">{t[save]}</span>}
         <button type="button" disabled={busy} onClick={() => confirm ? clear() : setConfirm(true)}>
           {confirm ? text.confirm : text.clear}
         </button>
         {confirm && <button type="button" onClick={() => setConfirm(false)}>{text.cancel}</button>}
       </div>
+      {!onlyRecovered && !!scoped.length && <div className="db-audit-analysis">
+        {!!stats.total && <div className="db-audit-stats">
+          <b>{a.issues} {stats.rate}% ({stats.issues}/{stats.total})</b>
+          <span>{t.mismatch} {stats.mismatches}</span><span>{t.checkError} {stats.errors}</span>
+          <span>{a.recovered} {stats.recovered}</span>
+        </div>}
+        <small>{a.note}</small>
+        {filter === "*" && !!ranking.length && <>
+          <strong>{a.ranking}</strong>
+          <div className="db-audit-ranking">
+            {ranking.map(item => <button type="button" key={item.source} onClick={() => selectSource(item.source)}
+              title={a.counts}>
+              <span>{name(item.source)}</span>
+              <span>{item.issues}/{item.total} · {item.rate}%</span>
+            </button>)}
+          </div>
+        </>}
+        {selected ? <>
+          <div className="db-audit-tools">
+            <strong>{a.trend}</strong>
+            <select aria-label={t.range} value={selected.key} onChange={e => setSeries(e.target.value)}>
+              {trends.map(({ key, points: [{ row }] }) => <option key={key} value={key}>
+                {name(row.source)} · {date(row.from)} — {date(row.to)}
+              </option>)}
+            </select>
+            <button type="button" aria-pressed={metric === "tokens"} onClick={() => setMetric("tokens")}>Token</button>
+            <button type="button" aria-pressed={metric === "requests"} onClick={() => setMetric("requests")}>{a.request}</button>
+          </div>
+          <div className="db-audit-bars" role="list" aria-label={a.trend}>
+            {selected.points.map(({ after, row }, index) => {
+              const value = after && Math.abs(after[metric]);
+              const tip = date(row.at) + " · " + difference(after);
+              return <span role="listitem" key={index} title={tip} aria-label={tip}>
+                {value === null ? "×" : <i style={{ height: (value / peak * 100) + "%" }} />}
+              </span>;
+            })}
+          </div>
+          <small>{a.chart} · {metric === "tokens" ? "Token" : a.request} 0–{peak.toLocaleString(locale)}</small>
+        </> : <small>{a.needMore}</small>}
+      </div>}
       <div className="db-audit-log">
         {!visible.length && <p>{text.empty}</p>}
         {visible.map(({ row, previous, before, after, recovered, matched, tokens, requests }, index) =>

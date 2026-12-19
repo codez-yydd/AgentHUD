@@ -77,3 +77,38 @@ export function compareAudits(history: AuditSample[]) {
       tokens: trend("tokens"), requests: trend("requests") };
   }).reverse();
 }
+
+export type AuditEntry = ReturnType<typeof compareAudits>[number];
+
+export function auditStats(entries: AuditEntry[]) {
+  let mismatches = 0, errors = 0, recovered = 0;
+  for (const entry of entries) {
+    if (!entry.after) errors++;
+    else if (!entry.matched) mismatches++;
+    if (entry.recovered) recovered++;
+  }
+  const issues = mismatches + errors;
+  const rate = entries.length ? Math.round(issues * 1000 / entries.length) / 10 : 0;
+  return { total: entries.length, mismatches, errors, recovered, issues, rate };
+}
+
+export function analyzeAudits(entries: AuditEntry[]) {
+  const groups = new Map<string, AuditEntry[]>();
+  const series = new Map<string, AuditEntry[]>();
+  for (const entry of entries) {
+    const { source, from, to } = entry.row;
+    if (source) {
+      if (!groups.has(source)) groups.set(source, []);
+      groups.get(source)!.push(entry);
+    }
+    const key = JSON.stringify([source, from, to]);
+    if (!series.has(key)) series.set(key, []);
+    series.get(key)!.push(entry);
+  }
+  const ranking = Array.from(groups, ([source, checks]) => ({ source, ...auditStats(checks) }))
+    .sort((a, b) => b.issues - a.issues || b.rate - a.rate || a.source.localeCompare(b.source));
+  // Only compare points with identical boundaries. Preserve failures as gaps.
+  const trends = Array.from(series, ([key, points]) => ({ key, points: points.reverse() }))
+    .filter(group => group.points.length > 1);
+  return { ranking, trends };
+}

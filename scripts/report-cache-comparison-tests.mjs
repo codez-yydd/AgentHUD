@@ -51,8 +51,9 @@ try {
     summarizeAudits, auditMarkdown } =
     await server.ssrLoadModule("/src/usageEvidence.ts");
   {
-    const { appendAudit, compareAudits, readAuditHistory, saveAuditHistory } =
+    const { appendAudit, compareAudits, readAuditHistory, saveAuditHistory, analyzeAudits, auditStats } =
       await server.ssrLoadModule("/src/dashboard/auditHistory.ts");
+    const { historyMarkdown } = await server.ssrLoadModule("/src/dashboard/auditAnalysis.ts");
     const expected = { tokens: 100, requests: 10 };
     const record = (tokens, requests, checkedAt) => ({
       checkedAt, result: { actual: { tokens, requests }, devices: [{ name: "PRIVATE_DEVICE" }] },
@@ -76,6 +77,26 @@ try {
     assert.equal(compareAudits(history)[0].tokens, null);
     history = appendAudit(history, "codex", 10, 20, expected, record(100, 10, 37));
     assert.equal(compareAudits(history)[0].recovered, true);
+    {
+      const entries = compareAudits(history);
+      const { ranking, trends } = analyzeAudits(entries);
+      assert.equal(ranking.length, 1);
+      assert.deepEqual(ranking[0], { source: "codex", total: 6, errors: 1, mismatches: 2,
+        recovered: 2, issues: 3, rate: 50 });
+      assert.equal(trends.length, 1);
+      assert.deepEqual(trends[0].points.map(e => e.after?.tokens), [7, -2, 0, undefined, 0]);
+      assert.equal(auditStats([]).rate, 0);
+      const mixed = compareAudits(appendAudit(history, "claude", 10, 20, expected, record(99, 10, 38)));
+      assert.deepEqual(analyzeAudits(mixed).ranking.map(item => item.source), ["codex", "claude"]);
+      for (const locale of ["zh", "en"]) {
+        const report = historyMarkdown(entries, locale);
+        assert.match(report, /Codex.*50%/);
+        assert.doesNotMatch(report, /PRIVATE_|undefined|device_id/);
+        const filtered = historyMarkdown(mixed.filter(e => e.recovered), locale);
+        assert.doesNotMatch(filtered, /Claude/);
+        assert.equal(filtered.match(/1970-01-01T00:00:00\.03[57]Z/g)?.length, 2);
+      }
+    }
     const original = globalThis.window;
     const store = new Map();
     try {
