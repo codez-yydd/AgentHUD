@@ -29,7 +29,7 @@ use chrono::TimeZone;
 
 /// 提前多久提醒（毫秒）
 const LEAD_MS: i64 = 5 * 60 * 1000;
-/// 后台检查间隔（毫秒）：30 秒一轮，提醒时刻误差不超过半个 tick
+/// 后台检查间隔（毫秒）：30 秒一轮。
 const TICK_MS: u64 = 30 * 1000;
 /// 登记项保留宽限：重置时刻过去这么久后就不再保留（防表无限增长）
 const STALE_MS: i64 = 6 * 60 * 60 * 1000;
@@ -208,44 +208,41 @@ pub(crate) fn spawn() {
     });
 }
 
-/// 进入提前量窗口就通知（同一重置时刻只一次）
-fn check() {
-    let now = now_ms();
-    let mut due: Vec<(String, String, i64)> = Vec::new();
-    if let Ok(mut guard) = state().lock() {
-        guard.entries.retain(|entry| entry.reset_ms > now - STALE_MS);
-        // 先收集候选（不可变借用），再写 notified（可变借用），避免借用冲突
-        let candidates: Vec<(String, String, String, i64)> = guard
-            .entries
-            .iter()
-            .filter_map(|entry| {
-                let remaining = entry.reset_ms - now;
-                let key = key_of(&entry.key, entry.reset_ms);
-                if remaining > 0 && remaining <= LEAD_MS && !guard.notified.contains(&key) {
-                    Some((
-                        key,
-                        entry.source.clone(),
-                        entry.label.clone(),
-                        entry.reset_ms,
-                    ))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        for (key, source, label, reset_ms) in candidates {
-            guard.notified.insert(key);
-            due.push((source, label, reset_ms));
+impl State {
+    // Panel caches may be released for hours. Retire stale notification keys
+    // even when no foreground quota refresh calls record_entries.
+    fn take_due(&mut self, now: i64) -> Vec<Entry> {
+        self.entries.retain(|entry| entry.reset_ms > now - STALE_MS);
+        self.notified.retain(|key| notified_still_useful(key, now));
+        let mut due = Vec::new();
+        for entry in &self.entries {
+            let remaining = entry.reset_ms - now;
+            if remaining > 0
+                && remaining <= LEAD_MS
+                && self.notified.insert(key_of(&entry.key, entry.reset_ms))
+            {
+                due.push(entry.clone());
+            }
         }
+        due
     }
-    for (source, label, reset_ms) in due {
+}
+
+/// 进入提前量窗口就通知（同一重置时刻只一次）。发通知前释放锁。
+fn check() {
+    let Ok(mut guard) = state().lock() else {
+        return;
+    };
+    let due = guard.take_due(now_ms());
+    drop(guard);
+    for entry in due {
         crate::notify(
             "AgentHUD · 额度即将重置".to_string(),
             format!(
                 "{} · {}将在 {} 重置，之后可用新额度",
-                source,
-                label,
-                clock_text(reset_ms)
+                entry.source,
+                entry.label,
+                clock_text(entry.reset_ms)
             ),
         );
     }
@@ -254,6 +251,30 @@ fn check() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_reminder_survives_idle_and_rearms_only_for_new_reset() {
+        let mut state = State::default();
+        let hidden = 1_780_000_000_000;
+        let reset = hidden + 12 * 60_000;
+        let mut entry = Entry {
+            key: "zcode:hour5".into(),
+            source: "ZCode".into(),
+            label: "5h".into(),
+            reset_ms: reset,
+        };
+        state.entries.push(entry.clone());
+        // No new readings while the panel is hidden, including after UI eviction.
+        assert!(state.take_due(reset - LEAD_MS - 1).is_empty());
+        assert_eq!(state.take_due(reset - LEAD_MS).len(), 1);
+        assert!(state.take_due(reset - 1).is_empty());
+        assert!(state.take_due(reset).is_empty());
+        entry.reset_ms += 5 * 3_600_000;
+        state.entries = vec![entry.clone()];
+        assert_eq!(state.take_due(entry.reset_ms - 1).len(), 1);
+        assert!(state.take_due(entry.reset_ms + STALE_MS).is_empty());
+        assert!(state.entries.is_empty() && state.notified.is_empty());
+    }
 
     /// 登记规则：0% 不登记、已过时刻不登记、缺时刻不登记、同 key 覆盖
     #[test]

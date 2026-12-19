@@ -9,11 +9,14 @@ export function usePanelContent() {
 
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let hidden: boolean | undefined;
     const update = () => {
+      if (hidden === document.hidden) return;
+      hidden = document.hidden;
       clearTimeout(timer);
-      if (document.visibilityState === "hidden") {
+      if (hidden) {
         timer = setTimeout(() => {
-          if (document.visibilityState === "hidden") setReleased(true);
+          if (document.hidden) setReleased(true);
         }, PANEL_IDLE_RELEASE_MS);
       } else {
         setReleased(false);

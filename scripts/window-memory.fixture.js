@@ -10,6 +10,7 @@ const scopedHistory = [];
 let delayNextHistory = 0;
 let failNextHistory = false;
 let usageReads = 0;
+let cursorReads = 0;
 const cursorQueries = [];
 const cliQueries = [];
 const cliPeriods = {};
@@ -274,7 +275,10 @@ mockIPC(async (cmd, args) => {
       return true;
     }
   }
-  if (!dashboard && cmd === "get_cursor_usage") return cursorPanelSnapshot;
+  if (!dashboard && cmd === "get_cursor_usage") {
+    cursorReads++;
+    return cursorPanelSnapshot;
+  }
   if (cmd === "plugin:window|is_visible") return visible;
   if (cmd === "take_pending_dashboard_page") return "settings";
   if (cmd === "get_sync_config") return { enabled: false, device_token: "" };
@@ -3353,28 +3357,34 @@ async function checkGrokQuotaPanel(shell) {
 
 async function checkPanelIdleRelease(shell) {
   const { PANEL_IDLE_RELEASE_MS } = await import("../src/usePanelContent");
-  const setTimer = window.setTimeout.bind(window);
-  window.setTimeout = (handler, delay, ...args) =>
-    setTimer(handler, delay === PANEL_IDLE_RELEASE_MS ? 150 : delay, ...args);
-  try {
-    const previousUsage = ranges.length;
-    show(false);
-    await pause(50);
-    assert(shell.firstElementChild, "Short hide unmounted the panel");
-    await pause(220);
-    assert(!shell.firstElementChild && ranges.length === previousUsage, "Idle panel retained its UI or kept querying usage");
-    const checks = updateChecks;
-    const quotas = grokQuotaCalls;
-    await emit("zbar://remote-update-command", "check");
-    window.dispatchEvent(new CustomEvent("zbar-credentials-changed", { detail: { provider: "grok" } }));
-    await pause(250);
-    assert(updateChecks === checks + 1 && grokQuotaCalls === quotas + 1, "Idle eviction stopped the update bridge or background quota handler");
-    show(true);
-    await pause(850);
-    assert(shell.firstElementChild && ranges.length === previousUsage + 1, "Panel did not re-open and fetch current usage exactly once");
-  } finally {
-    window.setTimeout = setTimer;
-  }
+  const previousUsage = ranges.length;
+  const previousCursor = cursorReads;
+  show(false);
+  await pause(PANEL_IDLE_RELEASE_MS - 1000);
+  assert(shell.firstElementChild, "Short hide unmounted the panel");
+  // A duplicate hidden event must not postpone the original deadline.
+  show(false);
+  await pause(1500);
+  assert(!shell.firstElementChild && ranges.length === previousUsage && cursorReads === previousCursor,
+    "Idle panel retained its UI or kept querying usage");
+  const checks = updateChecks;
+  const quotas = grokQuotaCalls;
+  await emit("zbar://remote-update-command", "check");
+  window.dispatchEvent(new CustomEvent("zbar-credentials-changed", { detail: { provider: "grok" } }));
+  await pause(250);
+  assert(updateChecks === checks + 1 && grokQuotaCalls === quotas + 1,
+    "Idle eviction stopped the update bridge or background quota handler");
+  show(true);
+  await pause(200);
+  assert(shell.firstElementChild && ranges.length === previousUsage + 1 && cursorReads === previousCursor + 1,
+    "Reopen delayed the current range");
+  show(true);
+  await pause(850);
+  assert(ranges.length === previousUsage + 1 && cursorReads === previousCursor + 1,
+    "Duplicate show repeated the current range");
+  await pause(3200);
+  assert(ranges.length === previousUsage + 4 && cursorReads === previousCursor + 4,
+    "Reopen skipped or duplicated preset prefetch");
 }
 
 async function checkVisibleInterval() {

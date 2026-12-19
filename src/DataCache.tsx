@@ -1023,12 +1023,15 @@ const Ctx = createContext<DataCacheValue | null>(null);
 // 当前范围优先，其余范围错开预取。隐藏或切换设备时取消尚未开始的批次。
 function useRangeRefresh(
   enabled: boolean,
+  released: boolean,
   current: () => RangePreset,
   refresh: (range: RangePreset) => void,
   intervalMs: number,
   firstDelayMs: number,
 ) {
+  const resume = useRef(false);
   useEffect(() => {
+    if (released) resume.current = true;
     if (!enabled) return;
     const pending: number[] = [];
     const cancelPending = () => {
@@ -1038,6 +1041,7 @@ function useRangeRefresh(
     const tick = () => {
       cancelPending();
       if (isDocHidden()) return;
+      resume.current = false;
       const active = current();
       refresh(active);
       PRESET_RANGES.filter(p => p !== active).forEach((range, i) => {
@@ -1048,13 +1052,21 @@ function useRangeRefresh(
       // 从本轮开始计时，避免重新显示时补刷与旧定时器连续触发。
       pending.push(window.setTimeout(tick, intervalMs));
     };
-    if (!isDocHidden()) pending.push(window.setTimeout(tick, firstDelayMs));
-    document.addEventListener("visibilitychange", tick);
+    let hidden = isDocHidden();
+    const onVisibility = () => {
+      if (hidden === isDocHidden()) return;
+      hidden = isDocHidden();
+      tick();
+    };
+    // A released panel has no usable range snapshot. Keep the cold-start
+    // delay for the first launch only, not for the first read after eviction.
+    if (!hidden) pending.push(window.setTimeout(tick, resume.current ? 0 : firstDelayMs));
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       cancelPending();
-      document.removeEventListener("visibilitychange", tick);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [enabled, current, refresh, intervalMs, firstDelayMs]);
+  }, [enabled, released, current, refresh, intervalMs, firstDelayMs]);
 }
 
 interface ProviderProps {
@@ -1333,12 +1345,15 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, range
       source: string
     ): Promise<RemoteUsage | null> => {
       const rangeEpoch = rangeGate.current.epoch;
-      if (!config || epoch !== remoteEpochRef.current || !rangeGate.current.enabled) return null;
+      const current = () => rangeGate.current.enabled &&
+        epoch === remoteEpochRef.current && rangeEpoch === rangeGate.current.epoch;
+      if (!config || !current()) return null;
       const allowed = await canQueryRemoteScope(config, df);
-      if (epoch !== remoteEpochRef.current || rangeEpoch !== rangeGate.current.epoch) return null;
-      if (!allowed) return null;
+      if (!allowed || !current()) return null;
       if (df === "all") {
-        const { usage } = await loadSynchronizedUsageBuckets(source, from, to, bucket, { allDeviceId: config.device_id });
+        const { usage } = await loadSynchronizedUsageBuckets(
+          source, from, to, bucket, { allDeviceId: config.device_id }, current,
+        );
         return usage;
       }
       return remoteUsage(from, to, bucket, { devices: df, source });
@@ -2921,8 +2936,8 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, range
     refreshLocalPreset(currentPreset());
   }, [deviceFilter, syncConfigReady, refreshLocalPreset, currentPreset]);
 
-  useRangeRefresh(rangesEnabled && syncConfigReady, currentPreset, refreshLocalPreset, 30_000, 500);
-  useRangeRefresh(rangesEnabled, currentPreset, refreshCursorPreset, 180_000, 1_500);
+  useRangeRefresh(rangesEnabled && syncConfigReady, rangesReleased, currentPreset, refreshLocalPreset, 30_000, 500);
+  useRangeRefresh(rangesEnabled, rangesReleased, currentPreset, refreshCursorPreset, 180_000, 1_500);
 
   // Quota 定时 30s（与范围无关）。延后首刷（2.5s）错峰，避免与首屏渲染竞争。
   // 隐藏态跳 tick、恢复可见立即补一轮（useHiddenAwareTimer，内存压降专项）
