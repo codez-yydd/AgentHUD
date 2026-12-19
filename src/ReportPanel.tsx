@@ -832,6 +832,37 @@ interface LocalResults {
   fxRate: number;
 }
 
+/** Only publish a temporary local snapshot when imports outlast the initial batch.
+ * Always await every import before writing cache or reconciling uploaded rows. */
+export async function collectLocalReport(
+  jobs: { [K in keyof LocalResults]: Promise<LocalResults[K]> },
+  preview?: (local: LocalResults, pending: ReportAgentSourceId[]) => void,
+): Promise<LocalResults> {
+  const local: LocalResults = {
+    zai: null, codex: null, claude: null, cursor: null, kimi: null, dsh: null,
+    opencodego: null, minimax: null, copilot: null, gemini: null, fxRate: 0,
+  };
+  const pending = new Set(REPORT_AGENT_IDS);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let priced = false;
+  async function accept<K extends keyof LocalResults>(id: K) {
+    local[id] = await jobs[id];
+    if (id === "fxRate") priced = true;
+    else pending.delete(id);
+    if (!preview || !priced || !pending.size || timer !== undefined) return;
+    timer = setTimeout(() => {
+      timer = undefined;
+      if (pending.size) preview?.({ ...local }, [...pending]);
+    }, 120);
+  }
+  try {
+    await Promise.all([accept("fxRate"), ...REPORT_AGENT_IDS.map(accept)]);
+    return local;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** 远端阶段返回的数据（同步未启用 / 筛选仅本地时各字段为空）。
  *  仅登记有远端同步来源的 agent：Cursor 明细只在本机。 */
 interface RemoteResults {
@@ -1153,7 +1184,10 @@ export function ReportContent({
   const pricing = loadedPricing ?? EMPTY_PRICING;
   const { locale, t } = useI18n();
   const includeModelTable = showModelTable ?? showRangePicker;
-  const [report, setReport] = useState<ReportData | null>(null);
+  const [completeReport, setReport] = useState<ReportData | null>(null);
+  const [previewFrame, setPreviewFrame] = useState<{
+    reqId: number; data: ReportData; pending: ReportAgentSourceId[];
+  } | null>(null);
   // 分项加载状态：本地命令 / 远端同步分别提示（慢在哪个环节可见）
   const [localLoading, setLocalLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
@@ -1190,6 +1224,13 @@ export function ReportContent({
   const syncEnabled = isRemoteSyncUsable(syncConfig);
   const [remoteDegraded, setRemoteDegraded] = useState(false);
   const loadReqId = useRef(0);
+  const hasReport = useRef(false);
+  hasReport.current = completeReport !== null;
+  const preview = !completeReport && localLoading && previewFrame?.reqId === loadReqId.current
+    ? previewFrame : null;
+  // Keep an existing source filter while its import is still outstanding.
+  const report = completeReport ?? (agentScope !== "all" && preview?.pending.includes(agentScope)
+    ? null : preview?.data ?? null);
   const displayedFilterRef = useRef(deviceFilter);
   const syncIdentityRef = useRef<string | null | undefined>(undefined);
   const deviceListIdentityRef = useRef<string | null | undefined>(undefined);
@@ -1259,6 +1300,7 @@ export function ReportContent({
 
   const load = useCallback(async () => {
     const reqId = ++loadReqId.current;
+    setPreviewFrame(null);
     const requestedFilter = deviceFilter;
     const filterChanged = displayedFilterRef.current !== requestedFilter;
     displayedFilterRef.current = requestedFilter;
@@ -1451,33 +1493,25 @@ export function ReportContent({
 
     let localPublished = false;
     const localTask = (async () => {
-      const [lz, lc, ll, lcur, lk, ld, lo, lm, lcopilot, lgemini, fx] = await Promise.all([
-        localZaiPromise,
-        localCodexPromise,
-        localClaudePromise,
-        localCursorPromise,
-        localKimiPromise,
-        localDshPromise,
-        localOpencodePromise,
-        localMinimaxPromise,
-        localCopilotPromise,
-        localGeminiPromise,
-        fxRatePromise,
-      ]);
+      const localResults = await collectLocalReport({
+        zai: localZaiPromise,
+        codex: localCodexPromise,
+        claude: localClaudePromise,
+        cursor: localCursorPromise,
+        kimi: localKimiPromise,
+        dsh: localDshPromise,
+        opencodego: localOpencodePromise,
+        minimax: localMinimaxPromise,
+        copilot: localCopilotPromise,
+        gemini: localGeminiPromise,
+        fxRate: fxRatePromise,
+      }, wantLocal ? (local, pending) => {
+        if (reqId !== loadReqId.current || hasReport.current) return;
+        const { data } = assembleReport({ fromMs, toMs, bucket, pricing, t, local, remote: null });
+        if (data.agents.length) setPreviewFrame({ reqId, data, pending });
+      } : undefined);
       if (reqId !== loadReqId.current) return null;
-      const localResults: LocalResults = {
-        zai: lz,
-        codex: lc,
-        claude: ll,
-        kimi: lk,
-        dsh: ld,
-        opencodego: lo,
-        minimax: lm,
-        copilot: lcopilot,
-        gemini: lgemini,
-        cursor: lcur,
-        fxRate: fx,
-      };
+      setPreviewFrame(null);
       const built = assembleReport({
         fromMs,
         toMs,
@@ -1494,7 +1528,7 @@ export function ReportContent({
           from_ms: fromMs,
           to_ms: toMs,
           bucket,
-          fxRate: fx,
+          fxRate: localResults.fxRate,
           ts: Date.now(),
         });
       }
@@ -1789,7 +1823,7 @@ export function ReportContent({
 
   // 选中的来源在新范围没有数据时，回退「全部」。
   useEffect(() => {
-    if (agentScope === "all" || !report) return;
+    if (agentScope === "all" || !report || preview) return;
     const hasData = report.agents.some(
       (agent) => agent.id === agentScope && agentHasDataInRange(agent)
     );
@@ -1797,7 +1831,7 @@ export function ReportContent({
       setAgentScope("all");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 同上
-  }, [agentScope, report]);
+  }, [agentScope, report, preview]);
 
   // ===== 按日聚合（所选 agent，全部=合并） =====
   // dailyMap = 报告范围切片（KPI / 活跃度 / 热力图 / 趋势图共用同一范围）。
@@ -2303,8 +2337,8 @@ export function ReportContent({
 
   // 导出 Markdown（useMemo：不随无关渲染重复生成全文；当前已加载范围）
   const markdown = useMemo(
-    () => buildMarkdown(scopedReport, currency, pricing, t, locale),
-    [scopedReport, currency, pricing, t, locale]
+    () => preview ? "" : buildMarkdown(scopedReport, currency, pricing, t, locale),
+    [preview, scopedReport, currency, pricing, t, locale]
   );
   // 文件名拼入实际数据范围（以已加载 report 为准；加载中退当前所选范围）
   const rangeFromMs = report?.from_ms ?? resolvedReportRange.fromMs;
@@ -2556,8 +2590,10 @@ export function ReportContent({
             {/* 分项加载提示：固定高度占位，状态出现/消失不引起下方内容跳动 */}
             <div className="min-h-[14px] flex items-center gap-2.5 flex-wrap text-[9px] report-status">
               {stale && <span>{t("report.cachedHint")}</span>}
-              {localLoading && <span>{t("report.loadingLocal")}</span>}
-              {syncing && (
+              {localLoading && <span role="status">{preview
+                ? t("common.loadingUsage", { name: preview.pending.map(id => REPORT_SOURCE_REGISTRY[id].label).join(" · ") })
+                : t("report.loadingLocal")}</span>}
+              {syncing && !preview && (
                 <span className="flex items-center gap-1">
                   <span className="inline-block w-1 h-1 rounded-full bg-sky-500 animate-pulse" />
                   {t("report.loadingRemote")}

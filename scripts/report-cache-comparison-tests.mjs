@@ -13,7 +13,38 @@ try {
     "/src/dashboard/ReportCacheComparisonCard.tsx"
   );
   const { I18nProvider } = await server.ssrLoadModule("/src/i18n/index.tsx");
-  const { assembleReport } = await server.ssrLoadModule("/src/ReportPanel.tsx");
+  const { assembleReport, collectLocalReport } = await server.ssrLoadModule("/src/ReportPanel.tsx");
+  {
+    const empty = Promise.resolve(null);
+    const jobs = {
+      zai: empty, codex: Promise.resolve({ source: "fast" }), claude: empty, cursor: empty,
+      kimi: empty, dsh: empty, opencodego: empty, minimax: empty, copilot: empty, gemini: empty,
+      fxRate: Promise.resolve(7),
+    };
+    const frames = [];
+    const preview = (local, pending) => frames.push({ local, pending });
+    await collectLocalReport(jobs, preview);
+    let finish, price;
+    const slow = collectLocalReport({
+      ...jobs,
+      claude: new Promise(resolve => { finish = resolve; }),
+      fxRate: new Promise(resolve => { price = resolve; }),
+    }, preview);
+    const wait = () => new Promise(resolve => setTimeout(resolve, 180));
+    await wait();
+    assert.equal(frames.length, 0, "No fast-path preview or guessed exchange rate");
+    price(7);
+    await wait();
+    assert.equal(frames.length, 1);
+    assert.deepEqual(frames[0].pending, ["claude"]);
+    assert.equal(frames[0].local.codex.source, "fast");
+    assert.equal(frames[0].local.fxRate, 7);
+    finish({ source: "late" });
+    const complete = await slow;
+    assert.equal(complete.claude.source, "late");
+    assert.equal(frames[0].local.claude, null, "Later imports must not mutate a preview");
+    assert.equal(frames.length, 1);
+  }
   const { mergeRemoteUsageBuckets, mergeStats, remoteTrendMatchesOverall } = await server.ssrLoadModule("/src/merge.ts");
 
   const { splitUsage, checkDeviceUsage } = await server.ssrLoadModule("/src/usageEvidence.ts");
