@@ -16,7 +16,6 @@ import { Card, PageTitleWithDesc, Skeleton } from "../primitives";
 import type {
   Currency,
   LiveSession,
-  RequestLogSource,
   TaskReminder,
 } from "../../types";
 import {
@@ -142,6 +141,27 @@ function ContextMeter({
 }
 
 /** 实时会话表 */
+const LIVE_SIZE = 25;
+const PICK_SIZE = 6;
+
+function SessionPager({ page, pages, onChange }: {
+  page: number; pages: number; onChange: (page: number) => void;
+}) {
+  const { t } = useI18n();
+  if (pages <= 1) return null;
+  return (
+    <div className="db-pager">
+      <button type="button" className="db-btn db-btn--sm" aria-label={t("dashboard.logs.pagePrev")}
+        disabled={page === 0} onClick={() => onChange(page - 1)}>‹</button>
+      <span className="db-pager__info num">
+        {t("dashboard.logs.pageInfo", { page: page + 1, total: pages })}
+      </span>
+      <button type="button" className="db-btn db-btn--sm" aria-label={t("dashboard.logs.pageNext")}
+        disabled={page + 1 >= pages} onClick={() => onChange(page + 1)}>›</button>
+    </div>
+  );
+}
+
 function LiveTable({
   sessions,
   now,
@@ -488,23 +508,21 @@ function ContextPanel({
   const { locale, t } = useI18n();
   const { currency } = useCurrencyPref();
 
-  const context = useMemo(
-    () =>
-      sessions.find(
-        (session) =>
-          session.source === target?.source &&
-          session.session_id === target?.sessionId
-      ) ?? null,
-    [sessions, target]
-  );
+  const index = useMemo(() => sessions.findIndex(
+    session => session.source === target?.source && session.session_id === target?.sessionId
+  ), [sessions, target]);
+  // 筛选或刷新移除目标时，详情与选择器一起回到第一条。
+  const context = sessions[index] ?? sessions[0] ?? null;
+  const page = Math.floor(Math.max(0, index) / PICK_SIZE);
+  const start = page * PICK_SIZE;
 
   return (
     <div className="db-sessions__split">
       <aside className="db-sessions__picks" aria-label={t("dashboard.sessions.context.sessions")}>
-        {sessions.map((session) => {
-          const active =
-            session.source === target?.source &&
-            session.session_id === target?.sessionId;
+        <SessionPager page={page} pages={Math.ceil(sessions.length / PICK_SIZE)}
+          onChange={next => onPick(sessions[next * PICK_SIZE])} />
+        {sessions.slice(start, start + PICK_SIZE).map((session) => {
+          const active = session === context;
           const name = targetName(session);
           return (
             <button
@@ -634,20 +652,28 @@ export function SessionsPage({ initialTab = "live", reminder, onOpenQuota }: {
   const sessions = useMemo(() => feed?.sessions ?? [], [feed]);
   const now = feed?.generated_at ?? Date.now();
 
-  const sourceOptions = useMemo(() => {
-    const seen: string[] = [];
+  const [livePage, setLivePage] = useState(0);
+  const { sources, running, totalTokens, totalRequests, unpriced, totalCost } = useMemo(() => {
+    const sources = new Set<string>();
+    let running = 0, totalTokens = 0, totalRequests = 0, unpriced = 0, totalCost = 0;
     for (const session of sessions) {
-      if (!seen.includes(session.source)) seen.push(session.source);
+      sources.add(session.source);
+      if (session.state === "running") running++;
+      totalTokens += session.total_tokens;
+      totalRequests += session.requests;
+      unpriced += session.unpriced_requests ?? 0;
+      totalCost += costOf(session.cost_usd, session.cost_cny, currency);
     }
-    return [
-      { value: "all", label: t("dashboard.sessions.sourceAll") },
-      ...seen.map((source) => ({ value: source, label: sourceLabel(source) })),
-    ];
-  }, [sessions, t]);
+    return { sources, running, totalTokens, totalRequests, unpriced, totalCost };
+  }, [sessions, currency]);
+  const sourceOptions = useMemo(() => [
+    { value: "all", label: t("dashboard.sessions.sourceAll") },
+    ...Array.from(sources, source => ({ value: source, label: sourceLabel(source) })),
+  ], [sources, t]);
 
   const filtered = useMemo(
     () =>
-      sessions.filter((session) => {
+      stateFilter === "all" && sourceFilter === "all" ? sessions : sessions.filter((session) => {
         if (stateFilter !== "all" && session.state !== stateFilter) return false;
         if (sourceFilter !== "all" && session.source !== sourceFilter)
           return false;
@@ -656,36 +682,9 @@ export function SessionsPage({ initialTab = "live", reminder, onOpenQuota }: {
     [sessions, stateFilter, sourceFilter]
   );
 
-  const running = sessions.filter((session) => session.state === "running");
-  const activeSources = useMemo(
-    () => new Set(sessions.map((session) => session.source)).size,
-    [sessions]
-  );
-  const totalTokens = sessions.reduce((sum, item) => sum + item.total_tokens, 0);
-  const totalRequests = sessions.reduce(
-    (sum, session) => sum + session.requests,
-    0
-  );
-  const unpriced = sessions.reduce((sum, item) => sum + (item.unpriced_requests ?? 0), 0);
-  const totalCost = sessions.reduce(
-    (sum, session) => sum + costOf(session.cost_usd, session.cost_cny, currency),
-    0
-  );
-
-  // 上下文 tab 的有效目标：选中的会话不在当前筛选结果里时回退到第一条
-  const effectiveTarget = useMemo<SessionTarget | null>(() => {
-    if (filtered.length === 0) return null;
-    if (target) {
-      const hit = filtered.find(
-        (session) =>
-          session.source === target.source &&
-          session.session_id === target.sessionId
-      );
-      if (hit) return target;
-    }
-    const first = filtered[0];
-    return { source: first.source as RequestLogSource, sessionId: first.session_id };
-  }, [filtered, target]);
+  const pages = Math.max(1, Math.ceil(filtered.length / LIVE_SIZE));
+  const page = Math.min(livePage, pages - 1);
+  const start = page * LIVE_SIZE;
 
   const openContext = (session: LiveSession) => {
     setTarget({
@@ -714,7 +713,7 @@ export function SessionsPage({ initialTab = "live", reminder, onOpenQuota }: {
               label: t("dashboard.sessions.windowOption", { hours }),
             }))}
             value={String(windowHours)}
-            onChange={(value) => setWindowHours(Number(value))}
+            onChange={(value) => { setWindowHours(Number(value)); setLivePage(0); }}
           />}
           {/* 刷新：「刷新于 …」不再常驻页头，时间收进原生提示（title 与
               aria-label 同值）；还没有成功取过数时只显示「刷新」 */}
@@ -782,7 +781,7 @@ export function SessionsPage({ initialTab = "live", reminder, onOpenQuota }: {
       {!daily && <div className="db-metrics db-sessions__metrics">
         <Metric
           label={t("dashboard.sessions.metricRunning")}
-          value={String(running.length)}
+          value={String(running)}
           sub={t("dashboard.sessions.metricRunningHint")}
         />
         <Metric
@@ -801,7 +800,7 @@ export function SessionsPage({ initialTab = "live", reminder, onOpenQuota }: {
           value={estimatedCost(totalCost, currency, unpriced)}
           title={unpriced ? t("dashboard.sessions.cost.partial", { n: unpriced }) : undefined}
           sub={unpriced ? t("dashboard.sessions.cost.missing", { n: unpriced })
-            : currency.toUpperCase() + " · " + t("dashboard.sessions.metricSources") + " " + activeSources}
+            : currency.toUpperCase() + " · " + t("dashboard.sessions.metricSources") + " " + sources.size}
         />
       </div>}
 
@@ -844,14 +843,14 @@ export function SessionsPage({ initialTab = "live", reminder, onOpenQuota }: {
                   { value: "idle", label: t("dashboard.sessions.stateIdle") },
                 ]}
                 value={stateFilter}
-                onChange={(value) => setStateFilter(value as StateFilter)}
+                onChange={(value) => { setStateFilter(value as StateFilter); setLivePage(0); }}
               />
               <DropdownMenu
                 label={t("dashboard.sessions.filterSource")}
                 ariaLabel={t("dashboard.sessions.filterSource")}
                 options={sourceOptions}
                 value={sourceFilter}
-                onChange={setSourceFilter}
+                onChange={value => { setSourceFilter(value); setLivePage(0); }}
               />
             </div>
           }
@@ -862,12 +861,15 @@ export function SessionsPage({ initialTab = "live", reminder, onOpenQuota }: {
               hint={t("dashboard.sessions.emptyFilteredHint")}
             />
           ) : (
-            <LiveTable
-              sessions={filtered}
-              now={now}
-              currency={currency}
-              onOpen={openContext}
-            />
+            <>
+              <SessionPager page={page} pages={pages} onChange={setLivePage} />
+              <LiveTable
+                sessions={filtered.slice(start, start + LIVE_SIZE)}
+                now={now}
+                currency={currency}
+                onOpen={openContext}
+              />
+            </>
           )}
         </Card>
       ) : tab === "tasks" ? (
@@ -883,6 +885,7 @@ export function SessionsPage({ initialTab = "live", reminder, onOpenQuota }: {
               if (!filtered.includes(session)) {
                 setStateFilter("all");
                 setSourceFilter("all");
+                setLivePage(0);
               }
               openContext(session);
             }}
@@ -895,7 +898,7 @@ export function SessionsPage({ initialTab = "live", reminder, onOpenQuota }: {
         >
           <ContextPanel
             sessions={filtered}
-            target={effectiveTarget}
+            target={target}
             onPick={openContext}
             now={now}
           />

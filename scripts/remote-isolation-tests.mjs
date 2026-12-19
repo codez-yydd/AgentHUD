@@ -817,6 +817,37 @@ try {
   assert.match(reportPanel, /subscribeSyncConfigInvalidated\(/);
   assert.match(reportPanel, /remoteDeviceListIdentity\(config, "report"\)/);
   assert.match(reportPanel, /remoteDeviceOptionAvailable\(/);
+  const { encodeLogExport } = await server.ssrLoadModule("/src/dashboard/logs/logExport.ts");
+  const metadata = { from_ms: 1, to_ms: 2, filters: { device: "local", source: null } };
+  for (const total of [0, 100, 201, 5000, 5001]) {
+    const rows = Array.from({ length: total }, (_, started_at) => ({
+      started_at, project: 'a,"b"', model_id: "中文", source: "codex",
+    }));
+    for (const format of ["json", "csv"]) {
+      let calls = 0;
+      const { content, truncated } = await encodeLogExport(format, metadata, async (page, size) => {
+        assert.equal(page, calls++);
+        assert.equal(size, 100);
+        return { total, rows: rows.slice(page * size, (page + 1) * size) };
+      }, () => true);
+      assert.equal(calls, Math.max(1, Math.ceil(Math.min(total, 5000) / 100)));
+      assert.equal(truncated, total > 5000);
+      if (format === "json") {
+        const { exported_at } = JSON.parse(content);
+        assert.equal(content, JSON.stringify({ exported_at, ...metadata, total, rows: rows.slice(0, 5000) }, null, 2));
+      } else {
+        assert.ok(content.startsWith("\ufefftime,epoch_ms,"));
+        assert.equal(content.split("\r\n").length, Math.min(total, 5000) + 2);
+        assert.equal(content.match(/"a,""b"""/g)?.length ?? 0, Math.min(total, 5000));
+      }
+    }
+  }
+  let valid = true;
+  assert.equal(await encodeLogExport("json", metadata, async () => {
+    valid = false;
+    return { rows: [], total: 0 };
+  }, () => valid), null);
+
   const logsPage = source("src/dashboard/logs/LogsPage.tsx");
   assert.match(logsPage, /requestRemoteDevices\(/);
   assert.match(logsPage, /subscribeSyncConfigCache\(/);

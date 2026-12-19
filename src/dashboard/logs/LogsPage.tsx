@@ -88,6 +88,7 @@ import type {
   RequestLogSummary,
 } from "../../types";
 import { getRequestLogs, saveReport } from "../../api";
+import { encodeLogExport, EXPORT_MAX_ROWS, stampText } from "./logExport";
 import { LogTable, LogTableSkeleton } from "./LogTable";
 import { RequestDetailDrawer } from "./RequestDetailDrawer";
 import { useLogsData } from "./useLogsData";
@@ -117,96 +118,6 @@ function timeText(ms: number): string {
   const d = new Date(ms);
   const p = (n: number) => String(n).padStart(2, "0");
   return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
-}
-
-/** 导出单次上限（100 条/页 × 50 页）：防误点导出整天数据时长时间占用 IPC */
-const EXPORT_MAX_ROWS = 5_000;
-/** 导出分页大小（后端单页上限就是 100） */
-const EXPORT_PAGE_SIZE = 100;
-
-/** 本地时间 "YYYY-MM-DD HH:mm:ss"（CSV 的可读时间列） */
-function stampText(ms: number): string {
-  const d = new Date(ms);
-  const p = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(
-    d.getHours()
-  )}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
-}
-
-/** CSV 字段转义：含分隔符 / 引号 / 换行时用双引号包裹并转义内部引号 */
-function csvCell(value: string | number | null | undefined): string {
-  const text = value == null ? "" : String(value);
-  return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
-}
-
-/**
- * 导出 CSV 全文。
- *
- * 表头固定英文（数据文件要比界面更稳定，Excel / Numbers / pandas 都认），
- * 时间给「本地可读串 + epoch 毫秒」两列：前者给人看，后者给二次处理对齐时区。
- * 带 UTF-8 BOM，避免 Excel 打开中文项目名 / 模型名乱码。
- */
-function buildCsv(rows: RequestLogRow[]): string {
-  const header = [
-    "time",
-    "epoch_ms",
-    "source",
-    "device",
-    "model",
-    "project",
-    "session_id",
-    "input_tokens",
-    "output_tokens",
-    "cache_read_tokens",
-    "cache_write_tokens",
-    "reasoning_tokens",
-    "total_tokens",
-    "cost_usd",
-    "cost_cny",
-    "duration_ms",
-    "ttft_ms",
-    "speed_tps",
-    "speed_quality",
-    "timing_estimated",
-    "status",
-    "error_code",
-    "retry_count",
-    "service_tier",
-  ];
-  const lines = [header.join(",")];
-  for (const row of rows) {
-    lines.push(
-      [
-        stampText(row.started_at),
-        row.started_at,
-        row.source,
-        row.device ?? "",
-        row.model_id,
-        row.project ?? "",
-        row.session_id ?? "",
-        row.input_tokens,
-        row.output_tokens,
-        row.cache_read_tokens,
-        row.cache_write_tokens,
-        row.reasoning_tokens,
-        row.total_tokens,
-        row.cost_usd,
-        row.cost_cny,
-        row.duration_ms ?? "",
-        row.ttft_ms ?? "",
-        row.speed_tps ?? "",
-        row.speed_quality ?? "",
-        row.timing_estimated ? "1" : "0",
-        row.status ?? "",
-        row.error_code ?? "",
-        row.retry_count ?? 0,
-        row.service_tier ?? "",
-      ]
-        .map(csvCell)
-        .join(",")
-    );
-  }
-  return `\ufeff${lines.join("\r\n")}\r\n`;
 }
 
 /**
@@ -753,7 +664,7 @@ function LogsPageContent({
   /**
    * 导出当前筛选条件下的全量明细（CSV / JSON）。
    *
-   * 页面表格只持有当前页（最多 100 行），所以这里按 100 条一页往后翻，直到
+   * 页面表格只持有当前页（最多 20 行），所以这里按 100 条一页往后翻，直到
    * 取满上限或没有更多；口径（来源 / 模型 / 设备 / 时间范围 / scope）与表格
    * 完全一致，导出的就是"眼前这份筛选"的全量。
    * 写盘复用 save_report：落到 ~/.agenthud/reports/ 并打开所在目录。
@@ -776,57 +687,24 @@ function LogsPageContent({
       logsDeviceListIdentity(peekSyncConfigCached()) === exportIdentity;
     try {
       const { fromMs, toMs } = customRange ?? rangeWindow(range, Date.now());
-      const collected: RequestLogRow[] = [];
-      let totalRows = 0;
-      for (
-        let index = 0;
-        collected.length < EXPORT_MAX_ROWS;
-        index += 1
-      ) {
-        if (!isCurrentExport()) return;
-        const result = await getRequestLogs(
-          fromMs,
-          toMs,
-          index,
-          EXPORT_PAGE_SIZE,
-          {
-            agent: source ? (source as RequestLogSource) : undefined,
-            model: model || undefined,
-            scope,
-            device: selectedDevice ?? "",
-          }
-        );
-        if (!isCurrentExport()) return;
-        totalRows = result.total;
-        collected.push(...result.rows);
-        if (result.rows.length < EXPORT_PAGE_SIZE) break;
-      }
-      const rowsToWrite = collected.slice(0, EXPORT_MAX_ROWS);
-      // 只有"确实还有没导出的行"才提示截断（刚好整页取满不算）
-      const truncated =
-        collected.length >= EXPORT_MAX_ROWS && totalRows > rowsToWrite.length;
+      const result = await encodeLogExport(
+        format,
+        {
+          from_ms: fromMs,
+          to_ms: toMs,
+          filters: { source: source || null, model: model || null, scope, device: selectedDevice ?? null },
+        },
+        (page, size) => getRequestLogs(fromMs, toMs, page, size, {
+          agent: source ? (source as RequestLogSource) : undefined,
+          model: model || undefined,
+          scope,
+          device: selectedDevice ?? "",
+        }),
+        isCurrentExport
+      );
+      if (!result || !isCurrentExport()) return;
+      const { content, truncated } = result;
       const stamp = stampText(Date.now()).replace(/[: ]/g, "-");
-      const content =
-        format === "csv"
-          ? buildCsv(rowsToWrite)
-          : JSON.stringify(
-              {
-                exported_at: Date.now(),
-                from_ms: fromMs,
-                to_ms: toMs,
-                filters: {
-                  source: source || null,
-                  model: model || null,
-                  scope,
-                  device: selectedDevice ?? null,
-                },
-                total: totalRows,
-                rows: rowsToWrite,
-              },
-              null,
-              2
-            );
-      if (!isCurrentExport()) return;
       const path = await saveReport(content, `请求日志-${stamp}.${format}`);
       if (!isCurrentExport()) return;
       const base = t("dashboard.logs.exported", { path });
