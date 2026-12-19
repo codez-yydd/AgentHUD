@@ -1611,7 +1611,7 @@ export function ReportContent({
           REPORT_SOURCE_REGISTRY[id].remoteSource, fromMs, specific ? toMs : usageToMs, bucket,
           { ...scope, retryTransient: !manual, onRetry: track(id) },
           () => reqId === loadReqId.current,
-        ));
+        ), { config, device: requestedFilter, source: id, current: () => reqId === loadReqId.current });
       // Imports performed by the local usage commands must finish before the
       // all-device query scans for records that still need to be uploaded.
       if (plan.useRemote && requestedFilter === "all" && !(await localTask)) return null;

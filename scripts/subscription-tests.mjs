@@ -1619,6 +1619,11 @@ try {
         await retry("codex");
         await retry("all");
         assert.equal(remoteCalls.length, 7);
+        const refreshed = [];
+        await loadOverview(Promise.resolve(syncConfig), frame => refreshed.push(frame), false, new Set());
+        assert.deepEqual(refreshed.at(-1).data.remoteFailureReasons, { claude: "common.usageLimited" });
+        assert.equal(remoteCalls.length, 13);
+        assert.equal(remoteCalls.filter(row => row.source === "claude").length, 1);
         const realNow = Date.now;
         try {
           Date.now = () => realNow() + 30001;
@@ -1626,7 +1631,7 @@ try {
         } finally {
           Date.now = realNow;
         }
-        assert.equal(remoteCalls.length, 8);
+        assert.equal(remoteCalls.length, 14);
         assert.deepEqual(remoteCalls.at(-1), remoteCalls.find(row => row.source === "claude"));
         assert.equal(frames.at(-1).manualRetry, true);
         assert.deepEqual(frames.at(-1).data.remoteFailureReasons, {});

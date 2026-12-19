@@ -427,6 +427,42 @@ try {
     // A range/account change while waiting must stop subsequent history batches.
     const { loadSynchronizedUsage, trackUsageRetries, failedUsageRetry, settleUsage, usageFailureText } =
       await server.ssrLoadModule("/src/remoteUsageRange.ts");
+    {
+      let saved = "bad storage";
+      fakeWindow.sessionStorage = {
+        getItem: () => saved,
+        setItem: (_, value) => { saved = value; },
+        removeItem: () => { saved = null; },
+      };
+      const scope = { config: baseConfig, device: "all", source: "claude", current: () => true };
+      const limit = async () => { throw "查询远端数据失败: HTTP 429: secret"; };
+      let reads = 0;
+      const read = async () => ++reads;
+      const realNow = Date.now;
+      let now = realNow();
+      Date.now = () => now;
+      try {
+        await settleUsage(limit, { ...scope, current: () => false });
+        assert.equal((await settleUsage(read, scope)).value, 1);
+        const limited = await settleUsage(limit, scope);
+        assert.doesNotMatch(saved, /secret|token-account|sync.example|self-device|claude/);
+        now += 12000;
+        assert.deepEqual(await settleUsage(read, { ...scope }), limited);
+        assert.equal(reads, 1);
+        for (const patch of [
+          { source: "codex" }, { device: "other" },
+          { config: { ...baseConfig, device_token: "token-account-b" } },
+          { config: { ...baseConfig, device_id: "another" } },
+          { config: { ...baseConfig, server_url: "https://other.example" } },
+        ]) assert.equal((await settleUsage(read, { ...scope, ...patch })).error, null);
+        now += 18000;
+        assert.equal((await settleUsage(read, scope)).value, 7);
+        assert.equal(saved, null);
+      } finally {
+        Date.now = realNow;
+        delete fakeWindow.sessionStorage;
+      }
+    }
     for (const [detail, error] of [
       ["HTTP 401: HTTP 503: secret", "common.usageAuth"],
       ["HTTP 403: timeout", "common.usageAuth"],

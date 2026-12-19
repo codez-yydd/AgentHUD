@@ -1,7 +1,8 @@
 import { fetchCombinedUsage, remoteUsage } from "./api";
 import type { TFn } from "./i18n";
 import { mergeRemoteUsageBuckets, remoteTrendMatchesOverall } from "./merge";
-import type { RemoteUsage, TrendBucket } from "./types";
+import { remoteDeviceListIdentity, tokenFingerprint } from "./dashboard/remoteScope";
+import type { RemoteUsage, SyncConfig, TrendBucket } from "./types";
 
 /** Half-open hourly requests, each well below the sync server's bucket limit. */
 export function remoteHourlyWindows(fromMs: number, toMs: number): [number, number][] {
@@ -59,16 +60,68 @@ export function usageFailure(error: unknown) {
 
 export type UsageFailure = ReturnType<typeof usageFailure>;
 
-export async function settleUsage<T>(read: () => Promise<T>): Promise<{
+const cooldownMs = 30_000;
+const cooldownStorage = "agenthud.usage-cooldowns.v1";
+const deadlines = new Map<string, number>();
+let restored = false;
+
+// Keep only opaque identifiers and deadlines in this dashboard tab. A reload
+// must not restart the clock, even if the previous query used another range.
+function syncDeadlines(now: number, add?: [string, number]) {
+  if (!restored) {
+    restored = true;
+    try {
+      const saved: unknown = JSON.parse(window.sessionStorage.getItem(cooldownStorage) ?? "[]");
+      if (Array.isArray(saved)) {
+        for (const entry of saved.slice(-64)) {
+          if (Array.isArray(entry) && typeof entry[0] === "string" && /^[a-z0-9]{1,7}$/.test(entry[0])
+              && Number.isSafeInteger(entry[1])) deadlines.set(entry[0], entry[1]);
+        }
+      }
+    } catch { /* Storage may be unavailable. The in-memory guard still works. */ }
+  }
+  let changed = !!add;
+  for (const [key, until] of deadlines) {
+    if (until <= now || until > now + cooldownMs) {
+      deadlines.delete(key);
+      changed = true;
+    }
+  }
+  if (add) {
+    deadlines.set(...add);
+    if (deadlines.size > 64) deadlines.delete(deadlines.keys().next().value!);
+  }
+  if (!changed) return;
+  try {
+    if (deadlines.size) window.sessionStorage.setItem(cooldownStorage, JSON.stringify([...deadlines]));
+    else window.sessionStorage.removeItem(cooldownStorage);
+  } catch { /* In-memory only. */ }
+}
+
+type UsageScope = { config: SyncConfig | null; device: string; source: string; current: () => boolean };
+
+export async function settleUsage<T>(read: () => Promise<T>, scope?: UsageScope): Promise<{
   value: T | null; error: UsageFailure | null; retryAt?: number;
 }> {
+  const identity = remoteDeviceListIdentity(scope?.config, "usage");
+  const key = scope && identity && tokenFingerprint(JSON.stringify([identity, scope.device, scope.source]));
+  if (key) {
+    syncDeadlines(Date.now());
+    const retryAt = deadlines.get(key);
+    if (retryAt) return { value: null, error: "common.usageLimited", retryAt };
+  }
   try {
     return { value: await read(), error: null };
   } catch (error) {
     const reason = usageFailure(error);
     // The sync IPC does not expose Retry-After. Start at rejection, even
     // when the rest of the sources are still loading.
-    if (reason === "common.usageLimited") return { value: null, error: reason, retryAt: Date.now() + 30_000 };
+    if (reason === "common.usageLimited") {
+      const now = Date.now();
+      const retryAt = now + cooldownMs;
+      if (key && scope?.current()) syncDeadlines(now, [key, retryAt]);
+      return { value: null, error: reason, retryAt };
+    }
     return { value: null, error: reason };
   }
 }

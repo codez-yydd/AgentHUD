@@ -790,7 +790,7 @@ export async function loadOverview(
     const track = trackUsageRetries(isCurrent, onRetries);
     const read = (id: UsageAgentId, manual = false) => settleUsage(() => loadRemoteAgentDays(
       id, remoteStartMs, toMs, deviceId, pricing, fxRate, usageKeySet, isCurrent, manual ? undefined : track(id),
-    ));
+    ), { config, device: "all", source: id, current: isCurrent });
     const apply = (results: ReadonlyMap<UsageAgentId, Awaited<ReturnType<typeof read>>>) => {
       // 远端结果：只有真正带来数据的 Agent 才登记（远端无该来源数据时不算失败，
       // Cursor 未登记远端来源直接跳过）；任一源请求失败即置 remoteDegraded
