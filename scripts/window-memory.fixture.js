@@ -3367,13 +3367,20 @@ async function checkPanelIdleRelease(shell) {
   await pause(1500);
   assert(!shell.firstElementChild && ranges.length === previousUsage && cursorReads === previousCursor,
     "Idle panel retained its UI or kept querying usage");
+  // First login with an empty response can settle before the presence probe.
+  const changed = () => window.dispatchEvent(new CustomEvent("zbar-credentials-changed", { detail: { provider: "grok" } }));
+  grokPresent = false;
+  grokQuotaEntries = [];
+  changed();
+  await pause(250);
+  grokPresent = true;
   const checks = updateChecks;
   const quotas = grokQuotaCalls;
   await emit("zbar://remote-update-command", "check");
-  window.dispatchEvent(new CustomEvent("zbar-credentials-changed", { detail: { provider: "grok" } }));
+  changed();
   await pause(250);
-  assert(updateChecks === checks + 1 && grokQuotaCalls === quotas + 1,
-    "Idle eviction stopped the update bridge or background quota handler");
+  assert(grokQuotaCalls === quotas + 1, "Duplicate first-login quota reads: " + (grokQuotaCalls - quotas));
+  assert(updateChecks === checks + 1, "Idle eviction stopped the update bridge");
   show(true);
   await pause(200);
   assert(shell.firstElementChild && ranges.length === previousUsage + 1 && cursorReads === previousCursor + 1,
@@ -3385,6 +3392,17 @@ async function checkPanelIdleRelease(shell) {
   await pause(3200);
   assert(ranges.length === previousUsage + 4 && cursorReads === previousCursor + 4,
     "Reopen skipped or duplicated preset prefetch");
+
+  // A subsequent external login has no credential event to fetch its quota.
+  show(false);
+  grokPresent = false;
+  changed();
+  await pause(250);
+  const external = grokQuotaCalls;
+  grokPresent = true;
+  show(true);
+  await pause(320);
+  assert(grokQuotaCalls === external + 1, "Previous credential event suppressed external login");
 }
 
 async function checkVisibleInterval() {

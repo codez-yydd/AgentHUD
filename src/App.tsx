@@ -86,9 +86,10 @@ export default function App() {
   );
   // 凭证驱动 provider 的「已有凭证」状态（provider → bool）：
   // 启动批量探测 + 凭证增删改事件后单点重查（本地文件级检查，开销可忽略）
-  const [credentialPresence, setCredentialPresence] = useState<
-    Record<string, boolean>
-  >({});
+  const [{ credentialPresence, eventPresence }, setPresence] = useState<{
+    credentialPresence: Record<string, boolean>;
+    eventPresence: Record<string, boolean>;
+  }>({ credentialPresence: {}, eventPresence: {} });
   // visibility 监听在挂载时注册一次，用 ref 读取最新 presence 决定是否补探。
   const credentialPresenceRef = useRef(credentialPresence);
   credentialPresenceRef.current = credentialPresence;
@@ -158,7 +159,7 @@ export default function App() {
   //    claude/cursor「其他账号」区）；凭证增删改事件后重查该 provider
   //    （事件源：CredentialsCard 的添加/编辑/删除操作）。
   useEffect(() => {
-    const probe = (providers: readonly string[]) => {
+    const probe = (providers: readonly string[], fromEvent = false) => {
       for (const p of providers) {
         const tracked = RESUME_PRESENCE_PROVIDERS.includes(p);
         const seq = tracked
@@ -179,9 +180,11 @@ export default function App() {
         presence$
           .then((has) => {
             if (tracked && presenceProbeSeqRef.current.get(p) !== seq) return;
-            setCredentialPresence((prev) =>
-              prev[p] === has ? prev : { ...prev, [p]: has }
-            );
+            // Keep the cause with this specific transition, even across batched renders.
+            setPresence(prev => prev.credentialPresence[p] === has ? prev : {
+              credentialPresence: { ...prev.credentialPresence, [p]: has },
+              eventPresence: { ...prev.eventPresence, [p]: fromEvent },
+            });
           })
           .catch(() => {
             // 探测失败视为无凭证（tab 不显示），不阻断启动
@@ -197,7 +200,7 @@ export default function App() {
         provider &&
         PRESENCE_PROVIDERS.includes(provider)
       ) {
-        probe([provider]);
+        probe([provider], true);
       }
     };
     // 窗口隐藏期间在外部终端完成登录或出现新的本机来源不会触发凭证事件，
@@ -442,7 +445,7 @@ export default function App() {
     /* 共享 1s 时钟（内存压降专项 6）：面板各处倒计时不再各自挂定时器，
        全树每秒一次重渲染；窗口 hidden 时暂停（见 nowClock.tsx） */
     <NowProvider>
-    <DataProvider pricing={pricing} credentialPresence={credentialPresence} rangesEnabled={contentMounted} rangesReleased={rangesReleased}>
+    <DataProvider pricing={pricing} credentialPresence={credentialPresence} eventPresence={eventPresence} rangesEnabled={contentMounted} rangesReleased={rangesReleased}>
       <PanelOverlayContext.Provider value={overlayHost}>
       <div className="panel-shell" ref={overlayRef}>
         {contentMounted && (

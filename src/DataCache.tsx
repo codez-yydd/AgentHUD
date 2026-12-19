@@ -1078,10 +1078,11 @@ interface ProviderProps {
   /** 凭证驱动 provider 的「已有凭证」状态（App 层探测；120s 额度轮询
    *  只查 presence 为 true 的 provider，经 ref 读取避免定时器重建） */
   credentialPresence: Record<string, boolean>;
+  eventPresence: Record<string, boolean>;
   children: ReactNode;
 }
 
-export function DataProvider({ pricing, credentialPresence, rangesEnabled, rangesReleased, children }: ProviderProps) {
+export function DataProvider({ pricing, credentialPresence, eventPresence, rangesEnabled, rangesReleased, children }: ProviderProps) {
   // ===== i18n：t 走 ref 镜像读取，避免把 t 列进刷新回调依赖导致
   //      语言切换重建全部定时器 / 触发全范围刷新 =====
   const { t } = useI18n();
@@ -1528,7 +1529,9 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, range
       const cached = providerQuotaRef.current[provider];
       const entries = cached?.entries;
       const tracked = RESUME_PRESENCE_PROVIDERS.includes(provider);
-      const becamePresent = tracked && has && !previous[provider];
+      // The credential event already forced a fresh read, even if it returned
+      // no entries. Only independent discovery needs to refill an empty cache.
+      const becamePresent = tracked && has && !previous[provider] && !eventPresence[provider];
       if (!has && (provider === "gemini" ? entries?.length : entries?.some(e => e.credentialId === "local"))) {
         void refreshProviderQuota(provider, { force: true });
       } else if (
@@ -1548,7 +1551,7 @@ export function DataProvider({ pricing, credentialPresence, rangesEnabled, range
       ])
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [credentialPresence, refreshProviderQuota]);
+  }, [credentialPresence, eventPresence, refreshProviderQuota]);
 
   // 凭证增删改事件 → 失效刷新该 provider（App 层另行处理 visibility 联动）；
   // 额度同步补刷一轮：添加凭证后立即可见查询结果，形成操作闭环。
