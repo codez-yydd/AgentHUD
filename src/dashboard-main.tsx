@@ -61,14 +61,14 @@ function preloadSyncConfig(): Promise<void> {
   });
 }
 
-void preloadSyncConfig().then(() => {
-  ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
-    <React.StrictMode>
-      <I18nProvider>
-        <CurrencyPrefProvider>
-          <DashboardApp />
-        </CurrencyPrefProvider>
-      </I18nProvider>
-    </React.StrictMode>,
-  );
-});
+// 首帧同步配置只影响总览快照。导航壳、直达页面与配置读取并行。
+const syncPreload = preloadSyncConfig();
+ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
+  <React.StrictMode>
+    <I18nProvider>
+      <CurrencyPrefProvider>
+        <DashboardApp syncPreload={syncPreload} />
+      </CurrencyPrefProvider>
+    </I18nProvider>
+  </React.StrictMode>,
+);

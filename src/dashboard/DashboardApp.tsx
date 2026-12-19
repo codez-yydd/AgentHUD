@@ -13,9 +13,9 @@ import { subscribeSyncConfigInvalidated } from "./syncConfig";
  * 同步与设备 / 凭证与账号 / 价格设置 / Agent 与 Skill / 皮肤中心 / 设置 /
  * 关于 十四个页面各自独立取数渲染。
  */
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { useFirstShow } from "../useFirstShow";
-import type { ComponentType } from "react";
+import type { ComponentType, FunctionComponent } from "react";
 import type { MouseEvent as ReactMouseEvent } from "react";
 import { takePendingDashboardPage } from "../api";
 import type { TaskReminder } from "../types";
@@ -58,21 +58,49 @@ import { useRemoteUpdateState } from "./settings/UpdateSection";
 import { useAgentVisibilitySync } from "./agentVisibilitySync";
 import { useTableScrollFade } from "./useTableScrollFade";
 
+// Route imports can finish well before React reveals a suspended tree.
+// Publish the component as soon as it arrives. Keep modules, never mounted pages.
+function dashboardPage<P extends object>(load: () => Promise<FunctionComponent<P>>) {
+  let ready: FunctionComponent<P> | undefined;
+  return function DashboardPage(props: P) {
+    const { t } = useI18n();
+    const [Page, setPage] = useState(() => ready);
+    const [failed, setFailed] = useState(false);
+    useEffect(() => {
+      if (Page || failed) return;
+      let active = true;
+      load().then(component => {
+        ready = component;
+        if (active) setPage(() => component);
+      }, () => {
+        if (active) setFailed(true);
+      });
+      return () => { active = false; };
+    }, [Page, failed]);
+    if (Page) return <Page {...props} />;
+    return <div className="db-page" role="status">
+      {failed ? <button type="button" className="db-btn" onClick={() => setFailed(false)}>
+        {t("summary.loadFailed")} · {t("dashboard.overview.retry")}
+      </button> : t("common.loading")}
+    </div>;
+  };
+}
+
 // 预热只加载导航壳。按入口拆分页面，直达日志或设置时也不启动总览查询。
-const OverviewPage = lazy(() => import("./OverviewPage").then(m => ({ default: m.OverviewPage })));
-const LogsPage = lazy(() => import("./logs/LogsPage").then(m => ({ default: m.LogsPage })));
-const SpeedPage = lazy(() => import("./SpeedPage").then(m => ({ default: m.SpeedPage })));
-const ComparePage = lazy(() => import("./ComparePage").then(m => ({ default: m.ComparePage })));
-const QuotaPage = lazy(() => import("./QuotaPage").then(m => ({ default: m.QuotaPage })));
-const ReportPage = lazy(() => import("./ReportPage").then(m => ({ default: m.ReportPage })));
-const SkinPage = lazy(() => import("./SkinPage").then(m => ({ default: m.SkinPage })));
-const PricingPage = lazy(() => import("./PricingPage").then(m => ({ default: m.PricingPage })));
-const SessionsPage = lazy(() => import("./sessions/SessionsPage").then(m => ({ default: m.SessionsPage })));
-const SyncPage = lazy(() => import("./SyncPage").then(m => ({ default: m.SyncPage })));
-const AccountsPage = lazy(() => import("./AccountsPage").then(m => ({ default: m.AccountsPage })));
-const AgentAssetsPage = lazy(() => import("./AgentAssetsPage").then(m => ({ default: m.AgentAssetsPage })));
-const SettingsPage = lazy(() => import("./SettingsPage").then(m => ({ default: m.SettingsPage })));
-const AboutPage = lazy(() => import("./AboutPage").then(m => ({ default: m.AboutPage })));
+const OverviewPage = dashboardPage(async () => (await import("./OverviewPage")).OverviewPage);
+const LogsPage = dashboardPage(async () => (await import("./logs/LogsPage")).LogsPage);
+const SpeedPage = dashboardPage(async () => (await import("./SpeedPage")).SpeedPage);
+const ComparePage = dashboardPage(async () => (await import("./ComparePage")).ComparePage);
+const QuotaPage = dashboardPage(async () => (await import("./QuotaPage")).QuotaPage);
+const ReportPage = dashboardPage(async () => (await import("./ReportPage")).ReportPage);
+const SkinPage = dashboardPage(async () => (await import("./SkinPage")).SkinPage);
+const PricingPage = dashboardPage(async () => (await import("./PricingPage")).PricingPage);
+const SessionsPage = dashboardPage(async () => (await import("./sessions/SessionsPage")).SessionsPage);
+const SyncPage = dashboardPage(async () => (await import("./SyncPage")).SyncPage);
+const AccountsPage = dashboardPage(async () => (await import("./AccountsPage")).AccountsPage);
+const AgentAssetsPage = dashboardPage(async () => (await import("./AgentAssetsPage")).AgentAssetsPage);
+const SettingsPage = dashboardPage(async () => (await import("./SettingsPage")).SettingsPage);
+const AboutPage = dashboardPage(async () => (await import("./AboutPage")).AboutPage);
 
 /** 主区视图（新增页面时在此扩展） */
 type View =
@@ -286,7 +314,13 @@ function SidebarShellTop() {
   );
 }
 
-export function DashboardApp() {
+export function DashboardApp({ syncPreload }: { syncPreload: Promise<void> }) {
+  const [syncReady, setSyncReady] = useState(false);
+  useEffect(() => {
+    let active = true;
+    void syncPreload.then(() => { if (active) setSyncReady(true); });
+    return () => { active = false; };
+  }, [syncPreload]);
   useEffect(() => subscribeSyncConfigInvalidated(() => {}), []);
 
   const { locale, setLocale, t } = useI18n();
@@ -458,7 +492,8 @@ export function DashboardApp() {
           {navigationReady && (
             <Suspense fallback={<div role="status" className="db-page">{t("common.loading")}</div>}>
               {view === "overview" ? (
-                <OverviewPage agentVisibility={agentVisibility} />
+                syncReady ? <OverviewPage agentVisibility={agentVisibility} /> :
+                  <div className="db-page" role="status">{t("common.loading")}</div>
               ) : view === "logs" ? (
                 <LogsPage />
               ) : view === "sessions" ? (

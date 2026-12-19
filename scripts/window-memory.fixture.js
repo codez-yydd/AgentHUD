@@ -3458,9 +3458,17 @@ async function run() {
   const shell = document.querySelector(dashboard ? ".db-main" : ".panel-shell");
   assert(shell && !shell.textContent.trim() && !ranges.length, "Hidden window loaded content");
   show(true);
-  await pause(1100);
   if (dashboard) {
-    assert(shell.textContent.length > 20 && !ranges.length, "Direct navigation loaded overview");
+    // The bundled fixture has no chunk transport delay. A completed import
+    // should render without the extra suspense reveal delay.
+    await pause(150);
+    assert(shell.querySelector(".db-set-page") && !ranges.length, "Cold navigation delayed or loaded overview");
+    await emit("zbar://dashboard-navigate", "about");
+    await pause(150);
+    assert(shell.querySelector(".db-about-page"), "First page switch delayed");
+    await emit("zbar://dashboard-navigate", "settings");
+    await pause(150);
+    assert(shell.querySelector(".db-set-page") && !ranges.length, "Returning to a loaded page failed");
     await emit("zbar://dashboard-navigate", "overview");
     await pause(2000);
     assert(ranges.length === 1, "Expected one overview request");
@@ -3477,6 +3485,7 @@ async function run() {
     await checkDashboardDeepSeekDiscovery(shell);
     await checkDashboardResumeProviders(shell);
   } else {
+    await pause(1100);
     assert(shell.querySelector(".p-tabs") && ranges.length === 1, "Unexpected first request count");
     show(false);
     await pause(5000);
