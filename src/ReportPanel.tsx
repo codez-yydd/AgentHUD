@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -1232,6 +1233,9 @@ export function ReportContent({
   const syncEnabled = isRemoteSyncUsable(syncConfig);
   const [remoteDegraded, setRemoteDegraded] = useState(false);
   const loadReqId = useRef(0);
+  const rangePending = useRef(false);
+  // 同一轮本机导入内，切回相同来源复用对比查询（含在途请求）。
+  const comparisons = useRef(new Map<string, Promise<CacheHitComparison>>());
   const [retryAction, setRetryAction] = useState<{ reqId: number; run: UsageRetry } | null>(null);
   const retryFailed = retryAction?.reqId === loadReqId.current ? retryAction.run : undefined;
   const [retryResults, setRetryResults] = useState<{ reqId: number; results: RetryResults<ReportAgentSourceId> }>();
@@ -1315,6 +1319,8 @@ export function ReportContent({
   }, []);
 
   const load = useCallback(async () => {
+    rangePending.current = false;
+    comparisons.current.clear();
     const reqId = ++loadReqId.current;
     setRetryResults(undefined);
     setRetryAction(null);
@@ -1751,8 +1757,20 @@ export function ReportContent({
     // Pricing and sync settings arrive independently. Start one 90-day import
     // after local pricing is ready; each load re-reads sync config itself.
     if (loadedPricing == null) return;
-    void load();
-    return () => { loadReqId.current++; };
+    // 快速切换日期只查询最终范围。首次进入、刷新与身份变更立即加载。
+    const request = loadReqId.current;
+    let timer: number | undefined;
+    if (rangePending.current) {
+      timer = window.setTimeout(() => {
+        if (request === loadReqId.current) void load();
+      }, 120);
+    } else {
+      void load();
+    }
+    return () => {
+      window.clearTimeout(timer);
+      loadReqId.current++;
+    };
   }, [load, loadedPricing]);
 
   // 两期缓存对比在当前本地导入完成（localLoading=false）之后才读派生库，
@@ -1774,13 +1792,22 @@ export function ReportContent({
       loading: true,
       error: false,
     });
-    fetchReportCacheComparison({
-      from_ms: comparisonPeriod.currentFromMs,
-      to_ms: comparisonPeriod.currentToMs,
-      prev_from_ms: comparisonPeriod.previousFromMs,
-      prev_to_ms: comparisonPeriod.previousToMs,
-      sources: allowedComparisonSources,
-    })
+    const cache = comparisons.current;
+    let query = cache.get(cacheComparisonKey);
+    if (!query) {
+      query = fetchReportCacheComparison({
+        from_ms: comparisonPeriod.currentFromMs,
+        to_ms: comparisonPeriod.currentToMs,
+        prev_from_ms: comparisonPeriod.previousFromMs,
+        prev_to_ms: comparisonPeriod.previousToMs,
+        sources: allowedComparisonSources,
+      });
+      cache.set(cacheComparisonKey, query);
+      query.catch(() => {
+        if (cache.get(cacheComparisonKey) === query) cache.delete(cacheComparisonKey);
+      });
+    }
+    query
       .then((data) => {
         if (!cancelled) {
           setCacheComparisonState({
@@ -2004,71 +2031,42 @@ export function ReportContent({
   const heat = useMemo(() => {
     if (!report) return null;
     const columns = buildHeatColumns(report.from_ms, report.to_ms);
-    for (const column of columns) {
-      for (const cell of column.cells) {
-        if (!cell) continue;
-        const totals = dailyMap.get(cell.key);
-        cell.tokens = totals?.tokens ?? 0;
-        cell.requests = totals?.requests ?? 0;
-      }
-    }
-    // 每周粒度按 ISO 周（列）聚合列内求和
+    const cum = new Map<string, { tokens: number; requests: number }>();
+    let accTokens = 0;
+    let accRequests = 0;
+    let dayMax = 0;
+    let weekMax = 0;
+    let cumMax = 0;
     const weekly = columns.map((column) => {
       let tokens = 0;
       let requests = 0;
       let firstDayMs = 0;
       for (const cell of column.cells) {
         if (!cell) continue;
+        const totals = dailyMap.get(cell.key);
+        cell.tokens = totals?.tokens ?? 0;
+        cell.requests = totals?.requests ?? 0;
+        if (!firstDayMs) firstDayMs = cell.dayMs;
         tokens += cell.tokens;
         requests += cell.requests;
-        if (!firstDayMs) firstDayMs = cell.dayMs;
-      }
-      return { startMs: column.startMs, tokens, requests, firstDayMs };
-    });
-    // 累计粒度：每格 = 所选范围起始到该日的累计总量（单调递增）
-    const cum = new Map<string, { tokens: number; requests: number }>();
-    let accTokens = 0;
-    let accRequests = 0;
-    for (const column of columns) {
-      for (const cell of column.cells) {
-        if (!cell) continue;
         accTokens += cell.tokens;
         accRequests += cell.requests;
         cum.set(cell.key, { tokens: accTokens, requests: accRequests });
+        dayMax = Math.max(dayMax, cell.tokens);
+        cumMax = Math.max(cumMax, accTokens);
       }
-    }
-    const dayValues: number[] = [];
-    const weekValues: number[] = [];
-    const cumValues: number[] = [];
-    for (const column of columns) {
-      let weekTokens = 0;
-      for (const cell of column.cells) {
-        if (!cell) continue;
-        if (cell.tokens > 0) dayValues.push(cell.tokens);
-        weekTokens += cell.tokens;
-        const cumulative = cum.get(cell.key);
-        if (cumulative && cumulative.tokens > 0) cumValues.push(cumulative.tokens);
-      }
-      if (weekTokens > 0) weekValues.push(weekTokens);
-    }
-    // 相对峰值分档：max 取当前粒度的峰值（每日=单日、每周=单周、累计=累计值）
-    const max =
-      heatGranularity === "week"
-        ? Math.max(0, ...weekValues)
-        : heatGranularity === "cum"
-          ? Math.max(0, ...cumValues)
-          : Math.max(0, ...dayValues);
-    return { columns, weekly, cum, max, hasData: dayValues.length > 0 };
-  }, [dailyMap, heatGranularity, report]);
+      weekMax = Math.max(weekMax, tokens);
+      return { startMs: column.startMs, tokens, requests, firstDayMs };
+    });
+    return { columns, weekly, cum, max: { day: dayMax, week: weekMax, cum: cumMax }, hasData: dayMax > 0 };
+  }, [dailyMap, report]);
   const heatHasData = !!heat?.hasData;
 
   // 月份轴标签：月首列间隔不足 2 列时跳过防文字重叠
   // （列宽 14px < 标签宽），自然月距 4-5 周时首尾标签不受影响
-  const monthLabels: (string | null)[] = (() => {
-    const shown: (string | null)[] = heat
-      ? heat.columns.map(() => null)
-      : [];
-    if (!heat) return shown;
+  const heatGrid = useMemo(() => {
+    if (!heat?.hasData) return null;
+    const monthLabels: (string | null)[] = heat.columns.map(() => null);
     let lastShown = -3;
     heat.columns.forEach((_column, ci) => {
       const firstMs = heat.weekly[ci].firstDayMs;
@@ -2077,12 +2075,77 @@ export function ReportContent({
       const prevFirstMs = ci > 0 ? heat.weekly[ci - 1].firstDayMs : 0;
       const prevMonth = prevFirstMs ? new Date(prevFirstMs).getMonth() : -1;
       if (month !== prevMonth && ci - lastShown >= 2) {
-        shown[ci] = monthShortLabel(month, locale);
+        monthLabels[ci] = monthShortLabel(month, locale);
         lastShown = ci;
       }
     });
-    return shown;
-  })();
+    return (
+      <div className="w-max pr-2">
+        {/* 14px 小方格细密网格（53 列 ≈ 900px，初始视口
+            停在今天） */}
+        <div className="flex gap-[3px]">
+          {heat.columns.map((column, ci) => (
+            <div
+              key={column.startMs}
+              className="w-[14px] flex flex-col gap-[3px]"
+            >
+              {column.cells.map((cell, ri) => {
+                if (!cell) {
+                  return (
+                    <div
+                      key={ri}
+                      className="w-[14px] h-[14px]"
+                    />
+                  );
+                }
+                // 每周=列内合计统一分档；累计=一年窗口起始到该日的累计值
+                const weekly = heatGranularity === "week";
+                const view = weekly
+                  ? heat.weekly[ci]
+                  : heatGranularity === "cum"
+                    ? heat.cum.get(cell.key)!
+                    : cell;
+                const line1 = weekly
+                  ? t("report.heat.tooltipWeek", {
+                      date: formatHeatDate(
+                        heat.weekly[ci].firstDayMs,
+                        locale
+                      ),
+                    })
+                  : heatGranularity === "cum"
+                    ? t("report.heat.tooltipCum", {
+                        date: formatHeatDate(cell.dayMs, locale),
+                      })
+                    : formatHeatDate(cell.dayMs, locale);
+                return (
+                  <HeatCell
+                    key={cell.key}
+                    level={heatLevel(view.tokens, heat.max[heatGranularity])}
+                    tokens={view.tokens}
+                    requests={view.requests}
+                    line1={line1}
+                    rowIndex={ri}
+                    scrollElRef={heatScrollRef}
+                  />
+                );
+              })}
+            </div>
+          ))}
+        </div>
+        {/* 底部月份轴：随列横向滚动，标签锚在月份首列内左侧 */}
+        <div className="flex gap-[3px] mt-1">
+          {heat.columns.map((column, ci) => (
+            <div
+              key={column.startMs}
+              className="w-[14px] text-[8px] num report-dim whitespace-nowrap text-left"
+            >
+              {monthLabels[ci] ?? ""}
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }, [heat, heatGranularity, locale, t]);
 
   // 热力图横向滚动：挂载/数据就绪（含缓存秒显）/粒度切换后默认停在最右端
   // （今天），并按位置同步两侧遮罩；后台刷新不改变 hasData 时不打断用户
@@ -2240,13 +2303,11 @@ export function ReportContent({
   // 按可见系列展开每日分组数据（勾选图例即时重算，不发请求）
   const trend = useMemo(() => {
     const visible = trendSeries.filter((s) => !hiddenSeries.has(s.key));
-    const visibleKeys = new Set(visible.map((s) => s.key));
     const groups: TrendGroup[] = trendDays.map((dayMs) => {
       const dayMap = modelDaily.perDay.get(localDateStr(dayMs));
       const values: Record<string, number> = {};
       let total = 0;
-      for (const s of trendSeries) {
-        if (!visibleKeys.has(s.key)) continue;
+      for (const s of visible) {
         let value = 0;
         if (s.key === "__other__") {
           if (dayMap) {
@@ -2278,6 +2339,7 @@ export function ReportContent({
       costCny: number;
       costUsd: number;
     }[] = [];
+    if (!shareOpen) return out;
     for (const [key, totals] of dailyMap) {
       const dayMs = parseLocalDate(key);
       if (Number.isFinite(dayMs)) {
@@ -2291,7 +2353,7 @@ export function ReportContent({
       }
     }
     return out.sort((a, b) => a.dayMs - b.dayMs);
-  }, [dailyMap]);
+  }, [dailyMap, shareOpen]);
 
   const toggleSeries = (key: string) => {
     setHiddenSeries((previous) => {
@@ -2317,7 +2379,7 @@ export function ReportContent({
   );
   const selectedAgentName =
     agentScope === "all" ? undefined : REPORT_SOURCE_REGISTRY[agentScope].label;
-  const scopedReport = useMemo(() => {
+  const exportReport = () => {
     if (!report) return null;
     const warnings = exportWarning ? [...report.warnings, exportWarning] : report.warnings;
     if (agentScope === "all") return exportWarning ? { ...report, warnings } : report;
@@ -2332,7 +2394,7 @@ export function ReportContent({
         report.to_ms
       ),
     };
-  }, [report, agentScope, filteredAgents, exportWarning]);
+  };
 
   /** 切换范围：同步使旧请求失效、清空旧范围数据并阻止旧分享/导出残留，
    *  再按新范围读取本机阶段缓存（若存在）并交给 load effect 直接查询。 */
@@ -2353,6 +2415,7 @@ export function ReportContent({
       return;
     }
     loadReqId.current++;
+    rangePending.current = true;
     setReportRange(nextRange);
     setCustomRange(nextCustom);
     setStale(false);
@@ -2385,11 +2448,8 @@ export function ReportContent({
     }
   };
 
-  // 导出 Markdown（useMemo：不随无关渲染重复生成全文；当前已加载范围）
-  const markdown = useMemo(
-    () => localLoading || syncing ? "" : buildMarkdown(scopedReport, currency, pricing, t, locale),
-    [localLoading, syncing, scopedReport, currency, pricing, t, locale]
-  );
+  // 点击时再合并筛选后的趋势并生成正文，时间戳取实际导出时刻。
+  const markdown = () => buildMarkdown(exportReport(), currency, pricing, t, locale);
   // 文件名拼入实际数据范围（以已加载 report 为准；加载中退当前所选范围）
   const rangeFromMs = report?.from_ms ?? resolvedReportRange.fromMs;
   const rangeToMs = report?.to_ms ?? resolvedReportRange.toMs;
@@ -2398,7 +2458,7 @@ export function ReportContent({
 
   const handleCopy = async () => {
     try {
-      await writeText(markdown);
+      await writeText(markdown());
       setDoneFlash(t("report.copied"));
       setTimeout(() => setDoneFlash(null), 1800);
     } catch (e) {
@@ -2409,7 +2469,7 @@ export function ReportContent({
   const handleSave = async () => {
     setError(null);
     try {
-      await saveReport(markdown, filename);
+      await saveReport(markdown(), filename);
       setDoneFlash(t("report.savedOpened"));
       setTimeout(() => setDoneFlash(null), 1800);
     } catch (e) {
@@ -2520,6 +2580,7 @@ export function ReportContent({
                 setStale(false);
                 setError(null);
                 setRemoteDegraded(false);
+                rangePending.current = false;
                 setDeviceFilter(next);
               }}
             />
@@ -2890,70 +2951,7 @@ export function ReportContent({
                       className="hide-scrollbar overflow-x-auto"
                       onScroll={updateHeatScroll}
                     >
-                      <div className="w-max pr-2">
-                        {/* 14px 小方格细密网格（53 列 ≈ 900px，初始视口
-                            停在今天） */}
-                        <div className="flex gap-[3px]">
-                          {heat.columns.map((column, ci) => (
-                            <div
-                              key={column.startMs}
-                              className="w-[14px] flex flex-col gap-[3px]"
-                            >
-                              {column.cells.map((cell, ri) => {
-                                if (!cell) {
-                                  return (
-                                    <div
-                                      key={ri}
-                                      className="w-[14px] h-[14px]"
-                                    />
-                                  );
-                                }
-                                // 每周=列内合计统一分档；累计=一年窗口起始到该日的累计值
-                                const weekly = heatGranularity === "week";
-                                const view = weekly
-                                  ? heat.weekly[ci]
-                                  : heatGranularity === "cum"
-                                    ? heat.cum.get(cell.key)!
-                                    : cell;
-                                const line1 = weekly
-                                  ? t("report.heat.tooltipWeek", {
-                                      date: formatHeatDate(
-                                        heat.weekly[ci].firstDayMs,
-                                        locale
-                                      ),
-                                    })
-                                  : heatGranularity === "cum"
-                                    ? t("report.heat.tooltipCum", {
-                                        date: formatHeatDate(cell.dayMs, locale),
-                                      })
-                                    : formatHeatDate(cell.dayMs, locale);
-                                return (
-                                  <HeatCell
-                                    key={cell.key}
-                                    level={heatLevel(view.tokens, heat.max)}
-                                    tokens={view.tokens}
-                                    requests={view.requests}
-                                    line1={line1}
-                                    rowIndex={ri}
-                                    scrollElRef={heatScrollRef}
-                                  />
-                                );
-                              })}
-                            </div>
-                          ))}
-                        </div>
-                        {/* 底部月份轴：随列横向滚动，标签锚在月份首列内左侧 */}
-                        <div className="flex gap-[3px] mt-1">
-                          {heat.columns.map((column, ci) => (
-                            <div
-                              key={column.startMs}
-                              className="w-[14px] text-[8px] num report-dim whitespace-nowrap text-left"
-                            >
-                              {monthLabels[ci] ?? ""}
-                            </div>
-                          ))}
-                        </div>
-                      </div>
+                      {heatGrid}
                     </div>
                     {/* 两侧渐隐遮罩：仅对应方向仍有可滚动内容时显示 */}
                     {heatCanLeft && (
@@ -3090,18 +3088,18 @@ export function ReportContent({
       </PageBody>
 
       {/* 生成分享卡片弹层：复用报告页已加载数据（不再自行拉取数据源） */}
-      {shareOpen && report && scopedReport && (
+      {shareOpen && report && (
         <ShareCardModal
           onClose={() => setShareOpen(false)}
           pricing={pricing}
           report={{
-            warnings: scopedReport.warnings,
+            warnings: exportWarning ? [...report.warnings, exportWarning] : report.warnings,
             fromMs: report.from_ms,
             toMs: report.to_ms,
             bucket: report.bucket,
             fxRate: report.fxRate,
             currency,
-            agents: scopedReport.agents,
+            agents: filteredAgents,
             daily: dailySeries,
           }}
         />
@@ -3253,7 +3251,7 @@ function HeatCell({
 
 /** 用量趋势分组柱状图：按天分组、每天并列多柱（每系列一柱），纯 CSS 实现。
  *  X 轴日期标签用 M/D 短格式（7 日逐日标，30 日隔约 5 日，首中尾恒显）。 */
-function TrendGroupChart({
+const TrendGroupChart = memo(function TrendGroupChart({
   groups,
   series,
   maxValue,
@@ -3356,7 +3354,7 @@ function TrendGroupChart({
       </div>
     </div>
   );
-}
+});
 
 /** 报告范围内按模型切片聚合的 TOP 行（导出 Markdown 与分享卡共用；
  *  agents.trend 为查询口径，可能大于报告范围，必须逐点切片）。
