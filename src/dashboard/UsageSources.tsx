@@ -3,7 +3,7 @@ import { openMainWindow, saveReport } from "../api";
 import { useI18n } from "../i18n";
 import {
   auditMarkdown, auditSummaryText, deviceAuditBatch, evidenceCount, evidenceDelta, evidenceText, summarizeAudits, splitUsage,
-  type AuditRecord, type EvidenceRow, type UsageCount,
+  type AuditCache, type AuditRecord, type EvidenceRow, type UsageCount,
 } from "../usageEvidence";
 import "./usageSources.css";
 
@@ -39,6 +39,8 @@ export function UsageSources(props: Props) {
   const [batch, setBatch] = useState("");
   const summary = summarizeAudits(rows, audits);
   const { sources, issues } = summary;
+  const allQueries = sources.flatMap(item =>
+    item.split ? [{ target: item.source, expected: item.split.cloud }] : []);
   const aggregate = audits.get("");
   const rechecks: { target?: string; expected: UsageCount }[] = issues.flatMap(item =>
     item.retry && item.split ? [{ target: item.source, expected: item.split.cloud }] : []);
@@ -46,6 +48,7 @@ export function UsageSources(props: Props) {
     rechecks.push({ expected: split.cloud });
   }
   const generation = useRef(0);
+  const cache = useRef<AuditCache>(new Map());
   useEffect(() => () => { generation.current++; }, []);
   const save = async () => {
     if (saveState === "saving" || checking !== undefined) return;
@@ -66,7 +69,7 @@ export function UsageSources(props: Props) {
     setChecking(undefined);
     setBatch("");
   };
-  const check = async (queries: { target?: string; expected: UsageCount }[]) => {
+  const check = async (queries: { target?: string; expected: UsageCount }[], fresh = true) => {
     if (!props.identity || checking !== undefined || !queries.length) return;
     const id = ++generation.current;
     const current = () => id === generation.current;
@@ -74,7 +77,7 @@ export function UsageSources(props: Props) {
     // Keep previous records until their replacements arrive. Cancellation
     // and early failure must not erase results for untouched sources.
     // Keep checks sequential. Stop on the first invalid scope or network error.
-    const audit = deviceAuditBatch();
+    const audit = deviceAuditBatch(undefined, cache.current, fresh);
     for (const [index, { target, expected }] of queries.entries()) {
       const key = target ?? "";
       setChecking(key);
@@ -82,7 +85,7 @@ export function UsageSources(props: Props) {
       try {
         const result = await audit({ from, to, source: target, expected, identity: props.identity }, current);
         if (!current()) return;
-        const checkedAt = Date.now();
+        const checkedAt = result.cachedAt ?? Date.now();
         setAudits(previous => new Map(previous).set(key, { result, checkedAt }));
       } catch {
         if (!current()) return;
@@ -107,7 +110,8 @@ export function UsageSources(props: Props) {
         {loading ? text.cancel : action}
       </button>
       {loading && <span role="status" className="ml-2">{text.checking}</span>}
-      {record && <small>{text.checkedAt} · {new Date(record.checkedAt).toLocaleString(locale)}</small>}
+      {record && <small>{result && result !== "error" && result.cachedAt ? text.reused : text.checkedAt}
+        {" · "}{new Date(record.checkedAt).toLocaleString(locale)}</small>}
       {result === "error" ? <p role="status">{text.changed}</p> : result && (
         result.devices ? <>
           <strong role="status">{text.match} · {text.contributors} · {result.devices.length}</strong>
@@ -167,12 +171,14 @@ export function UsageSources(props: Props) {
       {!!sources.length && !source && <div className="db-usage-breakdown">
         <header>
           <strong>{text.breakdown}</strong>
-          {props.identity && scope === "all" && to > from && sources.filter(row => row.split).length > 1 &&
+          {props.identity && scope === "all" && to > from && allQueries.length > 1 && <span>
             <button type="button" disabled={checking !== undefined && !batch}
-              onClick={() => batch ? cancel() : void check(sources.flatMap(item =>
-                item.split ? [{ target: item.source, expected: item.split.cloud }] : []))}>
+              onClick={() => batch ? cancel() : void check(allQueries, false)}>
               {batch ? text.cancel + " · " + batch : text.checkSources}
-            </button>}
+            </button>
+            {checking === undefined && audits.size > 0 &&
+              <button type="button" onClick={() => void check(allQueries)}>{text.forceCheck}</button>}
+          </span>}
         </header>
         {onlyIssues && !issues.length && !checking && <p>{text.noIssues}</p>}
         {sources.filter(item => !onlyIssues || item.issue || item.source === checking).map(item => <section key={item.source}>

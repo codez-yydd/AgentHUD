@@ -82,6 +82,61 @@ try {
     await audit(query, () => true);
     await audit(query, () => true);
     assert.equal(lists, 1);
+    {
+      const year = 365 * 86400000;
+      const wide = { ...query, from: 0, to: 3 * year + 1, expected: count(400, 16) };
+      const cache = new Map();
+      let active = 0, peak = 0, revision = 0, sync = 1;
+      const calls = [];
+      const mock = {
+        getSyncConfig: async () => ({ ...config, last_sync_at: sync }),
+        listRemoteDevices: async () => (await api.listRemoteDevices()).map(d => ({ ...d, record_count: revision })),
+        remoteUsage: async (from, to, bucket, opts) => {
+          calls.push([opts.devices, from, to]);
+          peak = Math.max(peak, ++active);
+          await new Promise(resolve => setImmediate(resolve));
+          active--;
+          return api.remoteUsage(from, to, bucket, opts);
+        },
+      };
+      const current = () => true;
+      const run = (fresh = false) => deviceAuditBatch(mock, cache, fresh);
+      const batch = run();
+      const [first, duplicate] = await Promise.all([batch(wide, current), batch(wide, current)]);
+      assert.deepEqual(first.actual, wide.expected);
+      assert.deepEqual(first, duplicate);
+      assert.equal(peak, 3);
+      assert.equal(calls.length, 12);
+      assert.deepEqual(calls.slice(0, 4).map(row => row.slice(1)),
+        [[0, year], [year, 2 * year], [2 * year, 3 * year], [3 * year, wide.to]]);
+      const hit = await run()(wide, current);
+      assert.ok(hit.cachedAt);
+      assert.equal(calls.length, 12);
+      assert.equal((await run(true)(wide, current)).cachedAt, undefined);
+      assert.equal(calls.length, 24);
+      revision++;
+      assert.equal((await run()(wide, current)).cachedAt, undefined);
+      sync++;
+      assert.equal((await run()(wide, current)).cachedAt, undefined);
+      assert.equal(calls.length, 48);
+      for (const entry of cache.values()) entry.checkedAt -= 30001;
+      assert.equal((await run()(wide, current)).cachedAt, undefined);
+      const mismatch = { ...wide, expected: count(401, 16) };
+      assert.equal((await run()(mismatch, current)).devices, null);
+      assert.equal((await run()(mismatch, current)).cachedAt, undefined);
+      assert.equal(calls.length, 84);
+      let live = true;
+      const cancelled = run(true)(wide, () => live);
+      queueMicrotask(() => { live = false; });
+      await assert.rejects(cancelled);
+      assert.equal(calls.length, 84);
+      const changed = deviceAuditBatch({ ...mock, remoteUsage: async (...args) => {
+        sync++;
+        return mock.remoteUsage(...args);
+      } }, cache, true);
+      await assert.rejects(changed(wide, current));
+      assert.equal(cache.size, 0);
+    }
     const sources = sourceBreakdown([
       { ...partial, source: "codex", label: "Codex" },
       { ...partial, source: "claude", label: "Claude", pending: null },

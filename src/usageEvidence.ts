@@ -37,6 +37,7 @@ export function splitUsage(total: UsageCount, rows: EvidenceRow[]) {
 
 export type DeviceUsage = { name: string; local: boolean; usage: UsageCount; lastSeen?: number };
 export type DeviceAudit = {
+  cachedAt?: number;
   actual: UsageCount;
   delta: UsageCount;
   devices: DeviceUsage[] | null;
@@ -77,16 +78,36 @@ export function sourceBreakdown(rows: EvidenceRow[]) {
 
 // Reuse one device list only within a single user-initiated batch. Each
 // source still checks its identity and exact time window independently.
-export function deviceAuditBatch(api = { getSyncConfig, listRemoteDevices, remoteUsage }) {
+export type AuditCache = Map<string, { checkedAt: number; result: DeviceAudit }>;
+const auditWindow = 365 * 86400000;
+const auditTtl = 30_000;
+
+export function deviceAuditBatch(api = { getSyncConfig, listRemoteDevices, remoteUsage },
+  cache: AuditCache = new Map(), fresh = false) {
   let devices: ReturnType<typeof listRemoteDevices> | undefined;
   const scoped = { ...api, listRemoteDevices: () => devices ??= api.listRemoteDevices() };
-  return (query: DeviceQuery, current: () => boolean) => auditDeviceUsage(query, current, scoped);
+  const pending = new Map<string, Promise<DeviceAudit>>();
+  return (query: DeviceQuery, current: () => boolean) => {
+    if (!current()) return Promise.reject(new Error("Expired scope"));
+    const key = JSON.stringify([query.identity, query.from, query.to, query.source, query.expected.tokens, query.expected.requests]);
+    let task = pending.get(key);
+    if (!task) {
+      task = auditDeviceUsage(query, current, scoped, { cache, key, fresh })
+        .finally(() => pending.delete(key));
+      pending.set(key, task);
+    }
+    return task.then(result => {
+      if (!current()) throw Error("Expired scope");
+      return result;
+    });
+  };
 }
 
 // Device record_count is lifetime data. Only count contributors after their
 // aggregates reproduce both numbers in the exact cloud slice being displayed.
 export async function auditDeviceUsage(query: DeviceQuery, current: () => boolean,
-  api = { getSyncConfig, listRemoteDevices, remoteUsage }): Promise<DeviceAudit> {
+  api = { getSyncConfig, listRemoteDevices, remoteUsage },
+  batch?: { cache: AuditCache; key: string; fresh: boolean }): Promise<DeviceAudit> {
   if (!current() || !validCount(query.expected)) throw Error("Invalid usage scope");
   const config = await api.getSyncConfig();
   const identity = remoteDeviceListIdentity(config);
@@ -94,42 +115,82 @@ export async function auditDeviceUsage(query: DeviceQuery, current: () => boolea
       !config.device_id?.trim() || !valid(query.from) ||
       !valid(query.to) || query.to <= query.from) throw Error("Invalid usage scope");
   const devices = await api.listRemoteDevices();
-  if (!current() || identity !== remoteDeviceListIdentity(await api.getSyncConfig()) || !current()) {
+  const sameScope = async () => {
+    if (!current()) return false;
+    const latest = await api.getSyncConfig();
+    return current() && identity === remoteDeviceListIdentity(latest) && config.last_sync_at === latest.last_sync_at;
+  };
+  if (!await sameScope()) {
     throw Error("Device list changed");
   }
   const ids = new Set<string>();
-  const rows: DeviceUsage[] = [];
-  const sum = zero();
   for (const device of devices) {
     const id = device.device_id;
     if (!id || id.trim() !== id || id.includes(",") || ids.has(id)) throw Error("Invalid device");
     ids.add(id);
-    const usage = zero();
-    for (let from = query.from; from < query.to;) {
+  }
+  // Component-local only. A changed device, sync cursor or snapshot invalidates reuse.
+  const cacheKey = batch && JSON.stringify([identity, config.last_sync_at, devices, batch.key]);
+  if (batch && cacheKey) {
+    const now = Date.now();
+    for (const [key, entry] of batch.cache) {
+      if (now < entry.checkedAt || now - entry.checkedAt >= auditTtl) batch.cache.delete(key);
+    }
+    const hit = batch.cache.get(cacheKey);
+    if (hit && !batch.fresh) return { ...hit.result, cachedAt: hit.checkedAt };
+    batch.cache.delete(cacheKey);
+  }
+
+  // Allocate counters per device, not per time slice. Workers share one
+  // cursor, so even a single device with many years of history can overlap reads.
+  const totals = devices.map(zero);
+  const windows = Math.ceil((query.to - query.from) / auditWindow);
+  const jobs = windows * devices.length;
+  let cursor = 0;
+  let stopped = false;
+  const worker = async () => {
+    while (!stopped && cursor < jobs) {
       if (!current()) throw Error("Expired scope");
-      const to = Math.min(from + 365 * 86400000, query.to);
-      const part = await api.remoteUsage(from, to, "day", { source: query.source, devices: id });
+      const index = cursor++;
+      const device = Math.floor(index / windows);
+      const from = query.from + (index % windows) * auditWindow;
+      const to = Math.min(from + auditWindow, query.to);
+      const part = await api.remoteUsage(from, to, "day", { source: query.source, devices: devices[device].device_id });
+      if (stopped || !current()) throw Error("Expired scope");
       const count = { tokens: part.overall.total_tokens, requests: part.overall.requests };
       if (part.from_ms !== from || part.to_ms !== to || part.overall.incomplete || !validCount(count)) {
         throw Error("Incomplete device total");
       }
-      add(usage, count);
-      if (!validCount(usage)) throw Error("Invalid device total");
-      from = to;
+      add(totals[device], count);
+      if (!validCount(totals[device])) throw Error("Invalid device total");
     }
+  };
+  try {
+    await Promise.all(Array.from({ length: Math.min(batch ? 3 : 1, jobs) }, worker));
+  } finally {
+    stopped = true;
+  }
+  const rows: DeviceUsage[] = [];
+  const sum = zero();
+  for (const [index, device] of devices.entries()) {
+    const usage = totals[index];
     if (usage.requests || usage.tokens) {
-      rows.push({ name: device.device_name, local: id === config.device_id, usage,
+      rows.push({ name: device.device_name, local: device.device_id === config.device_id, usage,
         lastSeen: device.last_seen_at ?? undefined });
       add(sum, usage);
     }
   }
-  if (!current() || !validCount(sum) ||
-      identity !== remoteDeviceListIdentity(await api.getSyncConfig()) || !current()) {
+  if (!validCount(sum) || !await sameScope()) {
     throw Error("Device totals changed");
   }
   const delta = minus(sum, query.expected);
-  return { actual: sum, delta, devices: delta.tokens || delta.requests ? null :
+  const result = { actual: sum, delta, devices: delta.tokens || delta.requests ? null :
     rows.sort((a, b) => b.usage.tokens - a.usage.tokens) };
+  if (batch && cacheKey && result.devices) {
+    if (batch.cache.size >= 16) batch.cache.delete(batch.cache.keys().next().value!);
+    batch.cache.set(cacheKey, { checkedAt: Date.now(), result });
+  }
+  return result;
 }
 
 export async function checkDeviceUsage(query: DeviceQuery, current: () => boolean,
@@ -141,6 +202,7 @@ export async function checkDeviceUsage(query: DeviceQuery, current: () => boolea
 
 export const evidenceText = {
   zh: {
+    reused: "复用上次一致结果", forceCheck: "全部重新核对",
     auditTitle: "跨设备用量核对报告", aggregate: "全部来源合计", unchecked: "未核对", checkError: "核对失败",
     onlyIssues: "仅看异常", showAll: "显示全部", recheck: "复核异常项", noIssues: "当前没有异常项",
     exportAudit: "导出核对报告", saving: "正在保存…", saved: "报告已保存", saveError: "保存失败，请重试",
@@ -160,6 +222,7 @@ export const evidenceText = {
     fallback: "本机独有来源或云端查询失败时采用的本机记录。", disabled: "当前仅统计本机。",
   },
   en: {
+    reused: "Reused verified result", forceCheck: "Check all again",
     auditTitle: "Cross-device usage audit", aggregate: "All sources combined", unchecked: "Unchecked", checkError: "Check failed",
     onlyIssues: "Issues only", showAll: "Show all", recheck: "Recheck issues", noIssues: "No issues found",
     exportAudit: "Export audit", saving: "Saving…", saved: "Report saved", saveError: "Save failed. Try again.",
