@@ -7,7 +7,7 @@
  *    不随页头范围缩水，范围切换只重新切片折线；该窗口也是自定义区间的可选
  *    最早日期（更早没有额度数据，页面侧限制）；
  *  - 分级加载（页面不再整页转圈）：
- *      ① 本地额度快照 + 本地 Token 就绪即发布——矩阵卡与趋势卡先出本机部分
+ *      ① 本地额度快照就绪即发布，不等待 Token——矩阵卡与趋势卡先出本机部分
  *         （本地 Token 一次取回全部预设档窗口 + 当前自定义区间）；
  *      ② 远端快照 / 远端 Agent 快照到达后补全矩阵与趋势；
  *      ③ Token 对比卡的远端部分按窗口懒取——首载只取当前选中窗口的
@@ -15,7 +15,7 @@
  *         已有窗口不重取；
  *    各卡据此展示独立骨架，页面级 loading 只在首个结果到达前出现；
  *  - 自定义区间是代际输入（customKey 进依赖）：变化即重建代际重取本机 / 远端
- *    Token（窗口键含起止毫秒，不同自定义区间互不命中）；预设档切换不重建代际；
+ *    Token（本机仅补查未命中窗口，窗口键含起止毫秒）；预设档切换不重建代际；
  *  - 同步配置与本地取数并行发起，只有远端部分等待配置（避免「先按未启用同步
  *    的本地口径取一遍、拿到设备配置后又全量重取」的双取）；getSyncConfig 失败
  *    或超时（SYNC_CONFIG_TIMEOUT_MS）按未启用同步处理，不卡首屏；
@@ -160,7 +160,8 @@ interface Generation {
   /** 远端 usage 缓存：`${agent}|${窗口键}` → 响应（overall 精确合计 + 桶，懒取不重取） */
   remoteUsage: Map<string, RemoteUsage>;
   /** 在途的远端窗口请求（去重，避免同一窗口并发重复请求） */
-  remoteInflight: Set<string>;
+  remoteInflight: Map<string, Promise<void>>;
+  timelines?: QuotaTimeline[];
   syncConfig: SyncConfig | null;
   degraded: boolean;
   /** 该 generation 是否还需要远端数据（同步开启且筛选含远端） */
@@ -173,7 +174,6 @@ interface Generation {
 // totals, all quota timelines and the account list.
 type LocalTotalsCache = {
   at: number;
-  customKey: string;
   /** 服务地址 + 令牌指纹；跨同步身份不复用本机 Token 汇总缓存。 */
   identity: string;
   totals: Generation["localTotals"];
@@ -206,15 +206,25 @@ function remoteKeyOf(agent: CompareAgent, win: CompareWindow): string {
  *  （一次请求带回全部区间，按窗口键对号入座）。 */
 export async function loadLocalTokenTotals(
   agent: CompareAgent,
-  windows: CompareWindow[]
+  windows: CompareWindow[],
+  cached?: Map<string, { tokens: number; requests: number }>
 ): Promise<Map<string, { tokens: number; requests: number }>> {
   // Every source counts overlapping windows independently. Send an identical
   // preset and custom interval only once so their shared key cannot double up.
   const unique = new Map(windows.map(win => [windowKeyOf(win), win]));
-  const periods: [number, number][] = Array.from(unique.values(), win => [win.fromMs, win.toMs]);
-  return bucketTotalsByWindow(
+  const totals = new Map<string, { tokens: number; requests: number }>();
+  const periods: [number, number][] = [];
+  for (const [key, win] of unique) {
+    const hit = cached?.get(key);
+    if (hit) totals.set(key, hit);
+    else periods.push([win.fromMs, win.toMs]);
+  }
+  if (!periods.length) return totals;
+  const fresh = bucketTotalsByWindow(
     await getCompareTokensForAgent(LOCAL_COMPARE_SOURCE[agent], periods)
   );
+  for (const [key, value] of fresh) totals.set(key, value);
+  return totals;
 }
 
 /**
@@ -264,14 +274,10 @@ export function useCompareData(
   /** 用当前 generation 的中间结果重建视图并发布（各阶段就绪即调用） */
   const publish = useCallback(
     (g: Generation) => {
-      const mergedZai = mergeQuotaSnapshots(
-        g.zaiHistory,
-        g.remoteHistory.map(toQuotaSnapshot)
-      );
-      const mergedAgent = mergeAgentQuotaSnapshots(g.agentHistory);
-      const timelines = buildQuotaTimelines(
-        mergedZai,
-        mergedAgent,
+      // Token 窗口补齐时复用同一批已排序的历史样本。
+      const timelines = g.timelines ??= buildQuotaTimelines(
+        mergeQuotaSnapshots(g.zaiHistory, g.remoteHistory.map(toQuotaSnapshot)),
+        mergeAgentQuotaSnapshots(g.agentHistory),
         g.enabledAgents,
         g.accounts
       );
@@ -322,7 +328,7 @@ export function useCompareData(
       const next: CompareRaw = { timelines, tokensByRange };
       setData(next);
     },
-    [t]
+    []
   );
 
   /**
@@ -340,14 +346,19 @@ export function useCompareData(
       const pending = targets.filter(
         (agent) => !g.remoteUsage.has(remoteKeyOf(agent, win))
       );
-      if (pending.length === 0) return;
+      if (pending.length === 0) {
+        if (!g.wantLocal) setTokensPending(false);
+        return;
+      }
+      const windowKey = windowKeyOf(win);
+      const existing = g.remoteInflight.get(windowKey);
+
       // 具体设备筛选下本机 Token 不取数：该窗口只能等远端到达，期间给骨架
       if (!g.wantLocal) setTokensPending(true);
-      await Promise.all(
+      if (existing) return existing;
+      const task = Promise.all(
         pending.map(async (agent) => {
           const key = remoteKeyOf(agent, win);
-          if (g.remoteInflight.has(key)) return;
-          g.remoteInflight.add(key);
           try {
             const remote = await remoteUsage(win.fromMs, win.toMs, "hour", {
               excludeDevice:
@@ -359,14 +370,19 @@ export function useCompareData(
             g.remoteUsage.set(key, remote);
           } catch {
             // 远端没有该来源或服务暂不可用时，不影响其他 Agent 展示。
-          } finally {
-            g.remoteInflight.delete(key);
           }
         })
-      );
-      if (genRef.current !== g.gen) return;
-      publish(g);
-      setTokensPending(false);
+      ).then(() => {
+        g.remoteInflight.delete(windowKey);
+        if (genRef.current !== g.gen) return;
+        publish(g);
+        // 旧窗口的响应只填缓存，不能提前结束新窗口的加载态。
+        if (windowKey === windowKeyOf(selectedWindow(rangeRef.current, g.custom, g.nowMs))) {
+          setTokensPending(false);
+        }
+      });
+      g.remoteInflight.set(windowKey, task);
+      return task;
     },
     [publish]
   );
@@ -384,7 +400,6 @@ export function useCompareData(
       const cacheIdentity = syncBaseIdentity(peekSyncConfigCached() ?? undefined) ?? "";
       const cached = !manual && (deviceFilter === "all" || deviceFilter === "local") &&
         localCache && localCache.identity === cacheIdentity &&
-        localCache.customKey === customKey &&
         now >= localCache.at && now - localCache.at < CACHE_FRESH_MS &&
         new Date(now).toDateString() === new Date(localCache.at).toDateString()
         ? localCache : null;
@@ -411,9 +426,9 @@ export function useCompareData(
         remoteHistory: [],
         agentHistory: [],
         accounts: null,
-        localTotals: wantLocal && cached ? new Map(cached.totals) : new Map(),
+        localTotals: new Map(),
         remoteUsage: new Map(),
-        remoteInflight: new Set(),
+        remoteInflight: new Map(),
         syncConfig: null,
         degraded: false,
         remoteWanted: false,
@@ -434,15 +449,18 @@ export function useCompareData(
 
 
       // ===== ① 本地：额度历史（本机）+ 本地 Token（全部窗口一次取回）=====
-      const localTasks: Promise<unknown>[] = [];
+      const quotaTasks: Promise<unknown>[] = [];
+      const tokenTasks: Promise<unknown>[] = [];
       if (wantLocal) {
         // all=true：本机历史含全部账号的快照，按指纹分组正是要利用它
-        localTasks.push(
-          getQuotaHistory(true, historyFromMs).then((history) => {
-            g.zaiHistory = history;
-          })
-        );
-        localTasks.push(
+        if (hasZai) {
+          quotaTasks.push(
+            getQuotaHistory(true, historyFromMs).then((history) => {
+              g.zaiHistory = history;
+            })
+          );
+        }
+        quotaTasks.push(
           subscriptions.readHistory(historyFromMs, now + 1)
             .then((history) => {
               g.agentHistory = history;
@@ -452,23 +470,25 @@ export function useCompareData(
             })
         );
         for (const agent of enabledAgents) {
-          if (g.localTotals.has(agent)) continue;
-          localTasks.push(
+          tokenTasks.push(
             loadLocalTokenTotals(
               agent,
-              windows.map((item) => item.win)
+              windows.map((item) => item.win),
+              cached?.totals.get(agent)
             )
               .then((totals) => {
                 g.localTotals.set(agent, totals);
               })
               .catch(() => {
-                // 单个来源失败按 0 处理，不影响其余 Agent。
+                // 补查失败仍保留同一时段命中的预设档，未命中窗口下次重试。
+                const previous = cached?.totals.get(agent);
+                if (previous) g.localTotals.set(agent, previous);
               })
           );
         }
       }
       if (hasZai) {
-        localTasks.push(
+        quotaTasks.push(
           listAccounts()
             .then((state) => {
               g.accounts = state.accounts;
@@ -479,7 +499,13 @@ export function useCompareData(
         );
       }
       try {
-        await Promise.all(localTasks);
+        await Promise.all(quotaTasks);
+        if (!isCurrent()) return;
+        if (wantLocal && g.localTotals.size < enabledAgents.length) {
+          publish(g);
+          setQuotaPending(false);
+        }
+        await Promise.all(tokenTasks);
       } catch (e) {
         // 本机历史读取是整页数据的根基：失败即整页错误态（远端不必再取）
         if (isCurrent()) {
@@ -507,7 +533,6 @@ export function useCompareData(
       if (wantLocal) {
         localCache = {
           at: nowMs,
-          customKey,
           identity: nowIdentity,
           totals: reusableLocalTotals(g.localTotals),
         };
@@ -570,7 +595,13 @@ export function useCompareData(
       remoteTasks.push(
         remoteSnapshots(historyFromMs, now, snapshotOpts)
           .then((history) => {
-            g.remoteHistory = history;
+            if (!isCurrent()) return;
+            if (history.length) {
+              g.remoteHistory = history;
+              g.timelines = undefined;
+              publish(g);
+            }
+            setQuotaPending(false);
           })
           .catch((e) => {
             // 汇总模式保留本机数据降级展示；具体设备筛选则明确提示失败。
@@ -596,10 +627,8 @@ export function useCompareData(
         if (isCurrent()) setError(shortError(e));
       }
       if (!isCurrent()) return;
-      publish(g);
       setRemoteDegraded(g.degraded);
       setQuotaPending(false);
-      setTokensPending(false);
       setRemotePending(false);
       setLastUpdatedAt(Date.now());
     },
@@ -656,11 +685,13 @@ export function useCompareData(
     setNonce((n) => n + 1);
   }), []);
 
-  const display = useMemo(() => {
-    if (!data || !local || !subscriptions.rows.length) return data;
-    const timelines = buildQuotaTimelines([], mergeAgentQuotaSnapshots(subscriptions.rows), ["kimi", "gemini"], null);
-    return { ...data, timelines: [...data.timelines, ...timelines] };
-  }, [data, local, subscriptions.rows]);
+  const base = data?.timelines;
+  const timelines = useMemo(() => {
+    if (!base || !local || !subscriptions.rows.length) return base;
+    const extra = buildQuotaTimelines([], mergeAgentQuotaSnapshots(subscriptions.rows), ["kimi", "gemini"], null);
+    return [...base, ...extra];
+  }, [base, local, subscriptions.rows]);
+  const display = data && timelines ? { ...data, timelines } : data;
 
   return {
     data: display,

@@ -11,11 +11,11 @@
  * ——该系列满不透明度、其余降到 0.35，六条线挤在一起时也能读出单条。
  * 采样点默认不画圆点，只在悬停竖线处由实心大点标出读数位置。
  */
-import { useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { formatResetStamp } from "../../format";
 import { useI18n } from "../../i18n";
 import { Card, Skeleton } from "../primitives";
-import { dateLabel, type QuotaSample } from "./model";
+import { dateLabel, quotaUpperBound, type QuotaSample } from "./model";
 
 /** 折线图单系列视图（颜色已在模型层按系列档位算好） */
 export interface TrendSeriesView {
@@ -38,6 +38,7 @@ const PLOT_H = H - PAD_T - PAD_B;
 const GRID_PCTS = [0, 25, 50, 75, 100];
 /** 图例聚焦时其余系列的折线不透明度（聚焦系列保持满值 1） */
 const DIM_OPACITY = 0.35;
+const yOf = (pct: number) => PAD_T + (1 - Math.min(Math.max(pct, 0), 100) / 100) * PLOT_H;
 
 export function QuotaTrendCard({
   series,
@@ -67,12 +68,17 @@ export function QuotaTrendCard({
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [hoverRatio, setHoverRatio] = useState<number | null>(null);
 
-  const visible = series.filter((item) => !hidden.has(item.id));
+  const span = Math.max(1, toMs - fromMs);
+  const xOf = useCallback((ts: number) => PAD_L + ((ts - fromMs) / span) * PLOT_W, [fromMs, span]);
+  // 只为可见系列生成路径，鼠标移动与图例聚焦复用已有曲线。
+  const visible = useMemo(() => series.filter(item => !hidden.has(item.id)).map(item => ({
+    ...item,
+    path: item.points.map((point, index) =>
+      `${index === 0 ? "M" : "L"}${xOf(point.ts).toFixed(1)} ${yOf(point.usedPct).toFixed(1)}`
+    ).join(" "),
+  })), [series, hidden, xOf]);
   const hasPoints = visible.some((item) => item.points.length > 0);
   const focusId = hoveredId != null && !hidden.has(hoveredId) ? hoveredId : null;
-  const span = Math.max(1, toMs - fromMs);
-  const xOf = (ts: number) => PAD_L + ((ts - fromMs) / span) * PLOT_W;
-  const yOf = (pct: number) => PAD_T + (1 - Math.min(Math.max(pct, 0), 100) / 100) * PLOT_H;
 
   const toggle = (id: string) => {
     setHidden((prev) => {
@@ -92,7 +98,7 @@ export function QuotaTrendCard({
           id: item.id,
           label: item.label,
           color: item.color,
-          value: lastAt(item.points, hoverTs),
+          value: item.points[quotaUpperBound(item.points, hoverTs) - 1] ?? null,
         }));
 
   return (
@@ -207,18 +213,10 @@ export function QuotaTrendCard({
                   图例聚焦时聚焦系列满不透明度、其余降到 DIM_OPACITY */}
               {visible.map((item) => {
                 if (item.points.length === 0) return null;
-                const path = item.points
-                  .map(
-                    (point, index) =>
-                      `${index === 0 ? "M" : "L"}${xOf(point.ts).toFixed(1)} ${yOf(
-                        point.usedPct
-                      ).toFixed(1)}`
-                  )
-                  .join(" ");
                 return (
                   <path
                     key={item.id}
-                    d={path}
+                    d={item.path}
                     fill="none"
                     stroke={item.color}
                     strokeWidth={1.5}
@@ -236,8 +234,8 @@ export function QuotaTrendCard({
                   不透明度，与折线保持同一层级） */}
               {hoverRatio != null &&
                 hoverTs != null &&
-                visible.map((item) => {
-                  const snapped = lastAt(item.points, hoverTs);
+                hoverRows.map((item) => {
+                  const snapped = item.value;
                   if (!snapped) return null;
                   return (
                     <circle
@@ -322,14 +320,4 @@ export function QuotaTrendCard({
       )}
     </Card>
   );
-}
-
-/** 阶梯取值：该时刻之前最近一次采样（无则 null，不做事后回填）。 */
-function lastAt(points: QuotaSample[], ts: number): QuotaSample | null {
-  let found: QuotaSample | null = null;
-  for (const point of points) {
-    if (point.ts > ts) break;
-    found = point;
-  }
-  return found;
 }

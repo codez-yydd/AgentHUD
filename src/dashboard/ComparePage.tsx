@@ -37,6 +37,7 @@ import {
   historyStartMs,
   isRemoteSyncUsable,
   rangeStartMs,
+  quotaUpperBound,
   type ComparePresetRange,
 } from "./compare/model";
 import { useCompareData } from "./compare/useCompareData";
@@ -104,11 +105,10 @@ export function ComparePage({ agentVisibility }: { agentVisibility: AgentVisibil
   );
   // 页头范围的窗口：预设档起点 = 本地今日 0 点往前推 N-1 天（终点取当下时刻）；
   // 自定义区间用所选自然日半开区间（终点次日 0 点，趋势 X 轴按所选范围铺）
-  const fromMs = useMemo(
-    () => (customRange ? customRange.fromMs : rangeStartMs(range)),
-    [range, customRange]
-  );
-  const toMs = customRange ? customRange.toMs : Date.now();
+  const timelines = data?.timelines;
+  // Token 到达和设备列表变化不移动时间轴。
+  const toMs = useMemo(() => customRange?.toMs ?? Date.now(), [customRange, range, timelines]);
+  const fromMs = customRange?.fromMs ?? rangeStartMs(range, toMs);
   // 自定义区间可选最早日期 = 额度快照保留期起点（historyStartMs，固定
   // COMPARE_HISTORY_DAYS 天窗口）：更早的区间既没有额度采样（趋势没有数据），
   // 本机 Token 取数（Cursor events 分页）也会明显变慢，故与 90 天预设档同起点
@@ -116,7 +116,7 @@ export function ComparePage({ agentVisibility }: { agentVisibility: AgentVisibil
 
   // 额度矩阵：口径与窄窗一致的系列合并结果（每系列取最近一次采样）。
   // 本机快照就绪即有值，远端快照到达后由 hook 二次发布补全
-  const matrix = useMemo(() => (data ? buildQuotaMatrix(data.timelines) : []), [data]);
+  const matrix = useMemo(() => (timelines ? buildQuotaMatrix(timelines) : []), [timelines]);
 
   // Token 对比：本机部分取数一次拿全（预设档 + 当前自定义区间），远端按窗口
   // 懒取（未取过的窗口首次切换时才请求，切回已有窗口不重取）
@@ -128,10 +128,8 @@ export function ComparePage({ agentVisibility }: { agentVisibility: AgentVisibil
   // （按系列顺序、冷暖交替；超过 6 个落到 --db-series-other）——折线 / 图例
   // 圆点 / 用量报告柱状图共用同一套（颜色由 CSS 变量亮暗自动切换）
   const trend: TrendSeriesView[] = useMemo(() => {
-    if (!data) return [];
-    const nowMs = Date.now();
-    const timelineTo = customRange ? customRange.toMs : nowMs;
-    return data.timelines.map((timeline, index) => ({
+    if (!timelines) return [];
+    return timelines.map((timeline, index) => ({
       id: timeline.series.id,
       label: timeline.windowKey === "codex_30d"
         ? `${timeline.series.label} · ${t("stats.codex30d")}`
@@ -142,11 +140,13 @@ export function ComparePage({ agentVisibility }: { agentVisibility: AgentVisibil
         index < 6
           ? `var(--db-series-${index})`
           : "var(--db-series-other)",
-      points: timeline.samples.filter(
-        (sample) => sample.ts >= fromMs && sample.ts <= timelineTo
+      // 时间戳以毫秒计，自定义范围不包含结束日次日零点。
+      points: timeline.samples.slice(
+        quotaUpperBound(timeline.samples, fromMs - 1),
+        quotaUpperBound(timeline.samples, customRange ? toMs - 1 : toMs)
       ),
     }));
-  }, [data, customRange, fromMs, t]);
+  }, [timelines, customRange, fromMs, toMs, t]);
 
   // 时间范围展示名（三张卡副标题共用）：自定义时显示区间摘要
   const rangeLabel = customRange

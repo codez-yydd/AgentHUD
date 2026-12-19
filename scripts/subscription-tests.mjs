@@ -1408,8 +1408,12 @@ try {
       requests.set(command, args?.req);
       if (command === "get_claude_usage" && delayedClaude) return delayedClaude;
       if (command === "get_compare_tokens_for_agent") {
-        assert.equal(args.source, "cursor");
-        assert.deepEqual(args.periods, [[100, 120], [90, 120], [90, 110]]);
+        if (args.source === "codex") {
+          assert.deepEqual(args.periods, [[90, 130]]);
+        } else {
+          assert.equal(args.source, "cursor");
+          assert.deepEqual(args.periods, [[100, 120], [90, 120], [90, 110]]);
+        }
         return args.periods.map(([reset_at, end_at]) => ({
           reset_at, end_at, total_tokens: (end_at - reset_at) / 2, requests: (end_at - reset_at) / 10,
         })).reverse();
@@ -1488,6 +1492,14 @@ try {
     assert.deepEqual(totals.get("100|120"), { tokens: 10, requests: 2 });
     assert.deepEqual(totals.get("90|120"), { tokens: 15, requests: 3 });
     assert.deepEqual(totals.get("90|110"), { tokens: 10, requests: 2 });
+    const extended = await loadLocalTokenTotals("codex", [
+      ...windows, { fromMs: 90, toMs: 130 },
+    ], totals);
+    assert.deepEqual(extended.get("90|130"), { tokens: 20, requests: 4 });
+    assert.equal(totals.size, 3);
+    requests.clear();
+    assert.deepEqual(await loadLocalTokenTotals("codex", windows, extended), totals);
+    assert.equal(requests.size, 0);
     for (const [show, enabled] of [[false, [...cli, "cursor"]], [true, []], [true, ["claude"]], [true, [...cli, "cursor"]]]) {
       requests.clear();
       const selection = overviewQuotaSources(Object.fromEntries(enabled.map(id => [id, true])), show);
@@ -3254,6 +3266,10 @@ try {
   assert.deepEqual(cockpit.map((s) => s.windows.map((w) => w.key)), [["codex_30d"], ["cursor_total"]]);
   const timelines = compare.buildQuotaTimelines([], mixed, ["codex", "cursor"], null);
   assert.deepEqual(timelines.map((s) => s.samples.map((v) => v.usedPct)), [[0, 15], [20, 25]]);
+  const samples = [10, 20, 20, 30].map(ts => ({ ts }));
+  assert.equal(compare.quotaUpperBound([], 0), 0);
+  assert.deepEqual([9, 10, 19, 20, 30, 31].map(ts => compare.quotaUpperBound(samples, ts)),
+    [0, 1, 1, 3, 4, 4]);
   const matrix = compare.buildQuotaMatrix(timelines);
   assert.deepEqual(matrix.map((r) => r.cells[0].windowKind), ["codex_30d", "billing"]);
   for (const lang of [zh, en]) {

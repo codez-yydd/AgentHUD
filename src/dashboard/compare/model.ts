@@ -243,6 +243,18 @@ export interface QuotaSample {
   hour5UsedPct: number | null;
 }
 
+/** 升序样本中第一个严格晚于 ts 的位置，同毫秒取末条。 */
+export function quotaUpperBound(points: QuotaSample[], ts: number): number {
+  let low = 0;
+  let high = points.length;
+  while (low < high) {
+    const mid = low + Math.floor((high - low) / 2);
+    if (points[mid].ts <= ts) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
 export interface QuotaTimeline {
   windowKey?: AgentQuotaWindowKey;
   series: QuotaSeries;
