@@ -17,6 +17,7 @@
 import { useMemo, useState } from "react";
 import type { AgentVisibility } from "../agentVisibility";
 import { useI18n, type MessageKey } from "../i18n";
+import { usageFailureText } from "../remoteUsageRange";
 import { AlertBanner, EmptyState } from "../layout";
 import {
   LayoutEditorBar,
@@ -482,7 +483,9 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
           (!data?.remotePerAgent.length && remoteSourceOf(agentFilter))) && (
         <div className="db-hintbar" role="status">
           {view?.failed.length
-            ? t("common.failedUsage", { name: view.failed.join(" · ") })
+            ? usageFailureText(t, (data?.failedRemoteAgents ?? []).filter(selectedRemote).map(id => ({
+                name: agentLabel(id), reason: data?.remoteFailureReasons?.[id] ?? "common.failedUsage",
+              })))
             : t("dashboard.overview.remoteDegraded")}
           {!!view?.failed.length && retryFailed && (
             <button type="button" className="ml-auto shrink-0 underline" onClick={() => void retryFailed(agentFilter)}>

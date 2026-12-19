@@ -425,7 +425,24 @@ try {
     assert.equal(secondCalls, 2);
 
     // A range/account change while waiting must stop subsequent history batches.
-    const { loadSynchronizedUsage, trackUsageRetries, failedUsageRetry } = await server.ssrLoadModule("/src/remoteUsageRange.ts");
+    const { loadSynchronizedUsage, trackUsageRetries, failedUsageRetry, settleUsage, usageFailureText } =
+      await server.ssrLoadModule("/src/remoteUsageRange.ts");
+    for (const [detail, error] of [
+      ["HTTP 401: HTTP 503: secret", "common.usageAuth"],
+      ["HTTP 403: timeout", "common.usageAuth"],
+      ["HTTP 429: HTTP 401:", "common.usageLimited"],
+      ["HTTP 408:", "common.usageTimeout"], ["HTTP 504:", "common.usageTimeout"],
+      ["Io: operation timed out", "common.usageTimeout"], ["Dns: failed", "common.usageNetwork"],
+      ["ConnectionFailed: refused", "common.usageNetwork"], ["HTTP 503:", "common.usageService"],
+      ["HTTP 400: HTTP 429:", "common.failedUsage"],
+    ]) {
+      const row = await settleUsage(async () => { throw Error("查询远端数据失败: " + detail); });
+      assert.deepEqual(row, { value: null, error });
+    }
+    assert.equal(usageFailureText((key, { name }) => key + "/" + name, [
+      { name: "A", reason: "common.usageAuth" }, { name: "B", reason: "common.usageLimited" },
+      { name: "C", reason: "common.usageAuth" },
+    ]), "common.usageAuth/A · C common.usageLimited/B");
     {
       let current = true;
       const calls = [], updates = [], busy = [];

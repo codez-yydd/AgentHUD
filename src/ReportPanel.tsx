@@ -58,7 +58,7 @@ import {
   modelCost,
   remoteToStats,
 } from "./merge";
-import { collectRemoteSources, failedUsageRetry, loadSynchronizedUsageBuckets, trackUsageRetries, type UsageRetry } from "./remoteUsageRange";
+import { collectRemoteSources, failedUsageRetry, loadSynchronizedUsageBuckets, settleUsage, trackUsageRetries, usageFailureText, type UsageFailure, type UsageRetry } from "./remoteUsageRange";
 import { overviewRemoteStart } from "./dashboard/overview/model";
 import { BrandIcon, type BrandIconName } from "./BrandIcon";
 import {
@@ -222,6 +222,7 @@ interface ReportData {
   // Only attached to the live result, never to the local cache or report export.
   evidence?: {
     rows: Partial<Record<ReportAgentSourceId, EvidenceRow | null>>;
+    failures: Partial<Record<ReportAgentSourceId, UsageFailure>>;
     toMs: number;
   };
   from_ms: number;
@@ -1605,7 +1606,7 @@ export function ReportContent({
         id: "zai" | "codex" | "claude" | "kimi" | "dsh" | "opencodego" | "minimax",
         manual = false,
       ) =>
-        safe(() => loadSynchronizedUsageBuckets(
+        settleUsage(() => loadSynchronizedUsageBuckets(
           REPORT_SOURCE_REGISTRY[id].remoteSource, fromMs, specific ? toMs : usageToMs, bucket,
           { ...scope, retryTransient: !manual, onRetry: track(id) },
           () => reqId === loadReqId.current,
@@ -1652,32 +1653,36 @@ export function ReportContent({
         local: localOutcome.localResults,
         remoteIncludesLocal: requestedFilter === "all",
         remote: {
-          zai: rows.get("zai")?.usage ?? null,
-          codex: rows.get("codex")?.usage ?? null,
-          claude: rows.get("claude")?.usage ?? null,
-          kimi: rows.get("kimi")?.usage ?? null,
-          dsh: rows.get("dsh")?.usage ?? null,
-          opencodego: rows.get("opencodego")?.usage ?? null,
-          minimax: rows.get("minimax")?.usage ?? null,
+          zai: rows.get("zai")?.value?.usage ?? null,
+          codex: rows.get("codex")?.value?.usage ?? null,
+          claude: rows.get("claude")?.value?.usage ?? null,
+          kimi: rows.get("kimi")?.value?.usage ?? null,
+          dsh: rows.get("dsh")?.value?.usage ?? null,
+          opencodego: rows.get("opencodego")?.value?.usage ?? null,
+          minimax: rows.get("minimax")?.value?.usage ?? null,
         },
       });
       const current = () => reqId === loadReqId.current;
       const rows = await collectRemoteSources(ids, read, current, (completed, pending) => {
         // Never replace a previous device report with a partial refresh.
         if (!localPublished && hasReport.current) return;
-        if (![...completed.values()].some(Boolean)) return;
+        if (![...completed.values()].some(row => row.value)) return;
         const { data } = assemble(completed);
         setPreviewFrame({ reqId, data, pending, remote: true });
       });
       if (!current()) return;
       const publish = (rows: Rows) => {
-        const [rz, rc, rcl, rk, rd, ro, rm] = ids.map(id => rows.get(id) ?? null);
+        const failures: Partial<Record<ReportAgentSourceId, UsageFailure>> = {};
+        for (const [id, row] of rows) if (row.error) failures[id] = row.error;
+        const [rz, rc, rcl, rk, rd, ro, rm] = ids.map(id => rows.get(id)?.value ?? null);
         const remoteResults = [rz, rc, rcl, rk, rd, ro, rm];
         if (remoteResults.every(Boolean)) setRetryAction(null);
         if (!wantLocal && remoteResults.every((result) => result == null)) {
           setReport(null);
           setStale(false);
-          setError(t("report.deviceUnavailable"));
+          setError(usageFailureText(t, ids.map(id => ({
+            name: REPORT_SOURCE_REGISTRY[id].label, reason: failures[id] ?? "common.failedUsage",
+          }))));
           return;
         }
         setRemoteDegraded(remoteResults.some((result) => !result || result.degraded));
@@ -1687,6 +1692,7 @@ export function ReportContent({
           combined: { tokens: result.usage.overall.total_tokens, requests: result.usage.overall.requests },
         });
         setReport({ ...built.data, evidence: {
+          failures,
           toMs: specificDeviceSelected ? toMs : usageToMs,
           rows: {
             zai: evidenceRow(rz), codex: evidenceRow(rc), claude: evidenceRow(rcl),
@@ -1695,8 +1701,8 @@ export function ReportContent({
         } });
         setStale(false);
       };
-      if (ids.some(id => !rows.get(id))) {
-        const run = failedUsageRetry(rows, row => !row, id => read(id, true), current, pending => {
+      if (ids.some(id => rows.get(id)?.error)) {
+        const run = failedUsageRetry(rows, row => !!row.error, id => read(id, true), current, pending => {
           if (pending.length) setError(null);
           setSyncing(pending.length > 0);
           setRetryFrame(pending.length ? { reqId, ids: pending } : null);
@@ -1922,13 +1928,15 @@ export function ReportContent({
   }, [dailyMap]);
 
   const evidenceRows: EvidenceRow[] = [];
-  const failedCloud: string[] = [];
+  const failedSources: { name: string; reason: UsageFailure }[] = [];
   const selectedMeta = agentScope === "all" ? null : REPORT_SOURCE_REGISTRY[agentScope];
   const selectedSource = selectedMeta && "remoteSource" in selectedMeta ? selectedMeta.remoteSource : undefined;
   for (const id of REPORT_AGENT_IDS) {
     if (agentScope !== "all" && id !== agentScope) continue;
     const row = report?.evidence?.rows[id];
-    if (row === null) failedCloud.push(REPORT_SOURCE_REGISTRY[id].label);
+    if (row === null) failedSources.push({
+      name: REPORT_SOURCE_REGISTRY[id].label, reason: report?.evidence?.failures[id] ?? "common.failedUsage",
+    });
     else if (row) {
       const visible = displayed.get(id);
       // Never describe a mismatch between an aggregate and its plotted buckets
@@ -1938,6 +1946,8 @@ export function ReportContent({
       evidenceRows.push(matches ? row : { ...row, pending: null });
     }
   }
+
+  const failedCloud = failedSources.map(source => source.name);
 
   // ===== 活跃度汇总（日均请求 / 峰值 / 日均 Token / 连续天数） =====
   const activity = useMemo(() => {
@@ -2598,7 +2608,7 @@ export function ReportContent({
         <div className="px-3 pt-2">
           <div className="db-hintbar" role="status">
             {failedCloud.length
-              ? t("common.failedUsage", { name: failedCloud.join(" · ") })
+              ? usageFailureText(t, failedSources)
               : t("dashboard.overview.remoteDegraded")}
             {!!failedCloud.length && retryFailed && (
               <button type="button" className="ml-auto shrink-0 underline" onClick={() => void retryFailed(agentScope)}>

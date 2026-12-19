@@ -110,7 +110,7 @@ import {
   type OverviewScope,
   type UsageAgentId,
 } from "./model";
-import { collectRemoteSources, failedUsageRetry, loadSynchronizedUsage, trackUsageRetries, type UsageRetry } from "../../remoteUsageRange";
+import { collectRemoteSources, failedUsageRetry, loadSynchronizedUsage, settleUsage, trackUsageRetries, type UsageFailure, type UsageRetry } from "../../remoteUsageRange";
 
 /** 日桶粒度（趋势/热力图/指标卡共用；不随范围切换，避免重复取数） */
 const TREND_BUCKET: TrendBucket = "day";
@@ -198,6 +198,7 @@ export function overviewLedger(data: OverviewRaw): OverviewRaw {
     remotePerAgent: [],
     pendingRemote: undefined,
     failedRemoteAgents: [],
+    remoteFailureReasons: undefined,
     merged: mergeDayMaps(perAgent.map(row => row.days)),
     cursorByModelByDay: new Map(),
     cursorIncomplete: false,
@@ -307,6 +308,7 @@ export interface OverviewRaw {
   pendingLocal?: UsageAgentId[];
   pendingRemote?: UsageAgentId[];
   failedRemoteAgents?: UsageAgentId[];
+  remoteFailureReasons?: Partial<Record<UsageAgentId, UsageFailure>>;
   /** 各 Agent 的当前额度剩余（取不到则无键；额度不合并远端） */
   quotas: Map<UsageAgentId, QuotaInfo>;
   /** USD→CNY 汇率（本机配置，用于 Cursor 与远端成本的按日人民币折算） */
@@ -786,7 +788,7 @@ export async function loadOverview(
     const deviceId = config.device_id;
     const ids = USAGE_AGENT_IDS.filter(id => remoteSourceOf(id));
     const track = trackUsageRetries(isCurrent, onRetries);
-    const read = (id: UsageAgentId, manual = false) => settle(() => loadRemoteAgentDays(
+    const read = (id: UsageAgentId, manual = false) => settleUsage(() => loadRemoteAgentDays(
       id, remoteStartMs, toMs, deviceId, pricing, fxRate, usageKeySet, isCurrent, manual ? undefined : track(id),
     ));
     const apply = (results: ReadonlyMap<UsageAgentId, Awaited<ReturnType<typeof read>>>) => {
@@ -794,6 +796,7 @@ export async function loadOverview(
       // Cursor 未登记远端来源直接跳过）；任一源请求失败即置 remoteDegraded
       const remotePerAgent: AgentDays[] = [];
       const failed: UsageAgentId[] = [];
+      const reasons: Partial<Record<UsageAgentId, UsageFailure>> = {};
       let remoteDegraded = false;
       for (const id of ids) {
         const row = results.get(id);
@@ -802,7 +805,7 @@ export async function loadOverview(
         if (value == null) {
           // 请求失败（error 有值）→ 降级弱提示；未登记远端来源的 Agent（Cursor）
           // 返回 null 且无错误，不是失败
-          if (error) { remoteDegraded = true; failed.push(id); }
+          if (error) { remoteDegraded = true; failed.push(id); reasons[id] = error; }
           continue;
         }
         remoteDegraded ||= value.degraded;
@@ -813,6 +816,7 @@ export async function loadOverview(
       }
       remotePerAgent.sort((a, b) => orderOf(a.id) - orderOf(b.id));
       state.failedRemoteAgents = failed;
+      state.remoteFailureReasons = reasons;
       state.remotePerAgent = remotePerAgent;
       state.remoteDegraded = remoteDegraded;
     };

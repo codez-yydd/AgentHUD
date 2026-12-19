@@ -1,4 +1,5 @@
 import { fetchCombinedUsage, remoteUsage } from "./api";
+import type { TFn } from "./i18n";
 import { mergeRemoteUsageBuckets, remoteTrendMatchesOverall } from "./merge";
 import type { RemoteUsage, TrendBucket } from "./types";
 
@@ -34,11 +35,51 @@ export function trackUsageRetries<K extends string>(
   };
 }
 
-// sync::map_http_err puts the status before the untrusted response body.
-function transientUsageError(error: unknown): boolean {
+// Only interpret the prefix from sync::map_http_err. Never display server bodies.
+export function usageFailure(error: unknown) {
   const message = error instanceof Error ? error.message : error;
-  return typeof message === "string" &&
-    /^查询远端数据失败: (?:HTTP (?:408|500|502|503|504)|Io|ConnectionFailed|Dns):/.test(message);
+  if (typeof message !== "string") return "common.failedUsage";
+  const detail = /^查询远端数据失败: (HTTP \d{3}|Io|ConnectionFailed|Dns):/.exec(message)?.[1];
+  switch (detail) {
+    case "HTTP 401":
+    case "HTTP 403": return "common.usageAuth";
+    case "HTTP 429": return "common.usageLimited";
+    case "HTTP 408":
+    case "HTTP 504": return "common.usageTimeout";
+    case "HTTP 500":
+    case "HTTP 502":
+    case "HTTP 503": return "common.usageService";
+    case "Io":
+    case "Dns":
+    case "ConnectionFailed":
+      return /timed?\s*out|超时|10060/i.test(message) ? "common.usageTimeout" : "common.usageNetwork";
+    default: return "common.failedUsage";
+  }
+}
+
+export type UsageFailure = ReturnType<typeof usageFailure>;
+
+export async function settleUsage<T>(read: () => Promise<T>): Promise<{ value: T | null; error: UsageFailure | null }> {
+  try {
+    return { value: await read(), error: null };
+  } catch (error) {
+    return { value: null, error: usageFailure(error) };
+  }
+}
+
+export function usageFailureText(t: TFn, failures: { name: string; reason: UsageFailure }[]) {
+  const groups = new Map<UsageFailure, string[]>();
+  for (const { name, reason } of failures) {
+    const names = groups.get(reason) ?? [];
+    names.push(name);
+    groups.set(reason, names);
+  }
+  return [...groups].map(([key, names]) => t(key, { name: names.join(" · ") })).join(" ");
+}
+
+function transientUsageError(error: unknown): boolean {
+  const reason = usageFailure(error);
+  return reason === "common.usageTimeout" || reason === "common.usageNetwork" || reason === "common.usageService";
 }
 
 /** Usage surfaces consume the same reconciled history for the all-device scope. */
