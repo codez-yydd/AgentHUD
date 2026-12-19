@@ -298,6 +298,8 @@ const REPORT_AGENT_IDS = Object.keys(
   REPORT_SOURCE_REGISTRY
 ) as ReportAgentSourceId[];
 
+const reportAgentLabel = (id: ReportAgentSourceId) => REPORT_SOURCE_REGISTRY[id].label;
+
 /** 缓存命中率对比复用报告来源标签、品牌图标与品牌色，避免另维护一套。 */
 const REPORT_CACHE_COMPARISON_META = Object.fromEntries(
   REPORT_AGENT_IDS.map((id) => [
@@ -2585,7 +2587,7 @@ export function ReportContent({
         <div className="px-3 pt-2 space-y-1">
           {error && <AlertBanner>{error}
             {!report && retryFailed && !syncing && (
-              <UsageRetryButton retry={retryFailed} filter="all" className="ml-2" />
+              <UsageRetryButton retry={retryFailed} filter="all" ids={REPORT_AGENT_IDS} label={reportAgentLabel} className="ml-2" />
             )}
           </AlertBanner>}
           {report?.warnings.length ? (
@@ -2606,12 +2608,14 @@ export function ReportContent({
         evidenceRows.some(row => row.incomplete) || (!report?.evidence && selectedSource)) && (
         <div className="px-3 pt-2">
           <div className="db-hintbar" role="status">
-            {failedCloud.length
-              ? usageFailureText(t, failedSources)
-              : t("dashboard.overview.remoteDegraded")}
-            {!!failedCloud.length && retryFailed && (
-              <UsageRetryButton retry={retryFailed} filter={agentScope} />
-            )}
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2">
+              {failedCloud.length
+                ? usageFailureText(t, failedSources)
+                : t("dashboard.overview.remoteDegraded")}
+              {!!failedCloud.length && retryFailed && (
+                <UsageRetryButton retry={retryFailed} filter={agentScope} ids={REPORT_AGENT_IDS} label={reportAgentLabel} />
+              )}
+            </div>
           </div>
         </div>
       )}

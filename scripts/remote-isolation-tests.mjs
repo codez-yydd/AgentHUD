@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createServer } from "vite";
 import { desktopSsrServerConfig } from "./desktop-ssr-loader.mjs";
+import { createRenderer } from "./report-test-helpers.mjs";
 
 const server = await createServer(desktopSsrServerConfig);
 
@@ -519,7 +520,9 @@ try {
       }
     }
     {
-      const { usageCooldownText } = await server.ssrLoadModule("/src/UsageRetryButton.tsx");
+      const { usageCooldownText, UsageRetryButton } = await server.ssrLoadModule("/src/UsageRetryButton.tsx");
+      const { I18nProvider } = await server.ssrLoadModule("/src/i18n/index.tsx");
+      const render = createRenderer(I18nProvider);
       const t = (key, vars) => [key, ...Object.values(vars)];
       const end = new Date(2027, 0, 2, 9, 5, 7, 250).getTime();
       const text = ms => usageCooldownText(t, end, end - ms);
@@ -533,15 +536,36 @@ try {
       assert.deepEqual(text(1).estimate, text(5400000).estimate);
       assert.deepEqual(text(86400000).estimate, ["common.usageRetryAt", "01-02 09:05:07"]);
       assert.deepEqual(text(172800000).estimate, ["common.usageRetryAt", "2027-01-02 09:05:07"]);
-      const retry = failedUsageRetry(new Map([["a", end], ["b", end + 5000]]),
-        () => true, async () => 0, () => true, () => {}, () => {}, value => value);
+      const reads = [];
+      const retry = failedUsageRetry(new Map([["a", end], ["b", end + 5000], ["c", 0]]),
+        Boolean, async id => { reads.push(id); return 0; }, () => true, () => {}, () => {}, value => value);
+      const controls = (filter, locale = "en") => render(locale, UsageRetryButton, {
+        retry, filter, ids: ["a", "b", "c"], label: id => id.toUpperCase(),
+      });
       const realNow = Date.now;
       try {
         Date.now = () => end - 1;
         assert.equal(retry.status("all").nextAt, end);
         assert.equal(retry.status("b").nextAt, end + 5000);
+        const html = controls("all");
+        assert.equal(html.match(/role="timer"/g)?.length, 2);
+        assert.match(html, /Retry around 09:05:07/);
+        assert.match(html, /Retry around 09:05:12/);
+        assert.doesNotMatch(html, /Retry C/);
+        assert.doesNotMatch(controls("b"), /09:05:07/);
         Date.now = () => end;
         assert.deepEqual(retry.status("all"), { ready: 1, nextAt: end + 5000 });
+        assert.equal(controls("all", "zh").match(/disabled=""/g)?.length, 1);
+        await retry("b");
+        assert.deepEqual(reads, []);
+        Date.now = () => end + 5000;
+        assert.match(controls("all"), /Retry failed sources/);
+        await retry("a");
+        assert.deepEqual(reads, ["a"]);
+        assert.equal(retry.status("b").ready, 1);
+        await retry("all");
+        assert.deepEqual(reads, ["a", "b"]);
+        assert.equal(controls("all"), "");
       } finally {
         Date.now = realNow;
       }

@@ -9,6 +9,8 @@ export const common = {
   "common.retryingUsage": "正在重试远端用量查询（{name}）…",
   "common.failedUsage": "{name} 的远端用量查询失败，合计可能偏低。请刷新后再对账。",
   "common.retryFailedUsage": "重试失败来源",
+  "common.retryUsageSource": "重试 {name}",
+  "common.retry": "重试",
   "common.retryReadyUsage": "重试可用来源（{n}）",
   "common.usageSeconds": "还需等待 {s} 秒",
   "common.usageMinutes": "还需等待 {m} 分 {s} 秒",

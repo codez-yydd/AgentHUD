@@ -22,15 +22,20 @@ export function usageCooldownText(t: TFn, nextAt: number, now = Date.now()) {
   return { duration, estimate: t("common.usageRetryAt", { time: day + time }) };
 }
 
-export function UsageRetryButton({ retry, filter, className = "ml-auto" }: {
+export function UsageRetryButton<K extends string>({ retry, filter, ids, label, className = "ml-auto" }: {
   retry: UsageRetry;
   filter: string;
+  ids: readonly K[];
+  label: (id: K) => string;
   className?: string;
 }) {
   const { t } = useI18n();
-  const { ready, nextAt } = retry.status(filter);
-  const cooling = nextAt !== null;
-  const countdown = cooling ? usageCooldownText(t, nextAt) : null;
+  // Use the same per-source gate as the click handler, in registry order.
+  const rows = ids.filter(id => filter === "all" || filter === id)
+    .map(id => ({ id, ...retry.status(id) }))
+    .filter(row => row.ready || row.nextAt !== null);
+  const ready = rows.filter(row => row.ready).length;
+  const cooling = ready < rows.length;
   const [, tick] = useReducer((n: number) => n + 1, 0);
   useEffect(() => {
     if (!cooling) return;
@@ -39,11 +44,46 @@ export function UsageRetryButton({ retry, filter, className = "ml-auto" }: {
     return () => window.clearInterval(timer);
   }, [cooling]);
 
+  if (!rows.length) return null;
+  if (rows.length > 1) {
+    return (
+      <span className="flex w-full min-w-0 flex-col gap-1 pt-1">
+        {rows.map(({ id, nextAt }) => {
+          const name = label(id);
+          const countdown = nextAt === null ? null : usageCooldownText(t, nextAt);
+          return (
+            <span key={id} role="group" aria-label={name}
+              className="flex flex-wrap items-center gap-x-3 border-t border-current/10 py-1">
+              <span className="font-medium">{name}</span>
+              {countdown && (
+                <span role="timer" aria-live="off" className="flex flex-wrap gap-x-2 tabular-nums">
+                  <span>{countdown.duration}</span>
+                  <span>{countdown.estimate}</span>
+                </span>
+              )}
+              <button type="button" disabled={!!countdown} onClick={() => void retry(id)}
+                aria-label={t("common.retryUsageSource", { name })}
+                className="ml-auto underline disabled:opacity-60 disabled:no-underline">
+                {t("common.retry")}
+              </button>
+            </span>
+          );
+        })}
+        {ready > 1 && (
+          <button type="button" className="self-end underline" onClick={() => void retry(filter)}>
+            {cooling ? t("common.retryReadyUsage", { n: ready }) : t("common.retryFailedUsage")}
+          </button>
+        )}
+      </span>
+    );
+  }
+
+  const countdown = rows[0].nextAt === null ? null : usageCooldownText(t, rows[0].nextAt);
   return (
     <span className={`${className} inline-flex shrink-0 flex-col items-end`}>
       <button type="button" disabled={!ready} onClick={() => void retry(filter)}
         className="underline disabled:opacity-60 disabled:no-underline">
-        {cooling && ready ? t("common.retryReadyUsage", { n: ready }) : t("common.retryFailedUsage")}
+        {t("common.retryFailedUsage")}
       </button>
       {countdown && (
         <span role="timer" aria-live="off" className="text-right tabular-nums">

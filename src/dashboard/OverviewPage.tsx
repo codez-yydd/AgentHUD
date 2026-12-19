@@ -483,14 +483,16 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
         (agentFilter === "all" || !!view?.failed.length || view?.evidence.some(row => row.incomplete) ||
           (!data?.remotePerAgent.length && remoteSourceOf(agentFilter))) && (
         <div className="db-hintbar" role="status">
-          {view?.failed.length
-            ? usageFailureText(t, (data?.failedRemoteAgents ?? []).filter(selectedRemote).map(id => ({
-                name: agentLabel(id), reason: data?.remoteFailureReasons?.[id] ?? "common.failedUsage",
-              })))
-            : t("dashboard.overview.remoteDegraded")}
-          {!!view?.failed.length && retryFailed && (
-            <UsageRetryButton retry={retryFailed} filter={agentFilter} />
-          )}
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2">
+            {view?.failed.length
+              ? usageFailureText(t, (data?.failedRemoteAgents ?? []).filter(selectedRemote).map(id => ({
+                  name: agentLabel(id), reason: data?.remoteFailureReasons?.[id] ?? "common.failedUsage",
+                })))
+              : t("dashboard.overview.remoteDegraded")}
+            {!!view?.failed.length && retryFailed && (
+              <UsageRetryButton retry={retryFailed} filter={agentFilter} ids={USAGE_AGENT_IDS} label={agentLabel} />
+            )}
+          </div>
         </div>
       )}
 

@@ -39,6 +39,8 @@ export const en: typeof zh = {
     "common.retryingUsage": "Retrying remote usage for {name}…",
     "common.failedUsage": "Could not load remote usage for {name}. Totals may be low. Refresh before reconciling.",
     "common.retryFailedUsage": "Retry failed sources",
+    "common.retryUsageSource": "Retry {name}",
+    "common.retry": "Retry",
     "common.retryReadyUsage": "Retry available sources ({n})",
     "common.usageSeconds": "{s}s remaining",
     "common.usageMinutes": "{m}m {s}s remaining",
