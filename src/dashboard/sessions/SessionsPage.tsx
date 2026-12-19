@@ -1,4 +1,5 @@
 /** 实时会话、任务时间线与上下文趋势使用相同的窗口统计口径。 */
+import { SessionPager, PICK_SIZE } from "./SessionPager";
 import { DailyReport } from "./DailyReport";
 import { TaskTimeline } from "./TaskTimelinePanel";
 import { estimatedCost, projectName, reminderWindow, targetName } from "./taskTimeline";
@@ -142,25 +143,6 @@ function ContextMeter({
 
 /** 实时会话表 */
 const LIVE_SIZE = 25;
-const PICK_SIZE = 6;
-
-function SessionPager({ page, pages, onChange }: {
-  page: number; pages: number; onChange: (page: number) => void;
-}) {
-  const { t } = useI18n();
-  if (pages <= 1) return null;
-  return (
-    <div className="db-pager">
-      <button type="button" className="db-btn db-btn--sm" aria-label={t("dashboard.logs.pagePrev")}
-        disabled={page === 0} onClick={() => onChange(page - 1)}>‹</button>
-      <span className="db-pager__info num">
-        {t("dashboard.logs.pageInfo", { page: page + 1, total: pages })}
-      </span>
-      <button type="button" className="db-btn db-btn--sm" aria-label={t("dashboard.logs.pageNext")}
-        disabled={page + 1 >= pages} onClick={() => onChange(page + 1)}>›</button>
-    </div>
-  );
-}
 
 function LiveTable({
   sessions,
@@ -297,6 +279,50 @@ function LiveTable({
   );
 }
 
+/** 共用一个指示点，保留全部采样值；同一时刻的点按纵向距离区分。 */
+function ChartCursor({ points, xOf, yOf }: {
+  points: LiveSession["points"];
+  xOf: (ts: number) => number;
+  yOf: (tokens: number) => number;
+}) {
+  const [index, setIndex] = useState<number | null>(null);
+  const point = index == null ? null : points[index];
+  const x = point ? xOf(point.ts) : 0;
+  return (
+    <g>
+      <rect width="100%" height="100%" fill="transparent"
+        onPointerLeave={() => setIndex(null)}
+        onPointerCancel={() => setIndex(null)}
+        onPointerMove={event => {
+          const matrix = event.currentTarget.getScreenCTM();
+          if (!matrix) return;
+          const cursor = new DOMPoint(event.clientX, event.clientY).matrixTransform(matrix.inverse());
+          let best = Infinity;
+          let nearest = 0;
+          for (let i = 0; i < points.length; i++) {
+            const dx = xOf(points[i].ts) - cursor.x;
+            const dy = yOf(points[i].prompt_tokens) - cursor.y;
+            const distance = dx * dx + dy * dy;
+            if (distance < best) {
+              best = distance;
+              nearest = i;
+            }
+          }
+          setIndex(nearest);
+        }}
+      />
+      {point && (
+        <g pointerEvents="none">
+          <circle cx={x} cy={yOf(point.prompt_tokens)} r={4} fill="currentColor" />
+          <text x={x} y={12} textAnchor={x > 360 ? "end" : "start"} className="db-sessions__axis">
+            {timeText(point.ts)} · {point.prompt_tokens.toLocaleString()} tokens
+          </text>
+        </g>
+      )}
+    </g>
+  );
+}
+
 /** 上下文水位曲线（纯 SVG 手绘，与项目其它图表同一做法，零图表依赖） */
 function ContextChart({
   context,
@@ -338,29 +364,30 @@ function ContextChart({
       t0
     ).toFixed(1)},${baseline} Z`;
 
-    // 压缩：水位较上一轮骤降（与后端同一口径，这里重算只为拿到横坐标）
-    const cacheY = (ratio: number) =>
-      4 + (1 - Math.min(1, Math.max(0, ratio))) * (stripHeight - 10);
-    const cacheSegments: string[] = [];
+    // 缺失缓存占比处断开，各段分别闭合，共用一条描边和一条填充路径。
+    let cacheLine = "";
+    let cacheArea = "";
     let segment = "";
+    let firstX = "";
+    let lastX = "";
+    const closeSegment = () => {
+      if (!segment) return;
+      cacheLine += segment;
+      cacheArea += segment + ` L${lastX},${stripHeight} L${firstX},${stripHeight} Z`;
+      segment = "";
+    };
     for (const point of points) {
       if (point.cache_ratio == null) {
-        if (segment) cacheSegments.push(segment);
-        segment = "";
+        closeSegment();
         continue;
       }
-      const x = xOf(point.ts).toFixed(1);
-      const y = cacheY(point.cache_ratio).toFixed(1);
-      segment += `${segment ? "L" : "M"}${x},${y}`;
+      lastX = xOf(point.ts).toFixed(1);
+      if (!segment) firstX = lastX;
+      const ratio = Math.min(1, Math.max(0, point.cache_ratio));
+      const y = 4 + (1 - ratio) * (stripHeight - 10);
+      segment += `${segment ? "L" : "M"}${lastX},${y.toFixed(1)}`;
     }
-    if (segment) cacheSegments.push(segment);
-    // 面积路径：每条线段闭合到条带基线，视觉上才像"占比"而不是一根线
-    const cacheAreas = cacheSegments.map((segmentPath) => {
-      const xs = segmentPath.match(/[ML]([\d.]+),/g) ?? [];
-      const firstX = xs[0]?.slice(1, -1) ?? "";
-      const lastX = xs[xs.length - 1]?.slice(1, -1) ?? firstX;
-      return `${segmentPath} L${lastX},${stripHeight} L${firstX},${stripHeight} Z`;
-    });
+    closeSegment();
 
     return {
       t0,
@@ -368,8 +395,8 @@ function ContextChart({
       ymax,
       line,
       area,
-      cacheSegments,
-      cacheAreas,
+      cacheLine,
+      cacheArea,
       xOf,
       yOf,
     };
@@ -434,12 +461,10 @@ function ContextChart({
             {formatTokensLocale(Math.round(geometry.ymax * fraction), locale)}
           </text>
         ))}
-        {points.map((point, i) => (
-          <circle key={i} cx={geometry.xOf(point.ts)} cy={geometry.yOf(point.prompt_tokens)}
-            r={4} fill={points.length === 1 ? "currentColor" : "transparent"}>
-            <title>{timeText(point.ts)} · {point.prompt_tokens.toLocaleString()} tokens</title>
-          </circle>
-        ))}
+        {points.length === 1 && (
+          <circle cx={padX} cy={geometry.yOf(points[0].prompt_tokens)} r={4} fill="currentColor" />
+        )}
+        <ChartCursor points={points} xOf={geometry.xOf} yOf={geometry.yOf} />
         {/* 横轴：首尾时刻 */}
         <text x={padX} y={height - 2} className="db-sessions__axis">
           {timeText(geometry.t0)}
@@ -472,12 +497,8 @@ function ContextChart({
         {points.length === 1 && points[0].cache_ratio != null && (
           <circle cx={padX} cy={4 + (1 - points[0].cache_ratio) * (stripHeight - 10)} r={3} fill="var(--db-accent-emerald)" />
         )}
-        {geometry.cacheAreas.map((areaPath, index) => (
-          <path key={`a-${index}`} d={areaPath} className="db-sessions__cache-area" />
-        ))}
-        {geometry.cacheSegments.map((segment, index) => (
-          <path key={index} d={segment} className="db-sessions__cache-line" />
-        ))}
+        {geometry.cacheArea && <path d={geometry.cacheArea} className="db-sessions__cache-area" />}
+        {geometry.cacheLine && <path d={geometry.cacheLine} className="db-sessions__cache-line" />}
       </svg>
       <div className="db-sessions__chart-legend">
         <span className="db-sessions__legend">

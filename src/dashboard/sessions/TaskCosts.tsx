@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { formatTokensLocale } from "../../format";
 import { useI18n } from "../../i18n";
 import type { Currency, LiveSession, TaskCostBreakdown, TaskRequest, TaskRetryStats } from "../../types";
@@ -73,8 +73,8 @@ export function TaskCosts({ costs, currency, missing, taskMembers, selected, onI
     ? t("dashboard.sessions.tasks.single") : t("dashboard.sessions.tasks.main");
   const share = total.cost_usd > 0 && !total.unpriced_requests && agents.requests > 0
     ? agents.cost_usd / total.cost_usd : null;
-  const top = taskMembers ? taskTopRequests(taskMembers) : null;
-  const retry = taskMembers ? taskRetryStats(taskMembers) : null;
+  const top = useMemo(() => taskMembers ? taskTopRequests(taskMembers) : null, [taskMembers]);
+  const retry = useMemo(() => taskMembers ? taskRetryStats(taskMembers) : null, [taskMembers]);
   const showRetryStats = !!retry?.supported && retry.total.requests > 0;
   const showLegacyRetries = !showRetryStats && total.retries > 0;
   const hasRetryRoles = (taskMembers?.length ?? 0) > 1;

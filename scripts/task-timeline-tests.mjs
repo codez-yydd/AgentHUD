@@ -366,6 +366,27 @@ try {
   const rowByModel = (markup, model) =>
     requestRows(markup).find(row => row.includes(`>${model}<`));
 
+  // A reminder can land beyond both first pages without mounting the whole feed.
+  {
+    const sessions = Array.from({ length: 60 }, (_, i) => ({
+      ...row("large-" + i, i > 24 ? "large-0" : null, i, i > 24 ? 100 : 200 + i),
+      title: "large-" + i, task_key: "key-" + i,
+      recent_requests: i === 54 ? Array.from({ length: 100 }, (_, n) => ({
+        ...root.recent_requests[0], row_key: "request-" + n, ts: 1000 + n,
+      })) : [],
+    }));
+    const markup = renderWithLocale("en", createElement(TaskTimeline, {
+      sessions, currency: "usd", generatedAt: 2000, windowHours: 6,
+      reminder: { source: "codex", task_key: "key-54" }, onDismiss() {}, onOpen() {},
+    }));
+    assert.match(markup, /Page 5 \/ 5/);
+    assert.match(markup, /Page 3 \/ 3/);
+    assert.match(markup, /Page 1 \/ 5/);
+    assert.match(markup, /db-sessions__detail-title">large-54/);
+    assert.equal(markup.match(/class="db-task__row"/g)?.length, 12);
+    assert.equal(requestRows(markup).length, 20);
+  }
+
   const usdRequests = renderRequests("usd", "zh");
   assert.match(usdRequests, /<details class="db-task-cost">/);
   const usdTable = requestSection(usdRequests);

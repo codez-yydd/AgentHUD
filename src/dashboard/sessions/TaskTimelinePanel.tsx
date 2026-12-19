@@ -5,6 +5,7 @@ import { EmptyState } from "../../layout";
 import type { Currency, LiveSession, TaskReminder, TaskRequest } from "../../types";
 import { sourceLabel } from "../logs/model";
 import { costOf } from "../overview/derive";
+import { SessionPager, PICK_SIZE } from "./SessionPager";
 import { ToolActivity } from "./ToolActivity";
 import { TaskCosts } from "./TaskCosts";
 import { TaskRequestLogButton } from "./TaskRequestLogButton";
@@ -22,6 +23,9 @@ import {
   trackPosition,
   type TaskRequestTarget,
 } from "./taskTimeline";
+
+const TRACK_SIZE = 12;
+const REQUEST_SIZE = 20;
 
 function elapsed(ms: number) {
   if (ms < 1000) return `${ms} ms`;
@@ -48,9 +52,10 @@ export function TaskTimeline({
   const [selection, setSelection] = useState<{
     key: string;
     id: string;
+    page?: number;
     request?: TaskRequestTarget;
   }>();
-  const match = reminder ? locateReminder(groups, reminder) : null;
+  const match = useMemo(() => reminder ? locateReminder(groups, reminder) : null, [groups, reminder]);
   const task = reminder ? match?.task : groups.find(group => group.key === selection?.key) ?? groups[0];
   const costs = useMemo(() => task && taskCosts(task), [task]);
   const activePick = useRef<HTMLButtonElement>(null);
@@ -95,6 +100,18 @@ export function TaskTimeline({
     return <EmptyState title={t("dashboard.sessions.tasks.empty")} hint={t("dashboard.sessions.tasks.hint")} />;
   }
   const requests = chosen.recent_requests ?? [];
+  const groupPage = Math.floor(groups.indexOf(task) / PICK_SIZE);
+  const memberPage = Math.floor(task.members.findIndex(m => m.session === chosen) / TRACK_SIZE);
+  const requestPages = Math.ceil(requests.length / REQUEST_SIZE);
+  const requestPage = requestLocation?.kind === "recent"
+    ? Math.floor(requests.indexOf(requestLocation.row) / REQUEST_SIZE)
+    : Math.min(selectionMatches ? selection.page ?? 0 : 0, Math.max(0, requestPages - 1));
+
+  const pick = (key: string, session: LiveSession, page = 0) => {
+    onDismiss();
+    setSelection({ key, id: session.session_id, page });
+  };
+
   const renderRequest = (row: TaskRequest, selected: boolean) => (
     <tr
       key={JSON.stringify([row.row_key, row.ts])}
@@ -128,17 +145,19 @@ export function TaskTimeline({
   return (
     <div className="db-sessions__split">
       <aside className="db-sessions__picks" aria-label={t("dashboard.sessions.tabTasks")}>
-        {groups.map(group => (
+        <SessionPager page={groupPage} pages={Math.ceil(groups.length / PICK_SIZE)}
+          onChange={page => {
+            const group = groups[page * PICK_SIZE];
+            pick(group.key, group.root);
+          }} />
+        {groups.slice(groupPage * PICK_SIZE, (groupPage + 1) * PICK_SIZE).map(group => (
           <button
             key={group.key}
             ref={task === group ? activePick : null}
             type="button"
             aria-pressed={task === group}
             className={`db-sessions__pick${task === group ? " db-sessions__pick--active" : ""}`}
-            onClick={() => {
-              onDismiss();
-              setSelection({ key: group.key, id: group.root.session_id });
-            }}
+            onClick={() => pick(group.key, group.root)}
           >
             <span className="db-sessions__pick-top">
               <span className="db-sessions__pick-source">{sourceLabel(group.root.source)}</span>
@@ -218,8 +237,10 @@ export function TaskTimeline({
           <span>{stamp(task.start)}</span>
           {task.start !== task.end && <span>{stamp(task.end)}</span>}
         </div>
-        <div className="db-task__tracks">
-          {task.members.map(({ session, depth }) => {
+        <SessionPager page={memberPage} pages={Math.ceil(task.members.length / TRACK_SIZE)}
+          onChange={page => pick(task.key, task.members[page * TRACK_SIZE].session)} />
+        <div className="db-task__tracks" key={JSON.stringify([task.key, memberPage])}>
+          {task.members.slice(memberPage * TRACK_SIZE, (memberPage + 1) * TRACK_SIZE).map(({ session, depth }) => {
             const pos = trackPosition(task, session);
             const name = targetName(session);
             const label = depth ? t("dashboard.sessions.tasks.agent") :
@@ -228,10 +249,7 @@ export function TaskTimeline({
             return (
               <button key={session.session_id} type="button" aria-pressed={session === chosen}
                 className="db-task__row"
-                onClick={() => {
-                  onDismiss();
-                  setSelection({ key: task.key, id: session.session_id });
-                }}
+                onClick={() => pick(task.key, session)}
                 title={`${name} · ${session.session_id}\n${stamp(session.started_at)} – ${stamp(session.last_at)}`}
               >
                 <span className="db-task__name" style={{ paddingLeft: Math.min(depth, 5) * 10 }}>
@@ -291,13 +309,15 @@ export function TaskTimeline({
             {t("dashboard.sessions.tasks.requestUnavailable")}
           </p>
         )}
+        {!toolsOpen && <SessionPager page={requestPage} pages={requestPages}
+          onChange={page => pick(task.key, chosen, page)} />}
         {toolsOpen ? (
           <ToolActivity
             key={`${chosen.source}/${chosen.session_id}/${windowHours}`}
             session={chosen} today={today} generatedAt={generatedAt} windowHours={windowHours}
           />
         ) : (
-          <div className="db-task__requests" key={`${task.key}/${chosen.session_id}`}>
+          <div className="db-task__requests" key={JSON.stringify([task.key, chosen.session_id, requestPage])}>
             <table className="db-table">
               <thead><tr>
                 <th>{t("dashboard.logs.colTime")}</th>
@@ -315,7 +335,7 @@ export function TaskTimeline({
                 </tbody>
               )}
               <tbody>
-                {requests.map(row => renderRequest(
+                {requests.slice(requestPage * REQUEST_SIZE, (requestPage + 1) * REQUEST_SIZE).map(row => renderRequest(
                   row,
                   requestLocation?.kind === "recent" && row === requestLocation.row,
                 ))}
