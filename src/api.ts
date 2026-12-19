@@ -915,12 +915,36 @@ export async function getLiveSessions(
   windowHours?: number,
   includeTasks = false,
   today = false,
+  includePoints = true,
+  previous?: SessionFeed,
 ): Promise<SessionFeed> {
-  return invoke<SessionFeed>("get_live_sessions", {
+  const next = await invoke<SessionFeed>("get_live_sessions", {
+    includePoints,
+    knownVersions: today ? null : previous?.versions ?? [],
     includeTasks,
     today,
     windowHours: windowHours ?? null,
   });
+  return mergeSessionFeed(next, previous);
+}
+
+/** versions 给出完整顺序，sessions 仅含未命中项。老版本后端直接返回全量。 */
+export function mergeSessionFeed(next: SessionFeed, previous?: SessionFeed): SessionFeed {
+  if (!next.versions) return next;
+  const prior = previous?.versions;
+  if (previous && prior && !next.sessions.length && prior.length === next.versions.length &&
+      next.versions.every((version, i) => version === prior[i])) {
+    return { ...next, sessions: previous.sessions };
+  }
+  const known = new Map(prior?.map((version, i) => [version, previous!.sessions[i]]));
+  let offset = 0;
+  const sessions = next.versions.map(version => {
+    const row = known.get(version) ?? next.sessions[offset++];
+    if (!row) throw new Error("Incomplete session update");
+    return row;
+  });
+  if (offset !== next.sessions.length) throw new Error("Unexpected session update");
+  return { ...next, sessions };
 }
 
 export function getSessionTools(

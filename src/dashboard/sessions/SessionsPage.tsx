@@ -667,7 +667,7 @@ export function SessionsPage({ initialTab = "live", reminder, onOpenQuota }: {
   const [target, setTarget] = useState<SessionTarget | null>(null);
   const daily = tab === "daily";
   const { feed, loading, refreshing, error, lastUpdatedAt, reload } =
-    useSessionsFeed(windowHours, tab === "tasks" || daily, daily);
+    useSessionsFeed(windowHours, tab === "tasks" || daily, daily, tab === "context" || daily);
   const { currency } = useCurrencyPref();
 
   const sessions = useMemo(() => feed?.sessions ?? [], [feed]);

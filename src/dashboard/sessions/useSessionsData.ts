@@ -1,4 +1,4 @@
-/** 列表与曲线共享同一份快照，窗口可见时每 15 秒刷新。 */
+/** 仅保存当前视图的快照，窗口可见时每 15 秒刷新。 */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { visibleInterval } from "../../visibleInterval";
 import { getLiveSessions } from "../../api";
@@ -28,32 +28,29 @@ export interface SessionsFeedState {
   reload: () => void;
 }
 
-export function useSessionsFeed(windowHours: number, includeTasks: boolean, today = false): SessionsFeedState {
-  const [feed, setFeed] = useState<SessionFeed | null>(null);
+export function useSessionsFeed(windowHours: number, includeTasks: boolean, today = false, includePoints = true): SessionsFeedState {
+  const [feed, setFeed] = useState<(SessionFeed & { includePoints: boolean }) | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [lastUpdatedAt, setLastUpdatedAt] = useState<number | null>(null);
   const lastStart = useRef(0);
   const pending = useRef(false);
   const requestId = useRef(0);
-  /** 是否已有可用数据（决定首载骨架还是后台刷新态；避免把 feed 放进依赖） */
-  const hasData = useRef(false);
+  const snapshot = useRef<SessionFeed | null>(null);
 
   const reload = useCallback(() => {
     const id = ++requestId.current;
     lastStart.current = Date.now();
     pending.current = true;
-    if (hasData.current) setRefreshing(true);
+    if (snapshot.current) setRefreshing(true);
     else setLoading(true);
     setError(null);
-    getLiveSessions(windowHours, includeTasks, today)
+    getLiveSessions(windowHours, includeTasks, today, includePoints, snapshot.current ?? undefined)
       .then((next) => {
         if (id !== requestId.current) return;
         if (today && next.day_start == null) throw new Error("Daily session data unavailable");
-        hasData.current = true;
-        setFeed(next);
-        setLastUpdatedAt(next.generated_at);
+        snapshot.current = next;
+        setFeed({ ...next, includePoints });
       })
       .catch((err: unknown) => {
         if (id !== requestId.current) return;
@@ -66,9 +63,12 @@ export function useSessionsFeed(windowHours: number, includeTasks: boolean, toda
         setLoading(false);
         setRefreshing(false);
       });
-  }, [windowHours, includeTasks, today]);
+  }, [windowHours, includeTasks, today, includePoints]);
 
   useEffect(() => {
+    snapshot.current = null;
+    setFeed(null);
+    setRefreshing(false);
     reload();
     // Keep the daily preview stable until explicit refresh or local midnight.
     const calendar = () => {
@@ -80,7 +80,7 @@ export function useSessionsFeed(windowHours: number, includeTasks: boolean, toda
       const next = calendar();
       if (next !== day) {
         day = next;
-        hasData.current = false;
+        snapshot.current = null;
         setFeed(null);
         reload();
       }
@@ -123,13 +123,13 @@ export function useSessionsFeed(windowHours: number, includeTasks: boolean, toda
   }, [reload, today]);
 
   const current = feed?.window_hours === windowHours && (feed.day_start != null) === today &&
-    (!includeTasks || feed.include_tasks) ? feed : null;
+    feed.include_tasks === includeTasks && feed.includePoints === includePoints ? feed : null;
   return {
     feed: current,
     loading: loading || (!current && !error),
     refreshing,
     error,
-    lastUpdatedAt: current ? lastUpdatedAt : null,
+    lastUpdatedAt: current?.generated_at ?? null,
     reload,
   };
 }

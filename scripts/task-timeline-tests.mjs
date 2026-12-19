@@ -25,6 +25,22 @@ try {
   const sameId = row("a", null, 100, 190, "claude");
   const claudeAgent = row("agent-abc", "a", 100, 140, "claude");
   const sample = [nested, parallel, sameId, first, claudeAgent, root];
+  {
+    const { mergeSessionFeed } = await server.ssrLoadModule("/src/api.ts");
+    const initial = { versions: ["a", "b"], sessions: [root, first], generated_at: 1 };
+    assert.equal(mergeSessionFeed({ sessions: sample }).sessions, sample);
+    const same = mergeSessionFeed({ versions: ["a", "b"], sessions: [], generated_at: 2 }, initial);
+    assert.equal(same.sessions, initial.sessions);
+    assert.equal(same.generated_at, 2);
+    const changed = mergeSessionFeed({ versions: ["b", "c"], sessions: [parallel] }, same);
+    assert.deepEqual(changed.sessions, [first, parallel]);
+    assert.equal(changed.sessions[0], first);
+    const reordered = mergeSessionFeed({ versions: ["c", "b"], sessions: [] }, changed);
+    assert.deepEqual(reordered.sessions, [parallel, first]);
+    assert.deepEqual(mergeSessionFeed({ versions: [], sessions: [] }, changed).sessions, []);
+    assert.throws(() => mergeSessionFeed({ versions: ["missing"], sessions: [] }, same));
+    assert.throws(() => mergeSessionFeed({ versions: [], sessions: [root] }, same));
+  }
   const groups = groupTasks(sample);
   assert.equal(groups.length, 2);
   assert.deepEqual(groupTasks([...sample].reverse()), groups);

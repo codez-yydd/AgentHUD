@@ -194,6 +194,9 @@ pub struct LiveSession {
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionFeed {
     pub sessions: Vec<LiveSession>,
+    /// 完整顺序；启用增量时 sessions 只含调用方缺少的版本。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub versions: Option<Vec<String>>,
     pub include_tasks: bool,
     /// 查询失败的来源（库损坏 / 权限），前端弱提示「数据可能不完整」
     pub failed_sources: Vec<String>,
@@ -317,6 +320,7 @@ fn aggregate(
     now: i64,
     background: &std::collections::HashSet<String>,
     include_tasks: bool,
+    include_points: bool,
 ) -> LiveSession {
     let task = include_tasks && matches!(source, "codex" | "claude") && !session_id.is_empty();
     let mut models = BTreeMap::new();
@@ -443,13 +447,15 @@ fn aggregate(
                 }
                 previous = Some((row, prompt, cost));
             }
-            points.push(ContextPoint {
-                ts: row.started_at,
-                prompt_tokens: prompt,
-                output_tokens: row.output_tokens.max(0),
-                cache_ratio: cache_ratio_of(row),
-                model_id: row.model_id.clone(),
-            });
+            if include_points || task {
+                points.push(ContextPoint {
+                    ts: row.started_at,
+                    prompt_tokens: prompt,
+                    output_tokens: row.output_tokens.max(0),
+                    cache_ratio: cache_ratio_of(row),
+                    model_id: if include_points { row.model_id.clone() } else { String::new() },
+                });
+            }
             agg.context_last = prompt;
             agg.context_peak = agg.context_peak.max(prompt);
             if let Some(previous) = previous_prompt {
@@ -505,7 +511,7 @@ fn aggregate(
         retry_stats,
         insights,
         task_models: models.into_values().collect(),
-        points: downsample(points, MAX_CONTEXT_POINTS),
+        points: if include_points { downsample(points, MAX_CONTEXT_POINTS) } else { Vec::new() },
         context_limit: None,
         model_id: agg.model_id,
         started_at: agg.started_at,
@@ -624,6 +630,7 @@ pub fn collect_live_sessions(
     window_hours: Option<i64>,
     include_tasks: bool,
     today: bool,
+    include_points: bool,
 ) -> Result<SessionFeed, String> {
     let now = now_ms();
     let hours = clamp_window(window_hours);
@@ -702,6 +709,7 @@ pub fn collect_live_sessions(
                 now,
                 &meta.background,
                 include_tasks,
+                include_points,
             );
             let info = meta.info(source, &session_id, &session.model_id);
             session.title = title.or(info.title);
@@ -723,6 +731,7 @@ pub fn collect_live_sessions(
 
     Ok(SessionFeed {
         sessions,
+        versions: None,
         include_tasks,
         failed_sources,
         generated_at: now,
@@ -751,15 +760,50 @@ fn downsample(points: Vec<ContextPoint>, target: usize) -> Vec<ContextPoint> {
 // 取数 = 多库 SQLite 只读查询（与请求日志页同量级），同步命令会跑在主线程
 // 冻结托盘事件，统一 async + spawn_blocking 卸载到阻塞线程池。
 
+impl SessionFeed {
+    // 每次重新聚合，在补齐标题、谱系和状态后计算版本。无服务端快照，
+    // 客户端按完整版本顺序重建列表，自然覆盖删除、重排和窗口过期。
+    fn delta(mut self, known: Vec<String>) -> Result<Self, String> {
+        use sha2::{Digest, Sha256};
+        let known: std::collections::HashSet<_> = known.into_iter().collect();
+        let mut versions = Vec::with_capacity(self.sessions.len());
+        let mut changes = Vec::new();
+        let mut buffer = Vec::new();
+        for session in self.sessions {
+            buffer.clear();
+            serde_json::to_writer(&mut buffer, &session).map_err(|err| err.to_string())?;
+            let version = format!("{:x}", Sha256::digest(&buffer));
+            if !known.contains(&version) {
+                changes.push(session);
+            }
+            versions.push(version);
+        }
+        self.sessions = changes;
+        self.versions = Some(versions);
+        Ok(self)
+    }
+}
+
 /// 实时会话账本（近 `window_hours` 小时，缺省 6 小时）
 #[tauri::command]
 pub async fn get_live_sessions(
     window_hours: Option<i64>,
     include_tasks: Option<bool>,
     today: Option<bool>,
+    include_points: Option<bool>,
+    known_versions: Option<Vec<String>>,
 ) -> Result<SessionFeed, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        collect_live_sessions(window_hours, include_tasks.unwrap_or(false), today.unwrap_or(false))
+        let feed = collect_live_sessions(
+            window_hours,
+            include_tasks.unwrap_or(false),
+            today.unwrap_or(false),
+            include_points.unwrap_or(true),
+        )?;
+        match known_versions {
+            Some(known) => feed.delta(known),
+            None => Ok(feed),
+        }
     })
     .await
     .map_err(|e| format!("实时会话任务失败: {e}"))?
@@ -912,7 +956,7 @@ mod tests {
             7.0,
             1_000,
             &Default::default(),
-            true,
+            true, true,
         );
         let requests = serde_json::to_value(&session.recent_requests).unwrap();
         assert_eq!(requests.as_array().unwrap().len(), 100);
@@ -979,7 +1023,7 @@ mod tests {
             7.5,
             1_000,
             &Default::default(),
-            true,
+            true, true,
         );
         let requests = serde_json::to_value(&session.recent_requests).unwrap();
         let requests = requests.as_array().expect("recent requests array");
@@ -1039,7 +1083,13 @@ mod tests {
         rows[3].input_tokens = 999_999;
         rows[3].model_id = "background".into();
         let background = std::collections::HashSet::from([rows[3].row_key.clone()]);
-        let run = |task| aggregate("codex", "s", &rows, &prices, 7.0, 1_000, &background, task);
+        let run = |task| aggregate("codex", "s", &rows, &prices, 7.0, 1_000, &background, task, true);
+        let compact = |task| aggregate("codex", "s", &rows, &prices, 7.0, 1_000, &background, task, false);
+        for mode in [false, true] {
+            let mut full = run(mode);
+            full.points.clear();
+            assert_eq!(serde_json::to_value(full).unwrap(), serde_json::to_value(compact(mode)).unwrap());
+        }
         let normal = run(false);
         assert!(normal.insights.is_none());
         let task = run(true);
@@ -1066,7 +1116,7 @@ mod tests {
             rows.push(make_session_row("codex", i as i64 + 1, input, cache, 0, 0));
         }
         let run = |n| serde_json::to_value(aggregate("codex", "s", &rows[..n],
-            &BTreeMap::new(), 7.0, 100, &Default::default(), true).insights).unwrap();
+            &BTreeMap::new(), 7.0, 100, &Default::default(), true, true).insights).unwrap();
         assert!(run(3)["phases"].is_null());
         let data = run(5);
         assert_eq!(data["phases"][0]["cache_ratio"], 0.25);
@@ -1134,7 +1184,7 @@ mod tests {
             7.5,
             1_000,
             &Default::default(),
-            true,
+            true, true,
         );
         let top = serde_json::to_value(&session.top_requests).unwrap();
         let top = top.as_array().expect("top requests array");
@@ -1218,7 +1268,7 @@ mod tests {
             7.0,
             1_000,
             &Default::default(),
-            true,
+            true, true,
         );
         let top = serde_json::to_value(&session.top_requests).unwrap();
         let top = top.as_array().unwrap();
@@ -1281,7 +1331,7 @@ mod tests {
             7.5,
             10_000,
             &Default::default(),
-            true,
+            true, true,
         );
         assert_eq!(session.requests, 104);
         assert_eq!(session.recent_requests.len(), 100);
@@ -1310,10 +1360,37 @@ mod tests {
             7.5,
             10_000,
             &Default::default(),
-            false,
+            false, true,
         );
         assert!(non_task.retry_stats.is_none());
         assert!(serde_json::to_value(&non_task).unwrap().get("retry_stats").is_none());
+    }
+
+    #[test]
+    fn delta_preserves_order_and_detects_changes_without_new_requests() {
+        let a = aggregate_rows("codex", vec![make_session_row("codex", 1, 100, 5, 0, 1)]);
+        let mut b = a.clone();
+        b.source = "claude".into();
+        let feed = SessionFeed {
+            sessions: vec![a, b], include_tasks: false, failed_sources: vec![],
+            generated_at: 1, window_hours: 6, day_start: None, versions: None,
+        };
+        let first = feed.clone().delta(vec![]).unwrap();
+        let mut versions = first.versions.clone().unwrap();
+        assert_eq!(first.sessions.len(), 2);
+        assert_ne!(versions[0], versions[1]);
+        let mut next = feed;
+        next.generated_at += 1;
+        next.sessions.reverse();
+        let unchanged = next.clone().delta(versions.clone()).unwrap();
+        assert!(unchanged.sessions.is_empty());
+        versions.reverse();
+        assert_eq!(unchanged.versions.unwrap(), versions);
+        next.sessions.pop();
+        next.sessions[0].title = Some("updated".into());
+        let changed = next.delta(versions).unwrap();
+        assert_eq!(changed.sessions.len(), 1);
+        assert_eq!(changed.versions.unwrap().len(), 1);
     }
 
     fn aggregate_rows(source: &str, rows: Vec<RequestLogRow>) -> LiveSession {
@@ -1326,7 +1403,7 @@ mod tests {
             7.0,
             10_000,
             &Default::default(),
-            false,
+            false, true,
         )
     }
 
@@ -1371,7 +1448,7 @@ mod tests {
             7.0,
             200,
             &Default::default(),
-            true,
+            true, true,
         );
         assert_eq!(s.recent_requests.len(), 100);
         assert_eq!(s.task_models.len(), 3);
@@ -1466,7 +1543,7 @@ mod tests {
             7.0,
             2_000,
             &Default::default(),
-            true,
+            true, true,
         );
         let find = |id: &str| {
             session
@@ -1553,7 +1630,7 @@ mod tests {
             7.5,
             1_000,
             &Default::default(),
-            true,
+            true, true,
         );
         let find = |id: &str| {
             session
@@ -1612,7 +1689,7 @@ mod tests {
             1.0,
             3,
             &[rows[1].row_key.clone()].into(),
-            false,
+            false, true,
         );
         assert_eq!(
             (s.requests, s.total_tokens, s.context_last, s.compactions),
@@ -1785,7 +1862,7 @@ mod tests {
                 fixture.fx_rate,
                 0,
                 &Default::default(),
-                true,
+                true, true,
             );
             let expected = &case.expected;
             assert_eq!(session.source, case.source);
