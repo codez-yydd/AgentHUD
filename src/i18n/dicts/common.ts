@@ -9,6 +9,8 @@ export const common = {
   "common.retryingUsage": "正在重试远端用量查询（{name}）…",
   "common.failedUsage": "{name} 的远端用量查询失败，合计可能偏低。请刷新后再对账。",
   "common.retryFailedUsage": "重试失败来源",
+  "common.retryReadyUsage": "重试可用来源（{n}）",
+  "common.usageCooldown": "限流来源还需等待 {seconds} 秒",
   "common.usageAuth": "{name} 的远端访问被拒绝。请检查同步凭证和设备权限。",
   "common.usageLimited": "{name} 的远端查询触发限流。请稍后重试。",
   "common.usageTimeout": "{name} 的远端查询超时。请检查网络后重试。",

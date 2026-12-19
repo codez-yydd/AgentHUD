@@ -39,6 +39,8 @@ export const en: typeof zh = {
     "common.retryingUsage": "Retrying remote usage for {name}…",
     "common.failedUsage": "Could not load remote usage for {name}. Totals may be low. Refresh before reconciling.",
     "common.retryFailedUsage": "Retry failed sources",
+    "common.retryReadyUsage": "Retry available sources ({n})",
+    "common.usageCooldown": "Rate limit cooldown · {seconds}s",
     "common.usageAuth": "Remote access denied for {name}. Check sync credentials and device permissions.",
     "common.usageLimited": "Rate limit reached for {name}. Try again later.",
     "common.usageTimeout": "Remote query timed out for {name}. Check your connection and retry.",

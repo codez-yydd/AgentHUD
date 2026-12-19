@@ -835,7 +835,7 @@ export async function loadOverview(
           apply(rows);
           publish({ data: { ...state }, fatalError: null, partial: false, manualRetry: true,
             retryFailed: state.failedRemoteAgents?.length ? retryFailed : undefined });
-        });
+        }, row => row.retryAt);
     }
   })();
 

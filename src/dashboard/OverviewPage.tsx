@@ -18,6 +18,7 @@ import { useMemo, useState } from "react";
 import type { AgentVisibility } from "../agentVisibility";
 import { useI18n, type MessageKey } from "../i18n";
 import { usageFailureText } from "../remoteUsageRange";
+import { UsageRetryButton } from "../UsageRetryButton";
 import { AlertBanner, EmptyState } from "../layout";
 import {
   LayoutEditorBar,
@@ -488,9 +489,7 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
               })))
             : t("dashboard.overview.remoteDegraded")}
           {!!view?.failed.length && retryFailed && (
-            <button type="button" className="ml-auto shrink-0 underline" onClick={() => void retryFailed(agentFilter)}>
-              {t("common.retryFailedUsage")}
-            </button>
+            <UsageRetryButton retry={retryFailed} filter={agentFilter} />
           )}
         </div>
       )}

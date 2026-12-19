@@ -437,7 +437,38 @@ try {
       ["HTTP 400: HTTP 429:", "common.failedUsage"],
     ]) {
       const row = await settleUsage(async () => { throw Error("查询远端数据失败: " + detail); });
-      assert.deepEqual(row, { value: null, error });
+      const { retryAt, ...result } = row;
+      assert.deepEqual(result, { value: null, error });
+      assert.equal(!!retryAt, error === "common.usageLimited");
+    }
+    {
+      const realNow = Date.now;
+      let now = realNow();
+      Date.now = () => now;
+      try {
+        const limited = () => settleUsage(async () => { throw "查询远端数据失败: HTTP 429: busy"; });
+        const calls = [];
+        const retry = failedUsageRetry(new Map([
+          ["a", await limited()], ["b", { error: "common.usageTimeout" }],
+        ]), row => !!row.error, async id => {
+          calls.push(id);
+          return id === "a" ? limited() : { value: 0, error: null };
+        }, () => true, () => {}, () => {}, row => row.retryAt);
+        assert.deepEqual(retry.status("all"), { ready: 1, seconds: 30 });
+        assert.deepEqual(retry.status("b"), { ready: 1, seconds: 0 });
+        await retry("all");
+        now += 29999;
+        assert.deepEqual(retry.status("a"), { ready: 0, seconds: 1 });
+        await retry("a");
+        assert.deepEqual(calls, ["b"]);
+        now++;
+        assert.deepEqual(retry.status("all"), { ready: 1, seconds: 0 });
+        await retry("all");
+        assert.deepEqual(calls, ["b", "a"]);
+        assert.deepEqual(retry.status("all"), { ready: 0, seconds: 30 });
+      } finally {
+        Date.now = realNow;
+      }
     }
     assert.equal(usageFailureText((key, { name }) => key + "/" + name, [
       { name: "A", reason: "common.usageAuth" }, { name: "B", reason: "common.usageLimited" },

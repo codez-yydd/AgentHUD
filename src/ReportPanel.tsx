@@ -82,6 +82,7 @@ import {
 } from "./layout";
 import { ShareCardModal } from "./ShareCard";
 import { useI18n, type TFn } from "./i18n";
+import { UsageRetryButton } from "./UsageRetryButton";
 import { dateLocale, type Locale } from "./i18n/locale";
 import { loadCache, saveCache, removeCache } from "./cache";
 import { DropdownMenu } from "./DropdownMenu";
@@ -1706,7 +1707,7 @@ export function ReportContent({
           if (pending.length) setError(null);
           setSyncing(pending.length > 0);
           setRetryFrame(pending.length ? { reqId, ids: pending } : null);
-        }, publish);
+        }, publish, row => row.retryAt);
         setRetryAction({ reqId, run });
       }
       publish(rows);
@@ -2584,9 +2585,7 @@ export function ReportContent({
         <div className="px-3 pt-2 space-y-1">
           {error && <AlertBanner>{error}
             {!report && retryFailed && !syncing && (
-              <button type="button" className="ml-2 underline" onClick={() => void retryFailed("all")}>
-                {t("common.retryFailedUsage")}
-              </button>
+              <UsageRetryButton retry={retryFailed} filter="all" className="ml-2" />
             )}
           </AlertBanner>}
           {report?.warnings.length ? (
@@ -2611,9 +2610,7 @@ export function ReportContent({
               ? usageFailureText(t, failedSources)
               : t("dashboard.overview.remoteDegraded")}
             {!!failedCloud.length && retryFailed && (
-              <button type="button" className="ml-auto shrink-0 underline" onClick={() => void retryFailed(agentScope)}>
-                {t("common.retryFailedUsage")}
-              </button>
+              <UsageRetryButton retry={retryFailed} filter={agentScope} />
             )}
           </div>
         </div>

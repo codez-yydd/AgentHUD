@@ -59,11 +59,17 @@ export function usageFailure(error: unknown) {
 
 export type UsageFailure = ReturnType<typeof usageFailure>;
 
-export async function settleUsage<T>(read: () => Promise<T>): Promise<{ value: T | null; error: UsageFailure | null }> {
+export async function settleUsage<T>(read: () => Promise<T>): Promise<{
+  value: T | null; error: UsageFailure | null; retryAt?: number;
+}> {
   try {
     return { value: await read(), error: null };
   } catch (error) {
-    return { value: null, error: usageFailure(error) };
+    const reason = usageFailure(error);
+    // The sync IPC does not expose Retry-After. Start at rejection, even
+    // when the rest of the sources are still loading.
+    if (reason === "common.usageLimited") return { value: null, error: reason, retryAt: Date.now() + 30_000 };
+    return { value: null, error: reason };
   }
 }
 
@@ -178,7 +184,10 @@ export async function loadSynchronizedUsageBuckets(
   };
 }
 
-export type UsageRetry = (filter: string) => Promise<void>;
+export interface UsageRetry {
+  (filter: string): Promise<void>;
+  status(filter: string): { ready: number; seconds: number };
+}
 
 /** A retry belongs to the original range and identity. Both readers settle
  * failures into rows, so a second failure stays eligible for another click. */
@@ -189,13 +198,25 @@ export function failedUsageRetry<K extends string, V>(
   current: () => boolean,
   busy: (ids: K[]) => void,
   publish: (rows: ReadonlyMap<K, V>) => void,
+  retryAt: (value: V) => number | undefined = () => undefined,
 ): UsageRetry {
   let rows = initial;
   let running = false;
-  return async filter => {
+  const select = (filter: string) => {
+    const now = Date.now();
+    const ids: K[] = [];
+    let next = Infinity;
+    for (const [id, value] of rows) {
+      if ((filter !== "all" && filter !== id) || !failed(value)) continue;
+      const until = retryAt(value) ?? 0;
+      if (until > now) next = Math.min(next, until);
+      else ids.push(id);
+    }
+    return { ids, seconds: next === Infinity ? 0 : Math.ceil((next - now) / 1000) };
+  };
+  const run = async (filter: string) => {
     if (running || !current()) return;
-    const ids = [...rows].filter(([id, value]) =>
-      (filter === "all" || filter === id) && failed(value)).map(([id]) => id);
+    const { ids } = select(filter);
     if (!ids.length) return;
     running = true;
     busy(ids);
@@ -209,6 +230,12 @@ export function failedUsageRetry<K extends string, V>(
       if (current()) busy([]);
     }
   };
+  return Object.assign(run, {
+    status(filter: string) {
+      const { ids, seconds } = select(filter);
+      return { ready: ids.length, seconds };
+    },
+  });
 }
 
 /** Share only complete source results. Pending sources are distinct from failures.
