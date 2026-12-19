@@ -21,6 +21,7 @@
 //!
 #[cfg(test)]
 mod fixture;
+mod aggregate_cache;
 mod lineage;
 mod insights;
 pub(crate) use lineage::read_meta as read_codex_meta;
@@ -28,6 +29,7 @@ pub(crate) use lineage::read_meta as read_codex_meta;
 mod metadata;
 pub(crate) mod tools;
 use serde::Serialize;
+use std::sync::Arc;
 use std::collections::{BTreeMap, HashMap};
 
 use crate::pricing::ModelPrice;
@@ -141,7 +143,7 @@ pub struct LiveSession {
     pub parent_session_id: Option<String>,
     pub parent_missing: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub recent_requests: Vec<lineage::TaskRequest>,
+    pub recent_requests: Arc<Vec<lineage::TaskRequest>>,
     /// Up to three highest known positive per-request costs across the full
     /// session window, ordered by unrounded USD cost (ties keep row order).
     pub top_requests: Vec<lineage::TaskRequest>,
@@ -155,7 +157,7 @@ pub struct LiveSession {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub task_models: Vec<TaskModel>,
     pub title: Option<String>,
-    pub points: Vec<ContextPoint>,
+    pub points: Arc<Vec<ContextPoint>>,
     /// 项目（能低成本拿到的来源才给）
     pub project: Option<String>,
     /// 最近一次请求的模型
@@ -538,12 +540,12 @@ fn aggregate(
         task_key: None,
         parent_session_id: None,
         parent_missing: false,
-        recent_requests,
+        recent_requests: Arc::new(recent_requests),
         top_requests,
         retry_stats,
         insights,
         task_models: models.into_values().collect(),
-        points: if include_points { downsample(points, MAX_CONTEXT_POINTS) } else { Vec::new() },
+        points: Arc::new(if include_points { downsample(points, MAX_CONTEXT_POINTS) } else { Vec::new() }),
         context_limit: None,
         model_id: agg.model_id,
         started_at: agg.started_at,
@@ -564,12 +566,12 @@ fn aggregate(
             .then(|| agg.cache_read_tokens as f64 / hit_denominator as f64),
         speed_tps: (agg.speed_output > 0).then(|| agg.speed_weighted / agg.speed_output as f64),
         avg_ttft_ms: (agg.ttft_count > 0).then(|| agg.ttft_sum / agg.ttft_count as f64),
-        state: if now.saturating_sub(agg.last_at) <= ACTIVE_WINDOW_MS {
-            "running".to_string()
-        } else {
-            "idle".to_string()
-        },
+        state: activity_state(now, agg.last_at).into(),
     }
+}
+
+fn activity_state(now: i64, last_at: i64) -> &'static str {
+    if now.saturating_sub(last_at) <= ACTIVE_WINDOW_MS { "running" } else { "idle" }
 }
 
 // Read only display names, never use the conversation body as a title.
@@ -710,6 +712,9 @@ pub fn collect_live_sessions(
     let mut prices = SessionPrices::new(&pricing.usd);
     let fx = crate::load_fx_rate();
 
+    let mut cache = aggregate_cache::Round::begin(
+        &pricing.usd, fx, hours, include_tasks, include_points, today,
+    );
     let mut sessions = Vec::new();
     let mut failed_sources: Vec<String> = Vec::new();
     // 每个来源聚合完成后立即释放其明细，只保留跨来源的会话结果。
@@ -761,16 +766,12 @@ pub fn collect_live_sessions(
             if rows.is_empty() {
                 continue;
             }
-            let mut session = aggregate(
-                source,
-                &session_id,
-                &rows,
-                &mut prices,
-                fx,
-                now,
-                &meta.background,
-                include_tasks,
-                include_points,
+            let mut session = cache.get_or_compute(
+                source, &session_id, rows, &meta.background, now,
+                |rows| aggregate(
+                    source, &session_id, rows, &mut prices, fx, now, &meta.background,
+                    include_tasks, include_points,
+                ),
             );
             let info = meta.info(source, &session_id, &session.model_id);
             session.title = title.or(info.title);
@@ -782,6 +783,7 @@ pub fn collect_live_sessions(
             lineage::attach(&mut sessions[start..], &conn, source, index.paths);
         }
     }
+    cache.finish(pricing.usd);
     // 最近活动在前；同毫秒按来源 / 会话 id 稳定排序，避免每拍顺序抖动
     sessions.sort_by(|a, b| {
         b.last_at
@@ -822,7 +824,7 @@ fn downsample(points: Vec<ContextPoint>, target: usize) -> Vec<ContextPoint> {
 // 冻结托盘事件，统一 async + spawn_blocking 卸载到阻塞线程池。
 
 impl SessionFeed {
-    // 每次重新聚合，在补齐标题、谱系和状态后计算版本。无服务端快照，
+    // 补齐最新标题、谱系和状态后计算版本，
     // 客户端按完整版本顺序重建列表，自然覆盖删除、重排和窗口过期。
     fn delta(mut self, known: Vec<String>) -> Result<Self, String> {
         use sha2::{Digest, Sha256};
@@ -980,7 +982,7 @@ mod tests {
     }
 
     /// 测试用构造一行请求日志（token 各列按 separate / included 口径填）
-    fn make_session_row(
+    pub(super) fn make_session_row(
         source: &str,
         started_at: i64,
         input_tokens: i64,
@@ -1220,7 +1222,7 @@ mod tests {
         let compact = |task| aggregate("codex", "s", &rows, &prices, 7.0, 1_000, &background, task, false);
         for mode in [false, true] {
             let mut full = run(mode);
-            full.points.clear();
+            Arc::make_mut(&mut full.points).clear();
             assert_eq!(serde_json::to_value(full).unwrap(), serde_json::to_value(compact(mode)).unwrap());
         }
         let normal = run(false);

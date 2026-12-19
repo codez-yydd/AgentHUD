@@ -74,7 +74,7 @@ const MAX_FETCH_ROWS: i64 = 5_000;
 const MAX_MODEL_OPTIONS: usize = 100;
 
 /// 请求日志的一行（一次模型请求）。字段为 snake_case，与既有 usage 系契约一致。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RequestLogRow {
     /// 来源名："zcode" | "codex" | "claude" | "kimi" | "dsh" | "opencode" | "minimaxcode" | "copilot" | "gemini"
     pub source: String,
