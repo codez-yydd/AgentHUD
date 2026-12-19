@@ -110,7 +110,7 @@ import {
   type OverviewScope,
   type UsageAgentId,
 } from "./model";
-import { collectRemoteSources, failedUsageRetry, loadSynchronizedUsage, settleUsage, trackUsageRetries, type RetryResults, type UsageFailure, type UsageRetry } from "../../remoteUsageRange";
+import { collectRemoteSources, retryUsageSources, loadSynchronizedUsage, settleUsage, trackUsageRetries, type RetryResults, type UsageFailure, type UsageRetry } from "../../remoteUsageRange";
 
 /** 日桶粒度（趋势/热力图/指标卡共用；不随范围切换，避免重复取数） */
 const TREND_BUCKET: TrendBucket = "day";
@@ -805,10 +805,11 @@ export async function loadOverview(
         const row = results.get(id);
         if (!row) continue;
         const { value, error } = row;
+        if (error) reasons[id] = error;
         if (value == null) {
           // 请求失败（error 有值）→ 降级弱提示；未登记远端来源的 Agent（Cursor）
           // 返回 null 且无错误，不是失败
-          if (error) { remoteDegraded = true; failed.push(id); reasons[id] = error; }
+          if (error) { remoteDegraded = true; failed.push(id); }
           continue;
         }
         remoteDegraded ||= value.degraded;
@@ -833,8 +834,8 @@ export async function loadOverview(
     state.pendingRemote = undefined;
     apply(results);
     retryResults = track.results(results);
-    if (state.failedRemoteAgents?.length) {
-      retryFailed = failedUsageRetry(results, row => !!row.error, id => read(id, true), isCurrent,
+    if (state.remoteDegraded) {
+      retryFailed = retryUsageSources(results, id => read(id, true), isCurrent,
         pending => {
           track.manual(pending);
           onManualBusy(pending);
@@ -842,8 +843,8 @@ export async function loadOverview(
           apply(rows);
           publish({ data: { ...state }, fatalError: null, partial: false, manualRetry: true,
             retryResults: track.results(rows),
-            retryFailed: state.failedRemoteAgents?.length ? retryFailed : undefined });
-        }, row => row.retryAt);
+            retryFailed: state.remoteDegraded ? retryFailed : undefined });
+        });
     }
   })();
 

@@ -426,8 +426,37 @@ try {
     assert.equal(secondCalls, 2);
 
     // A range/account change while waiting must stop subsequent history batches.
-    const { loadSynchronizedUsage, trackUsageRetries, failedUsageRetry, settleUsage, usageFailureText } =
+    const { loadSynchronizedUsage, trackUsageRetries, failedUsageRetry, settleUsage, usageFailureText,
+      retryUsageSources, usageIssueText, usageExportWarning } =
       await server.ssrLoadModule("/src/remoteUsageRange.ts");
+    {
+      const confirmed = { degraded: true, tokens: 731 };
+      const initial = new Map([
+        ["codex", { value: confirmed, error: null }],
+        ["claude", { value: null, error: "common.usageAuth" }],
+        ["kimi", { value: { degraded: false }, error: null }],
+      ]);
+      const calls = [], snapshots = [];
+      const until = Date.now() + 90000;
+      const retry = retryUsageSources(initial, async id => {
+        calls.push(id);
+        return id === "codex" ? { value: null, error: "common.usageLimited", retryAt: until }
+          : { value: { degraded: false }, error: null };
+      }, () => true, () => {}, rows => snapshots.push(rows));
+      await retry("all");
+      assert.deepEqual(calls, ["codex", "claude"]);
+      const last = snapshots.at(-1);
+      assert.equal(last.get("codex").value, confirmed);
+      assert.equal(last.get("codex").error, "common.usageLimited");
+      assert.equal(retry.status("all").nextAt, until);
+      await retry("all");
+      assert.equal(calls.length, 2);
+      const issues = [{ name: "Codex", incomplete: true, reason: "common.usageLimited" }];
+      const t = (key, vars) => key + "/" + (vars.names ?? vars.name);
+      assert.equal(usageIssueText(t, issues), "common.usagePendingIncomplete/Codex common.usageLimited/Codex");
+      assert.equal(usageExportWarning(t, issues), "common.usageExportIncomplete/Codex");
+      assert.equal(usageExportWarning(t, []), "");
+    }
     {
       let saved = "bad storage";
       fakeWindow.sessionStorage = {

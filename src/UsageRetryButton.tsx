@@ -64,8 +64,9 @@ export function usageCooldownText(t: TFn, nextAt: number, now = Date.now()) {
   return { duration, estimate: t("common.usageRetryAt", { time: day + time }) };
 }
 
-export function UsageRetryButton<K extends string>({ retry, filter, ids, label, className = "ml-auto" }: {
+export function UsageRetryButton<K extends string>({ retry, filter, ids, label, incomplete, className = "ml-auto" }: {
   retry: UsageRetry;
+  incomplete?: boolean;
   filter: string;
   ids: readonly K[];
   label: (id: K) => string;
@@ -113,7 +114,7 @@ export function UsageRetryButton<K extends string>({ retry, filter, ids, label, 
         })}
         {ready > 1 && (
           <button type="button" className="self-end underline" onClick={() => void retry(filter)}>
-            {ready < rows.length ? t("common.retryReadyUsage", { n: ready }) : t("common.retryFailedUsage")}
+            {ready < rows.length || incomplete ? t("common.retryReadyUsage", { n: ready }) : t("common.retryFailedUsage")}
           </button>
         )}
       </span>
@@ -125,7 +126,7 @@ export function UsageRetryButton<K extends string>({ retry, filter, ids, label, 
     <span className={`${className} inline-flex shrink-0 flex-col items-end`}>
       <button type="button" disabled={!ready} onClick={() => void retry(filter)}
         className="underline disabled:opacity-60 disabled:no-underline">
-        {t("common.retryFailedUsage")}
+        {t(incomplete ? "common.retryIncompleteUsage" : "common.retryFailedUsage")}
       </button>
       {countdown && (
         <span role="timer" aria-live="off" className="text-right tabular-nums">

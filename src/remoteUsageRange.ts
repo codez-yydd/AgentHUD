@@ -166,6 +166,24 @@ export function usageFailureText(t: TFn, failures: { name: string; reason: Usage
   return [...groups].map(([key, names]) => t(key, { name: names.join(" · ") })).join(" ");
 }
 
+export type UsageIssue = { name: string; incomplete: boolean; reason?: UsageFailure };
+
+export function usageIssueText(t: TFn, issues: UsageIssue[]) {
+  const partial = issues.filter(row => row.incomplete).map(row => row.name);
+  const failures = issues.flatMap(({ name, reason }) => reason ? [{ name, reason } as const] : []);
+  return [
+    partial.length ? t("common.usagePendingIncomplete", { names: partial.join(" · ") }) : "",
+    usageFailureText(t, failures),
+  ].filter(Boolean).join(" ");
+}
+
+/** Only the scope and affected source names belong in shared reports. */
+export function usageExportWarning(t: TFn, issues: UsageIssue[]) {
+  return issues.length ? t("common.usageExportIncomplete", {
+    names: issues.map(row => row.name).join(" · "),
+  }) : "";
+}
+
 function transientUsageError(error: unknown): boolean {
   const reason = usageFailure(error);
   return reason === "common.usageTimeout" || reason === "common.usageNetwork" || reason === "common.usageService";
@@ -272,12 +290,40 @@ export interface UsageRetry {
   status(filter: string): { ready: number; nextAt: number | null; running?: boolean };
 }
 
+type UsageResult = {
+  value: { degraded: boolean } | null;
+  error: UsageFailure | null;
+  retryAt?: number;
+};
+
+export function needsUsageRetry(row: UsageResult) {
+  return !!row.error || !!row.value?.degraded;
+}
+
+/** A failed reconciliation must not discard cloud totals already confirmed
+ * for the same identity, device and time range. Replace them on success. */
+export function retryUsageSources<K extends string, V extends UsageResult>(
+  initial: ReadonlyMap<K, V>,
+  read: (id: K) => Promise<V>,
+  current: () => boolean,
+  busy: (ids: K[]) => void,
+  publish: (rows: ReadonlyMap<K, V>) => void,
+) {
+  return failedUsageRetry<K, V>(initial, needsUsageRetry, async (id, previous) => {
+    const next = await read(id);
+    if (next.error && previous.value?.degraded) {
+      return { ...next, value: previous.value };
+    }
+    return next;
+  }, current, busy, publish, row => row.retryAt);
+}
+
 /** A retry belongs to the original range and identity. Both readers settle
  * failures into rows, so a second failure stays eligible for another click. */
 export function failedUsageRetry<K extends string, V>(
   initial: ReadonlyMap<K, V>,
   failed: (value: V) => boolean,
-  read: (id: K) => Promise<V>,
+  read: (id: K, previous: V) => Promise<V>,
   current: () => boolean,
   busy: (ids: K[]) => void,
   publish: (rows: ReadonlyMap<K, V>) => void,
@@ -310,7 +356,7 @@ export function failedUsageRetry<K extends string, V>(
     busy([...running]);
     await Promise.all(ids.map(async id => {
       try {
-        const value = await read(id);
+        const value = await read(id, rows.get(id)!);
         if (!current()) return;
         // Merge into the latest snapshot, including other clicks that finished first.
         rows = new Map(rows).set(id, value);

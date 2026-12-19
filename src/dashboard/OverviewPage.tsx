@@ -17,7 +17,7 @@
 import { useMemo, useState } from "react";
 import type { AgentVisibility } from "../agentVisibility";
 import { useI18n, type MessageKey } from "../i18n";
-import { usageFailureText } from "../remoteUsageRange";
+import { usageIssueText } from "../remoteUsageRange";
 import { UsageRetryButton, UsageRetryFeedback } from "../UsageRetryButton";
 import { AlertBanner, EmptyState } from "../layout";
 import {
@@ -192,6 +192,11 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
   const selectedRemote = (id: string) => agentFilter === "all" || id === agentFilter;
   const retries = retryingRemote.filter(selectedRemote);
   const waiting = data?.pendingRemote?.filter(id => selectedRemote(id) && !retries.includes(id));
+  const issues = USAGE_AGENT_IDS.filter(selectedRemote).flatMap(id => {
+    const incomplete = !!data?.remotePerAgent.some(row => row.id === id && row.pendingIncomplete);
+    if (!incomplete && !data?.failedRemoteAgents?.includes(id)) return [];
+    return [{ id, name: agentLabel(id), incomplete, reason: data?.remoteFailureReasons?.[id] } as const];
+  });
 
   // 币种：读设置（默认跟随语言 = 升级前 currencyOf(locale) 同一口径；
   // 设置页手动指定后全页跟随）
@@ -482,19 +487,17 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
           })}
         </AlertBanner>
       )}
-      {/* 「全部设备」下远端取数失败：未清数据、只是降级为本机口径（弱提示条） */}
       {effectiveScope === "all" && remoteDegraded && (!remotePending || retryFailed) && !error && !hardError &&
         (agentFilter === "all" || !!view?.failed.length || view?.evidence.some(row => row.incomplete) ||
           (!data?.remotePerAgent.length && remoteSourceOf(agentFilter))) && (
         <div className="db-hintbar" role="status">
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2">
-            {view?.failed.length
-              ? usageFailureText(t, (data?.failedRemoteAgents ?? []).filter(id => selectedRemote(id) && !retries.includes(id)).map(id => ({
-                  name: agentLabel(id), reason: data?.remoteFailureReasons?.[id] ?? "common.failedUsage",
-                })))
+            {issues.length
+              ? usageIssueText(t, issues.filter(row => !retries.includes(row.id)))
               : t("dashboard.overview.remoteDegraded")}
-            {!!view?.failed.length && retryFailed && (
-              <UsageRetryButton retry={retryFailed} filter={agentFilter} ids={USAGE_AGENT_IDS} label={agentLabel} />
+            {!!issues.length && retryFailed && (
+              <UsageRetryButton retry={retryFailed} filter={agentFilter} ids={USAGE_AGENT_IDS} label={agentLabel}
+                incomplete={issues.some(row => row.incomplete)} />
             )}
           </div>
         </div>
@@ -509,7 +512,7 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
           scope={agentFilter !== "all" && !remoteSourceOf(agentFilter) ? "local" : effectiveScope}
           busy={!syncReady || remotePending} stale={!!error} lastSyncAt={lastSyncAt}
           partial={!!data.failures.length || !!data.cursorIncomplete ||
-            (effectiveScope === "all" && remoteDegraded && (agentFilter === "all" || !!view.failed.length || !data.remotePerAgent.length))}
+            (effectiveScope === "all" && remoteDegraded && (agentFilter === "all" || !!issues.length || !data.remotePerAgent.length))}
           failed={effectiveScope === "all" ? view.failed : []} reload={reload}
         />
       )}

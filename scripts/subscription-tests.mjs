@@ -1399,6 +1399,7 @@ try {
   const requests = new Map();
   const remoteCalls = [];
   let delayedCloud;
+  let incompleteCloud = false;
   let delayedClaude;
   let auditDevice;
   const cli = ["codex", "claude", "kimi"];
@@ -1459,7 +1460,7 @@ try {
         remoteCalls.push(args);
         if (args.source === "claude" && delayedCloud) await delayedCloud;
         return {
-          pending_incomplete: false,
+          pending_incomplete: incompleteCloud && args.source === "claude",
           chunks: args.windows.map(([from_ms, to_ms]) => ({
             from_ms, to_ms, overall: { requests: 0, total_tokens: 0 }, by_model: [], trend: [],
           })),
@@ -1646,6 +1647,29 @@ try {
       }
       if (partial) assert.deepEqual(partial.data.pendingRemote, ["claude"]);
       if (mode === "refresh") assert.equal(frames.length, 1);
+    }
+    {
+      const frames = [];
+      remoteCalls.length = 0;
+      incompleteCloud = true;
+      await loadOverview(Promise.resolve(syncConfig), frame => frames.push(frame), false, new Set());
+      const retry = frames.at(-1).retryFailed;
+      const cloud = () => frames.at(-1).data.remotePerAgent.find(row => row.id === "claude");
+      assert.equal(cloud().pendingIncomplete, true);
+      const confirmedDays = cloud().days;
+      delayedCloud = Promise.reject(Error("查询远端数据失败: HTTP 401: private"));
+      await retry("all");
+      delayedCloud = undefined;
+      assert.equal(cloud().days, confirmedDays);
+      assert.equal(frames.at(-1).data.remoteFailureReasons.claude, "common.usageAuth");
+      assert.deepEqual(frames.at(-1).retryResults.incomplete, ["claude"]);
+      assert.deepEqual(frames.at(-1).data.failedRemoteAgents, []);
+      incompleteCloud = false;
+      await retry("claude");
+      assert.equal(cloud().pendingIncomplete, false);
+      assert.equal(frames.at(-1).retryFailed, undefined);
+      assert.deepEqual(frames.at(-1).retryResults.recovered, ["claude"]);
+      assert.deepEqual(remoteCalls.slice(7).map(row => row.source), ["claude", "claude"]);
     }
     // A slow quota scan must not gate the first local numbers or cloud requests.
     for (const cancel of [false, true]) {

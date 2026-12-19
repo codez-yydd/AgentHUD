@@ -58,7 +58,11 @@ import {
   modelCost,
   remoteToStats,
 } from "./merge";
-import { collectRemoteSources, failedUsageRetry, loadSynchronizedUsageBuckets, settleUsage, trackUsageRetries, usageFailureText, type RetryResults, type UsageFailure, type UsageRetry } from "./remoteUsageRange";
+import {
+  collectRemoteSources, retryUsageSources, needsUsageRetry, loadSynchronizedUsageBuckets,
+  settleUsage, trackUsageRetries, usageFailureText, usageIssueText, usageExportWarning,
+  type RetryResults, type UsageFailure, type UsageIssue, type UsageRetry,
+} from "./remoteUsageRange";
 import { overviewRemoteStart } from "./dashboard/overview/model";
 import { BrandIcon, type BrandIconName } from "./BrandIcon";
 import {
@@ -1683,7 +1687,7 @@ export function ReportContent({
         for (const [id, row] of rows) if (row.error) failures[id] = row.error;
         const [rz, rc, rcl, rk, rd, ro, rm] = ids.map(id => rows.get(id)?.value ?? null);
         const remoteResults = [rz, rc, rcl, rk, rd, ro, rm];
-        if (remoteResults.every(Boolean)) setRetryAction(null);
+        if (![...rows.values()].some(needsUsageRetry)) setRetryAction(null);
         if (!wantLocal && remoteResults.every((result) => result == null)) {
           setReport(null);
           setStale(false);
@@ -1709,12 +1713,12 @@ export function ReportContent({
         } });
         setStale(false);
       };
-      if (ids.some(id => rows.get(id)?.error)) {
-        const run = failedUsageRetry(rows, row => !!row.error, id => read(id, true), current, pending => {
+      if ([...rows.values()].some(needsUsageRetry)) {
+        const run = retryUsageSources(rows, id => read(id, true), current, pending => {
           track.manual(pending);
           setSyncing(pending.length > 0);
           setRetryFrame(pending.length ? { reqId, ids: pending } : null);
-        }, publish, row => row.retryAt);
+        }, publish);
         setRetryAction({ reqId, run });
       }
       publish(rows);
@@ -1936,16 +1940,17 @@ export function ReportContent({
   }, [dailyMap]);
 
   const evidenceRows: EvidenceRow[] = [];
-  const failedSources: { id: ReportAgentSourceId; name: string; reason: UsageFailure }[] = [];
+  const issues: (UsageIssue & { id: ReportAgentSourceId })[] = [];
   const selectedMeta = agentScope === "all" ? null : REPORT_SOURCE_REGISTRY[agentScope];
   const selectedSource = selectedMeta && "remoteSource" in selectedMeta ? selectedMeta.remoteSource : undefined;
   for (const id of REPORT_AGENT_IDS) {
     if (agentScope !== "all" && id !== agentScope) continue;
     const row = report?.evidence?.rows[id];
-    if (row === null) failedSources.push({
-      id, name: REPORT_SOURCE_REGISTRY[id].label, reason: report?.evidence?.failures[id] ?? "common.failedUsage",
+    if (row === null || row?.incomplete) issues.push({
+      id, name: reportAgentLabel(id), incomplete: !!row?.incomplete,
+      reason: report?.evidence?.failures[id] ?? (row === null ? "common.failedUsage" : undefined),
     });
-    else if (row) {
+    if (row) {
       const visible = displayed.get(id);
       // Never describe a mismatch between an aggregate and its plotted buckets
       // as additional local usage.
@@ -1955,7 +1960,8 @@ export function ReportContent({
     }
   }
 
-  const failedCloud = failedSources.map(source => source.name);
+  const failedCloud = issues.filter(row => !row.incomplete).map(row => row.name);
+  const exportWarning = usageExportWarning(t, issues);
 
   // ===== 活跃度汇总（日均请求 / 峰值 / 日均 Token / 连续天数） =====
   const activity = useMemo(() => {
@@ -2310,11 +2316,12 @@ export function ReportContent({
   const selectedAgentName =
     agentScope === "all" ? undefined : REPORT_SOURCE_REGISTRY[agentScope].label;
   const scopedReport = useMemo(() => {
-    if (!report || agentScope === "all") {
-      return report;
-    }
+    if (!report) return null;
+    const warnings = exportWarning ? [...report.warnings, exportWarning] : report.warnings;
+    if (agentScope === "all") return exportWarning ? { ...report, warnings } : report;
     return {
       ...report,
+      warnings,
       agents: filteredAgents,
       trend: mergeReportTrends(
         filteredAgents,
@@ -2323,7 +2330,7 @@ export function ReportContent({
         report.to_ms
       ),
     };
-  }, [report, agentScope, filteredAgents]);
+  }, [report, agentScope, filteredAgents, exportWarning]);
 
   /** 切换范围：同步使旧请求失效、清空旧范围数据并阻止旧分享/导出残留，
    *  再按新范围读取本机阶段缓存（若存在）并交给 load effect 直接查询。 */
@@ -2617,11 +2624,12 @@ export function ReportContent({
         <div className="px-3 pt-2">
           <div className="db-hintbar" role="status">
             <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2">
-              {failedCloud.length
-                ? usageFailureText(t, failedSources.filter(source => !retries.includes(source.id)))
+              {issues.length
+                ? usageIssueText(t, issues.filter(source => !retries.includes(source.id)))
                 : t("dashboard.overview.remoteDegraded")}
-              {!!failedCloud.length && retryFailed && (
-                <UsageRetryButton retry={retryFailed} filter={agentScope} ids={REPORT_AGENT_IDS} label={reportAgentLabel} />
+              {!!issues.length && retryFailed && (
+                <UsageRetryButton retry={retryFailed} filter={agentScope} ids={REPORT_AGENT_IDS} label={reportAgentLabel}
+                  incomplete={issues.some(row => row.incomplete)} />
               )}
             </div>
           </div>
@@ -2677,7 +2685,7 @@ export function ReportContent({
                 scope={specificDeviceSelected ? "device" : deviceFilter === "local" || !syncEnabled ||
                   (selectedMeta && !selectedSource) ? "local" : "all"}
                 busy={syncing || localLoading} stale={stale || !!error}
-                partial={!!report.warnings.length || (remoteDegraded && (agentScope === "all" || !report.evidence)) ||
+                partial={!!report.warnings.length || !!issues.length || (remoteDegraded && (agentScope === "all" || !report.evidence)) ||
                   (deviceFilter !== "local" && syncEnabled && !report.evidence)}
                 failed={failedCloud} reload={() => void load()}
               />
@@ -3084,7 +3092,7 @@ export function ReportContent({
           onClose={() => setShareOpen(false)}
           pricing={pricing}
           report={{
-            warnings: report.warnings,
+            warnings: scopedReport.warnings,
             fromMs: report.from_ms,
             toMs: report.to_ms,
             bucket: report.bucket,
