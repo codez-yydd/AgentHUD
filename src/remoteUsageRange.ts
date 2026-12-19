@@ -137,6 +137,39 @@ export async function loadSynchronizedUsageBuckets(
   };
 }
 
+export type UsageRetry = (filter: string) => Promise<void>;
+
+/** A retry belongs to the original range and identity. Both readers settle
+ * failures into rows, so a second failure stays eligible for another click. */
+export function failedUsageRetry<K extends string, V>(
+  initial: ReadonlyMap<K, V>,
+  failed: (value: V) => boolean,
+  read: (id: K) => Promise<V>,
+  current: () => boolean,
+  busy: (ids: K[]) => void,
+  publish: (rows: ReadonlyMap<K, V>) => void,
+): UsageRetry {
+  let rows = initial;
+  let running = false;
+  return async filter => {
+    if (running || !current()) return;
+    const ids = [...rows].filter(([id, value]) =>
+      (filter === "all" || filter === id) && failed(value)).map(([id]) => id);
+    if (!ids.length) return;
+    running = true;
+    busy(ids);
+    try {
+      const updates = await collectRemoteSources(ids, read, current);
+      if (!current()) return;
+      rows = new Map([...rows, ...updates]);
+      publish(rows);
+    } finally {
+      running = false;
+      if (current()) busy([]);
+    }
+  };
+}
+
 /** Share only complete source results. Pending sources are distinct from failures.
  * Readers handle per-source errors, so a failed source never blocks its peers. */
 export async function collectRemoteSources<K extends string, V>(

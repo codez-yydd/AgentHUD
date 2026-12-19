@@ -58,7 +58,7 @@ import {
   modelCost,
   remoteToStats,
 } from "./merge";
-import { collectRemoteSources, loadSynchronizedUsageBuckets, trackUsageRetries } from "./remoteUsageRange";
+import { collectRemoteSources, failedUsageRetry, loadSynchronizedUsageBuckets, trackUsageRetries, type UsageRetry } from "./remoteUsageRange";
 import { overviewRemoteStart } from "./dashboard/overview/model";
 import { BrandIcon, type BrandIconName } from "./BrandIcon";
 import {
@@ -1224,6 +1224,8 @@ export function ReportContent({
   const syncEnabled = isRemoteSyncUsable(syncConfig);
   const [remoteDegraded, setRemoteDegraded] = useState(false);
   const loadReqId = useRef(0);
+  const [retryAction, setRetryAction] = useState<{ reqId: number; run: UsageRetry } | null>(null);
+  const retryFailed = retryAction?.reqId === loadReqId.current ? retryAction.run : undefined;
   const [retryFrame, setRetryFrame] = useState<{ reqId: number; ids: ReportAgentSourceId[] } | null>(null);
   const retries = retryFrame?.reqId === loadReqId.current
     ? retryFrame.ids.filter(id => agentScope === "all" || id === agentScope) : [];
@@ -1305,6 +1307,7 @@ export function ReportContent({
 
   const load = useCallback(async () => {
     const reqId = ++loadReqId.current;
+    setRetryAction(null);
     const track = trackUsageRetries<ReportAgentSourceId>(
       () => reqId === loadReqId.current,
       ids => setRetryFrame(ids.length ? { reqId, ids } : null),
@@ -1599,11 +1602,12 @@ export function ReportContent({
         : { allDeviceId: config?.device_id ?? "" };
       /** 有远端同步来源的 agent 统一走这里（source 字符串取自注册表）。 */
       const remoteUsageFor = (
-        id: "zai" | "codex" | "claude" | "kimi" | "dsh" | "opencodego" | "minimax"
+        id: "zai" | "codex" | "claude" | "kimi" | "dsh" | "opencodego" | "minimax",
+        manual = false,
       ) =>
         safe(() => loadSynchronizedUsageBuckets(
           REPORT_SOURCE_REGISTRY[id].remoteSource, fromMs, specific ? toMs : usageToMs, bucket,
-          { ...scope, retryTransient: true, onRetry: track(id) },
+          { ...scope, retryTransient: !manual, onRetry: track(id) },
           () => reqId === loadReqId.current,
         ));
       // Imports performed by the local usage commands must finish before the
@@ -1666,28 +1670,40 @@ export function ReportContent({
         setPreviewFrame({ reqId, data, pending, remote: true });
       });
       if (!current()) return;
-      const [rz, rc, rcl, rk, rd, ro, rm] = ids.map(id => rows.get(id) ?? null);
-      const remoteResults = [rz, rc, rcl, rk, rd, ro, rm];
-      if (!wantLocal && remoteResults.every((result) => result == null)) {
-        setReport(null);
+      const publish = (rows: Rows) => {
+        const [rz, rc, rcl, rk, rd, ro, rm] = ids.map(id => rows.get(id) ?? null);
+        const remoteResults = [rz, rc, rcl, rk, rd, ro, rm];
+        if (remoteResults.every(Boolean)) setRetryAction(null);
+        if (!wantLocal && remoteResults.every((result) => result == null)) {
+          setReport(null);
+          setStale(false);
+          setError(t("report.deviceUnavailable"));
+          return;
+        }
+        setRemoteDegraded(remoteResults.some((result) => !result || result.degraded));
+        const built = assemble(rows);
+        const evidenceRow = (result: typeof rz): EvidenceRow | null => result && ({
+          ...result.evidence,
+          combined: { tokens: result.usage.overall.total_tokens, requests: result.usage.overall.requests },
+        });
+        setReport({ ...built.data, evidence: {
+          toMs: specificDeviceSelected ? toMs : usageToMs,
+          rows: {
+            zai: evidenceRow(rz), codex: evidenceRow(rc), claude: evidenceRow(rcl),
+            kimi: evidenceRow(rk), dsh: evidenceRow(rd), opencodego: evidenceRow(ro), minimax: evidenceRow(rm),
+          },
+        } });
         setStale(false);
-        setError(t("report.deviceUnavailable"));
-        return;
+      };
+      if (ids.some(id => !rows.get(id))) {
+        const run = failedUsageRetry(rows, row => !row, id => read(id, true), current, pending => {
+          if (pending.length) setError(null);
+          setSyncing(pending.length > 0);
+          setRetryFrame(pending.length ? { reqId, ids: pending } : null);
+        }, publish);
+        setRetryAction({ reqId, run });
       }
-      setRemoteDegraded(remoteResults.some((result) => !result || result.degraded));
-      const built = assemble(rows);
-      const evidenceRow = (result: typeof rz): EvidenceRow | null => result && ({
-        ...result.evidence,
-        combined: { tokens: result.usage.overall.total_tokens, requests: result.usage.overall.requests },
-      });
-      setReport({ ...built.data, evidence: {
-        toMs: specificDeviceSelected ? toMs : usageToMs,
-        rows: {
-          zai: evidenceRow(rz), codex: evidenceRow(rc), claude: evidenceRow(rcl),
-          kimi: evidenceRow(rk), dsh: evidenceRow(rd), opencodego: evidenceRow(ro), minimax: evidenceRow(rm),
-        },
-      } });
-      setStale(false);
+      publish(rows);
     } catch (e) {
       // 远端装配失败不推翻已渲染的本地数据，仅在本地无内容时提示
       if (reqId === loadReqId.current && !localPublished) {
@@ -2556,7 +2572,13 @@ export function ReportContent({
 
       {(error || (report?.warnings.length ?? 0) > 0) && (
         <div className="px-3 pt-2 space-y-1">
-          {error && <AlertBanner>{error}</AlertBanner>}
+          {error && <AlertBanner>{error}
+            {!report && retryFailed && !syncing && (
+              <button type="button" className="ml-2 underline" onClick={() => void retryFailed("all")}>
+                {t("common.retryFailedUsage")}
+              </button>
+            )}
+          </AlertBanner>}
           {report?.warnings.length ? (
             <AlertBanner type="warning">
               {report.warnings.join(locale === "zh" ? "；" : "; ")}
@@ -2578,6 +2600,11 @@ export function ReportContent({
             {failedCloud.length
               ? t("common.failedUsage", { name: failedCloud.join(" · ") })
               : t("dashboard.overview.remoteDegraded")}
+            {!!failedCloud.length && retryFailed && (
+              <button type="button" className="ml-auto shrink-0 underline" onClick={() => void retryFailed(agentScope)}>
+                {t("common.retryFailedUsage")}
+              </button>
+            )}
           </div>
         </div>
       )}

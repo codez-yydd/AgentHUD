@@ -154,6 +154,7 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
     syncReady,
     remotePending,
     retryingRemote,
+    retryFailed,
   } = useOverviewData(
     agentVisibility, !editor.layout.cards["overview.quota"]?.hidden, customRange?.fromMs
   );
@@ -483,6 +484,11 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
           {view?.failed.length
             ? t("common.failedUsage", { name: view.failed.join(" · ") })
             : t("dashboard.overview.remoteDegraded")}
+          {!!view?.failed.length && retryFailed && (
+            <button type="button" className="ml-auto shrink-0 underline" onClick={() => void retryFailed(agentFilter)}>
+              {t("common.retryFailedUsage")}
+            </button>
+          )}
         </div>
       )}
 

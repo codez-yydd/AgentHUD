@@ -8,6 +8,7 @@ export const common = {
   "common.loadingUsage": "加载{name}用量…",
   "common.retryingUsage": "正在重试远端用量查询（{name}）…",
   "common.failedUsage": "{name} 的远端用量查询失败，合计可能偏低。请刷新后再对账。",
+  "common.retryFailedUsage": "重试失败来源",
   "common.switchLanguage": "切换语言",
   "common.refresh": "刷新",
   "common.cancel": "取消",

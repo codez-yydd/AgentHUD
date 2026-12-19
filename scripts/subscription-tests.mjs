@@ -1612,6 +1612,19 @@ try {
       assert.equal(final[0].data.pendingRemote, undefined);
       assert.equal(final[0].data.remoteDegraded, mode === "fail");
       assert.deepEqual(final[0].data.failedRemoteAgents, mode === "fail" ? ["claude"] : []);
+      if (mode === "fail") {
+        const retry = final[0].retryFailed;
+        await retry("codex");
+        assert.equal(remoteCalls.length, 7);
+        await Promise.all([retry("all"), retry("all")]);
+        assert.equal(remoteCalls.length, 8);
+        assert.deepEqual(remoteCalls.at(-1), remoteCalls.find(row => row.source === "claude"));
+        assert.equal(frames.at(-1).manualRetry, true);
+        assert.equal(frames.at(-1).retryFailed, undefined);
+        assert.equal(frames.at(-1).data.remoteDegraded, false);
+        assert.equal(frames.at(-1).data.merged, final[0].data.merged);
+        assert.deepEqual(final[0].data.failedRemoteAgents, ["claude"]);
+      }
       if (partial) assert.deepEqual(partial.data.pendingRemote, ["claude"]);
       if (mode === "refresh") assert.equal(frames.length, 1);
     }

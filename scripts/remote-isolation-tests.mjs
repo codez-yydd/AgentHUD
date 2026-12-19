@@ -425,7 +425,26 @@ try {
     assert.equal(secondCalls, 2);
 
     // A range/account change while waiting must stop subsequent history batches.
-    const { loadSynchronizedUsage, trackUsageRetries } = await server.ssrLoadModule("/src/remoteUsageRange.ts");
+    const { loadSynchronizedUsage, trackUsageRetries, failedUsageRetry } = await server.ssrLoadModule("/src/remoteUsageRange.ts");
+    {
+      let current = true;
+      const calls = [], updates = [], busy = [];
+      const retry = failedUsageRetry(new Map([["a", null], ["b", null], ["c", 0]]),
+        value => value === null, async id => {
+          calls.push(id);
+          return calls.length === 1 ? null : 3;
+        }, () => current, ids => busy.push(ids), rows => updates.push(rows));
+      await retry("a");
+      await retry("a");
+      assert.deepEqual([...updates[1]], [["a", 3], ["b", null], ["c", 0]]);
+      const late = retry("all");
+      current = false;
+      await late;
+      await retry("all");
+      assert.deepEqual(calls, ["a", "a", "b"]);
+      assert.equal(updates.length, 2);
+      assert.deepEqual(busy, [["a"], [], ["a"], [], ["b"]]);
+    }
     const frames = [];
     const track = trackUsageRetries(() => true, ids => frames.push(ids));
     track("codex")(true);
