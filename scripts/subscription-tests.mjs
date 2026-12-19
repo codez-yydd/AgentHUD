@@ -1523,6 +1523,31 @@ try {
       server_url: "",
       device_name: "This Mac",
     };
+    // A slow quota scan must not gate the first local numbers or cloud requests.
+    for (const cancel of [false, true]) {
+      remoteCalls.length = 0;
+      const frames = [];
+      let current = true;
+      let release;
+      const history = new Promise(resolve => { release = resolve; });
+      const load = loadOverview(Promise.resolve(syncConfig), frame => frames.push(frame), true,
+        new Set(["codex"]), undefined, () => history, undefined, () => current);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(frames.length, 1);
+      assert.equal(frames[0].partial, true);
+      assert.equal(frames[0].data.perAgent.find(row => row.id === "codex").days.get("12-14").total, 15);
+      assert.ok(remoteCalls.length > 0);
+      current = !cancel;
+      release([{ source: "codex", login_period: "current", ts: 10, windows: [] }]);
+      await load;
+      assert.equal(frames[0].data.quotas.size, 0);
+      assert.equal(frames[0].data.remotePerAgent.length, 0);
+      assert.equal(frames.length, cancel ? 1 : 2);
+      if (!cancel) {
+        assert.equal(frames[1].partial, false);
+        assert.ok(frames[1].data.quotas.has("codex"));
+      }
+    }
     const runOverview = async (config, requestedFromMs) => {
       let result;
       await loadOverview(Promise.resolve(config), (payload) => {

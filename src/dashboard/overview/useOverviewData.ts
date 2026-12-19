@@ -617,13 +617,13 @@ function quotaStart(now: number) {
 /**
  * 拉取全部数据并按发布节奏分两种：
  *
- * - 本机阶段：SQLite 日桶 + 额度快照 + 汇率并行取回；任一 Agent 失败只登记
+ * - 本机阶段：SQLite 日桶与汇率并行，导入完成后并行读取额度历史和同步用量；任一 Agent 失败只登记
  *   failures，全部失败时通过 fatalError 交给页面展示错误态；
  * - 启用同步时，读取同步历史及本机待上传用量；
  * - 已有可显示数据（快照命中 / 手动刷新）时维持一次性发布——两者都结束后
  *   才 publish 完整口径，不发布「仅本机」中间态，避免指标卡 / 额度从少到多
  *   跳一次；当天首载无任何可显示数据（eager = true）时，本机阶段一到就先
- *   发布一次仅本机中间态（partial: true），骨架尽快换成内容，远端数据到了再发布完整口径整份替换——中间态不写缓存、不记更新
+ *   发布本机用量（partial: true），额度就绪后可补充一次，最终整份替换。中间态不写缓存、不记更新
  *   时间（消费侧见 hook 的 publish 回调）；
  * - 首屏速度由调用方的持久化快照兜底：有上次完整结果时先上屏旧值，这里只做
  *   后台刷新；没有快照时靠 eager 中间态缩短骨架时间。
@@ -697,21 +697,9 @@ export async function loadOverview(
   // 额度快照：失败静默，单元格回落 "--"
   if (!isCurrent()) return;
   // Read after the usage calls so new login periods and first samples are visible.
-  const history = quotaSources.size
-    ? await readHistory(quotaFromMs, Date.now() + 1).catch(() => [])
-    : [];
-  if (!isCurrent()) return;
-  const quotas = agentQuotasFrom(history.filter(row => quotaSources.has(row.source)));
-
-  // An old historical row cannot stand in for the current login's live response.
-  quotas.delete("codex");
-  const codex = results.find(row => row.id === "codex")?.value?.codexRate;
-  if (quotaSources.has("codex") && (codex?.origin === "rollout" ||
-    (codex?.origin === "live" && codex.login_period &&
-      history.some(row => row.source === "codex" && row.login_period === codex.login_period)))) {
-    const info = codexQuotaFromRate(codex);
-    if (info) quotas.set("codex", info);
-  }
+  const historyPromise = quotaSources.size
+    ? readHistory(quotaFromMs, Date.now() + 1).catch(() => [])
+    : Promise.resolve([]);
 
   // 排序稳定：按 USAGE_AGENT_IDS 的既定顺序输出（表格自身再按用量降序）
   const orderOf = (id: UsageAgentId) => USAGE_AGENT_IDS.indexOf(id);
@@ -719,6 +707,7 @@ export async function loadOverview(
 
   const fxRate = await fxPromise;
   const pricing = await pricingPromise;
+  if (!isCurrent()) return;
   const fatalError =
     USAGE_AGENT_IDS.length > 0 && perAgent.length === 0 && failures.length > 0
       ? firstError ?? "数据加载失败"
@@ -734,7 +723,7 @@ export async function loadOverview(
     cursorByModelByDay,
     cursorIncomplete: results.some(row => row.value?.cursorIncomplete),
     remotePerAgent: [],
-    quotas,
+    quotas: new Map(),
     fxRate,
     pricing,
     failures,
@@ -747,20 +736,18 @@ export async function loadOverview(
     return;
   }
 
-  // 无任何可显示数据的首载：先发布仅本机中间态（remotePerAgent 为空、quotas
-  // 只含快照体系），让骨架尽快换成内容；远端继续在后台合并，
-  // 结束后下面的完整发布整份替换。state 的被增补字段此后都是整体替换
-  // （remotePerAgent / remoteDegraded 直接赋值），这里的
-  // 浅拷贝快照不受影响。
+  // 初次打开时先显示本机用量。后续整体替换额度和远端字段，不改写已发布的快照。
   if (eager) {
     publish({ data: { ...state }, fatalError: null, partial: true });
   }
 
+  let remoteDone = false;
   const remoteTask = (async () => {
     const config = await syncPromise;
     if (!isCurrent()) return;
     const remotePlan = compareRemotePlan(config, "all");
     if (!remotePlan.useRemote) {
+      remoteDone = true;
       state.remotePerAgent = [];
       state.remoteDegraded = remotePlan.degraded;
       return;
@@ -784,6 +771,8 @@ export async function loadOverview(
         )),
       }))
     );
+    remoteDone = true;
+    if (!isCurrent()) return;
     // 远端结果：只有真正带来数据的 Agent 才登记（远端无该来源数据时不算失败，
     // Cursor 未登记远端来源直接跳过）；任一源请求失败即置 remoteDegraded
     const remotePerAgent: AgentDays[] = [];
@@ -808,7 +797,27 @@ export async function loadOverview(
     state.remoteDegraded = remoteDegraded;
   })();
 
-  await remoteTask.catch(() => { state.remoteDegraded = true; });
+  const remoteComplete = remoteTask.catch(() => { state.remoteDegraded = true; });
+  const history = await historyPromise;
+  if (!isCurrent()) return;
+  const quotas = agentQuotasFrom(history.filter(row => quotaSources.has(row.source)));
+
+  // An old historical row cannot stand in for the current login's live response.
+  quotas.delete("codex");
+  const codex = results.find(row => row.id === "codex")?.value?.codexRate;
+  if (quotaSources.has("codex") && (codex?.origin === "rollout" ||
+    (codex?.origin === "live" && codex.login_period &&
+      history.some(row => row.source === "codex" && row.login_period === codex.login_period)))) {
+    const info = codexQuotaFromRate(codex);
+    if (info) quotas.set("codex", info);
+  }
+
+  state.quotas = quotas;
+  // Slow sync must not delay available account readings on a cold start.
+  if (eager && !remoteDone && quotas.size > 0) {
+    publish({ data: { ...state }, fatalError: null, partial: true });
+  }
+  await remoteComplete;
   if (!isCurrent()) return;
   publish({ data: { ...state }, fatalError: null, partial: false });
 }
