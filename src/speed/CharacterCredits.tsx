@@ -74,7 +74,6 @@ export function CharacterThanks({ locale, compact = false }: { locale: Locale; c
       "The DeepSeek character was designed by 上善无形 and illustrated by ZipZipPipe. Its pack specifies "}
       <CreditLink url={cc}>CC BY-NC-SA 4.0</CreditLink>{zh ? "。其余 16 个角色包注明 Agent Speed 经画师许可使用。各包的原始声明可在桌面速度悬浮窗设置中查看。" :
       ". The other 16 packs state that Agent Speed uses the illustrations with the artist’s permission. See Desktop speed overlay settings for each original notice."}</p>}
-    <CreditLink url={zh ? "https://gitee.com/codezwx/AI-Character-Packs" : "https://github.com/codezwx/AI-Character-Packs"}>{zh ? "角色资源库 ↗" : "Character repository ↗"}</CreditLink>{" · "}
-    <CreditLink url={repository + "/releases/tag/characters"}>{zh ? "上游原包 ↗" : "Upstream archives ↗"}</CreditLink>
+    <CreditLink url={zh ? "https://gitee.com/codezwx/AI-Character-Packs" : "https://github.com/codezwx/AI-Character-Packs"}>{zh ? "角色资源库 ↗" : "Character repository ↗"}</CreditLink>
   </div>;
 }

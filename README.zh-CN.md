@@ -333,7 +333,7 @@ GitHub Actions 构建 Windows x64 NSIS 和 macOS 双架构安装包，发布签�
 
 ### 特别鸣谢
 
-感谢 [ZipZipPipe](https://genderswapai.com/zh-CN/ai-gijinka) 绘制 AI 娘系列插画，感谢 zoefix 的 [Agent Speed](https://github.com/zoefix/agent-speed) 提供角色包、动画实现和测速参考。首次使用时从 AI-Character-Packs 下载，支持 [Gitee](https://gitee.com/codezwx/AI-Character-Packs) 和 [GitHub](https://github.com/codezwx/AI-Character-Packs) 切换。若两者均不可用，客户端会从 [Agent Speed 的 GitHub Releases](https://github.com/zoefix/agent-speed/releases/tag/characters) 下载对应角色包。
+感谢 [ZipZipPipe](https://genderswapai.com/zh-CN/ai-gijinka) 绘制 AI 娘系列插画，感谢 zoefix 的 [Agent Speed](https://github.com/zoefix/agent-speed) 提供角色包、动画实现和测速参考。首次使用时仅从 AI-Character-Packs 下载，支持 [Gitee](https://gitee.com/codezwx/AI-Character-Packs) 和 [GitHub](https://github.com/codezwx/AI-Character-Packs) 切换。
 
 [DeepSeek 娘](https://genderswapai.com/zh-CN/ai-gijinka/deepseek) 的原角色作者为上善无形，插画由 ZipZipPipe 绘制，角色包标注 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)。其余 16 个角色包注明 Agent Speed 经画师许可使用。每个角色的作品链接与授权原文可在「设置 → 桌面速度悬浮窗 → 内置角色库」查看。角色素材适用各自的授权声明，项目代码的 MIT 许可不涵盖这些素材。
 

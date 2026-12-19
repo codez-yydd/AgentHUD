@@ -1,5 +1,4 @@
-//! Pinned metadata from https://github.com/zoefix/agent-speed/releases/tag/characters.
-//! Artwork stays in the publisher's archives. AgentHUD owns only its local cache.
+//! Download pinned AI-Character-Packs archives from our two mirrors.
 use super::{parse_pack_dir, valid_pack_id};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -36,7 +35,6 @@ fn lookup(id: &str) -> Result<Pack, String> {
 enum Source {
     Gitee,
     GitHub,
-    Upstream,
 }
 
 impl Source {
@@ -44,7 +42,6 @@ impl Source {
         let repo = match self {
             Self::Gitee => "gitee.com/codezwx/AI-Character-Packs/releases/download/characters",
             Self::GitHub => "raw.githubusercontent.com/codezwx/AI-Character-Packs/main/packs",
-            Self::Upstream => "github.com/zoefix/agent-speed/releases/download/characters",
         };
         format!("https://{repo}/{}-{}.zip", pack.id, pack.version)
     }
@@ -57,14 +54,6 @@ impl Source {
             && match self {
                 Self::Gitee => matches!(target.host_str(), Some("gitee.com" | "foruda.gitee.com")),
                 Self::GitHub => target.host_str() == Some("raw.githubusercontent.com"),
-                Self::Upstream => matches!(
-                    target.host_str(),
-                    Some(
-                        "github.com"
-                            | "objects.githubusercontent.com"
-                            | "release-assets.githubusercontent.com"
-                    )
-                ),
             }
     }
 }
@@ -75,9 +64,9 @@ fn fetch_verified(
     mut fetch: impl FnMut(Source) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<u8>, String> {
     let sources = if locale == "zh" {
-        [Source::Gitee, Source::GitHub, Source::Upstream]
+        [Source::Gitee, Source::GitHub]
     } else {
-        [Source::GitHub, Source::Gitee, Source::Upstream]
+        [Source::GitHub, Source::Gitee]
     };
     let mut failures = Vec::new();
     for source in sources {
@@ -282,16 +271,13 @@ mod tests {
             assert_eq!(data, bytes);
             assert_eq!(attempts, [primary, secondary]);
             attempts.clear();
-            fetch_verified(&pack, locale, |s| {
+            let error = fetch_verified(&pack, locale, |s| {
                 attempts.push(s);
-                if s == Source::Upstream {
-                    Ok(bytes.to_vec())
-                } else {
-                    Err("404".into())
-                }
+                Err("404".into())
             })
-            .unwrap();
-            assert_eq!(attempts, [primary, secondary, Source::Upstream]);
+            .unwrap_err();
+            assert_eq!(error, format!("{primary:?}: 404 / {secondary:?}: 404"));
+            assert_eq!(attempts, [primary, secondary]);
             assert!(fetch_verified(&pack, locale, |_| Ok(vec![])).is_err());
         }
     }
@@ -303,9 +289,15 @@ mod tests {
             Source::Gitee.url(&pack),
             "https://gitee.com/codezwx/AI-Character-Packs/releases/download/characters/gpt-4.zip"
         );
-        for src in [Source::GitHub, Source::Gitee, Source::Upstream] {
+        assert_eq!(
+            Source::GitHub.url(&pack),
+            "https://raw.githubusercontent.com/codezwx/AI-Character-Packs/main/packs/gpt-4.zip"
+        );
+        for src in [Source::GitHub, Source::Gitee] {
             assert!(src.accepts(&tauri::Url::parse(&src.url(&pack)).unwrap()));
             for bad in [
+                "https://github.com/",
+                "https://release-assets.githubusercontent.com/",
                 "https://github.com.bad.example/",
                 "http://gitee.com/",
                 "https://gitee.com:444/",
@@ -316,7 +308,7 @@ mod tests {
         }
         let cdn = tauri::Url::parse("https://foruda.gitee.com/asset").unwrap();
         assert!(Source::Gitee.accepts(&cdn));
-        assert!(!Source::Upstream.accepts(&cdn));
+        assert!(!Source::GitHub.accepts(&cdn));
     }
 
     #[test]
