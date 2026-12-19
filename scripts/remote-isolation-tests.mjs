@@ -458,6 +458,18 @@ try {
         now += 18000;
         assert.equal((await settleUsage(read, scope)).value, 7);
         assert.equal(saved, null);
+        for (const [suffix, seconds] of [
+          ["; retry-after=90", 90], ["; retry-after=4", 4], ["; retry-after=0", 0],
+          [": retry-after=999", 30], ["; retry-after=18446744073709551615", 30],
+        ]) {
+          const result = await settleUsage(async () => { throw "查询远端数据失败: HTTP 429" + suffix; }, scope);
+          assert.equal(result.retryAt, now + seconds * 1000);
+          if (seconds) {
+            assert.deepEqual(await settleUsage(read, scope), result);
+            now += seconds * 1000;
+          }
+          assert.equal((await settleUsage(read, scope)).error, null);
+        }
       } finally {
         Date.now = realNow;
         delete fakeWindow.sessionStorage;

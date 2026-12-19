@@ -349,16 +349,7 @@ fn windows_os_version() -> Option<(u32, u32, u32)> {
 // HTTP（ureq 同步；10s 超时 + 代理复用 build_kimi_agent）
 // ============================================================
 
-fn retry_seconds(header: &str, now: i64) -> Option<u64> {
-    let value = header.trim();
-    if let Ok(seconds) = value.parse::<u64>() {
-        return Some(seconds);
-    }
-    let until = chrono::DateTime::parse_from_rfc2822(value)
-        .ok()?
-        .timestamp();
-    u64::try_from(until.saturating_sub(now)).ok()
-}
+use crate::http_retry::retry_seconds;
 
 /// POST 表单（带 X-Msh-* 设备身份头），返回状态码、响应体与建议等待秒数。
 /// 4xx/5xx 也展平为 Ok（错误分类按状态码 + body error 字段分支）；

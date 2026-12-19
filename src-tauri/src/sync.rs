@@ -1852,7 +1852,10 @@ fn fetch_remote_usage_inner_with_config(
         .get(url.as_str())
         .set("Authorization", &format!("Bearer {token}"))
         .call()
-        .map_err(map_http_err("查询远端数据"))?
+        .map_err(|error| match error {
+            ureq::Error::Status(429, response) => crate::http_retry::usage_limit_error(&response),
+            other => map_http_err("查询远端数据")(other),
+        })?
         .into_json()
         .map_err(|e| format!("解析远端数据失败: {e}"))?;
     Ok(resp)

@@ -24,6 +24,7 @@ mod gemini_usage;
 mod session_usage;
 mod grok;
 mod hud_bar;
+mod http_retry;
 mod island;
 // 灵动岛设置独立窗口：岛展开面板齿轮打开的 1100×720 无边框大窗，建窗铁律
 // 与 main_window 同源（懒创建、关闭=隐藏），见模块 doc

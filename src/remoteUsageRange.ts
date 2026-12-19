@@ -36,10 +36,14 @@ export function trackUsageRetries<K extends string>(
   };
 }
 
-// Only interpret the prefix from sync::map_http_err. Never display server bodies.
+// Only the native 429 formatter uses a semicolon. Older responses contain
+// arbitrary body text after "HTTP 429:" and must use the default delay.
+const usageLimit = /^查询远端数据失败: HTTP 429; retry-after=(\d+)$/;
+
 export function usageFailure(error: unknown) {
   const message = error instanceof Error ? error.message : error;
   if (typeof message !== "string") return "common.failedUsage";
+  if (usageLimit.test(message)) return "common.usageLimited";
   const detail = /^查询远端数据失败: (HTTP \d{3}|Io|ConnectionFailed|Dns):/.exec(message)?.[1];
   switch (detail) {
     case "HTTP 401":
@@ -60,7 +64,7 @@ export function usageFailure(error: unknown) {
 
 export type UsageFailure = ReturnType<typeof usageFailure>;
 
-const cooldownMs = 30_000;
+const defaultCooldownMs = 30_000;
 const cooldownStorage = "agenthud.usage-cooldowns.v1";
 const deadlines = new Map<string, number>();
 let restored = false;
@@ -82,7 +86,7 @@ function syncDeadlines(now: number, add?: [string, number]) {
   }
   let changed = !!add;
   for (const [key, until] of deadlines) {
-    if (until <= now || until > now + cooldownMs) {
+    if (until <= now || until > 8.64e15) {
       deadlines.delete(key);
       changed = true;
     }
@@ -114,12 +118,12 @@ export async function settleUsage<T>(read: () => Promise<T>, scope?: UsageScope)
     return { value: await read(), error: null };
   } catch (error) {
     const reason = usageFailure(error);
-    // The sync IPC does not expose Retry-After. Start at rejection, even
-    // when the rest of the sources are still loading.
     if (reason === "common.usageLimited") {
       const now = Date.now();
-      const retryAt = now + cooldownMs;
-      if (key && scope?.current()) syncDeadlines(now, [key, retryAt]);
+      const message = error instanceof Error ? error.message : String(error);
+      const deadline = now + Number(usageLimit.exec(message)?.[1]) * 1000;
+      const retryAt = Number.isFinite(new Date(deadline).getTime()) ? deadline : now + defaultCooldownMs;
+      if (key && scope?.current() && retryAt > now) syncDeadlines(now, [key, retryAt]);
       return { value: null, error: reason, retryAt };
     }
     return { value: null, error: reason };
