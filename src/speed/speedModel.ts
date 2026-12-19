@@ -12,6 +12,7 @@ import {
   AGENT_VENDOR,
   VENDORS,
   packMatchesVendor,
+  resolveVendor,
   vendorForPack,
   getVendor,
   type VendorDef,
@@ -146,22 +147,17 @@ export function fastestModel(snapshot: SpeedHudSnapshot | null | undefined): Spe
 }
 
 /** 最快模型对应厂商：优先 fastest.modelId/provider；无活跃模型返回 null。 */
-export function fastestVendor(snapshot: SpeedHudSnapshot | null | undefined): VendorDef | null {
+export function fastestVendor(snapshot: SpeedHudSnapshot | null | undefined, vendors = VENDORS): VendorDef | null {
   const m = fastestModel(snapshot);
   if (!m) return null;
-  return vendorByName(m.modelId, m.provider);
-}
-
-import { resolveVendor } from "./vendors";
-function vendorByName(modelId: string | null | undefined, provider?: string | null): VendorDef | null {
-  return resolveVendor(modelId, provider);
+  return resolveVendor(m.modelId, m.provider, vendors);
 }
 
 /** 解释 pin 字符串：vendor.id / vendor.packId / manifest vendor 键 / 本地 pack id。 */
-export function resolvePinnedVendor(pin: string | null | undefined): VendorDef | null {
+export function resolvePinnedVendor(pin: string | null | undefined, vendors = VENDORS): VendorDef | null {
   if (!pin) return null;
   const p = pin.trim().toLowerCase();
-  const direct = VENDORS.find(
+  const direct = vendors.find(
     (v) => v.id === p || v.packId === p || v.manifestVendors.includes(p)
   );
   return direct ?? null;
@@ -180,13 +176,13 @@ export function selectCharacter(
   packs: readonly SpeedCharacterPack[],
   snapshot: SpeedHudSnapshot | null | undefined,
   pin: string | null | undefined,
-  lastVendor: VendorDef | null = null
+  lastVendor: VendorDef | null = null, vendors = VENDORS
 ): CharacterChoice {
   const key = pin?.trim().toLowerCase();
   const exact = key ? packs.find(p => p.id === key) : null;
-  if (exact) return { pack: exact, vendor: vendorForPack(exact) ?? AGENT_VENDOR, pinned: true };
-  const pinned = resolvePinnedVendor(key);
-  const vendor = pinned ?? fastestVendor(snapshot) ?? lastVendor ?? getVendor("openai")!;
+  if (exact) return { pack: exact, vendor: vendorForPack(exact, vendors) ?? AGENT_VENDOR, pinned: true };
+  const pinned = resolvePinnedVendor(key, vendors);
+  const vendor = pinned ?? fastestVendor(snapshot, vendors) ?? vendors.find(v => v.id === lastVendor?.id) ?? vendors.find(v => v.id === "openai") ?? AGENT_VENDOR;
   const pack = packs.find(p => p.id === vendor.packId) ??
     packs.find(p => packMatchesVendor(p, vendor)) ?? null;
   return { pack, vendor, pinned: !!pinned };
@@ -207,24 +203,24 @@ export function characterDisplayName(
 }
 
 /** 厂商对应可用包（给设置页“固定角色”列表用）：每个厂商最多展示一个本地包。 */
-export function vendorPackMap(packs: readonly SpeedCharacterPack[]): Map<string, SpeedCharacterPack> {
+export function vendorPackMap(packs: readonly SpeedCharacterPack[], vendors = VENDORS): Map<string, SpeedCharacterPack> {
   const map = new Map<string, SpeedCharacterPack>();
   for (const p of [...packs].sort((a, b) => a.id.localeCompare(b.id))) {
-    const v = vendorForPack(p);
+    const v = vendorForPack(p, vendors);
     if (v && (!map.has(v.id) || v.packId === p.id)) map.set(v.id, p);
   }
   return map;
 }
 
-/** 供设置页下拉：pin 值 → 标签键（手选固定列表 = 17 厂商 + 任何未映射的本地包）。 */
-export function pinOptions(packs: readonly SpeedCharacterPack[]): { value: string; vendor: VendorDef | null; pack: SpeedCharacterPack | null }[] {
+/** 供设置页下拉：pin 值 → 标签键（手选固定列表 = 当前目录 + 任何未映射的本地包）。 */
+export function pinOptions(packs: readonly SpeedCharacterPack[], vendors = VENDORS): { value: string; vendor: VendorDef | null; pack: SpeedCharacterPack | null }[] {
   const options: { value: string; vendor: VendorDef | null; pack: SpeedCharacterPack | null }[] = [];
-  const mapped = vendorPackMap(packs);
-  for (const v of VENDORS) {
+  const mapped = vendorPackMap(packs, vendors);
+  for (const v of vendors) {
     options.push({ value: v.id, vendor: v, pack: mapped.get(v.id) ?? null });
   }
   for (const p of packs) {
-    if (!VENDORS.some(v => v.packId === p.id || v.id === p.id)) options.push({ value: p.id, vendor: null, pack: p });
+    if (!vendors.some(v => v.packId === p.id || v.id === p.id)) options.push({ value: p.id, vendor: null, pack: p });
   }
   return options;
 }

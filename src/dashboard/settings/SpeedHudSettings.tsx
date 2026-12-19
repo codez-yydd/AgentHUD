@@ -20,11 +20,11 @@ import {
   pinOptions,
 } from "../../speed/speedModel";
 import {
-  VENDORS,
   vendorForPack,
   vendorLabel,
 } from "../../speed/vendors";
 import { CharacterCredit, CharacterThanks, libraryRows } from "../../speed/CharacterCredits";
+import { useCharacterCatalog, type CatalogPack } from "../../speed/catalog";
 import { LiveSpeedSettings } from "./LiveSpeedSettings";
 import { ToggleSwitch } from "./controls";
 import "./speedHudSettings.css";
@@ -163,20 +163,27 @@ export function SpeedHudSettings() {
     return () => { void stop.then(unlisten => unlisten()); };
   }, [refreshPacks]);
 
-  const missing = VENDORS.filter(v => !packs.some(p => p.id === v.packId));
-  async function downloadAll() {
+  const { catalog, vendors, ready, check, checking, failed, save, reload } = useCharacterCatalog(locale, true, packs);
+  const lang = locale === "zh" ? "zh-Hans" : "en";
+  const eligible = catalog.packs.filter(e => !catalog.protected.includes(e.id) && !catalog.incompatible.includes(e.id));
+  const missing = eligible.filter(e => !packs.some(p => p.id === e.id));
+  const updates = eligible.filter(e => packs.some(p => p.origin === "agenthud" && p.id === e.id && p.packVersion < e.version));
+  const busy = !!downloading || !ready || scanning || checking;
+  const { preferences, status: syncStatus } = catalog;
+  async function downloadAll(items: CatalogPack[] = missing) {
     stopDownloads.current = false;
     setError(null);
+    const failures: string[] = [];
     try {
-      for (const v of missing) {
+      for (const v of items) {
         if (stopDownloads.current) break;
-        if (alive.current) setDownloading(vendorLabel(v,locale));
-        await installSpeedCharacter(v.packId, locale);
+        if (alive.current) setDownloading(v.name[lang]);
+        try { await installSpeedCharacter(v.id, locale); }
+        catch (e) { failures.push(v.name[lang] + " · " + String(e)); }
       }
-    } catch (e) {
-      if (alive.current) setError(t("speedHud.error", { msg:String(e) }));
+      if (alive.current && failures.length) setError(t("speedHud.error", {msg: failures.join(" / ")}));
     } finally {
-      if (alive.current) { setDownloading(""); void refreshPacks(); }
+      if (alive.current) { setDownloading(""); void refreshPacks(); void reload(); }
     }
   }
 
@@ -245,7 +252,7 @@ export function SpeedHudSettings() {
     }
   }, [update, t]);
 
-  const options = useMemo(() => pinOptions(packs), [packs]);
+  const options = useMemo(() => pinOptions(packs, vendors), [packs, vendors]);
   const mappedVendorIds = useMemo(() => {
     const s = new Set<string>();
     for (const o of options) if (o.vendor && o.pack) s.add(o.vendor.id);
@@ -341,15 +348,35 @@ export function SpeedHudSettings() {
               <CharacterThanks locale={locale} compact />
             </div>
             <div className="speed-hud-set">
-              <span>{VENDORS.length - missing.length}/{VENDORS.length} {downloading}</span>
+              <span>{catalog.packs.filter(e => packs.some(p => p.id === e.id && p.origin === "agenthud")).length}/{catalog.packs.length} · {(catalog.packs.reduce((n,p) => n+p.size, 0)/1048576).toFixed(1)} MiB {downloading}</span>
               {downloading ? <button type="button" className="db-btn" onClick={() => {stopDownloads.current=true;}}>
                 {t("speedHud.stopDownload")}
-              </button> : <button type="button" className="db-btn" disabled={scanning || !missing.length} onClick={() => void downloadAll()}>
+              </button> : <button type="button" className="db-btn" disabled={busy || !missing.length} onClick={() => void downloadAll()}>
                 {t("speedHud.downloadAll")}
               </button>}
             </div>
           </section>
 
+          <section className="db-set-row">
+            <div className="db-set-row__text">
+              <h2 className="db-set-row__title">{t("speedHud.updates", { n: updates.length })}</h2>
+              <p className="db-set-row__desc" role="status">
+                {checking ? t("speedHud.checking") : failed || syncStatus.failures ? t("speedHud.catalogOffline")
+                  : syncStatus.lastCheck ? t("speedHud.checked", { time: new Date(syncStatus.lastCheck * 1000).toLocaleString(locale) }) : t("speedHud.unchecked")}
+              </p>
+              <p className="db-set-row__desc">{t("speedHud.protectHint")}</p>
+            </div>
+            <div className="speed-hud-set speed-hud-updates">
+              <label>{t("speedHud.autoCheck")}<ToggleSwitch title={t("speedHud.autoCheck")} checked={preferences.autoCheck}
+                disabled={!ready} onChange={autoCheck => void save({autoCheck})} /></label>
+              <label>{t("speedHud.autoUpdate")}<ToggleSwitch title={t("speedHud.autoUpdate")} checked={preferences.autoUpdate}
+                disabled={!ready} onChange={autoUpdate => void save({autoUpdate})} /></label>
+              <div className="speed-hud-set">
+                <button type="button" className="db-btn" disabled={busy} onClick={() => void check()}>{t("speedHud.check")}</button>
+                <button type="button" className="db-btn" disabled={busy || updates.length === 0} onClick={() => void downloadAll(updates)}>{t("speedHud.updateAll")}</button>
+              </div>
+            </div>
+          </section>
           <section className="db-set-row">
             <div className="db-set-row__text">
               <h2 className="db-set-row__title">{t("speedHud.pin")}</h2>
@@ -364,7 +391,7 @@ export function SpeedHudSettings() {
                 onChange={(e) => void update({ pin: e.target.value || null, customImage: null })}
               >
                 <option value="">{t("speedHud.pinAuto")}</option>
-                {VENDORS.map((v) => {
+                {vendors.map((v) => {
                   const hasPack = mappedVendorIds.has(v.id);
                   const opt = options.find((o) => o.vendor?.id === v.id);
                   const name = opt?.pack ? characterDisplayName(opt.pack, v, locale) : vendorLabel(v, locale);
@@ -400,21 +427,29 @@ export function SpeedHudSettings() {
 
               <div className="speed-hud-set-block">
                 <div className="speed-hud-set-packs">
-                  {libraryRows(packs).map(({pack, entry, credit}) => {
-                    const v = (pack ? vendorForPack(pack) : VENDORS.find(v => v.packId === entry.id)) ?? AGENT_VENDOR;
-                    const status = pack ? originLabel(pack.origin, t)
+                  {libraryRows(packs, catalog.packs, catalog.protected).map(({pack, entry, credit}) => {
+                    const id = pack ? pack.id : entry.id;
+                    const localOnly = pack && pack.origin !== "agenthud";
+                    const blocked = !localOnly && catalog.protected.includes(id);
+                    const incompatible = !localOnly && catalog.incompatible.includes(id);
+                    const updatePack = updates.find(p => p.id === id);
+                    const action = updatePack ?? missing.find(p => p.id === id);
+                    const notes = action?.changelog?.[lang] ?? action?.changelog?.en;
+                    const v = (pack ? vendorForPack(pack, vendors) : vendors.find(v => v.packId === entry.id)) ?? AGENT_VENDOR;
+                    const status = blocked ? t("speedHud.protected") : incompatible ? t("speedHud.incompatible")
+                      : pack ? originLabel(pack.origin, t)
                       : packs.some(p => p.id === entry.id) ? t("speedHud.overridden") : t("speedHud.notDownloaded");
                     const name = pack ? characterDisplayName(pack, v, locale) : entry.name[locale === "zh" ? "zh-Hans" : "en"];
-                    const canPreview = !!pack?.previewPath && !previewBroken[pack.id];
+                    const canPreview = !!pack?.previewPath && !previewBroken[pack.id + ":" + pack.packVersion];
                     return (
                       <div className="speed-hud-set-pack" key={pack ? "local:"+pack.id : "catalog:"+entry.id}>
                         {canPreview ? (
                           <img
                             className="speed-hud-set-pack__thumb"
-                            src={convertFileSrc(pack.previewPath!)}
+                            src={convertFileSrc(pack.previewPath!) + "?version=" + pack.packVersion}
                             alt={t("speedHud.previewAlt")}
                             loading="lazy"
-                            onError={() => setPreviewBroken((prev) => ({ ...prev, [pack.id]: true }))}
+                            onError={() => setPreviewBroken((prev) => ({ ...prev, [pack.id + ":" + pack.packVersion]: true }))}
                           />
                         ) : (
                           <span className="speed-hud-set-pack__ph" style={{ background: `linear-gradient(135deg, ${v.accent}, ${v.accent2})` }}>
@@ -431,6 +466,11 @@ export function SpeedHudSettings() {
                           <span className="speed-hud-set-pack__meta">
                             {pack ? packMeta(pack, t) : (entry.size / 1048576).toFixed(1)+" MiB · v"+entry.version}
                           </span>
+                          {notes?.length ? <span className="speed-hud-pack-notes">{notes.join(" · ")}</span> : null}
+                          {updatePack && syncStatus.failedUpdates.includes(id) && <span role="status">{t("speedHud.retryUpdate")}</span>}
+                          {action && <button className="db-btn" type="button" disabled={busy} onClick={() => void downloadAll([action])}>
+                            {updatePack ? t("speedHud.updateOne") : t("speedHud.downloadOne")} v{action.version}
+                          </button>}
                         </div>
                       </div>
                     );
@@ -442,7 +482,7 @@ export function SpeedHudSettings() {
                   <button type="button" className="db-btn" disabled={disabled} onClick={() => void addDirectory()}>
                     {t("speedHud.addDir")}
                   </button>
-                  <button type="button" className="db-btn" disabled={disabled || scanning} onClick={() => void refreshPacks()}>
+                  <button type="button" className="db-btn" disabled={disabled || scanning} onClick={() => {void refreshPacks(); void reload();}}>
                     {t("speedHud.rescan")}
                   </button>
                 </div>

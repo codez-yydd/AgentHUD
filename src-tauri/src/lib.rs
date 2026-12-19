@@ -4079,6 +4079,7 @@ pub fn run() {
             // 桌面速度悬浮窗（Speed HUD）：总开关开启才恢复透明窗，关闭零开销；
             // 独立于宠物 / 会话 / 停靠条等老窗口，不改动其行为。
             speed_hud::start_if_enabled(app.handle());
+            speed_hud::catalog::start(app.handle());
             // 会话 Token 悬浮窗（Session HUD）：配置开启时恢复悬浮窗并
             // 启动会话快照轮询（未开启零开销，与宠物窗互不依赖）
             session_hud::start_if_enabled(app.handle());
@@ -4241,6 +4242,9 @@ pub fn run() {
             speed_hud::set_speed_hud_config,
             speed_hud::preview_speed_hud_zoom,
             speed_hud::list_speed_characters,
+            speed_hud::catalog::character_catalog,
+            speed_hud::catalog::refresh_character_catalog,
+            speed_hud::catalog::set_character_preferences,
             speed_hud::library::install_speed_character,
             speed_hud::speed_character_rig,
             speed_hud::speed_character_atlas,

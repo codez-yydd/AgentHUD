@@ -22,6 +22,7 @@
 //! 5. network 仅在用户启用实时同步后运行，上传本机快照，读取时才合并远端。
 
 pub mod library;
+pub mod catalog;
 mod activity;
 mod live;
 mod network;
@@ -749,9 +750,10 @@ fn scan_pack_roots(roots: &[(PathBuf, &'static str)]) -> Vec<PackEntry> {
         if canon_root.join("manifest.json").is_file() {
             candidates.push(canon_root.clone());
         } else if canon_root.is_dir() {
-            // 父目录：仅扫描一级子目录（cap 96，避免误选超大目录）。
+            // 额外目录限制扫描量，官方目录允许动态目录扩展及保留旧版。
             if let Ok(rd) = fs::read_dir(&canon_root) {
-                for entry in rd.flatten().take(96) {
+                let limit = if *origin == "agenthud" { 512 } else { 96 };
+                for entry in rd.flatten().take(limit) {
                     let p = entry.path();
                     if !entry.file_name().to_string_lossy().starts_with(".install-") && p.is_dir() && p.join("manifest.json").is_file() {
                         candidates.push(p);

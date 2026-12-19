@@ -179,3 +179,25 @@
 .speed-device-option span {min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
 .speed-device-option input {accent-color:var(--db-accent)}
 .speed-device-option strong {margin-left:auto; white-space:nowrap; font-variant-numeric:tabular-nums}
+
+.speed-hud-updates {
+  flex-direction: column;
+  align-items: stretch;
+  font-size: 13px;
+}
+.speed-hud-updates label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+}
+.speed-hud-pack-notes {
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.speed-hud-set-pack__body .db-btn {
+  align-self: flex-start;
+  font-size: 12px;
+  margin-top: 6px;
+}

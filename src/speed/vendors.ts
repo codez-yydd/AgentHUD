@@ -30,7 +30,7 @@ export type VendorId =
   | "agent";
 
 export interface VendorDef {
-  id: VendorId;
+  id: string;
   /** 上游发布目录中的角色包 ID。 */
   packId: string;
   zh: string;
@@ -167,11 +167,11 @@ function aliasHit(token: string, alias: string): boolean {
   return token.includes("/" + alias) || token.includes(":" + alias);
 }
 
-function matchText(text: string): VendorDef | null {
+function matchText(text: string, vendors: VendorDef[]): VendorDef | null {
   const token = normVendorToken(text);
   if (!token) return null;
   let best: { v: VendorDef; score: number } | null = null;
-  for (const v of VENDORS) {
+  for (const v of vendors) {
     for (const alias of v.aliases) {
       if (!aliasHit(token, alias)) continue;
       // 越靠前的别名越精确（id 本身 > 其它别名），同分取先出现厂商
@@ -185,15 +185,16 @@ function matchText(text: string): VendorDef | null {
 /** 从 modelId / provider 解析厂商。provider 优先（网关类不设别名则回退模型名）。 */
 export function resolveVendor(
   modelId: string | null | undefined,
-  provider?: string | null
+  provider?: string | null, vendors = VENDORS
 ): VendorDef | null {
-  return matchText(provider ?? "") ?? matchText(modelId ?? "");
+  return matchText(provider ?? "", vendors) ?? matchText(modelId ?? "", vendors);
 }
 
 /** 由上游角色包（id + vendors）反推厂商；`jev` 空 vendors 用包 id 兜底。 */
-export function vendorForPack(pack: { id: string; vendors: string[] }): VendorDef | null {
-  for (const v of VENDORS) {
-    if (v.packId === pack.id) return v;
+export function vendorForPack(pack: { id: string; vendors: string[] }, vendors = VENDORS): VendorDef | null {
+  const exact = vendors.find(v => v.packId === pack.id);
+  if (exact) return exact;
+  for (const v of vendors) {
     if (pack.vendors.some((pv) => v.manifestVendors.includes(pv.toLowerCase()))) return v;
   }
   return null;

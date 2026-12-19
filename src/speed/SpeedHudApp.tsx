@@ -15,6 +15,7 @@ import {
   onSpeedHudConfig,
   setSpeedHudConfig,
 } from "./api";
+import { useCharacterCatalog } from "./catalog";
 import { previewParams } from "./preview";
 import { makeT, readSpeedLocale, type SpeedLocale, type SpeedT } from "./i18n";
 import {
@@ -175,6 +176,7 @@ export function SpeedHudApp() {
 
   // ===== 角色包列表（配置 extraDirs 变化时重新扫描；只读）=====
   const [packs, setPacks] = useState<SpeedCharacterPack[]>([]);
+  const { vendors, ready: catalogReady } = useCharacterCatalog(locale, false, packs);
   const extraKey = config ? config.extraDirs.join("|") : "";
   const [scanned,setScanned] = useState(false);
   const [revision,rescan] = useState(0);
@@ -240,18 +242,18 @@ export function SpeedHudApp() {
 
   // ===== 角色选择：最快模型自动 / 手选固定；空闲保持上一次厂商 =====
   const lastVendorRef = useRef<VendorDef | null>(null);
-  const autoVendor = fastestVendor(snapshot);
+  const autoVendor = fastestVendor(snapshot, vendors);
   if (autoVendor) lastVendorRef.current = autoVendor;
   const choice: CharacterChoice = useMemo(() => {
     if (!config) {
       return { pack: null, vendor: AGENT_VENDOR, pinned: false };
     }
-    return selectCharacter(packs, snapshot, config.pin, lastVendorRef.current);
-  }, [packs, snapshot, config]);
+    return selectCharacter(packs, snapshot, config.pin, lastVendorRef.current, vendors);
+  }, [packs, snapshot, config, vendors]);
 
   const [failed, setFailed] = useState<string | null>(null);
   const [attempt, retry] = useState(0);
-  const missingId = needsPacks && scanned && !choice.pack && IS_TAURI && choice.vendor.id !== "agent" ? choice.vendor.packId : null;
+  const missingId = needsPacks && scanned && catalogReady && !choice.pack && IS_TAURI && choice.vendor.id !== "agent" ? choice.vendor.packId : null;
   useEffect(() => {
     if (!missingId) return;
     let cancelled = false;
@@ -342,7 +344,7 @@ export function SpeedHudApp() {
         <Dashboard reduced={reducedMotion} snapshot={snapshot} speed={view.tps} band={view.band} locale={locale} history={history} t={t} preview={preview} />
       ) : (
         <CharacterStage
-          key={choice.pack?.dir ?? config.customImage ?? "none"}
+          key={choice.pack ? choice.pack.dir + ":" + choice.pack.packVersion : config.customImage ?? "none"}
           choice={choice}
           placeholder={downloadFailed ? t("char.failed") : missingId ? t("char.download") : !scanned || config.customImage ? t("char.loading") : t("char.missing")}
           retry={downloadFailed ? () => { setFailed(null); retry(v=>v+1); } : undefined}

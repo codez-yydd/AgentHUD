@@ -335,6 +335,8 @@ Thanks to [wisland-zus](https://cnb.cool/shiroki.live/wisland-zus) for the islan
 
 Thanks to [ZipZipPipe](https://genderswapai.com/zh-CN/ai-gijinka) for the character illustrations and to zoefix’s [Agent Speed](https://github.com/zoefix/agent-speed) for the character packs, animation code and speed measurement reference. AgentHUD downloads packs on demand only from AI-Character-Packs on [GitHub](https://github.com/codezwx/AI-Character-Packs) or [Gitee](https://gitee.com/codezwx/AI-Character-Packs).
 
-The [DeepSeek character](https://genderswapai.com/zh-CN/ai-gijinka/deepseek) was designed by 上善无形 and illustrated by ZipZipPipe. Its pack specifies [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). The other 16 packs state that Agent Speed uses the illustrations with the artist’s permission. The character library in Desktop speed overlay settings lists each artwork link and original notice. The project’s MIT license covers code and does not extend to the character artwork.
+Desktop speed overlay settings include manual and automatic character updates. By default AgentHUD checks the signed catalog in the background and updates installed official packs. New characters download on demand. Custom and locally edited packs are protected. Installed characters work offline. See the [maintenance notes](doc/character-updates.md).
+
+The [DeepSeek character](https://genderswapai.com/zh-CN/ai-gijinka/deepseek) was designed by 上善无形 and illustrated by ZipZipPipe. Its pack specifies [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). The other 16 original packs state that Agent Speed uses the illustrations with the artist’s permission. The character library in Desktop speed overlay settings lists each artwork link and original notice. The project’s MIT license covers code and does not extend to the character artwork.
 
 [MIT License](LICENSE) · Copyright © 2026 小轩

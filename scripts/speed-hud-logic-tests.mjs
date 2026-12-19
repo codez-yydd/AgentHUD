@@ -181,6 +181,15 @@ eq(model.selectCharacter([...packs,custom], snap, custom.id).pack?.id, custom.id
 ok(model.pinOptions([...packs,custom]).some(o => o.value === custom.id), "custom same-vendor pack has its own option");
 eq(model.selectCharacter([],mkSnap([]),null).vendor.packId, "gpt", "clean install uses GPT when idle");
 eq(model.selectCharacter([],snap,null).vendor.packId, "deepseek", "fresh install targets the fastest vendor");
+const newVendor = { ...vendors.AGENT_VENDOR, id:"new-model", packId:"new-model", aliases:["nextgen"] };
+const remoteVendors = [...vendors.VENDORS, newVendor];
+const newSnap = mkSnap([{...dsModel,modelId:"nextgen-3",provider:"gateway"}]);
+eq(model.selectCharacter([],newSnap,null,null,remoteVendors).vendor.packId,"new-model","new alias targets an uninstalled pack");
+eq(model.selectCharacter([],snap,"new-model",null,remoteVendors).vendor.packId,"new-model","pin new remote ID before downloading");
+const localNew = mkPack("new-model",[]);
+eq(model.selectCharacter([localNew],newSnap,null,null,remoteVendors).pack,localNew,"new pack resolves after install");
+eq(model.pinOptions([localNew],remoteVendors).filter(o=>o.value==="new-model").length,1,"single pin option after install");
+eq(model.selectCharacter([localNew],snap,"new-model",null,vendors.VENDORS).pack,localNew,"delisting preserves local pin");
 const catalog = JSON.parse(fs.readFileSync(path.join(ROOT, "src-tauri/src/speed_hud/catalog.json"),"utf8"));
 eq(catalog.map(p=>p.id).sort().join(","), vendors.VENDORS.map(v=>v.packId).sort().join(","), "all 17 vendors have verified download metadata");
 
