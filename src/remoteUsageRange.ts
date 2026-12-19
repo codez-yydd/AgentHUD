@@ -91,6 +91,11 @@ export function usageFailure(error: unknown) {
 export type UsageFailure = ReturnType<typeof usageFailure>;
 
 const defaultCooldownMs = 30_000;
+export function usageRetryAt(error: unknown, now = Date.now()) {
+  const message = error instanceof Error ? error.message : String(error);
+  const deadline = now + Number(usageLimit.exec(message)?.[1]) * 1000;
+  return Number.isFinite(new Date(deadline).getTime()) ? deadline : now + defaultCooldownMs;
+}
 const cooldownStorage = "agenthud.usage-cooldowns.v1";
 const deadlines = new Map<string, number>();
 let restored = false;
@@ -146,9 +151,7 @@ export async function settleUsage<T>(read: () => Promise<T>, scope?: UsageScope)
     const reason = usageFailure(error);
     if (reason === "common.usageLimited") {
       const now = Date.now();
-      const message = error instanceof Error ? error.message : String(error);
-      const deadline = now + Number(usageLimit.exec(message)?.[1]) * 1000;
-      const retryAt = Number.isFinite(new Date(deadline).getTime()) ? deadline : now + defaultCooldownMs;
+      const retryAt = usageRetryAt(error, now);
       if (key && scope?.current() && retryAt > now) syncDeadlines(now, [key, retryAt]);
       return { value: null, error: reason, retryAt };
     }

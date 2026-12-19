@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { openMainWindow, saveReport } from "../api";
 import { useI18n } from "../i18n";
+import { usageCooldownText } from "../UsageRetryButton";
 import {
   auditMarkdown, auditSummaryText, deviceAuditBatch, evidenceCount, evidenceDelta, evidenceText, summarizeAudits, splitUsage,
-  type AuditCache, type AuditRecord, type EvidenceRow, type UsageCount,
+  AuditFailure, type AuditParts, type AuditCache, type AuditRecord, type EvidenceRow, type UsageCount,
 } from "../usageEvidence";
 import "./usageSources.css";
 
+type Check = { target?: string; expected: UsageCount };
 type Props = {
   identity: string | null;
   total: UsageCount;
@@ -24,7 +26,7 @@ type Props = {
 };
 
 export function UsageSources(props: Props) {
-  const { locale } = useI18n();
+  const { locale, t } = useI18n();
   const text = evidenceText[locale];
   const { scope, total, rows, partial, failed, busy, stale, lastSyncAt, from, to, source } = props;
   const split = splitUsage(total, rows);
@@ -37,12 +39,24 @@ export function UsageSources(props: Props) {
   const [saveState, setSaveState] = useState<"saving" | "saved" | "saveError">();
   const [checking, setChecking] = useState<string>();
   const [batch, setBatch] = useState("");
+  const [progress, setProgress] = useState("");
+  const [resume, setResume] = useState<Check[]>([]);
+  const remaining = useRef<Check[]>([]);
+  const parts = useRef<AuditParts>(new Map());
+  const [retryAt, setRetryAt] = useState(0);
+  const [now, setNow] = useState(Date.now);
+  const cooling = retryAt > now;
+  useEffect(() => {
+    if (!cooling) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [cooling]);
   const summary = summarizeAudits(rows, audits);
   const { sources, issues } = summary;
   const allQueries = sources.flatMap(item =>
     item.split ? [{ target: item.source, expected: item.split.cloud }] : []);
   const aggregate = audits.get("");
-  const rechecks: { target?: string; expected: UsageCount }[] = issues.flatMap(item =>
+  const rechecks: Check[] = issues.flatMap(item =>
     item.retry && item.split ? [{ target: item.source, expected: item.split.cloud }] : []);
   if (aggregate && split && (aggregate.result === "error" || !aggregate.result.devices)) {
     rechecks.push({ expected: split.cloud });
@@ -66,19 +80,30 @@ export function UsageSources(props: Props) {
     <div><dt>{label}</dt><dd>{evidenceCount(count, locale)}</dd></div>;
   const cancel = () => {
     generation.current++;
+    setResume(remaining.current);
+    setProgress("");
     setChecking(undefined);
     setBatch("");
   };
-  const check = async (queries: { target?: string; expected: UsageCount }[], fresh = true) => {
-    if (!props.identity || checking !== undefined || !queries.length) return;
+  const check = async (queries: Check[], fresh = true, continuing = false) => {
+    if (!props.identity || checking !== undefined || !queries.length || retryAt > Date.now()) return;
     const id = ++generation.current;
     const current = () => id === generation.current;
     setSaveState(undefined);
     // Keep previous records until their replacements arrive. Cancellation
     // and early failure must not erase results for untouched sources.
-    // Keep checks sequential. Stop on the first invalid scope or network error.
-    const audit = deviceAuditBatch(undefined, cache.current, fresh);
+    setResume([]);
+    if (!continuing) parts.current.clear();
+    const unfinished: Check[] = [];
+    const audit = deviceAuditBatch(undefined, cache.current, fresh, {
+      parts: parts.current, resume: continuing,
+      progress: (done, total) => {
+        if (current()) setProgress(total ? done + "/" + total : "");
+      },
+    });
     for (const [index, { target, expected }] of queries.entries()) {
+      remaining.current = [...unfinished, ...queries.slice(index)];
+      setProgress("");
       const key = target ?? "";
       setChecking(key);
       if (queries.length > 1) setBatch(`${index + 1}/${queries.length}`);
@@ -87,13 +112,25 @@ export function UsageSources(props: Props) {
         if (!current()) return;
         const checkedAt = result.cachedAt ?? Date.now();
         setAudits(previous => new Map(previous).set(key, { result, checkedAt }));
-      } catch {
+      } catch (error) {
         if (!current()) return;
         const checkedAt = Date.now();
-        setAudits(previous => new Map(previous).set(key, { result: "error", checkedAt }));
-        break;
+        const failure = error instanceof AuditFailure ? error : undefined;
+        setAudits(previous => new Map(previous).set(key, { result: "error", checkedAt, reason: failure?.reason }));
+        unfinished.push(queries[index]);
+        if (failure?.retryAt) {
+          setNow(checkedAt);
+          setRetryAt(failure.retryAt);
+        }
+        if (!failure?.canContinue) {
+          unfinished.push(...queries.slice(index + 1));
+          break;
+        }
       }
     }
+    remaining.current = unfinished;
+    setResume(unfinished);
+    setProgress("");
     setChecking(undefined);
     setBatch("");
   };
@@ -105,14 +142,15 @@ export function UsageSources(props: Props) {
     const loading = checking === key;
     const action = label ? text.check + " · " + label : text.devices;
     return <>
-      <button type="button" disabled={checking !== undefined && !loading}
+      <button type="button" disabled={cooling || (checking !== undefined && !loading)}
         onClick={() => loading ? cancel() : void check([{ target, expected }])}>
         {loading ? text.cancel : action}
       </button>
       {loading && <span role="status" className="ml-2">{text.checking}</span>}
       {record && <small>{result && result !== "error" && result.cachedAt ? text.reused : text.checkedAt}
         {" · "}{new Date(record.checkedAt).toLocaleString(locale)}</small>}
-      {result === "error" ? <p role="status">{text.changed}</p> : result && (
+      {result === "error" ? <p role="status">{record?.reason && record.reason !== "common.failedUsage"
+        ? t(record.reason, { name: label ?? text.aggregate }) : text.changed}</p> : result && (
         result.devices ? <>
           <strong role="status">{text.match} · {text.contributors} · {result.devices.length}</strong>
           <dl>{result.devices.map((device, i) => <div key={i}>
@@ -134,6 +172,12 @@ export function UsageSources(props: Props) {
     if (!e.currentTarget.open) { cancel(); setAudits(new Map()); setOnlyIssues(false); setSaveState(undefined); }
   }}>
     <summary>{text.title} · <span>{state}</span></summary>
+    {checking !== undefined && <p role="status">{text.checking} {batch} · {
+      sources.find(item => item.source === checking)?.label ?? text.aggregate
+    } {progress && " · " + text.segments + " " + progress}</p>}
+    {cooling && <p role="timer">{text.paused} · {usageCooldownText(t, retryAt, now).duration}</p>}
+    {!!resume.length && checking === undefined && <button type="button" disabled={cooling}
+      onClick={() => void check(resume, true, true)}>{text.resume} ({resume.length})</button>}
     {!busy && !stale && split && <>
       <dl>
         {scope !== "local" && rows.length > 0 && line(text.cloud, split.cloud)}
@@ -161,7 +205,7 @@ export function UsageSources(props: Props) {
             onClick={() => setOnlyIssues(value => !value)}>
             {onlyIssues ? text.showAll : text.onlyIssues + " (" + issues.length + ")"}
           </button>}
-          {!!rechecks.length && <button type="button" disabled={checking !== undefined}
+          {!!rechecks.length && <button type="button" disabled={cooling || checking !== undefined}
             onClick={() => void check(rechecks)}>{text.recheck} ({rechecks.length})</button>}
           <button type="button" disabled={checking !== undefined || saveState === "saving"}
             onClick={() => void save()}>{saveState === "saving" ? text.saving : text.exportAudit}</button>
@@ -172,12 +216,12 @@ export function UsageSources(props: Props) {
         <header>
           <strong>{text.breakdown}</strong>
           {props.identity && scope === "all" && to > from && allQueries.length > 1 && <span>
-            <button type="button" disabled={checking !== undefined && !batch}
+            <button type="button" disabled={cooling || (checking !== undefined && !batch)}
               onClick={() => batch ? cancel() : void check(allQueries, false)}>
               {batch ? text.cancel + " · " + batch : text.checkSources}
             </button>
             {checking === undefined && audits.size > 0 &&
-              <button type="button" onClick={() => void check(allQueries)}>{text.forceCheck}</button>}
+              <button type="button" disabled={cooling} onClick={() => void check(allQueries)}>{text.forceCheck}</button>}
           </span>}
         </header>
         {onlyIssues && !issues.length && !checking && <p>{text.noIssues}</p>}

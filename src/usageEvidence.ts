@@ -1,5 +1,6 @@
 import { getSyncConfig, listRemoteDevices, remoteUsage } from "./api";
 import { remoteDeviceListIdentity } from "./dashboard/remoteScope";
+import { usageFailure, usageRetryAt, type UsageFailure } from "./remoteUsageRange";
 
 export type UsageCount = { tokens: number; requests: number };
 export type PendingUsage = { lastSyncAt?: number; pending: UsageCount | null; incomplete: boolean };
@@ -42,7 +43,7 @@ export type DeviceAudit = {
   delta: UsageCount;
   devices: DeviceUsage[] | null;
 };
-export type AuditRecord = { result: DeviceAudit | "error"; checkedAt: number };
+export type AuditRecord = { result: DeviceAudit | "error"; checkedAt: number; reason?: UsageFailure };
 
 type AuditStatus = "unchecked" | "match" | "mismatch" | "checkError" | "unknown";
 
@@ -82,17 +83,56 @@ export type AuditCache = Map<string, { checkedAt: number; result: DeviceAudit }>
 const auditWindow = 365 * 86400000;
 const auditTtl = 30_000;
 
+export type AuditParts = Map<string, { started: number; counts: Map<number, UsageCount> }>;
+type AuditOptions = {
+  parts?: AuditParts;
+  resume?: boolean;
+  progress?: (done: number, total: number) => void;
+  timeoutMs?: number;
+};
+
+export class AuditFailure extends Error {
+  readonly reason: UsageFailure;
+  readonly retryAt?: number;
+  readonly canContinue: boolean;
+  constructor(error: unknown, source: boolean) {
+    super("Device audit failed");
+    const message = error instanceof Error ? error.message : String(error);
+    this.reason = usageFailure(message.replace(/^查询设备列表失败:/, "查询远端数据失败:"));
+    if (this.reason === "common.usageLimited") this.retryAt = usageRetryAt(message);
+    this.canContinue = source && this.reason !== "common.usageLimited" && this.reason !== "common.usageAuth";
+  }
+}
+
+async function boundedRead<T>(read: () => Promise<T>, timeout: number, source = false): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([read(), new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(Error("查询远端数据失败: HTTP 408:")), timeout);
+    })]);
+  } catch (error) {
+    throw new AuditFailure(error, source);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function deviceAuditBatch(api = { getSyncConfig, listRemoteDevices, remoteUsage },
-  cache: AuditCache = new Map(), fresh = false) {
+  cache: AuditCache = new Map(), fresh = false, options: AuditOptions = {}) {
   let devices: ReturnType<typeof listRemoteDevices> | undefined;
-  const scoped = { ...api, listRemoteDevices: () => devices ??= api.listRemoteDevices() };
+  const timeout = options.timeoutMs ?? 8000;
+  const scoped: typeof api = {
+    getSyncConfig: () => boundedRead(() => api.getSyncConfig(), timeout),
+    listRemoteDevices: () => devices ??= boundedRead(() => api.listRemoteDevices(), timeout),
+    remoteUsage: (...args) => boundedRead(() => api.remoteUsage(...args), timeout, true),
+  };
   const pending = new Map<string, Promise<DeviceAudit>>();
   return (query: DeviceQuery, current: () => boolean) => {
     if (!current()) return Promise.reject(new Error("Expired scope"));
     const key = JSON.stringify([query.identity, query.from, query.to, query.source, query.expected.tokens, query.expected.requests]);
     let task = pending.get(key);
     if (!task) {
-      task = auditDeviceUsage(query, current, scoped, { cache, key, fresh })
+      task = auditDeviceUsage(query, current, scoped, { cache, key, fresh, ...options })
         .finally(() => pending.delete(key));
       pending.set(key, task);
     }
@@ -107,7 +147,7 @@ export function deviceAuditBatch(api = { getSyncConfig, listRemoteDevices, remot
 // aggregates reproduce both numbers in the exact cloud slice being displayed.
 export async function auditDeviceUsage(query: DeviceQuery, current: () => boolean,
   api = { getSyncConfig, listRemoteDevices, remoteUsage },
-  batch?: { cache: AuditCache; key: string; fresh: boolean }): Promise<DeviceAudit> {
+  batch?: AuditOptions & { cache: AuditCache; key: string; fresh: boolean }): Promise<DeviceAudit> {
   if (!current() || !validCount(query.expected)) throw Error("Invalid usage scope");
   const config = await api.getSyncConfig();
   const identity = remoteDeviceListIdentity(config);
@@ -146,30 +186,50 @@ export async function auditDeviceUsage(query: DeviceQuery, current: () => boolea
   const totals = devices.map(zero);
   const windows = Math.ceil((query.to - query.from) / auditWindow);
   const jobs = windows * devices.length;
+  const parts = batch?.parts;
+  const now = Date.now();
+  const previous = cacheKey && batch?.resume ? parts?.get(cacheKey) : undefined;
+  const checkpoint = previous && now >= previous.started && now - previous.started < auditTtl
+    ? previous : { started: now, counts: new Map<number, UsageCount>() };
+  if (parts && cacheKey) {
+    parts.set(cacheKey, checkpoint);
+    if (parts.size > 16) parts.delete(parts.keys().next().value!);
+  }
+  const completed = checkpoint.counts;
+  for (const [index, count] of completed) add(totals[Math.floor(index / windows)], count);
+  batch?.progress?.(completed.size, jobs);
   let cursor = 0;
   let stopped = false;
   const worker = async () => {
     while (!stopped && cursor < jobs) {
       if (!current()) throw Error("Expired scope");
       const index = cursor++;
+      if (completed.has(index)) continue;
       const device = Math.floor(index / windows);
       const from = query.from + (index % windows) * auditWindow;
       const to = Math.min(from + auditWindow, query.to);
-      const part = await api.remoteUsage(from, to, "day", { source: query.source, devices: devices[device].device_id });
-      if (stopped || !current()) throw Error("Expired scope");
+      const part = await api.remoteUsage(from, to, "day", { source: query.source, devices: devices[device].device_id })
+        .catch(error => { stopped = true; throw error; });
+      if (!current()) throw Error("Expired scope");
       const count = { tokens: part.overall.total_tokens, requests: part.overall.requests };
       if (part.from_ms !== from || part.to_ms !== to || part.overall.incomplete || !validCount(count)) {
-        throw Error("Incomplete device total");
+        stopped = true;
+        throw new AuditFailure("Incomplete device total", true);
       }
       add(totals[device], count);
       if (!validCount(totals[device])) throw Error("Invalid device total");
+      completed.set(index, count);
+      batch?.progress?.(completed.size, jobs);
     }
   };
-  try {
-    await Promise.all(Array.from({ length: Math.min(batch ? 3 : 1, jobs) }, worker));
-  } finally {
-    stopped = true;
+  const outcomes = await Promise.allSettled(Array.from({ length: Math.min(batch ? 3 : 1, jobs) }, worker));
+  const errors = outcomes.flatMap(item => item.status === "rejected" ? [item.reason] : []);
+  if (errors.length) {
+    const limited = errors.filter(e => e instanceof AuditFailure && e.retryAt)
+      .sort((a, b) => b.retryAt - a.retryAt);
+    throw limited[0] ?? errors.find(e => !(e instanceof AuditFailure) || !e.canContinue) ?? errors[0];
   }
+  if (cacheKey) parts?.delete(cacheKey);
   const rows: DeviceUsage[] = [];
   const sum = zero();
   for (const [index, device] of devices.entries()) {
@@ -202,6 +262,7 @@ export async function checkDeviceUsage(query: DeviceQuery, current: () => boolea
 
 export const evidenceText = {
   zh: {
+    segments: "已核对分段", resume: "继续核对未完成项", paused: "核对触发限流",
     reused: "复用上次一致结果", forceCheck: "全部重新核对",
     auditTitle: "跨设备用量核对报告", aggregate: "全部来源合计", unchecked: "未核对", checkError: "核对失败",
     onlyIssues: "仅看异常", showAll: "显示全部", recheck: "复核异常项", noIssues: "当前没有异常项",
@@ -222,6 +283,7 @@ export const evidenceText = {
     fallback: "本机独有来源或云端查询失败时采用的本机记录。", disabled: "当前仅统计本机。",
   },
   en: {
+    segments: "Segments checked", resume: "Resume unfinished checks", paused: "Audit rate limited",
     reused: "Reused verified result", forceCheck: "Check all again",
     auditTitle: "Cross-device usage audit", aggregate: "All sources combined", unchecked: "Unchecked", checkError: "Check failed",
     onlyIssues: "Issues only", showAll: "Show all", recheck: "Recheck issues", noIssues: "No issues found",

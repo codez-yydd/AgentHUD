@@ -83,6 +83,51 @@ try {
     await audit(query, () => true);
     assert.equal(lists, 1);
     {
+      const parts = new Map(), cache = new Map(), progress = [], calls = [];
+      let mode = "timeout", revision = 1;
+      const mock = {
+        ...api,
+        getSyncConfig: async () => ({ ...config, last_sync_at: revision }),
+        remoteUsage: async (...args) => {
+          const id = args[3].devices;
+          calls.push(id);
+          if (id === "other") {
+            if (mode === "timeout") return new Promise(() => {});
+            if (mode === "limited") throw "查询远端数据失败: HTTP 429; retry-after=90";
+            if (mode === "auth") throw "查询远端数据失败: HTTP 401: private";
+          }
+          return api.remoteUsage(...args);
+        },
+      };
+      const run = (resume = false) => deviceAuditBatch(mock, cache, true, {
+        parts, resume, timeoutMs: 40, progress: (done, total) => progress.push([done, total]),
+      })(query, () => true);
+      await assert.rejects(run(), e => e.canContinue && e.reason === "common.usageTimeout");
+      assert.deepEqual(progress.at(-1), [2, 3]);
+      assert.equal(cache.size, 0);
+      calls.length = 0;
+      mode = "ok";
+      assert.deepEqual((await run(true)).actual, query.expected);
+      assert.deepEqual(calls, ["other"]);
+      assert.deepEqual(progress.at(-1), [3, 3]);
+      assert.equal(parts.size, 0);
+      mode = "limited";
+      const start = Date.now();
+      await assert.rejects(run(), e => !e.canContinue && e.retryAt >= start + 90000);
+      mode = "ok";
+      revision++;
+      calls.length = 0;
+      await run(true);
+      assert.equal(calls.length, 3);
+      mode = "auth";
+      await assert.rejects(run(), e => !e.canContinue && e.reason === "common.usageAuth" && !e.message.includes("private"));
+      mode = "ok";
+      for (const entry of parts.values()) entry.started -= 30001;
+      calls.length = 0;
+      await run(true);
+      assert.equal(calls.length, 3);
+    }
+    {
       const year = 365 * 86400000;
       const wide = { ...query, from: 0, to: 3 * year + 1, expected: count(400, 16) };
       const cache = new Map();
