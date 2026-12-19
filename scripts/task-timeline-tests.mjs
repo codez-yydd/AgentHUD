@@ -26,6 +26,16 @@ try {
   const claudeAgent = row("agent-abc", "a", 100, 140, "claude");
   const sample = [nested, parallel, sameId, first, claudeAgent, root];
   {
+    const { idleSkips } = await server.ssrLoadModule("/src/dashboard/sessions/useSessionsData.ts");
+    const idle = { sessions: [{ state: "idle" }], failed_sources: [] };
+    assert.equal(idleSkips(null, idle, 0), 0);
+    assert.equal(idleSkips(idle, idle, 0), 1);
+    assert.equal(idleSkips(idle, idle, 1), 2);
+    assert.equal(idleSkips(idle, idle, 2), 2);
+    assert.equal(idleSkips(idle, { ...idle, sessions: [] }, 2), 0);
+    assert.equal(idleSkips(idle, { ...idle, failed_sources: ["codex"] }, 2), 0);
+    const busy = { sessions: [{ state: "running" }], failed_sources: [] };
+    assert.equal(idleSkips(busy, busy, 2), 0);
     const { mergeSessionFeed } = await server.ssrLoadModule("/src/api.ts");
     const initial = { versions: ["a", "b"], sessions: [root, first], generated_at: 1 };
     assert.equal(mergeSessionFeed({ sessions: sample }).sessions, sample);

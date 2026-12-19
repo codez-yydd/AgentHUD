@@ -1,4 +1,4 @@
-/** 仅保存当前视图的快照，窗口可见时每 15 秒刷新。 */
+/** 仅保存当前视图的快照，活跃时每 15 秒刷新，连续空闲时最长 45 秒。 */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { visibleInterval } from "../../visibleInterval";
 import { getLiveSessions } from "../../api";
@@ -9,6 +9,14 @@ import type {
 
 /** 账本自动刷新间隔（毫秒） */
 const REFRESH_MS = 15_000;
+
+// The delta merger preserves the array only when every version and its order match.
+// Stay below the native cache's 60-second idle expiry.
+export function idleSkips(previous: SessionFeed | null, next: SessionFeed, skipped: number): number {
+  if (previous?.sessions !== next.sessions || next.failed_sources.length ||
+      next.sessions.some(session => session.state === "running")) return 0;
+  return Math.min(2, skipped + 1);
+}
 
 /** 会话选择器的最小标识（来源 + 会话 id 才能唯一定位一个会话） */
 export interface SessionTarget {
@@ -35,12 +43,15 @@ export function useSessionsFeed(windowHours: number, includeTasks: boolean, toda
   const [error, setError] = useState<string | null>(null);
   const lastStart = useRef(0);
   const pending = useRef(false);
+  const idle = useRef(0);
+  const remaining = useRef(0);
   const requestId = useRef(0);
   const snapshot = useRef<SessionFeed | null>(null);
 
   const reload = useCallback(() => {
     const id = ++requestId.current;
     lastStart.current = Date.now();
+    remaining.current = 0;
     pending.current = true;
     if (snapshot.current) setRefreshing(true);
     else setLoading(true);
@@ -49,12 +60,15 @@ export function useSessionsFeed(windowHours: number, includeTasks: boolean, toda
       .then((next) => {
         if (id !== requestId.current) return;
         if (today && next.day_start == null) throw new Error("Daily session data unavailable");
+        idle.current = today ? 0 : idleSkips(snapshot.current, next, idle.current);
+        remaining.current = idle.current;
         snapshot.current = next;
         setFeed({ ...next, includePoints });
       })
       .catch((err: unknown) => {
         if (id !== requestId.current) return;
         // 后台刷新失败保留旧数据（页面降级为「上次的数据 + 错误条」）
+        idle.current = 0;
         setError(String(err));
       })
       .finally(() => {
@@ -67,6 +81,7 @@ export function useSessionsFeed(windowHours: number, includeTasks: boolean, toda
 
   useEffect(() => {
     snapshot.current = null;
+    idle.current = 0;
     setFeed(null);
     setRefreshing(false);
     reload();
@@ -108,11 +123,18 @@ export function useSessionsFeed(windowHours: number, includeTasks: boolean, toda
       document.addEventListener("visibilitychange", visibility);
     }
     const refresh = () => {
-      if (!pending.current) reload();
+      if (pending.current) return;
+      if (remaining.current > 0) {
+        remaining.current--;
+        return;
+      }
+      reload();
     };
     // Keep the calendar check for system clock and timezone changes.
     const stop = visibleInterval(today ? checkDay : refresh, REFRESH_MS, () => {
-      if (!today && Date.now() - lastStart.current >= REFRESH_MS) refresh();
+      idle.current = remaining.current = 0;
+      const elapsed = Date.now() - lastStart.current;
+      if (!today && (elapsed < 0 || elapsed >= REFRESH_MS)) refresh();
     });
     return () => {
       requestId.current++;

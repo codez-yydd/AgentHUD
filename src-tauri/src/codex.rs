@@ -32,7 +32,7 @@ pub(crate) use login::{
 use crate::agent_quota_history;
 use crate::codex_quota_analysis::{account_scope, QuotaContext};
 use crate::db;
-use crate::log_import::{pending, run_import_files};
+use crate::log_import::{pending, run_import_files, DirectoryCache, Discovery};
 use crate::pricing::config_dir;
 
 // ===== 路径定位 =====
@@ -1180,9 +1180,9 @@ fn import_sessions(force: bool) -> Result<(), String> {
         }
     }
 
-    let mut files = Vec::new();
-    collect_session_files(&dir, 3, &mut files);
-    files.sort();
+    static CACHE: DirectoryCache = Mutex::new(None);
+    let mut scan = Discovery::take(&CACHE);
+    scan.refresh(&dir, 3, "rollout-", force, session_id_from_filename);
 
     // 计时 / 状态一次性回填（PRAGMA user_version 标记）：标记 < 2 时，对
     // 最近 90 天修改过的文件无视已有偏移从头重放（已存在的行在 token 逐项
@@ -1195,7 +1195,7 @@ fn import_sessions(force: bool) -> Result<(), String> {
     let backfill_cutoff = now_ms_epoch() - TIMING_BACKFILL_WINDOW_MS;
     let quota_cutoff = crate::codex_quota_analysis::training_cutoff(now_ms_epoch());
 
-    let jobs = files.iter().filter_map(|path| {
+    let jobs = scan.jobs(|path| {
         let previous = progress.get(path.to_string_lossy().as_ref()).copied();
         let quota_backfill = previous.is_some_and(|(_, _, ready)| !ready);
         let cutoff = match (backfill_needed, quota_backfill) {
@@ -1208,6 +1208,7 @@ fn import_sessions(force: bool) -> Result<(), String> {
     });
     run_import_files(&mut conn, jobs, TransactionBehavior::Immediate,
         "[agenthud-codex] 导入", import_one_file)?;
+    let files = scan.files();
 
     if backfill_needed {
         mark_timing_backfill_done(&mut conn);
@@ -1243,9 +1244,10 @@ fn import_sessions(force: bool) -> Result<(), String> {
     }
 
     // 存量会话的项目维度回填（节流 + 每批限量，幂等说明见函数注释）
-    if let Err(e) = backfill_session_meta_locked(&mut conn, Some(&files)) {
+    if let Err(e) = backfill_session_meta_locked(&mut conn, Some(files)) {
         eprintln!("[agenthud-codex] 会话项目维度回填失败（下次重试）: {e}");
     }
+    scan.save(&CACHE);
     Ok(())
 }
 

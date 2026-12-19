@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use crate::db;
-use crate::log_import::{pending, run_import_files};
+use crate::log_import::{pending, run_import_files, DirectoryCache, Discovery};
 use crate::pricing::config_dir;
 
 // ===== 路径定位 =====
@@ -1245,7 +1245,7 @@ pub fn import_incremental() -> Result<(), String> {
         }
         *last = Some(std::time::Instant::now());
     }
-    import_incremental_force()
+    import_sessions(false)
 }
 
 /// 递归收集 projects 目录下所有会话 jsonl。
@@ -1263,6 +1263,10 @@ fn collect_session_files(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
 ///   （run_import_files）。
 /// - 单文件失败只记日志跳过，不阻断其他文件。
 pub fn import_incremental_force() -> Result<(), String> {
+    import_sessions(true)
+}
+
+fn import_sessions(force: bool) -> Result<(), String> {
     let _guard = import_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1289,9 +1293,9 @@ pub fn import_incremental_force() -> Result<(), String> {
         }
     }
 
-    let mut files = Vec::new();
-    collect_session_files(&dir, 5, &mut files);
-    files.sort();
+    static CACHE: DirectoryCache = Mutex::new(None);
+    let mut scan = Discovery::take(&CACHE);
+    scan.refresh(&dir, 5, "", force, session_id_from_filename);
 
     // 计时 / 状态一次性回填（PRAGMA user_version 标记）：标记 < 2 时，对
     // 最近 90 天修改过的文件无视已有偏移从头重放（已存在的行原地补计时，
@@ -1301,21 +1305,23 @@ pub fn import_incremental_force() -> Result<(), String> {
     let backfill_needed = timing_backfill_pending(&conn);
     let backfill_cutoff = now_ms_epoch() - TIMING_BACKFILL_WINDOW_MS;
 
-    let jobs = files.iter().filter_map(|path| {
+    let jobs = scan.jobs(|path| {
         let known = progress.get(path.to_string_lossy().as_ref()).copied();
         pending(path, known, backfill_needed.then_some(backfill_cutoff))
     });
     run_import_files(&mut conn, jobs, rusqlite::TransactionBehavior::Deferred,
         "[agenthud-claude] 导入", import_one_file)?;
+    let files = scan.files();
 
     if backfill_needed {
         mark_timing_backfill_done(&mut conn);
     }
 
     // 存量行项目维度回填（节流 + 每批限量，幂等说明见函数注释）
-    if let Err(e) = backfill_project_keys_locked(&mut conn, Some(&files)) {
+    if let Err(e) = backfill_project_keys_locked(&mut conn, Some(files)) {
         eprintln!("[agenthud-claude] 项目维度回填失败（下次重试）: {e}");
     }
+    scan.save(&CACHE);
     Ok(())
 }
 
