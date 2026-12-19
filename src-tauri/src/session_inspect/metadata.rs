@@ -1,5 +1,4 @@
 //! Optional display metadata. Missing titles or limits must never hide usage.
-use crate::request_logs::open_source;
 use rusqlite::{Connection, OpenFlags};
 use std::{
     collections::{HashMap, HashSet},
@@ -21,13 +20,13 @@ fn nonempty(value: Option<&str>) -> Option<String> {
 }
 
 fn read_info(conn: &Connection, sql: &str, id: &str) -> Info {
-    conn.query_row(sql, [id], |row| {
+    conn.prepare_cached(sql).and_then(|mut stmt| stmt.query_row([id], |row| {
         Ok(Info {
             title: nonempty(row.get_ref(0)?.as_str().ok()),
             project: nonempty(row.get_ref(1)?.as_str().ok()),
             limit: None,
         })
-    })
+    }))
     .unwrap_or_default()
 }
 
@@ -90,29 +89,28 @@ fn dsh_info(v: &serde_json::Value) -> Info {
 }
 
 fn minimax_limit(conn: &Connection, id: &str, model: &str) -> Option<i64> {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT json_extract(data_json,'$.usage.context_window')
         FROM local_runtime_message_rows WHERE session_id=?1 AND role='assistant'
         AND json_valid(data_json) AND json_extract(data_json,'$.context_usage_telemetry.model')=?2
         ORDER BY id DESC LIMIT 1",
-        [id, model],
-        |r| r.get::<_, i64>(0),
     )
+    .and_then(|mut stmt| stmt.query_row([id, model], |r| r.get::<_, i64>(0)))
     .ok()
     .filter(|n| *n > 0)
 }
 
 #[derive(Default)]
-pub(super) struct Metadata {
-    db: Option<Connection>,
+pub(super) struct Metadata<'a> {
+    db: Option<&'a Connection>,
     raw: Option<Connection>,
     opencode_table: Option<&'static str>,
     pub background: HashSet<String>,
     pub kimi: HashMap<String, Info>,
 }
 
-impl Metadata {
-    pub fn load(source: &str, from: i64, to: i64) -> Self {
+impl<'a> Metadata<'a> {
+    pub fn load(conn: &'a Connection, source: &str, from: i64, to: i64) -> Self {
         let mut m = Self::default();
         match source {
             "opencode" => {
@@ -123,7 +121,7 @@ impl Metadata {
                     .and_then(crate::opencode::detect_shape)
                     .map(|shape| shape.session_table());
             }
-            "claude" | "minimaxcode" | "zcode" => m.db = open_source(source).ok().flatten(),
+            "claude" | "minimaxcode" | "zcode" => m.db = Some(conn),
             _ => {}
         }
         if source == "minimaxcode" {

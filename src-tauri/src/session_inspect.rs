@@ -310,12 +310,44 @@ struct Agg {
     ttft_count: i64,
 }
 
+// 一轮刷新共享查价结果（含未定价模型），下次刷新重新读取价格配置。
+struct SessionPrices<'a> {
+    prices: &'a BTreeMap<String, ModelPrice>,
+    resolved: HashMap<String, Option<&'a ModelPrice>>,
+}
+
+impl<'a> SessionPrices<'a> {
+    fn new(prices: &'a BTreeMap<String, ModelPrice>) -> Self {
+        Self { prices, resolved: HashMap::new() }
+    }
+
+    fn cost(&mut self, row: &RequestLogRow) -> Option<(f64, crate::pricing::PriceCostParts)> {
+        let price = match self.resolved.get(&row.model_id) {
+            Some(price) => *price,
+            None => {
+                let price = crate::pricing::lookup_model_price(self.prices, &row.model_id);
+                self.resolved.insert(row.model_id.clone(), price);
+                price
+            }
+        }?;
+        Some(crate::pricing::price_cost_and_parts(
+            crate::pricing::source_is_separate(&row.source),
+            price,
+            row.input_tokens,
+            row.output_tokens,
+            row.cache_read_tokens,
+            row.cache_write_tokens,
+            row.total_tokens,
+        ))
+    }
+}
+
 /// 把一个会话的行（已按时间正序）压成一行账本
 fn aggregate(
     source: &str,
     session_id: &str,
     rows: &[RequestLogRow],
-    pricing: &BTreeMap<String, ModelPrice>,
+    pricing: &mut SessionPrices<'_>,
     fx: f64,
     now: i64,
     background: &std::collections::HashSet<String>,
@@ -355,7 +387,7 @@ fn aggregate(
             row.total_tokens,
         );
         agg.total_tokens += tokens;
-        let priced = crate::priced_cost_parts_for_source(row, pricing, &row.source);
+        let priced = pricing.cost(row);
         let (cost, parts) = match priced {
             Some((total, parts)) => (Some(total), Some(parts)),
             None => (None, None),
@@ -542,6 +574,10 @@ fn aggregate(
 
 // Read only display names, never use the conversation body as a title.
 pub(crate) fn codex_titles() -> HashMap<String, String> {
+    read_codex_titles(None)
+}
+
+fn read_codex_titles(active: Option<&std::collections::HashSet<&str>>) -> HashMap<String, String> {
     use std::io::{BufRead, BufReader};
     let mut titles = HashMap::new();
     if let Ok(file) = std::fs::File::open(crate::codex::codex_home().join("session_index.jsonl")) {
@@ -550,7 +586,7 @@ pub(crate) fn codex_titles() -> HashMap<String, String> {
                 continue;
             };
             if let (Some(id), Some(name)) = (v["id"].as_str(), v["thread_name"].as_str()) {
-                if !name.trim().is_empty() {
+                if active.is_none_or(|ids| ids.contains(id)) && !name.trim().is_empty() {
                     titles.insert(id.to_owned(), name.trim().to_owned());
                 }
             }
@@ -566,29 +602,64 @@ pub(crate) fn codex_paths(
     lineage::indexed_paths(conn, "codex", active)
 }
 
-fn codex_metadata() -> Result<HashMap<String, crate::codex_quota_analysis::QuotaContext>, String> {
-    let Some(conn) = crate::request_logs::open_source("codex")? else {
-        return Ok(HashMap::new());
+#[derive(Default)]
+struct CodexIndex {
+    contexts: HashMap<String, crate::codex_quota_analysis::QuotaContext>,
+    paths: Option<lineage::IndexedPaths>,
+}
+
+fn codex_metadata(
+    conn: &rusqlite::Connection,
+    active: &std::collections::HashSet<&str>,
+    tasks: bool,
+) -> rusqlite::Result<CodexIndex> {
+    // 任务谱系还需要没有 quota_context 的路径，不能提前以 NULL 过滤。
+    let sql = if tasks {
+        "SELECT path, quota_context FROM file_progress"
+    } else {
+        "SELECT path, quota_context FROM file_progress WHERE quota_context IS NOT NULL"
     };
-    let mut stmt = conn
-        .prepare("SELECT path, quota_context FROM file_progress WHERE quota_context IS NOT NULL")
-        .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        .map_err(|e| e.to_string())?;
-    let mut metadata = HashMap::new();
-    for row in rows {
-        let (path, json) = row.map_err(|e| e.to_string())?;
-        if let Ok((_, context)) =
-            serde_json::from_str::<(u64, crate::codex_quota_analysis::QuotaContext)>(&json)
-        {
-            metadata.insert(
-                crate::codex::session_id_from_filename(std::path::Path::new(&path)),
-                context,
-            );
+    let mut stmt = conn.prepare(sql)?;
+    let mut rows = stmt.query([])?;
+    let mut index = CodexIndex { paths: tasks.then(HashMap::new), ..Default::default() };
+    while let Some(row) = rows.next()? {
+        let path = std::path::PathBuf::from(row.get::<_, String>(0)?);
+        let id = crate::codex::session_id_from_filename(&path);
+        if !active.contains(id.as_str()) {
+            continue;
+        }
+        if let Some(paths) = &mut index.paths {
+            if path.extension().is_some_and(|ext| ext == "jsonl") {
+                lineage::record_path(paths, id.clone(), path);
+            }
+        }
+        if let Some(json) = row.get::<_, Option<String>>(1)? {
+            if let Ok((_, context)) = serde_json::from_str::<(u64, crate::codex_quota_analysis::QuotaContext)>(&json) {
+                index.contexts.insert(id, context);
+            }
         }
     }
-    Ok(metadata)
+    Ok(index)
+}
+
+fn exclude_codex_replays(rows: &mut Vec<RequestLogRow>, mut meta: crate::codex_quota_analysis::QuotaContext) {
+    // 同一毫秒可重复多次，只扣除对应数量的正用量行。
+    let mut repeats = HashMap::<i64, usize>::new();
+    for ts in meta.repeated_usage.drain(..) {
+        *repeats.entry(ts).or_default() += 1;
+    }
+    rows.retain(|row| {
+        if meta.inherited_at(row.started_at) {
+            return false;
+        }
+        if row.total_tokens > 0 {
+            if let Some(n) = repeats.get_mut(&row.started_at).filter(|n| **n > 0) {
+                *n -= 1;
+                return false;
+            }
+        }
+        true
+    });
 }
 
 fn session_groups(
@@ -636,6 +707,7 @@ pub fn collect_live_sessions(
     let hours = clamp_window(window_hours);
     let from = session_start(now, hours, today);
     let pricing = crate::load_pricing().unwrap_or_default();
+    let mut prices = SessionPrices::new(&pricing.usd);
     let fx = crate::load_fx_rate();
 
     let mut sessions = Vec::new();
@@ -648,53 +720,42 @@ pub fn collect_live_sessions(
             }
         }
         let mut kimi = HashMap::new();
-        let result = open_source(source).and_then(|conn| match conn {
-            Some(conn) => session_groups(&conn, source, from, now, &mut kimi),
-            None => Ok(HashMap::new()),
+        let result = open_source(source).and_then(|conn| {
+            let Some(conn) = conn else { return Ok(None) };
+            let groups = session_groups(&conn, source, from, now, &mut kimi)?;
+            Ok(Some((conn, groups)))
         });
-        let groups = result.unwrap_or_else(|error| {
-            eprintln!("[agenthud-session-inspect] 来源 {source} 会话查询失败，已跳过: {error}");
-            failed_sources.push(source.to_string());
-            HashMap::new()
-        });
-        let (titles, mut metadata) = if source == "codex" {
-            let titles = codex_titles();
-            let metadata = codex_metadata().unwrap_or_else(|_| {
-                if !failed_sources.iter().any(|s| s == "codex") {
-                    failed_sources.push("codex".to_owned());
-                }
-                HashMap::new()
+        let (conn, groups) = match result {
+            Ok(Some(pair)) if !pair.1.is_empty() => pair,
+            Ok(_) => continue,
+            Err(error) => {
+                eprintln!("[agenthud-session-inspect] 来源 {source} 会话查询失败，已跳过: {error}");
+                failed_sources.push(source.to_string());
+                continue;
+            }
+        };
+        let (mut titles, mut index) = if source == "codex" {
+            let active = groups.keys().map(String::as_str).collect();
+            let index = codex_metadata(&conn, &active, include_tasks).unwrap_or_else(|_| {
+                failed_sources.push(source.to_string());
+                CodexIndex::default()
             });
-            (titles, metadata)
+            (read_codex_titles(Some(&active)), index)
         } else {
             Default::default()
         };
-        if groups.is_empty() {
-            continue;
-        }
-        let mut meta = metadata::Metadata::load(source, from, now);
+        let start = sessions.len();
+        let mut meta = metadata::Metadata::load(&conn, source, from, now);
         meta.kimi = kimi;
         for (session_id, mut rows) in groups {
             rows.sort_by_key(|row| row.started_at);
             let mut limit = None;
             let mut title = None;
             if source == "codex" {
-                title = titles.get(&session_id).cloned();
-                if let Some(meta) = metadata.remove(&session_id) {
+                title = titles.remove(&session_id);
+                if let Some(meta) = index.contexts.remove(&session_id) {
                     limit = meta.context_window;
-                    let mut repeats = meta.repeated_usage.clone();
-                    rows.retain(|row| {
-                        if meta.inherited_at(row.started_at) {
-                            return false;
-                        }
-                        if row.total_tokens > 0 {
-                            if let Some(i) = repeats.iter().position(|ts| *ts == row.started_at) {
-                                repeats.swap_remove(i);
-                                return false;
-                            }
-                        }
-                        true
-                    });
+                    exclude_codex_replays(&mut rows, meta);
                 }
             }
             if rows.is_empty() {
@@ -704,7 +765,7 @@ pub fn collect_live_sessions(
                 source,
                 &session_id,
                 &rows,
-                &pricing.usd,
+                &mut prices,
                 fx,
                 now,
                 &meta.background,
@@ -717,9 +778,9 @@ pub fn collect_live_sessions(
             session.context_limit = limit.or(info.limit);
             sessions.push(session);
         }
-    }
-    if include_tasks {
-        lineage::attach(&mut sessions);
+        if include_tasks {
+            lineage::attach(&mut sessions[start..], &conn, source, index.paths);
+        }
     }
     // 最近活动在前；同毫秒按来源 / 会话 id 稳定排序，避免每拍顺序抖动
     sessions.sort_by(|a, b| {
@@ -812,6 +873,21 @@ pub async fn get_live_sessions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn aggregate(
+        source: &str,
+        session_id: &str,
+        rows: &[RequestLogRow],
+        pricing: &BTreeMap<String, ModelPrice>,
+        fx: f64,
+        now: i64,
+        background: &std::collections::HashSet<String>,
+        include_tasks: bool,
+        include_points: bool,
+    ) -> LiveSession {
+        super::aggregate(source, session_id, rows, &mut SessionPrices::new(pricing), fx, now,
+            background, include_tasks, include_points)
+    }
 
     #[test]
     fn session_scan_matches_full_logs_with_ties_and_missing_ids() {
@@ -940,6 +1016,63 @@ mod tests {
             timing_estimated: false,
             service_tier: None,
         }
+    }
+
+    #[test]
+    fn active_index_preserves_missing_context_and_ambiguous_paths() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(r#"CREATE TABLE file_progress(path TEXT, quota_context TEXT);
+            INSERT INTO file_progress VALUES
+              ('old.jsonl','[1,{"context_window":10}]'),
+              ('a.jsonl','[2,{"context_window":20}]'),
+              ('other/a.jsonl',NULL), ('b.jsonl',NULL),
+              ('c.jsonl','malformed'), ('d.txt','[3,{}]');"#).unwrap();
+        conn.execute_batch(r#"WITH RECURSIVE seq(n) AS (
+            SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<10000
+        ) INSERT INTO file_progress SELECT n||'.jsonl','[0,{"context_window":42}]' FROM seq;"#).unwrap();
+        let active = std::collections::HashSet::from(["a", "b", "c", "d"]);
+        for tasks in [false, true] {
+            let index = codex_metadata(&conn, &active, tasks).unwrap();
+            assert_eq!(index.contexts.len(), 2);
+            assert_eq!(index.contexts["a"].context_window, Some(20));
+            assert_eq!(index.paths.is_some(), tasks);
+            if let Some(paths) = index.paths {
+                assert_eq!(paths, codex_paths(&conn, &active).unwrap());
+                assert_eq!(paths["a"], None);
+                assert!(paths["b"].is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_usage_counts_only_positive_non_inherited_rows() {
+        let meta = serde_json::from_str(r#"{"forked_at":2,"repeated_usage":[2,2,1,3]}"#).unwrap();
+        let mut rows = [(1, 1), (2, 0), (2, 2), (2, 3), (2, 4), (3, 0), (4, 5)]
+            .into_iter().map(|(ts, n)| make_session_row("codex", ts, n, 0, 0, 0)).collect();
+        exclude_codex_replays(&mut rows, meta);
+        assert_eq!(rows.iter().map(|row| row.input_tokens).collect::<Vec<_>>(), [0, 4, 0, 5]);
+    }
+
+    #[test]
+    fn cached_prices_preserve_source_rules_and_negative_hits() {
+        let mut prices = BTreeMap::from([("claude-sonnet".into(), ModelPrice {
+            input: 2.0, output: 10.0, cache_read: 0.1, ..Default::default()
+        })]);
+        let mut cache = SessionPrices::new(&prices);
+        for source in ["codex", "claude", "kimi"] {
+            let mut row = make_session_row(source, 1, 100, 40, 5, 20);
+            for model in ["Claude-Sonnet", "unknown", "Claude-Sonnet"] {
+                row.model_id = model.into();
+                let expected = crate::priced_cost_parts_for_source(&row, &prices, source);
+                assert_eq!(cache.cost(&row).map(|v| v.0), expected.map(|v| v.0));
+            }
+        }
+        assert_eq!(cache.resolved.len(), 2);
+        assert!(cache.resolved["unknown"].is_none());
+        prices.insert("unknown".into(), ModelPrice::default());
+        let mut row = make_session_row("codex", 1, 100, 0, 0, 1);
+        row.model_id = "unknown".into();
+        assert_eq!(SessionPrices::new(&prices).cost(&row).unwrap().0, 0.0);
     }
 
     #[test]

@@ -130,6 +130,13 @@ enum Link {
 
 // Do not accept a path from the webview. Both views must resolve the same
 // unique importer key, even if the corresponding transcript was moved.
+pub(super) type IndexedPaths = HashMap<String, Option<PathBuf>>;
+
+pub(super) fn record_path(paths: &mut IndexedPaths, id: String, path: PathBuf) {
+    // Multiple indexed files for one ledger key are ambiguous.
+    paths.entry(id).and_modify(|p| *p = None).or_insert(Some(path));
+}
+
 pub(super) fn indexed_paths(
     conn: &rusqlite::Connection,
     source: &str,
@@ -151,11 +158,7 @@ pub(super) fn indexed_paths(
                 .into_owned()
         };
         if active.contains(id.as_str()) {
-            // Multiple indexed files for one ledger key are ambiguous.
-            paths
-                .entry(id)
-                .and_modify(|p| *p = None)
-                .or_insert(Some(path));
+            record_path(&mut paths, id, path);
         }
     }
     Ok(paths)
@@ -179,16 +182,20 @@ struct Resolved {
     keys: HashMap<String, String>,
 }
 
+#[cfg(test)]
 fn resolve(
     conn: &rusqlite::Connection,
     root: &Path,
     source: &str,
     active: &HashSet<&str>,
 ) -> rusqlite::Result<Resolved> {
-    let paths = indexed_paths(conn, source, active)?;
+    Ok(resolve_paths(root, source, active, indexed_paths(conn, source, active)?))
+}
+
+fn resolve_paths(root: &Path, source: &str, active: &HashSet<&str>, paths: IndexedPaths) -> Resolved {
     let mut resolved = Resolved::default();
     let Ok(real_root) = root.canonicalize() else {
-        return Ok(resolved);
+        return resolved;
     };
     let mut aliases: HashMap<String, Option<&str>> = HashMap::new();
     let mut parents = Vec::new();
@@ -240,37 +247,46 @@ fn resolve(
         };
         resolved.links.insert(id.clone(), link);
     }
-    Ok(resolved)
+    resolved
 }
 
-pub(super) fn attach(sessions: &mut [LiveSession]) {
-    for source in ["codex", "claude"] {
-        let active: HashSet<_> = sessions
-            .iter()
-            .filter(|s| s.source == source && !s.session_id.is_empty())
-            .map(|s| s.session_id.as_str())
-            .collect();
-        if active.is_empty() {
-            continue;
+pub(super) fn attach(
+    sessions: &mut [LiveSession],
+    conn: &rusqlite::Connection,
+    source: &str,
+    indexed: Option<IndexedPaths>,
+) {
+    let root = match source {
+        "codex" => crate::codex::sessions_dir(),
+        "claude" => crate::claude::projects_dir(),
+        _ => return,
+    };
+    let Ok(root) = root else { return };
+    let active: HashSet<_> = sessions.iter()
+        .map(|s| s.session_id.as_str())
+        .filter(|id| !id.is_empty())
+        .collect();
+    if active.is_empty() {
+        return;
+    }
+    let paths = match indexed {
+        Some(mut paths) => {
+            // Inherited or duplicate rows may have removed a whole session.
+            paths.retain(|id, _| active.contains(id.as_str()));
+            paths
         }
-        let root = if source == "codex" {
-            crate::codex::sessions_dir()
-        } else {
-            crate::claude::projects_dir()
-        };
-        let (Ok(root), Ok(Some(conn))) = (root, crate::request_logs::open_source(source)) else {
-            continue;
-        };
-        let Ok(mut resolved) = resolve(&conn, &root, source, &active) else {
-            continue;
-        };
-        for session in sessions.iter_mut().filter(|s| s.source == source) {
-            session.task_key = resolved.keys.remove(&session.session_id);
-            match resolved.links.remove(&session.session_id) {
-                Some(Link::Parent(id)) => session.parent_session_id = Some(id),
-                Some(Link::Missing) => session.parent_missing = true,
-                None => {}
-            }
+        None => match indexed_paths(conn, source, &active) {
+            Ok(paths) => paths,
+            Err(_) => return,
+        },
+    };
+    let mut resolved = resolve_paths(&root, source, &active, paths);
+    for session in sessions {
+        session.task_key = resolved.keys.remove(&session.session_id);
+        match resolved.links.remove(&session.session_id) {
+            Some(Link::Parent(id)) => session.parent_session_id = Some(id),
+            Some(Link::Missing) => session.parent_missing = true,
+            None => {}
         }
     }
 }
