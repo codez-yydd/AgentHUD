@@ -17,6 +17,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import logo from "../assets/logo.png";
 import { useI18n, type MessageKey } from "../i18n";
 import { ExternalLinkIcon } from "./icons";
+import { CharacterThanks } from "../speed/CharacterCredits";
 import { UpdateSection } from "./settings/UpdateSection";
 import { PageTitleWithDesc } from "./primitives";
 
@@ -45,7 +46,7 @@ const LINKS: { titleKey: MessageKey; url: string; sub: string }[] = [
 ];
 
 export function AboutPage() {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   // 当前版本（getVersion 失败显示 "—"，照面板 UpdaterCard 同口径）
   const [version, setVersion] = useState("");
 
@@ -86,6 +87,11 @@ export function AboutPage() {
       {/* 更新区块：共享组件（settings/UpdateSection），DOM 与行为同提取前
           一致；状态语义与面板 UpdaterCard 对齐（执行在面板，本页只展示） */}
       <UpdateSection />
+
+      <section className="db-card db-about-card">
+        <h2 className="db-about-card__title">{t("speedHud.thanks")}</h2>
+        <CharacterThanks locale={locale} />
+      </section>
 
       {/* 链接与信息区：上半项目链接（整行可点，opener 打开），下半只读信息 */}
       <section className="db-card db-about-card">

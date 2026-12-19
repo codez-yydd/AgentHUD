@@ -1,0 +1,26 @@
+.character-thanks {
+  margin-top: 8px;
+  color: var(--db-text-dim);
+  font-size: 12px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.character-thanks p { margin: 0 0 5px; }
+.character-credit-link {
+  color: var(--db-accent);
+  color: light-dark(#185ac2, #8abaff);
+  font-weight: 600;
+  text-decoration: none;
+}
+.character-credit-link:hover, .character-credit-link:focus-visible {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.character-credit, .character-license {
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+.character-license { color: var(--db-text-dim); }
+.character-license summary { cursor: pointer; }
+.character-license p { margin: 4px 0 0; }

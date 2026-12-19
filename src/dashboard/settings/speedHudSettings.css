@@ -28,16 +28,19 @@
 
 .speed-hud-set-packs {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 290px), 1fr));
+  max-height: 480px;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
   gap: 8px;
 }
 
 .speed-hud-set-pack {
   display: flex;
   gap: 10px;
-  align-items: center;
+  align-items: flex-start;
   min-width: 0;
-  padding: 8px;
+  padding: 12px;
   border-radius: 12px;
   border: 1px solid rgba(127, 127, 127, 0.2);
   background: rgba(127, 127, 127, 0.06);
@@ -74,6 +77,8 @@
 
 .speed-hud-set-pack__name {
   display: flex;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
   align-items: center;
   gap: 6px;
   font-size: 13px;
@@ -87,8 +92,12 @@
   flex: none;
 }
 
-.speed-hud-set-pack__meta,
-.speed-hud-set-pack__credit {
+.speed-hud-set-pack__status {
+  color: var(--db-text-dim);
+  font-size: 11px;
+  font-weight: 500;
+}
+.speed-hud-set-pack__meta {
   font-size: 11px;
   opacity: 0.68;
   overflow: hidden;

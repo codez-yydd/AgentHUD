@@ -331,4 +331,10 @@ If AgentHUD saves you a few trips between quota pages, [give it a star on GitHub
 
 Thanks to [wisland-zus](https://cnb.cool/shiroki.live/wisland-zus) for the island interactions and modules, [electron-liquid-glass](https://github.com/Meridius-Labs/electron-liquid-glass) for glass rendering and [cc-switch](https://github.com/farion1231/cc-switch) for model pricing data.
 
+### Special thanks
+
+Thanks to [ZipZipPipe](https://genderswapai.com/zh-CN/ai-gijinka) for the character illustrations and to zoefix’s [Agent Speed](https://github.com/zoefix/agent-speed) for the character packs, animation code and speed measurement reference. AgentHUD downloads each pack on first use from [Agent Speed’s GitHub Releases](https://github.com/zoefix/agent-speed/releases/tag/characters).
+
+The [DeepSeek character](https://genderswapai.com/zh-CN/ai-gijinka/deepseek) was designed by 上善无形 and illustrated by ZipZipPipe. Its pack specifies [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). The other 16 packs state that Agent Speed uses the illustrations with the artist’s permission. The character library in Desktop speed overlay settings lists each artwork link and original notice. The project’s MIT license covers code and does not extend to the character artwork.
+
 [MIT License](LICENSE) · Copyright © 2026 小轩

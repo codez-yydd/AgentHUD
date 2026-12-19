@@ -24,6 +24,7 @@ import {
   vendorForPack,
   vendorLabel,
 } from "../../speed/vendors";
+import { CharacterCredit, CharacterThanks, libraryRows } from "../../speed/CharacterCredits";
 import { LiveSpeedSettings } from "./LiveSpeedSettings";
 import { ToggleSwitch } from "./controls";
 import "./speedHudSettings.css";
@@ -123,7 +124,6 @@ export function SpeedHudSettings() {
   const [error, setError] = useState<string | null>(null);
   const [savedFlash, setSavedFlash] = useState(false);
   const [previewBroken, setPreviewBroken] = useState<Record<string, boolean>>({});
-  const [expanded, setExpanded] = useState(false);
   const [downloading, setDownloading] = useState("");
   const stopDownloads = useRef(false);
   const alive = useRef(true);
@@ -338,6 +338,7 @@ export function SpeedHudSettings() {
             <div className="db-set-row__text">
               <h2 className="db-set-row__title">{t("speedHud.characterSource")}</h2>
               <p className="db-set-row__desc">{t("speedHud.characterSourceHint")}</p>
+              <CharacterThanks locale={locale} compact />
             </div>
             <div className="speed-hud-set">
               <span>{VENDORS.length - missing.length}/{VENDORS.length} {downloading}</span>
@@ -398,57 +399,43 @@ export function SpeedHudSettings() {
               <p className="db-set-row__desc">{t("speedHud.dirHintAuto")}</p>
 
               <div className="speed-hud-set-block">
-                {packs.length > 0 && (
-                  <div className="speed-hud-set-packs">
-                    {packs.slice(0, expanded ? packs.length : 6).map((pack) => {
-                      const v = vendorForPack(pack) ?? AGENT_VENDOR;
-                      const name = characterDisplayName(pack, v, locale);
-                      const artist = pack.artist && typeof pack.artist === "object" && "name" in pack.artist
-                        ? String((pack.artist as { name?: unknown }).name ?? "")
-                        : "";
-                      const canPreview = !!pack.previewPath && !previewBroken[pack.id];
-                      return (
-                        <div className="speed-hud-set-pack" key={pack.id}>
-                          {canPreview ? (
-                            <img
-                              className="speed-hud-set-pack__thumb"
-                              src={convertFileSrc(pack.previewPath!)}
-                              alt={t("speedHud.previewAlt")}
-                              loading="lazy"
-                              onError={() => setPreviewBroken((prev) => ({ ...prev, [pack.id]: true }))}
-                            />
-                          ) : (
-                            <span className="speed-hud-set-pack__ph" style={{ background: `linear-gradient(135deg, ${v.accent}, ${v.accent2})` }}>
-                              {name.slice(0, 1).toUpperCase()}
-                            </span>
-                          )}
-                          <div className="speed-hud-set-pack__body">
-                            <span className="speed-hud-set-pack__name">
-                              <span className="speed-hud-set-pack__dot" style={{ background: v.accent }} />
-                              {name}
-                              <span style={{ opacity: 0.5, fontWeight: 500 }}>{pack.id}</span>
-                            </span>
-                            <span className="speed-hud-set-pack__meta">{packMeta(pack, t)}</span>
-                            <span className="speed-hud-set-pack__meta">
-                              {originLabel(pack.origin, t)}
-                              {artist ? ` · ${t("speedHud.artist", { name: artist })}` : ""}
-                            </span>
-                            {pack.license && (
-                              <span className="speed-hud-set-pack__credit" title={pack.license}>
-                                {t("speedHud.license", { text: pack.license })}
-                              </span>
-                            )}
-                          </div>
+                <div className="speed-hud-set-packs">
+                  {libraryRows(packs).map(({pack, entry, credit}) => {
+                    const v = (pack ? vendorForPack(pack) : VENDORS.find(v => v.packId === entry.id)) ?? AGENT_VENDOR;
+                    const status = pack ? originLabel(pack.origin, t)
+                      : packs.some(p => p.id === entry.id) ? t("speedHud.overridden") : t("speedHud.notDownloaded");
+                    const name = pack ? characterDisplayName(pack, v, locale) : entry.name[locale === "zh" ? "zh-Hans" : "en"];
+                    const canPreview = !!pack?.previewPath && !previewBroken[pack.id];
+                    return (
+                      <div className="speed-hud-set-pack" key={pack ? "local:"+pack.id : "catalog:"+entry.id}>
+                        {canPreview ? (
+                          <img
+                            className="speed-hud-set-pack__thumb"
+                            src={convertFileSrc(pack.previewPath!)}
+                            alt={t("speedHud.previewAlt")}
+                            loading="lazy"
+                            onError={() => setPreviewBroken((prev) => ({ ...prev, [pack.id]: true }))}
+                          />
+                        ) : (
+                          <span className="speed-hud-set-pack__ph" style={{ background: `linear-gradient(135deg, ${v.accent}, ${v.accent2})` }}>
+                            {name.slice(0, 1).toUpperCase()}
+                          </span>
+                        )}
+                        <div className="speed-hud-set-pack__body">
+                          <span className="speed-hud-set-pack__name">
+                            <span className="speed-hud-set-pack__dot" style={{ background: v.accent }} />
+                            {name}
+                            <span className="speed-hud-set-pack__status">{status}</span>
+                          </span>
+                          <CharacterCredit credit={credit} locale={locale} upstream={!pack || pack.origin === "agenthud"} />
+                          <span className="speed-hud-set-pack__meta">
+                            {pack ? packMeta(pack, t) : (entry.size / 1048576).toFixed(1)+" MiB · v"+entry.version}
+                          </span>
                         </div>
-                      );
-                    })}
-                  </div>
-                )}
-                {packs.length > 6 && (
-                  <button type="button" className="db-btn db-btn--sm" aria-expanded={expanded} onClick={() => setExpanded(v=>!v)}>
-                    {expanded ? t("speedHud.collapse") : t("speedHud.morePacks", { n: packs.length - 6 })}
-                  </button>
-                )}
+                      </div>
+                    );
+                  })}
+                </div>
 
                 {/* 额外角色目录（只读扫描） */}
                 <div className="speed-hud-set" style={{ justifyContent: "flex-start", gap: 8, marginTop: 4 }}>

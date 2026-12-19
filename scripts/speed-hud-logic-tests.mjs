@@ -55,6 +55,14 @@ await build({
     import {Wings} from "./src/speed/Wings";
     import {Dashboard} from "./src/speed/Dashboard";
     import {makeT} from "./src/speed/i18n";
+    import {CharacterCredit, CharacterThanks, libraryRows} from "./src/speed/CharacterCredits";
+    export function renderCredits(locale, packs) {
+      return {
+        thanks: renderToStaticMarkup(createElement(CharacterThanks, {locale})),
+        cards: libraryRows(packs).map(({credit,pack}) => renderToStaticMarkup(
+          createElement(CharacterCredit, {credit,locale,upstream: !pack || pack.origin === "agenthud"})))
+      };
+    }
     export function renderActivity(locale, activeSessions, activeStreams, outputUsdPerSec = null) {
       const t = makeT(locale);
       const snapshot = {activeSessions, activeStreams, outputUsdPerSec, models: [], totalTps: 0,
@@ -67,7 +75,7 @@ await build({
   platform: "node", format: "cjs", jsx: "automatic", bundle: true,
   loader: {".css": "empty"}, outfile: hudFile,
 });
-const {renderActivity} = (await import(pathToFileURL(hudFile).href)).default;
+const {renderActivity, renderCredits} = (await import(pathToFileURL(hudFile).href)).default;
 for (const locale of ["zh","en"]) {
   const [priced] = renderActivity(locale, 1, 2, 0.0022);
   ok(priced.includes("≈$0.0022/s") && priced.includes("$3.00"), "instant output and daily cost stay separate "+locale);
@@ -175,6 +183,20 @@ eq(model.selectCharacter([],mkSnap([]),null).vendor.packId, "gpt", "clean instal
 eq(model.selectCharacter([],snap,null).vendor.packId, "deepseek", "fresh install targets the fastest vendor");
 const catalog = JSON.parse(fs.readFileSync(path.join(ROOT, "src-tauri/src/speed_hud/catalog.json"),"utf8"));
 eq(catalog.map(p=>p.id).sort().join(","), vendors.VENDORS.map(v=>v.packId).sort().join(","), "all 17 vendors have verified download metadata");
+
+for (const locale of ["zh", "en"]) {
+  const {cards, thanks} = renderCredits(locale, []);
+  eq(cards.length, 17, locale+" credits before downloading");
+  ok(cards.every((card,i) => card.includes('href="'+catalog[i].artist.url+'"') && card.includes("ZipZipPipe")), locale+" individual art links");
+  eq(cards.filter(card => card.includes("CC BY-NC-SA")).length, 1, locale+" only one CC pack");
+  const deep = cards[catalog.findIndex(p=>p.id==="deepseek")];
+  ok(deep.includes("上善无形") && deep.includes('href="https://creativecommons.org/licenses/by-nc-sa/4.0/"'), locale+" original designer and license link");
+  ok(thanks.includes("ZipZipPipe") && thanks.includes("zoefix") && thanks.includes("github.com/zoefix/agent-speed"), locale+" project credits");
+  const installed = renderCredits(locale, [{id:"gpt", origin:"agenthud",artist:"New artist",license:"Updated terms"}]).cards;
+  ok(installed.length===17 && installed[0].includes("Updated terms") && installed[0].includes("New artist"), locale+" installed manifest takes precedence");
+  const own = renderCredits(locale, [{id:"gpt",origin:"extra",artist:{name:"Custom",url:"javascript:alert(1)"},license:null}]).cards;
+  ok(own.length===18 && own[0].includes("Custom") && !own[0].includes("href=") && !own[0].includes("ZipZipPipe"), locale+" custom credits stay separate and safe");
+}
 
 let c = model.selectCharacter(packs, snap, null);
 eq(c.pack?.id, "deepseek", "auto selects pack of fastest model vendor");
