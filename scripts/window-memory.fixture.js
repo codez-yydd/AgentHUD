@@ -16,6 +16,7 @@ const cliQueries = [];
 const cliPeriods = {};
 let updateChecks = 0;
 let sourceProbes = 0;
+let dashboardPresenceBatches = 0;
 let forecastReads = 0;
 let suspended = false;
 let cursorPeriod = null;
@@ -103,6 +104,13 @@ function assert(ok, message) {
 }
 mockWindows(dashboard ? "main-window" : "panel");
 mockIPC(async (cmd, args) => {
+  if (cmd === "dashboard_presence") {
+    dashboardPresenceBatches++;
+    return Object.fromEntries(args.providers.map(provider => [provider,
+      provider === "grok" ? grokPresent :
+      provider === "deepseek" ? deepseekPresent || deepseekGrant :
+      recoveryPresent[provider] ?? false]));
+  }
   if (cmd === "remote_source_presence") {
     sourceProbes++;
     return [];
@@ -3462,6 +3470,7 @@ async function run() {
   await pause(2600);
   const shell = document.querySelector(dashboard ? ".db-main" : ".panel-shell");
   assert(shell && !shell.textContent.trim() && !ranges.length, "Hidden window loaded content");
+  if (dashboard) assert(dashboardPresenceBatches === 1, "Startup presence must use one batch");
   if (dashboard) assert(sourceProbes === 0, "Hidden dashboard probed remote sources");
   show(true);
   if (dashboard) {

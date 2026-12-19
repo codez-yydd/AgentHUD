@@ -1,5 +1,6 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
+import { RemoteUpdateProvider } from "./dashboard/settings/remoteUpdate";
 import { DashboardApp } from "./dashboard/DashboardApp";
 import { readSyncConfigCached } from "./dashboard/syncConfig";
 import { CurrencyPrefProvider } from "./dashboard/settings/currencyPref";
@@ -67,7 +68,9 @@ ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
     <I18nProvider>
       <CurrencyPrefProvider>
-        <DashboardApp syncPreload={syncPreload} />
+        <RemoteUpdateProvider>
+          <DashboardApp syncPreload={syncPreload} />
+        </RemoteUpdateProvider>
       </CurrencyPrefProvider>
     </I18nProvider>
   </React.StrictMode>,

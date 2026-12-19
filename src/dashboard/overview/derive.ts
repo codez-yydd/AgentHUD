@@ -44,10 +44,7 @@ import type {
   QuotaInfo,
 } from "./useOverviewData";
 
-/** 展示币种：与面板一致，币种从属语言（中文=人民币、英文=美元） */
-export function currencyOf(locale: string): Currency {
-  return locale === "en" ? "usd" : "cny";
-}
+export { currencyOf } from "../../format";
 
 /** 按展示币种取对应金额（成本两种货币后端都已算好） */
 export function costOf(costUsd: number, costCny: number, currency: Currency): number {

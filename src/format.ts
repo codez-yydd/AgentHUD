@@ -1,5 +1,10 @@
 import type { Currency } from "./types";
 
+/** 展示币种：与面板一致，币种从属语言（中文=人民币、英文=美元） */
+export function currencyOf(locale: string): Currency {
+  return locale === "en" ? "usd" : "cny";
+}
+
 /** 格式化 token 数量：3.7M / 1280 / 1.2B */
 export function formatTokens(n: number): string {
   if (n >= 1_000_000_000) return (n / 1_000_000_000).toFixed(2) + "B";

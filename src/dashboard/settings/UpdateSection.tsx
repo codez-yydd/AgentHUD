@@ -13,73 +13,18 @@
  */
 import { useEffect, useRef, useState } from "react";
 import type { ReactElement } from "react";
-import { emitTo, listen } from "@tauri-apps/api/event";
+import { useRemoteUpdateState } from "./remoteUpdate";
 import { getVersion } from "@tauri-apps/api/app";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useI18n } from "../../i18n";
-import {
-  REMOTE_UPDATE_COMMAND_EVENT,
-  REMOTE_UPDATE_STATE_EVENT,
-  type RemoteUpdateCommand,
-  type RemoteUpdatePhase,
-  type RemoteUpdateState,
-} from "../../updaterEvents";
+import type { RemoteUpdatePhase } from "../../updaterEvents";
 import { RefreshIcon } from "../icons";
-
-/** 面板窗口 label（与 capabilities/default.json 的 windows 白名单一致） */
-const PANEL_TARGET = "panel";
 
 /** 面板 UpdaterCard 的下载页（安装失败 / 未响应时的兜底去处） */
 const DOWNLOAD_PAGE = "https://gitee.com/codezwx/AgentHUD/releases";
 
 /** 乐观 checking 的兜底时限：面板未响应（桥未挂载等极端情况）时回落文案 */
 const CHECK_FALLBACK_MS = 3000;
-
-/**
- * 面板更新状态订阅：挂载时监听状态广播，并向面板发 sync 请求当前状态
- * （面板桥宿主收到 sync 后强制重发，覆盖「先开主窗口、面板早已启动」的
- * 时序）。返回 [state, send]：state 为 null 表示尚未收到任何广播；send
- * 把命令定向发给面板（emitTo 失败静默——更新区块退化为不可用，页面其余
- * 部分不受影响）。
- */
-export function useRemoteUpdateState(): [
-  RemoteUpdateState | null,
-  (command: RemoteUpdateCommand) => void,
-] {
-  const [state, setState] = useState<RemoteUpdateState | null>(null);
-
-  useEffect(() => {
-    let disposed = false;
-    let unlistenState: (() => void) | undefined;
-    listen<RemoteUpdateState | null>(REMOTE_UPDATE_STATE_EVENT, (event) => {
-      if (!disposed) setState(event.payload);
-    })
-      .then((unlisten) => {
-        // effect 已清理（StrictMode 双挂载 / 快速卸载）时立即退订
-        if (disposed) unlisten();
-        else {
-          unlistenState = unlisten;
-          // 等监听注册后再请求快照，避免错过面板的即时响应。
-          send("sync");
-        }
-      })
-      .catch(() => {
-        /* 静默：收不到广播时更新区块停留在「未收到状态」形态 */
-      });
-    return () => {
-      disposed = true;
-      unlistenState?.();
-    };
-  }, []);
-
-  return [state, send];
-}
-
-function send(command: RemoteUpdateCommand) {
-  emitTo(PANEL_TARGET, REMOTE_UPDATE_COMMAND_EVENT, command).catch((e) => {
-    console.warn(`[update] 更新命令 ${command} 未送达（面板不在线）:`, e);
-  });
-}
 
 export function UpdateSection({ showVersion = false }: { showVersion?: boolean }) {
   const { t } = useI18n();

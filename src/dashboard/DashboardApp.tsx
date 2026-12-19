@@ -1,7 +1,7 @@
 import { subscribeSyncConfigInvalidated } from "./syncConfig";
 /**
  * 主窗口（Dashboard）应用壳：平台差异由 db-shell--mac / db-shell--win
- * 修饰类表达（两侧结构都渲染在 DOM 里，CSS 决定显示哪一套）——
+ * 修饰类表达（仅挂载当前平台的窗口控制）——
  * - macOS：无通栏标题栏，侧栏从窗口顶边通到底边，顶部是红绿灯行 + 品牌行
  *   （SidebarShellTop，兼作窗口拖拽区）；
  * - Windows / Linux：顶部自绘标题栏（品牌标识 + 窗口控制，替代
@@ -43,7 +43,7 @@ import {
   SyncIcon,
 } from "./icons";
 import { TitleBar } from "./TitleBar";
-import { CommandPalette, type CommandPaletteItem } from "./CommandPalette";
+import type { CommandPaletteItem } from "./CommandPalette";
 import {
   IS_MAC,
   useMaximized,
@@ -54,23 +54,30 @@ import {
 import { CloseIcon, MaximizeIcon, MinimizeIcon, RestoreIcon } from "./icons";
 // 软件 logo：与 TitleBar / dashboard.html 的窗口图标同源
 import logo from "../assets/logo.png";
-import { useRemoteUpdateState } from "./settings/UpdateSection";
+import { useRemoteUpdateState } from "./settings/remoteUpdate";
 import { useAgentVisibilitySync } from "./agentVisibilitySync";
 import { useTableScrollFade } from "./useTableScrollFade";
 
 // Route imports can finish well before React reveals a suspended tree.
 // Publish the component as soon as it arrives. Keep modules, never mounted pages.
-function dashboardPage<P extends object>(load: () => Promise<FunctionComponent<P>>) {
+function dashboardPage<P extends object>(load: () => Promise<FunctionComponent<P>>, overlay = false) {
   let ready: FunctionComponent<P> | undefined;
-  return function DashboardPage(props: P) {
+  let pending: Promise<FunctionComponent<P>> | undefined;
+  const preload = () => pending ??= load().then(component => {
+    ready = component;
+    return component;
+  }).catch(error => {
+    pending = undefined;
+    throw error;
+  });
+  function DashboardPage(props: P) {
     const { t } = useI18n();
     const [Page, setPage] = useState(() => ready);
     const [failed, setFailed] = useState(false);
     useEffect(() => {
       if (Page || failed) return;
       let active = true;
-      load().then(component => {
-        ready = component;
+      preload().then(component => {
         if (active) setPage(() => component);
       }, () => {
         if (active) setFailed(true);
@@ -78,15 +85,18 @@ function dashboardPage<P extends object>(load: () => Promise<FunctionComponent<P
       return () => { active = false; };
     }, [Page, failed]);
     if (Page) return <Page {...props} />;
-    return <div className="db-page" role="status">
+    if (overlay && !failed) return null;
+    return <div className={overlay ? "db-cmdk" : "db-page"} role="status">
       {failed ? <button type="button" className="db-btn" onClick={() => setFailed(false)}>
         {t("summary.loadFailed")} · {t("dashboard.overview.retry")}
       </button> : t("common.loading")}
     </div>;
-  };
+  }
+  return Object.assign(DashboardPage, { preload });
 }
 
 // 预热只加载导航壳。按入口拆分页面，直达日志或设置时也不启动总览查询。
+const CommandPalette = dashboardPage(async () => (await import("./CommandPalette")).CommandPalette, true);
 const OverviewPage = dashboardPage(async () => (await import("./OverviewPage")).OverviewPage);
 const LogsPage = dashboardPage(async () => (await import("./logs/LogsPage")).LogsPage);
 const SpeedPage = dashboardPage(async () => (await import("./SpeedPage")).SpeedPage);
@@ -236,8 +246,7 @@ function LightGlyphMinimize() {
 /**
  * macOS 侧栏顶部：红绿灯行（关闭 / 最小化 / 最大化↔还原）+ 品牌行。
  * 两行合起来是窗口拖拽区（双击空白处切换最大化，行为见 useWindowChrome）；
- * 窗口失焦时三枚圆点变系统灰（db-shell-lights--blur）。Windows / Linux 下
- * 整块由 CSS 隐藏（结构常驻 DOM，平台差异全部由 db-shell--mac/--win 表达）；
+ * 窗口失焦时三枚圆点变系统灰（db-shell-lights--blur）。Windows / Linux 下不挂载；
  * 非 Tauri 宿主（浏览器直接开 dev server）下按钮禁用、圆点保持彩色。
  */
 function SidebarShellTop() {
@@ -430,10 +439,18 @@ export function DashboardApp({ syncPreload }: { syncPreload: Promise<void> }) {
       .finally(() => setNavigationReady(true));
   }, [shown, listening]);
 
+  // Only load the selected page while waiting for its sync identity. Mount after confirmation.
+  useEffect(() => {
+    if (navigationReady && view === "overview" && !syncReady) {
+      void OverviewPage.preload().catch(() => {});
+    }
+  }, [navigationReady, view, syncReady]);
+
   // 命令面板快捷键：Ctrl/⌘ + K 开关（面板里再按一次即收起）。必须
   // preventDefault——Chromium 默认把 Ctrl+K 当成地址栏搜索，不拦会让焦点跑掉
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setPaletteOpen(false);
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
         setPaletteOpen((open) => !open);
@@ -445,36 +462,34 @@ export function DashboardApp({ syncPreload }: { syncPreload: Promise<void> }) {
 
   // 面板条目：导航项 + 「当前页」标记（按当前 view 动态给 hint）
   const paletteItems = useMemo<CommandPaletteItem[]>(
-    () =>
+    () => !paletteOpen ? [] :
       NAV_ITEMS.map(({ view: itemView, labelKey, Icon }) => ({
         id: itemView,
         label: t(labelKey),
         hint: itemView === view ? t("dashboard.cmdk.current") : undefined,
         icon: <Icon className="h-4 w-4" />,
       })),
-    [t, view]
+    [t, view, paletteOpen]
   );
 
   return (
     <div className={`db-shell ${IS_MAC ? "db-shell--mac" : "db-shell--win"}`}>
-      {/* Windows / Linux 通栏标题栏（macOS 下由 CSS 隐藏，窗口控制移到
-          侧栏顶部红绿灯）；两平台结构都渲染，由修饰类决定显示哪一套 */}
-      <TitleBar />
+      {!IS_MAC && <TitleBar />}
 
-      <CommandPalette
-        open={paletteOpen}
+      {paletteOpen && <CommandPalette
+        open
         onClose={() => setPaletteOpen(false)}
         items={paletteItems}
         onRun={(id) => {
           openRoute(id);
           setPaletteOpen(false);
         }}
-      />
+      />}
       {/* 标题栏之下的主体行：左侧固定侧栏 + 右侧主区 */}
       <div className="db-body">
         <aside className="db-sidebar">
           {/* macOS 壳顶：红绿灯行 + 品牌行（win 下 CSS 隐藏） */}
-          <SidebarShellTop />
+          {IS_MAC && <SidebarShellTop />}
           <DashboardNavigation view={view} onNavigate={openRoute} />
 
           {/* 底部：复用面板的语言/主题快捷切换（只换按钮样式类，读写同一套

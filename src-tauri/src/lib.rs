@@ -4494,6 +4494,7 @@ pub fn run() {
             provider_credentials::reset_provider_credentials,
             provider_credentials::record_credential_check,
             provider_credentials::has_provider_credentials,
+            provider_credentials::dashboard_presence,
             provider_quota::get_provider_quota,
             // 主窗口「凭证与账号管理」页区块二：各源本地凭证静态概览（只读）
             credential_overview::fetch_credential_overview,

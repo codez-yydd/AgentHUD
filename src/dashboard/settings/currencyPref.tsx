@@ -26,7 +26,7 @@ import { listen } from "@tauri-apps/api/event";
 import type { Currency, CurrencyMode } from "../../types";
 import { getCurrencySetting, setCurrencyMode } from "../../api";
 import { useI18n } from "../../i18n";
-import { currencyOf } from "../overview/derive";
+import { currencyOf } from "../../format";
 
 /** 币种变化事件（Rust lib.rs set_currency_mode 落盘后广播）：
  *  payload = { mode, currency } */

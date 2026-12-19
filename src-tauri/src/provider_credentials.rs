@@ -910,6 +910,35 @@ pub async fn has_provider_credentials(provider: String) -> Result<bool, String> 
         .map_err(|e| format!("查询凭证存在任务失败: {e}"))?
 }
 
+// Only report presence. A failing provider must not discard the others.
+fn presence_batch(
+    providers: Vec<String>,
+    probe: impl Fn(&str) -> Result<bool, String>,
+    grant: impl Fn() -> bool,
+) -> std::collections::BTreeMap<String, bool> {
+    let mut values = std::collections::BTreeMap::new();
+    for provider in providers.into_iter().collect::<std::collections::BTreeSet<_>>() {
+        let result = probe(&provider);
+        if provider == "deepseek" {
+            values.insert(provider, result.unwrap_or(false) || grant());
+        } else if let Ok(present) = result {
+            values.insert(provider, present);
+        }
+    }
+    values
+}
+
+#[tauri::command]
+pub async fn dashboard_presence(
+    providers: Vec<String>,
+) -> Result<std::collections::BTreeMap<String, bool>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        presence_batch(providers, has_credentials, crate::dsh::has_dsh_platform_grant)
+    })
+    .await
+    .map_err(|e| format!("读取来源状态失败: {e}"))
+}
+
 // ============================================================
 // 单元测试（纯函数部分；文件 IO 走 config_dir 不在测试范围）
 // ============================================================
@@ -917,6 +946,26 @@ pub async fn has_provider_credentials(provider: String) -> Result<bool, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dashboard_presence_deduplicates_and_isolates_errors() {
+        let calls = std::cell::Cell::new(0);
+        let values = presence_batch(
+            ["grok", "grok", "deepseek", "missing", "kimi"].map(String::from).to_vec(),
+            |name| {
+                calls.set(calls.get() + 1);
+                match name {
+                    "missing" | "deepseek" => Err("unavailable".into()),
+                    _ => Ok(name == "grok"),
+                }
+            },
+            || true,
+        );
+        assert_eq!(calls.get(), 4);
+        assert!(values["grok"] && values["deepseek"]);
+        assert!(!values["kimi"]);
+        assert!(!values.contains_key("missing"));
+    }
 
     // 端到端文件链路（手写 moonshot.json → has/list/mask → 删除 → presence
     // 翻转 → UI 添加路径 → 清理）已在开发机用临时测试实测通过后移除，

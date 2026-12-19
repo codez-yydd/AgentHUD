@@ -3,9 +3,7 @@
  * src-tauri/src/main_window.rs）之后替代系统标题栏——左侧品牌区（logo +
  * AgentHUD + 副标题），右侧窗口控制按钮（最小化 / 最大化↔还原 / 关闭）。
  *
- * macOS 下本组件整体隐藏（CSS：.db-shell--mac .db-titlebar），窗口控制由
- * 侧栏顶部的红绿灯（DashboardApp 的 SidebarShellTop）承担；组件保持挂载，
- * 两平台的壳结构都渲染在 DOM 里、由 CSS 决定显示哪一套。
+ * macOS 仅挂载侧栏顶部的窗口控制（DashboardApp 的 SidebarShellTop）。
  *
  * 拖拽 / 双击最大化 / 最大化状态同步逻辑抽在 useWindowChrome.ts（与
  * SidebarShellTop 共用）；窗口方法语义见该文件头注释。关闭按钮走 close()：

@@ -1302,7 +1302,11 @@ export async function resetProviderCredentials(
   await invoke("reset_provider_credentials", { provider });
 }
 
-/** 该 provider 是否已有凭证（「有凭证自动显示 tab」判断，本地文件级检查） */
+/** 主窗口启动时一次读取各来源的本地存在状态。 */
+export function dashboardPresence(providers: readonly string[]): Promise<Record<string, boolean>> {
+  return invoke("dashboard_presence", { providers });
+}
+
 export async function hasProviderCredentials(
   provider: string
 ): Promise<boolean> {

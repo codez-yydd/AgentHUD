@@ -29,7 +29,7 @@
  * 常驻时兜底刷新 Rust 名单）。两侧写入均经 broadcastAgentVisibilityChanged
  * 互相同步，enable/disable 与镜像幂等，双窗并发无竞态伤害。
  */
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   AGENT_VISIBILITY_BROADCAST_EVENT,
@@ -51,27 +51,26 @@ import {
   type AgentVisibility,
 } from "../agentVisibility";
 import {
+  dashboardPresence,
   hasDshPlatformGrant,
   hasProviderCredentials,
   remoteSourcePresence,
   syncAgentVisibility,
 } from "../api";
 
+const targets = new Map<string, AgentId>([
+  ["copilot", "copilot"],
+  ...CREDENTIAL_AGENTS.map(id => [id, id] as const),
+  ...CREDENTIAL_AGENT_ALIAS.map(({ provider, agent }) => [provider, agent] as const),
+]);
+
 export function useAgentVisibilitySync(): {
   agentVisibility: AgentVisibility;
   setAgentVisible: (id: AgentId, visible: boolean) => void;
 } {
-  // 凭证驱动 provider 的「已有凭证」状态（provider → bool）：启动批量探测 +
-  // 凭证增删改事件后单点重查（本地文件级检查，开销可忽略）
-  const [credentialPresence, setCredentialPresence] = useState<
-    Record<string, boolean>
-  >({});
   const [agentVisibility, setAgentVisibility] = useState<AgentVisibility>(() =>
     loadAgentVisibility()
   );
-  // focus/visibility 补查读取最新 presence，不把探测结果绑进监听 effect。
-  const credentialPresenceRef = useRef(credentialPresence);
-  credentialPresenceRef.current = credentialPresence;
 
   // 设置页开关写路径（主窗口是唯一设置入口；写 localStorage + Rust 镜像 +
   // 跨窗广播，悬浮窗监听后重读刷新 tab 显隐）。显式关闭标记：手动关闭的
@@ -107,34 +106,50 @@ export function useAgentVisibilitySync(): {
     // 启动、恢复和凭证变更可能并发；按 provider 独立防旧结果覆盖新状态。
     const probeSeq = new Map<string, number>();
     let resumeTimer: number | undefined;
-    const probe = (providers: readonly string[]) => {
-      for (const p of providers) {
-        const seq = (probeSeq.get(p) ?? 0) + 1;
-        probeSeq.set(p, seq);
-        // deepseek 是混合型 provider：有手动 API Key 走开放平台余额接口，
-        // 没有 Key 时后端回退到 DSH 本地登录条目（grant）。两条路任一存在
-        // 都应置 presence=true，才能触发联动开启 dsh tab（与悬浮窗同款口径）。
-        // 两路 Promise 并行，任一为真即视为有；全部失败才按「无」处理。
-        const presence$: Promise<boolean> =
-          p === "deepseek"
+    // Presence itself is not rendered. Only real visibility changes update React.
+    const present = new Set<string>();
+    const inflight = new Set<string>();
+    const probe = (providers: readonly string[], startup = false) => {
+      if (!providers.length) return;
+      const requests = providers.map(provider => {
+        const seq = (probeSeq.get(provider) ?? 0) + 1;
+        probeSeq.set(provider, seq);
+        inflight.add(provider);
+        return { provider, seq };
+      });
+      const apply = (provider: string, seq: number, has?: boolean) => {
+        if (!alive || probeSeq.get(provider) !== seq) return;
+        inflight.delete(provider);
+        if (typeof has !== "boolean") return;
+        if (!has) {
+          present.delete(provider);
+        } else if (!present.has(provider)) {
+          present.add(provider);
+          const agent = targets.get(provider);
+          if (agent) enableAgentByCredential(agent);
+        }
+      };
+      const single = () => {
+        for (const { provider, seq } of requests) {
+          if (!alive || probeSeq.get(provider) !== seq) continue;
+          const result = provider === "deepseek"
             ? Promise.all([
-                hasProviderCredentials(p).catch(() => false),
+                hasProviderCredentials(provider).catch(() => false),
                 hasDshPlatformGrant().catch(() => false),
-              ]).then(([hasKey, hasGrant]) => hasKey || hasGrant)
-            : hasProviderCredentials(p);
-        presence$
-          .then((has) => {
-            if (!alive || probeSeq.get(p) !== seq) return;
-            setCredentialPresence((prev) =>
-              prev[p] === has ? prev : { ...prev, [p]: has }
-            );
-          })
-          .catch(() => {
-            // 探测失败视为无凭证（不触发自动开启），不阻断启动
-          });
-      }
+              ]).then(([key, grant]) => key || grant)
+            : hasProviderCredentials(provider);
+          result.then(has => apply(provider, seq, has), () => apply(provider, seq));
+        }
+      };
+      if (!startup) return single();
+      dashboardPresence(providers).then(values => {
+        for (const { provider, seq } of requests) apply(provider, seq, values[provider]);
+      }).catch(single);
     };
-    probe(PRESENCE_PROVIDERS);
+    // Register change listeners before scheduling non-blocking startup work.
+    const initial = window.setTimeout(() => {
+      if (alive) probe(PRESENCE_PROVIDERS.filter(p => !probeSeq.has(p)), true);
+    }, 0);
     const onCredentialsChanged = (provider: unknown) => {
       if (
         typeof provider === "string" &&
@@ -157,7 +172,7 @@ export function useAgentVisibilitySync(): {
         resumeTimer = undefined;
         if (!alive || document.visibilityState !== "visible") return;
         const missing = RESUME_PRESENCE_PROVIDERS.filter(
-          (provider) => !credentialPresenceRef.current[provider]
+          (provider) => !present.has(provider) && !inflight.has(provider)
         );
         if (missing.length > 0) probe(missing);
       }, 50);
@@ -171,6 +186,7 @@ export function useAgentVisibilitySync(): {
     const stopBridge = bridgeCredentialChanges();
     return () => {
       alive = false;
+      window.clearTimeout(initial);
       if (resumeTimer !== undefined) window.clearTimeout(resumeTimer);
       stopBridge();
       window.removeEventListener(CREDENTIALS_CHANGED_EVENT, onWindowEvent);
@@ -178,38 +194,6 @@ export function useAgentVisibilitySync(): {
       window.removeEventListener("focus", onResume);
     };
   }, []);
-
-  // 2) 「有凭证自动显示」：presence 由无到有的瞬间自动开启对应 agent
-  //    （写 localStorage + 同窗/跨窗广播）。只在状态迁移时触发；用户在
-  //    设置页显式关闭过的 agent 不再自动开启（见 enableAgentByCredential
-  //    的标记检查）。探测键 = 凭证 provider id，目标 = 要显示的 agent：
-  //    两者多数同字面（CREDENTIAL_AGENTS），另有少数异名关联
-  //    （CREDENTIAL_AGENT_ALIAS，如 deepseek 凭证 → dsh 面板里的平台余额区）。
-  const prevPresenceRef = useRef<Record<string, boolean>>({});
-  useEffect(() => {
-    const prev = prevPresenceRef.current;
-    const next: Record<string, boolean> = { ...prev };
-    const pairs: ReadonlyArray<{ probe: string; agent: AgentId }> = [
-      { probe: "copilot", agent: "copilot" },
-      ...CREDENTIAL_AGENTS.map((id) => ({
-        probe: id as string,
-        agent: id as AgentId,
-      })),
-      ...CREDENTIAL_AGENT_ALIAS.map(({ provider, agent }) => ({
-        probe: provider,
-        agent,
-      })),
-    ];
-    for (const { probe, agent } of pairs) {
-      const has = !!credentialPresence[probe];
-      if (has && !prev[probe]) {
-        enableAgentByCredential(agent);
-      }
-      next[probe] = has;
-    }
-    prevPresenceRef.current = next;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [credentialPresence]);
 
   // 3) visibility 层监听：本 hook 之外的写入（两窗联动 enableAgentByCredential
   //    都带同窗 + 跨窗双广播）经事件通知重读 localStorage，保持单一真相源，
