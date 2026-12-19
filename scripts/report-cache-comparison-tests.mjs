@@ -47,7 +47,8 @@ try {
   }
   const { mergeRemoteUsageBuckets, mergeStats, remoteTrendMatchesOverall } = await server.ssrLoadModule("/src/merge.ts");
 
-  const { splitUsage, checkDeviceUsage } = await server.ssrLoadModule("/src/usageEvidence.ts");
+  const { splitUsage, checkDeviceUsage, auditDeviceUsage, deviceAuditBatch, sourceBreakdown, evidenceDelta } =
+    await server.ssrLoadModule("/src/usageEvidence.ts");
   {
     const count = (tokens, requests) => ({ tokens, requests });
     const partial = { combined: count(108, 5), pending: count(8, 1), incomplete: true };
@@ -72,6 +73,43 @@ try {
       },
     };
     const rows = await checkDeviceUsage(query, () => true, api);
+    let lists = 0;
+    const audit = deviceAuditBatch({ ...api, listRemoteDevices: async () => {
+      lists++;
+      return api.listRemoteDevices();
+    } });
+    await audit(query, () => true);
+    await audit(query, () => true);
+    assert.equal(lists, 1);
+    const sources = sourceBreakdown([
+      { ...partial, source: "codex", label: "Codex" },
+      { ...partial, source: "claude", label: "Claude", pending: null },
+    ]);
+    assert.deepEqual(sources[0].split.cloud, query.expected);
+    assert.equal(sources[0].split.incomplete, true);
+    assert.equal(sources[1].split, null);
+    const mismatch = await auditDeviceUsage({ ...query, expected: count(101, 3) }, () => true, api);
+    assert.deepEqual(mismatch, { actual: count(100, 4), delta: count(-1, 1), devices: null });
+    assert.equal(evidenceDelta(mismatch.delta, "en"), "-1 Token · +1 requests");
+    assert.equal((await auditDeviceUsage({ ...query, expected: count(100, 3) }, () => true, api)).devices, null);
+    await assert.rejects(auditDeviceUsage({ ...query, identity: "old" }, () => true, api));
+    let active = true;
+    let checked = 0;
+    await assert.rejects(auditDeviceUsage(query, () => active, { ...api,
+      remoteUsage: async (...args) => {
+        checked++;
+        active = false;
+        return api.remoteUsage(...args);
+      },
+    }));
+    assert.equal(checked, 1);
+    await assert.rejects(auditDeviceUsage(query, () => true, { ...api,
+      remoteUsage: async (...args) => {
+        const result = await api.remoteUsage(...args);
+        result.overall.incomplete = true;
+        return result;
+      },
+    }));
     assert.deepEqual(rows.map(r => [r.name,r.usage.tokens]), [["self",75],["other",25]]);
     await assert.rejects(checkDeviceUsage(query, () => false, api));
     await assert.rejects(checkDeviceUsage({ ...query, expected: count(100, 5) }, () => true, api));

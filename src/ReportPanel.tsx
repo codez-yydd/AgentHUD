@@ -1956,7 +1956,9 @@ export function ReportContent({
       // as additional local usage.
       const matches = row.combined.tokens === (visible?.tokens ?? 0) &&
         row.combined.requests === (visible?.requests ?? 0);
-      evidenceRows.push(matches ? row : { ...row, pending: null });
+      const meta = REPORT_SOURCE_REGISTRY[id];
+      evidenceRows.push({ ...row, pending: matches ? row.pending : null, label: meta.label,
+        source: "remoteSource" in meta ? meta.remoteSource : undefined });
     }
   }
 
@@ -2679,7 +2681,8 @@ export function ReportContent({
 
             {showRangePicker && (
               <UsageSources
-                key={JSON.stringify([report.from_ms, report.evidence?.toMs, agentScope, deviceFilter, syncing, localLoading])}
+                key={JSON.stringify([report.from_ms, report.evidence?.toMs, agentScope, deviceFilter, syncing, localLoading, loadReqId.current])}
+                identity={remoteDeviceListIdentity(syncConfig)}
                 total={kpi} rows={evidenceRows} from={report.from_ms} to={report.evidence?.toMs ?? report.to_ms}
                 source={selectedSource} lastSyncAt={syncConfig?.last_sync_at}
                 scope={specificDeviceSelected ? "device" : deviceFilter === "local" || !syncEnabled ||

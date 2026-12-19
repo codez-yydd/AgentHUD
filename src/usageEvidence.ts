@@ -3,8 +3,8 @@ import { remoteDeviceListIdentity } from "./dashboard/remoteScope";
 
 export type UsageCount = { tokens: number; requests: number };
 export type PendingUsage = { lastSyncAt?: number; pending: UsageCount | null; incomplete: boolean };
-export type EvidenceRow = PendingUsage & { combined: UsageCount };
-export type DeviceQuery = { from: number; to: number; source?: string; expected: UsageCount };
+export type EvidenceRow = PendingUsage & { combined: UsageCount; source?: string; label?: string };
+export type DeviceQuery = { from: number; to: number; source?: string; expected: UsageCount; identity?: string };
 
 const zero = () => ({ tokens: 0, requests: 0 });
 const valid = (n: number) => Number.isSafeInteger(n) && n >= 0;
@@ -35,18 +35,41 @@ export function splitUsage(total: UsageCount, rows: EvidenceRow[]) {
   return { cloud, pending, local, incomplete };
 }
 
-export type DeviceUsage = { name: string; local: boolean; usage: UsageCount };
+export type DeviceUsage = { name: string; local: boolean; usage: UsageCount; lastSeen?: number };
+export type DeviceAudit = {
+  actual: UsageCount;
+  delta: UsageCount;
+  devices: DeviceUsage[] | null;
+};
+
+export function sourceBreakdown(rows: EvidenceRow[]) {
+  return rows.flatMap(row => {
+    if (!row.source || !row.label) return [];
+    const split = splitUsage(row.combined, [row]);
+    return [{ source: row.source, label: row.label, split, syncedAt: row.lastSyncAt }];
+  });
+}
+
+// Reuse one device list only within a single user-initiated batch. Each
+// source still checks its identity and exact time window independently.
+export function deviceAuditBatch(api = { getSyncConfig, listRemoteDevices, remoteUsage }) {
+  let devices: ReturnType<typeof listRemoteDevices> | undefined;
+  const scoped = { ...api, listRemoteDevices: () => devices ??= api.listRemoteDevices() };
+  return (query: DeviceQuery, current: () => boolean) => auditDeviceUsage(query, current, scoped);
+}
 
 // Device record_count is lifetime data. Only count contributors after their
 // aggregates reproduce both numbers in the exact cloud slice being displayed.
-export async function checkDeviceUsage(query: DeviceQuery, current: () => boolean,
-  api = { getSyncConfig, listRemoteDevices, remoteUsage }): Promise<DeviceUsage[]> {
+export async function auditDeviceUsage(query: DeviceQuery, current: () => boolean,
+  api = { getSyncConfig, listRemoteDevices, remoteUsage }): Promise<DeviceAudit> {
+  if (!current() || !validCount(query.expected)) throw Error("Invalid usage scope");
   const config = await api.getSyncConfig();
   const identity = remoteDeviceListIdentity(config);
-  if (!current() || !identity || !config.device_id?.trim() || !valid(query.from) ||
+  if (!current() || !identity || (query.identity !== undefined && query.identity !== identity) ||
+      !config.device_id?.trim() || !valid(query.from) ||
       !valid(query.to) || query.to <= query.from) throw Error("Invalid usage scope");
   const devices = await api.listRemoteDevices();
-  if (!current() || identity !== remoteDeviceListIdentity(await api.getSyncConfig())) {
+  if (!current() || identity !== remoteDeviceListIdentity(await api.getSyncConfig()) || !current()) {
     throw Error("Device list changed");
   }
   const ids = new Set<string>();
@@ -66,22 +89,37 @@ export async function checkDeviceUsage(query: DeviceQuery, current: () => boolea
         throw Error("Incomplete device total");
       }
       add(usage, count);
+      if (!validCount(usage)) throw Error("Invalid device total");
       from = to;
     }
     if (usage.requests || usage.tokens) {
-      rows.push({ name: device.device_name, local: id === config.device_id, usage });
+      rows.push({ name: device.device_name, local: id === config.device_id, usage,
+        lastSeen: device.last_seen_at ?? undefined });
       add(sum, usage);
     }
   }
-  if (!current() || sum.tokens !== query.expected.tokens || sum.requests !== query.expected.requests ||
+  if (!current() || !validCount(sum) ||
       identity !== remoteDeviceListIdentity(await api.getSyncConfig()) || !current()) {
     throw Error("Device totals changed");
   }
-  return rows.sort((a, b) => b.usage.tokens - a.usage.tokens);
+  const delta = minus(sum, query.expected);
+  return { actual: sum, delta, devices: delta.tokens || delta.requests ? null :
+    rows.sort((a, b) => b.usage.tokens - a.usage.tokens) };
+}
+
+export async function checkDeviceUsage(query: DeviceQuery, current: () => boolean,
+  api = { getSyncConfig, listRemoteDevices, remoteUsage }): Promise<DeviceUsage[]> {
+  const result = await auditDeviceUsage(query, current, api);
+  if (!result.devices) throw Error("Device totals changed");
+  return result.devices;
 }
 
 export const evidenceText = {
   zh: {
+    breakdown: "按来源核对", check: "核对", match: "一致", mismatch: "存在差异", cancel: "取消核对",
+    actual: "设备合计", delta: "设备合计 − 云端快照", lastSeen: "最近活动", checkSources: "逐项核对设备",
+    mismatchHint: "同步进度可能已变化。请重新加载后再核对，当前统计未改动。",
+    unknown: "无法拆分", synced: "本机上次同步", noSync: "暂无同步记录",
     title: "用量来源", local: "本机日志", cloud: "云端已确认", pending: "本机待上传", extra: "仅本机计入",
     syncing: "正在核对用量", ready: "已合并", partial: "部分数据未核实", selected: "指定设备", unavailable: "无法核对来源拆分",
     thisDevice: "本机", since: "云端查询起点", last: "本机上次成功同步", never: "暂无成功记录", sync: "查看同步状态", retry: "重新加载",
@@ -92,6 +130,10 @@ export const evidenceText = {
     fallback: "本机独有来源或云端查询失败时采用的本机记录。", disabled: "当前仅统计本机。",
   },
   en: {
+    breakdown: "Check by source", check: "Check", match: "Matched", mismatch: "Mismatch", cancel: "Cancel check",
+    actual: "Device total", delta: "Device total − cloud snapshot", lastSeen: "Last activity", checkSources: "Check each source",
+    mismatchHint: "Sync may have advanced. Reload and check again. Displayed totals are unchanged.",
+    unknown: "Unavailable", synced: "Last local sync", noSync: "No sync recorded",
     title: "Usage sources", local: "Local records", cloud: "Confirmed cloud", pending: "Pending upload", extra: "Local contribution",
     syncing: "Checking usage", ready: "Merged", partial: "Partial data", selected: "Selected device", unavailable: "Breakdown unavailable",
     thisDevice: "This device", since: "Cloud history checked from", last: "Last successful sync on this device", never: "No successful sync recorded", sync: "Sync status", retry: "Reload",
@@ -106,4 +148,9 @@ export const evidenceText = {
 export function evidenceCount(count: UsageCount, locale: "zh" | "en") {
   return count.tokens.toLocaleString(locale) + " Token · " +
     count.requests.toLocaleString(locale) + " " + evidenceText[locale].unit;
+}
+
+export function evidenceDelta(count: UsageCount, locale: "zh" | "en") {
+  const signed = (n: number) => n.toLocaleString(locale, { signDisplay: "exceptZero" });
+  return signed(count.tokens) + " Token · " + signed(count.requests) + " " + evidenceText[locale].unit;
 }

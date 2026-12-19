@@ -20,3 +20,16 @@
 .db-usage-sources dd { margin: 0; color: var(--db-text); font-variant-numeric: tabular-nums; }
 .db-usage-sources p[role=status] { color: var(--db-quota-warn); }
 .db-usage-sources strong { display: block; margin-top: 5px; }
+.db-usage-sources small { display: block; font-size: 11px; color: var(--db-text-dim); }
+.db-usage-breakdown { max-height: min(340px, 42vh); overflow: auto; margin: 6px 0; }
+.db-usage-breakdown header {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  position: sticky;
+  top: 0;
+  padding-bottom: 5px;
+  background: var(--db-card-solid);
+}
+.db-usage-breakdown section { padding: 7px 8px; border-top: 1px solid var(--db-border); }
+.db-usage-breakdown b { color: var(--db-text); }

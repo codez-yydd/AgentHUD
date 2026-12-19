@@ -152,6 +152,7 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
     scope,
     setScope,
     syncEnabled,
+    syncIdentity,
     lastSyncAt,
     syncReady,
     remotePending,
@@ -224,6 +225,8 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
         };
         return {
           combined: sum(entry.days),
+          source: remoteSourceOf(entry.id),
+          label: agentLabel(entry.id),
           lastSyncAt: entry.lastSyncAt,
           pending: entry.pendingDays ? sum(entry.pendingDays) : null,
           incomplete: !!entry.pendingIncomplete,
@@ -505,7 +508,8 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
 
       {view && data && !hardError && !editor.editing && (
         <UsageSources
-          key={JSON.stringify([view.from, view.to, agentFilter, effectiveScope, remotePending])}
+          key={JSON.stringify([view.from, view.to, agentFilter, effectiveScope, remotePending, syncIdentity])}
+          identity={syncIdentity}
           total={{ tokens: view.summary.rangeTokens, requests: view.summary.rangeRequests }}
           from={view.from} to={view.to} rows={view.evidence}
           source={agentFilter === "all" ? undefined : remoteSourceOf(agentFilter)}

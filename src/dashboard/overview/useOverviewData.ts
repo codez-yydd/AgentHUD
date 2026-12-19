@@ -82,7 +82,7 @@ import {
   loadFxRate,
 } from "../../api";
 import { remoteSourceOf } from "../compare/model";
-import { compareRemotePlan, isRemoteSyncUsable } from "../remoteScope";
+import { compareRemotePlan, isRemoteSyncUsable, remoteDeviceListIdentity } from "../remoteScope";
 import {
   peekSyncConfigCached,
   readSyncConfigCached,
@@ -348,6 +348,7 @@ export interface OverviewDataState {
   setScope: (scope: OverviewScope) => void;
   /** 多设备同步是否已启用（未启用时范围控件禁用并脚注说明） */
   syncEnabled: boolean;
+  syncIdentity: string | null;
   lastSyncAt?: number;
   /** 同步配置是否已读到（或已超时回退）：未就绪前不闪「未启用同步」提示 */
   syncReady: boolean;
@@ -1137,6 +1138,7 @@ export function useOverviewData(
     scope,
     setScope,
     syncEnabled,
+    syncIdentity: remoteDeviceListIdentity(syncConfig),
     lastSyncAt: syncConfig?.last_sync_at,
     syncReady,
     remotePending,
