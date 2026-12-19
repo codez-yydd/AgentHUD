@@ -1595,7 +1595,8 @@ export function ReportContent({
         id: "zai" | "codex" | "claude" | "kimi" | "dsh" | "opencodego" | "minimax"
       ) =>
         safe(() => loadSynchronizedUsageBuckets(
-          REPORT_SOURCE_REGISTRY[id].remoteSource, fromMs, specific ? toMs : usageToMs, bucket, scope,
+          REPORT_SOURCE_REGISTRY[id].remoteSource, fromMs, specific ? toMs : usageToMs, bucket,
+          { ...scope, retryTransient: true },
           () => reqId === loadReqId.current,
         ));
       // Imports performed by the local usage commands must finish before the

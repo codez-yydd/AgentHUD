@@ -510,7 +510,9 @@ async function loadRemoteAgentDays(
     if (windowKeys.has(key)) days.set(key, emptyDay());
   }
   let codexModesUnavailable = false;
-  const result = await loadSynchronizedUsage(source, fromMs, toMs, { allDeviceId: deviceId }, isCurrent);
+  const result = await loadSynchronizedUsage(source, fromMs, toMs, {
+    allDeviceId: deviceId, retryTransient: true,
+  }, isCurrent);
   for (const remote of result.chunks) {
     addRemoteTrendDays(remote, pricing, fxRate, windowKeys, days);
     if (id === "codex" && remote.codex_modes == null &&

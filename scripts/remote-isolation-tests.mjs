@@ -449,6 +449,40 @@ try {
       const result = await query();
       assert.equal(result.pending_incomplete, false);
       assert.equal(calls, "allDeviceId" in scope ? 2 : 5);
+
+      const invoke = fakeWindow.__TAURI_INTERNALS__.invoke;
+      const seen = [];
+      const retryQuery = () => loadSynchronizedUsage("codex", Date.UTC(2025, 0, 1),
+        Date.UTC(2026, 0, 1), { ...scope, retryTransient: true }, () => current);
+      const transient = "查询远端数据失败: HTTP 503: busy";
+      fakeWindow.__TAURI_INTERNALS__.invoke = async (command, args) => {
+        seen.push(args);
+        if (seen.length === 2) throw transient;
+        return invoke(command, args);
+      };
+      await retryQuery();
+      assert.equal(seen.length, "allDeviceId" in scope ? 3 : 6);
+      assert.notDeepEqual(seen[0], seen[1]);
+      assert.deepEqual(seen[1], seen[2]);
+
+      for (const [message, expected] of [
+        [transient, 2], ["查询远端数据失败: HTTP 401: HTTP 503: busy", 1],
+        ["查询远端数据失败: HTTP 429: slow down", 1], ["解析远端数据失败: invalid", 1],
+      ]) {
+        calls = 0;
+        fakeWindow.__TAURI_INTERNALS__.invoke = async () => { calls++; throw Error(message); };
+        await assert.rejects(retryQuery(), { message });
+        assert.equal(calls, expected);
+      }
+      calls = 0;
+      fakeWindow.__TAURI_INTERNALS__.invoke = async () => { calls++; throw Error(transient); };
+      await assert.rejects(query(), /503/);
+      assert.equal(calls, 1);
+      const obsolete = retryQuery();
+      await new Promise(resolve => setImmediate(resolve));
+      current = false;
+      await assert.rejects(obsolete, { name: "AbortError" });
+      assert.equal(calls, 2);
     }
   } finally {
     clearSyncConfigCache();

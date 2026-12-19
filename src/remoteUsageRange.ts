@@ -15,7 +15,16 @@ export function remoteHourlyWindows(fromMs: number, toMs: number): [number, numb
   }
   return windows;
 }
-type SynchronizedUsageScope = { allDeviceId: string } | { deviceId: string };
+type SynchronizedUsageScope = ({ allDeviceId: string } | { deviceId: string }) & {
+  retryTransient?: boolean;
+};
+
+// sync::map_http_err puts the status before the untrusted response body.
+function transientUsageError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : error;
+  return typeof message === "string" &&
+    /^查询远端数据失败: (?:HTTP (?:408|500|502|503|504)|Io|ConnectionFailed|Dns):/.test(message);
+}
 
 /** Usage surfaces consume the same reconciled history for the all-device scope. */
 export async function loadSynchronizedUsage(
@@ -31,6 +40,21 @@ export async function loadSynchronizedUsage(
     if (isCurrent && !isCurrent()) throw new DOMException("Usage request superseded", "AbortError");
   };
   checkCurrent();
+  // One retry budget per source across all windows. Only replay the failed IPC,
+  // never validation failures or already accumulated history.
+  let retryAvailable = scope.retryTransient;
+  const request = async <T>(read: () => Promise<T>): Promise<T> => {
+    try {
+      return await read();
+    } catch (error) {
+      checkCurrent();
+      if (!retryAvailable || !transientUsageError(error)) throw error;
+      retryAvailable = false;
+      await new Promise(resolve => setTimeout(resolve, 350));
+      checkCurrent();
+      return read();
+    }
+  };
   const windows = remoteHourlyWindows(fromMs, toMs);
   const verify = (chunk: RemoteUsage) => {
     if (chunk.overall.incomplete || !remoteTrendMatchesOverall(chunk)) {
@@ -45,7 +69,8 @@ export async function loadSynchronizedUsage(
     let pending: RemoteUsage[] | null = [];
     // The tray can select ranges longer than the overview's one-year window.
     for (let i = 0; i < windows.length; i += 4) {
-      const result = await fetchCombinedUsage(source, scope.allDeviceId, windows.slice(i, i + 4));
+      const batch = windows.slice(i, i + 4);
+      const result = await request(() => fetchCombinedUsage(source, scope.allDeviceId, batch));
       checkCurrent();
       chunks.push(...result.chunks.map(verify));
       if (result.last_sync_at != null) lastSyncAt = result.last_sync_at;
@@ -60,9 +85,9 @@ export async function loadSynchronizedUsage(
   }
   const chunks: RemoteUsage[] = [];
   for (const [from, to] of windows) {
-    const chunk = await remoteUsage(from, to, "hour", {
+    const chunk = await request(() => remoteUsage(from, to, "hour", {
       source, devices: scope.deviceId, exactTrend: true,
-    });
+    }));
     checkCurrent();
     chunks.push(verify(chunk));
   }

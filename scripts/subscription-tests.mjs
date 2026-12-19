@@ -1569,7 +1569,7 @@ try {
       if (scenario === "refresh") assert.equal(frames.length, 1);
     }
     // Pending cloud sources remain distinct from failures and complete empty days.
-    for (const mode of ["slow", "fail", "cancel", "refresh"]) {
+    for (const mode of ["slow", "fail", "cancel", "refresh", "recover"]) {
       let finish, fail;
       delayedCloud = new Promise((resolve, reject) => { finish = resolve; fail = reject; });
       const frames = [];
@@ -1592,9 +1592,17 @@ try {
         assert.ok(!partial.data.remotePerAgent.some(row => row.id === "claude"));
         assert.equal(overviewLedger(partial.data).pendingRemote, undefined);
       }
-      if (mode === "fail") fail(Error("unavailable"));
+      if (mode === "recover") {
+        delayedCloud = undefined;
+        fail(Error("查询远端数据失败: Io: connection reset"));
+      } else if (mode === "fail") fail(Error("unavailable"));
       else finish();
       await done;
+      if (mode === "recover") {
+        assert.equal(remoteCalls.length, 8);
+        assert.equal(remoteCalls.at(-1).source, "claude");
+        assert.equal(frames.at(-1).data.remotePerAgent.filter(row => row.id === "claude").length, 1);
+      }
       delayedCloud = undefined;
       const final = frames.filter(frame => !frame.partial);
       assert.equal(final.length, current ? 1 : 0);
