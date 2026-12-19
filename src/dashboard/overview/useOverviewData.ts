@@ -330,7 +330,7 @@ interface OverviewPublish {
   data: OverviewRaw;
   /** 全部 Agent 失败时的错误串（随唯一一次发布给出，否则 null） */
   fatalError: string | null;
-  /** true = 仅本机口径的中间态（远端未合并）：只在
+  /** true = 本机、远端或额度的中间态，只在
    *  当前没有任何可显示数据的首载时先行发布，消费方只上屏（骨架 → 内容），
    *  不写缓存、不记更新时间；false = 完整口径（含全失败的错误态发布） */
   partial: boolean;
@@ -678,6 +678,7 @@ export async function loadOverview(
   const costs = Promise.all([fxPromise, pricingPromise]);
   const completed = new Map<UsageAgentId, LocalResult>();
   let preview: ReturnType<typeof setTimeout> | undefined;
+  let localShown = false;
 
   // 构建独立快照，保证迟到的结果不修改已经显示的合计，顺序始终跟随来源列表。
   function snapshot(results: LocalResult[], [fxRate, pricing]: Awaited<typeof costs>) {
@@ -728,9 +729,10 @@ export async function loadOverview(
       const rows = USAGE_AGENT_IDS.flatMap(id => completed.get(id) ?? []);
       const { state } = snapshot(rows, prices);
       if (!state.merged.size) return;
+      localShown = true;
       state.pendingLocal = USAGE_AGENT_IDS.filter(id => !completed.has(id));
       publish({ data: state, fatalError: null, partial: true });
-    }, 120);
+    }, localShown ? 120 : 60);
   }
 
   const results = await Promise.all(USAGE_AGENT_IDS.map(async id => {
@@ -778,6 +780,8 @@ export async function loadOverview(
   let retryFailed: UsageRetry | undefined;
   let retryResults: RetryResults<UsageAgentId> | undefined;
   let remoteDone = false;
+  let historyDone = false;
+  let remotePreview: ReturnType<typeof setTimeout> | undefined;
   const remoteTask = (async () => {
     const config = await syncPromise;
     if (!isCurrent()) return;
@@ -834,6 +838,14 @@ export async function loadOverview(
     if (!isCurrent()) return;
     state.pendingRemote = undefined;
     apply(results);
+    // 额度历史落后时，先显示已经核对完的全部来源。快速返回时合并到最终帧。
+    if (eager && !historyDone && (state.remotePerAgent.length || state.remoteDegraded)) {
+      remotePreview = setTimeout(() => {
+        if (isCurrent() && !historyDone) {
+          publish({ data: { ...state }, fatalError: null, partial: true });
+        }
+      }, 80);
+    }
     retryResults = track.results(results);
     if (state.remoteDegraded) {
       retryFailed = retryUsageSources(results, id => read(id, true), isCurrent,
@@ -851,6 +863,8 @@ export async function loadOverview(
 
   const remoteComplete = remoteTask.catch(() => { state.remoteDegraded = true; });
   const history = await historyPromise;
+  historyDone = true;
+  clearTimeout(remotePreview);
   if (!isCurrent()) return;
   const quotas = agentQuotasFrom(history.filter(row => quotaSources.has(row.source)));
 
@@ -1030,7 +1044,7 @@ export function useOverviewData(
           if (payload.fatalError) {
             if (dataRef.current == null) setData(payload.data);
           } else if (payload.partial) {
-            // 仅本机中间态（eager）：只上屏（骨架 → 内容）。不写模块缓存 /
+            // 分阶段首屏预览只上屏，不写模块缓存 /
             // 持久化快照、不记 lastUpdatedAt（三者只属于完整结果），
             // remotePending 保持 true——页头「远端合并中…」一直亮到完整发布
             setData(payload.data);

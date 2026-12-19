@@ -1671,6 +1671,28 @@ try {
       assert.deepEqual(frames.at(-1).retryResults.recovered, ["claude"]);
       assert.deepEqual(remoteCalls.slice(7).map(row => row.source), ["claude", "claude"]);
     }
+    // Completed cloud totals should not wait for a slow quota history query.
+    for (const mode of ["cold", "cancel", "refresh"]) {
+      let current = true, release;
+      const frames = [];
+      const history = new Promise(resolve => { release = resolve; });
+      const loaded = loadOverview(Promise.resolve(syncConfig), frame => frames.push(frame),
+        mode !== "refresh", new Set(["codex"]), undefined, () => history, undefined, () => current);
+      await new Promise(resolve => setImmediate(resolve));
+      if (mode === "cancel") current = false;
+      await new Promise(resolve => setTimeout(resolve, 160));
+      assert.equal(frames.length, mode === "cold" ? 2 : mode === "cancel" ? 1 : 0);
+      if (mode === "cold") {
+        assert.equal(frames[0].data.remotePerAgent.length, 0);
+        assert.ok(frames[1].partial && frames[1].data.remotePerAgent.length);
+        assert.equal(frames[1].data.quotas.size, 0);
+        assert.equal(frames[1].data.pendingRemote, undefined);
+      }
+      release([]);
+      await loaded;
+      assert.equal(frames.filter(frame => !frame.partial).length, mode === "cancel" ? 0 : 1);
+      if (mode === "cold") assert.equal(frames[1].data.remotePerAgent, frames[2].data.remotePerAgent);
+    }
     // A slow quota scan must not gate the first local numbers or cloud requests.
     for (const cancel of [false, true]) {
       remoteCalls.length = 0;

@@ -14,7 +14,7 @@
  * 图 / 热力图 / 模型用量表收窄到所选 Agent，Agent 统计表保留跨 Agent 分解
  * 对比口径不跟随；空态 / 硬错误判定也用未过滤口径，不受筛选影响。
  */
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import type { AgentVisibility } from "../agentVisibility";
 import { useI18n, type MessageKey } from "../i18n";
 import { usageIssueText } from "../remoteUsageRange";
@@ -37,16 +37,16 @@ import {
   type CustomRangeValue,
 } from "./CustomRangeMenu";
 import { AgentTable } from "./overview/AgentTable";
-import { HeatmapCard } from "./overview/HeatmapCard";
+import { HeatmapCard as Heatmap } from "./overview/HeatmapCard";
 import { MetricCards } from "./overview/MetricCards";
 import { ModelTable } from "./overview/ModelTable";
 import { OverviewSkeleton, PageTitleWithDesc } from "./overview/primitives";
 import { OverviewSpeedCard, OverviewUsageCard } from "./overview/SimpleCards";
-import { TrendCard } from "./overview/TrendCard";
+import { TrendCard as Trend } from "./overview/TrendCard";
 import {
   agentView,
   buildAgentRows,
-  buildModelRows,
+  buildModelRowsFromKeys,
   costOf,
   heatSeries,
   rangeKeys,
@@ -70,6 +70,9 @@ import {
   type OverviewRange,
   type OverviewScope,
 } from "./overview/model";
+
+const HeatmapCard = memo(Heatmap);
+const TrendCard = memo(Trend);
 
 /** 页头范围分段（顺序即展示顺序；默认「今日」——当天用量是最常看的口径，
  *  更长跨度由其余预设档与自定义区间覆盖） */
@@ -202,18 +205,36 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
   // 币种：读设置（默认跟随语言 = 升级前 currencyOf(locale) 同一口径；
   // 设置页手动指定后全页跟随）
   const { currency } = useCurrencyPref();
+  // 额度刷新只影响 Agent 表。切换时间范围时复用已合并的全年数据和热力图。
+  const { dayKeys, windowStartMs, merged, perAgent, cursorByModelByDay, fxRate, pricing } = data ?? {};
+  const remote = effectiveScope === "all" ? data?.remotePerAgent : undefined;
+  const scoped = useMemo(() => {
+    if (!dayKeys || windowStartMs == null || !merged || !perAgent || !cursorByModelByDay || fxRate == null) return null;
+    return scopeView({
+      dayKeys, windowStartMs, merged, perAgent, cursorByModelByDay, fxRate,
+      pricing: pricing ?? null, remotePerAgent: remote ?? [], quotas: new Map(),
+    }, effectiveScope);
+  }, [dayKeys, windowStartMs, merged, perAgent, cursorByModelByDay, fxRate, pricing, remote, effectiveScope]);
+  const filtered = useMemo(() => scoped && agentView(scoped, agentFilter), [scoped, agentFilter]);
+  const quotas = data?.quotas;
+  const rows = useMemo(() => scoped && quotas
+    ? buildAgentRows({ ...scoped, quotas }, range, customRange) : [],
+    [scoped, quotas, range, customRange]);
+  const heatmapState = editor.layout.cards["overview.heatmap"];
+  const showHeat = !heatmapState?.hidden;
+  const showTrend = !editor.layout.cards["overview.trend"]?.hidden;
+  const showModels = !editor.layout.cards["overview.models"]?.hidden;
+  const heat = useMemo(() => filtered && showHeat ? heatSeries(filtered) : null, [filtered, showHeat]);
+  const usageToMs = data?.usageToMs;
+  const failedRemote = effectiveScope === "all" ? data?.failedRemoteAgents : undefined;
   const view = useMemo(() => {
-    if (!data) return null;
-    const scoped = scopeView(data, effectiveScope);
-    // Agent 筛选视图切片：指标卡 / 趋势 / 热力图 / 模型表跟随；Agent 表保留
-    // 跨 Agent 分解对比口径，仍取 scoped
-    const filtered = agentView(scoped, agentFilter);
+    if (!filtered) return null;
     const keys = rangeKeys(filtered, range, customRange);
     const start = filtered.dayKeys.indexOf(keys[0]);
     const from = addLocalDays(filtered.windowStartMs, Math.max(0, start));
-    const to = Math.min(data.usageToMs ?? 0, addLocalDays(from, keys.length));
+    const to = Math.min(usageToMs ?? 0, addLocalDays(from, keys.length));
     const selected = (id: string) => agentFilter === "all" || agentFilter === id;
-    const evidence = effectiveScope === "local" ? [] : data.remotePerAgent
+    const evidence = (remote ?? [])
       .filter(entry => selected(entry.id)).map(entry => {
         const sum = (days: typeof entry.days) => {
           let tokens = 0, requests = 0;
@@ -235,13 +256,11 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
     return {
       summary: summarize(filtered, range, customRange),
       evidence, from, to,
-      failed: (data.failedRemoteAgents ?? []).filter(selected).map(agentLabel),
-      trend: trendSeries(filtered, range, customRange),
-      heat: heatSeries(filtered),
-      rows: buildAgentRows(scoped, range, customRange),
-      modelRows: buildModelRows(filtered, range, customRange),
+      failed: (failedRemote ?? []).filter(selected).map(agentLabel),
+      trend: showTrend ? trendSeries(filtered, range, customRange) : null,
+      modelRows: showModels ? buildModelRowsFromKeys(filtered, keys) : [],
     };
-  }, [data, range, customRange, effectiveScope, agentFilter]);
+  }, [filtered, range, customRange, agentFilter, usageToMs, remote, failedRemote, showTrend, showModels]);
 
   // 时间范围展示名（趋势 / 表格卡副标题共用）：自定义时显示区间摘要
   const rangeLabel = customRange
@@ -258,7 +277,7 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
 
   // 指标条内容（内联 / 独立两种挂载位共用同一份 props；view 为空时页面
   // 走骨架 / 空态分支，不会渲染到它）
-  const metricCards = view ? (
+  const metricCards = useMemo(() => view ? (
     <MetricCards
       summary={view.summary}
       currency={currency}
@@ -268,7 +287,7 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
          卡片标题保持原有简洁） */
       rangeLabel={customRange ? rangeLabel : undefined}
     />
-  ) : null;
+  ) : null, [view, currency, customRange, range, rangeLabel]);
 
   // 筛选中的 Agent 品牌名（未筛选为 undefined）：只下发给跟随筛选的
   // TrendCard / ModelTable 作副标题口径标注；MetricCards / HeatmapCard 不带
@@ -279,7 +298,7 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
   // 完整导出数据：全部模型行（不受表格折叠 / 卡片高度影响），主窗口模型表
   // 跨来源合并，因此 source 留空由画布隐藏该列；范围与筛选写进图片头部
   const exportData = useMemo(() => {
-    if (!view || view.modelRows.length === 0) return null;
+    if (!exportOpen || !view || view.modelRows.length === 0) return null;
     return {
       rows: view.modelRows.map((row) => {
         const cost = row.unsplit
@@ -308,13 +327,12 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
         t("export.filterAllSources"),
       ],
     };
-  }, [view, currency, rangeLabel, agentName, effectiveScope, t]);
+  }, [exportOpen, view, currency, rangeLabel, agentName, effectiveScope, t]);
   // 指标卡组不套单一卡片外框：单独读取注册表状态用于顺序 / 显隐
   const metricsCardState = editor.layout.cards["overview.metrics"];
   const metricsOrder = editor.layout.order.indexOf("overview.metrics");
   const speedHidden = editor.layout.cards["overview.speed"]?.hidden;
   const usageHidden = editor.layout.cards["overview.usage"]?.hidden;
-  const heatmapState = editor.layout.cards["overview.heatmap"];
   const quotaState = editor.layout.cards["overview.quota"];
   // 热力图 + 额度表仅在「经典且两张都显示」时并排成组：自定义顺序 / 简洁只留
   // 一张时拆开渲染，避免分组包装吞掉全局 order（拖到前面的卡片才能真正靠前）
@@ -334,12 +352,12 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
     []
   );
   // 空态：没有任何 Agent 有用量或额度可展示（未启用 / 全部无数据）
-  const isEmpty = view != null && view.rows.length === 0;
+  const isEmpty = view != null && rows.length === 0;
   // 硬错误：全部 Agent 取数失败（error 有值）且没有任何可渲染数据——
   // OverviewPage 拿到的 data 在致命失败时仍是「空壳」（perAgent 为空），
   // 因此这里用 error + 空行集判定，走专用错误态而不是采集引导空态
   const hardError =
-    error != null && (view == null || view.rows.length === 0);
+    error != null && (view == null || rows.length === 0);
 
   return (
     <div className="db-page">
@@ -589,7 +607,7 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
           )}
           {/* 指标条（独立形态）：并入趋势面板时不在此渲染（见下方
               TrendCard 的 metrics 插槽）；显隐 / 顺序仍走布局配置 */}
-          {!inlineMetrics && (
+          {!inlineMetrics && !metricsCardState?.hidden && (
             <div
               className="min-w-0"
               style={{
@@ -617,7 +635,7 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
               }}
             />
           )}
-          <TrendCard
+          {view.trend && <TrendCard
             series={view.trend}
             currency={currency}
             rangeLabel={rangeLabel}
@@ -626,7 +644,7 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
             /* 布局相邻（默认）时指标条并入本卡内部：卡头 → 指标条 → 图表；
                hidden 检查在判定函数里，隐藏时走上面的独立形态（display none） */
             metrics={inlineMetrics ? metricCards : undefined}
-          />
+          />}
           {/* 热力图 + Agent 表：经典方案且两张都显示时并排（≥1340px 两列），
               其余情况拆成两个独立卡片，顺序完全由自定义布局决定。 */}
           {useDuo ? (
@@ -634,9 +652,9 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
               className="db-overview-duo"
               style={{ order: duoOrder, display: duoHidden ? "none" : undefined }}
             >
-              <HeatmapCard series={view.heat} />
+              {heat && <HeatmapCard series={heat} />}
               <AgentTable
-                rows={view.rows}
+                rows={rows}
                 currency={currency}
                 rangeLabel={customRange ? rangeLabel : undefined}
                 compact={false}
@@ -645,19 +663,19 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
             </div>
           ) : (
             <>
-              <HeatmapCard series={view.heat} />
-              <AgentTable
-                rows={view.rows}
+              {heat && <HeatmapCard series={heat} />}
+              {!quotaState?.hidden && <AgentTable
+                rows={rows}
                 currency={currency}
                 rangeLabel={customRange ? rangeLabel : undefined}
                 compact={editor.scheme === "simple"}
                 useDetail={editor.scheme === "custom"}
-              />
+              />}
             </>
           )}
           {/* 模型用量表：与 Agent 表同一份范围口径（范围内切片），成本按本机
               价格表折算（Cursor 用其后端成本），默认折叠前 10 行 */}
-          <ModelTable
+          {showModels && <ModelTable
             rows={view.modelRows}
             currency={currency}
             rangeLabel={customRange ? rangeLabel : undefined}
@@ -665,7 +683,7 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
                 不拼进 rangeLabel——AgentTable 不跟随筛选但共用该参数） */
             agentName={agentName}
             onExport={() => setExportOpen(true)}
-          />
+          />}
           {/* 口径脚注：本机成本由后端按定价表 × 汇率折算，远端成本用同一份
               价格表在前端折算（与菜单栏标题同源），非账单金额 */}
           <p className="db-page__footnote" style={{ order: 9999 }}>

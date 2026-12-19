@@ -88,7 +88,11 @@ export interface OverviewView {
  * - Agent 顺序固定按 USAGE_AGENT_IDS：本机某 Agent 取数失败但远端有数据时
  *   该行仍应出现（反之亦然）。
  */
-export function scopeView(raw: OverviewRaw, scope: OverviewScope): OverviewView {
+export function scopeView(
+  raw: Pick<OverviewRaw, "dayKeys" | "windowStartMs" | "merged" | "perAgent" |
+    "remotePerAgent" | "cursorByModelByDay" | "quotas" | "fxRate" | "pricing">,
+  scope: OverviewScope
+): OverviewView {
   const includeRemote = scope === "all" && raw.remotePerAgent.length > 0;
   if (!includeRemote) {
     return {
