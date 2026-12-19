@@ -243,7 +243,7 @@ export async function loadSynchronizedUsageBuckets(
 
 export interface UsageRetry {
   (filter: string): Promise<void>;
-  status(filter: string): { ready: number; nextAt: number | null };
+  status(filter: string): { ready: number; nextAt: number | null; running?: boolean };
 }
 
 /** A retry belongs to the original range and identity. Both readers settle
@@ -258,39 +258,47 @@ export function failedUsageRetry<K extends string, V>(
   retryAt: (value: V) => number | undefined = () => undefined,
 ): UsageRetry {
   let rows = initial;
-  let running = false;
+  const running = new Set<K>();
   const select = (filter: string) => {
     const now = Date.now();
     const ids: K[] = [];
+    let pending = false;
     let next = Infinity;
     for (const [id, value] of rows) {
       if ((filter !== "all" && filter !== id) || !failed(value)) continue;
+      if (running.has(id)) {
+        pending = true;
+        continue;
+      }
       const until = retryAt(value) ?? 0;
       if (until > now) next = Math.min(next, until);
       else ids.push(id);
     }
-    return { ids, nextAt: next === Infinity ? null : next };
+    return { ids, pending, nextAt: next === Infinity ? null : next };
   };
   const run = async (filter: string) => {
-    if (running || !current()) return;
+    if (!current()) return;
     const { ids } = select(filter);
     if (!ids.length) return;
-    running = true;
-    busy(ids);
-    try {
-      const updates = await collectRemoteSources(ids, read, current);
-      if (!current()) return;
-      rows = new Map([...rows, ...updates]);
-      publish(rows);
-    } finally {
-      running = false;
-      if (current()) busy([]);
-    }
+    for (const id of ids) running.add(id);
+    busy([...running]);
+    await Promise.all(ids.map(async id => {
+      try {
+        const value = await read(id);
+        if (!current()) return;
+        // Merge into the latest snapshot, including other clicks that finished first.
+        rows = new Map(rows).set(id, value);
+        publish(rows);
+      } finally {
+        running.delete(id);
+        if (current()) busy([...running]);
+      }
+    }));
   };
   return Object.assign(run, {
     status(filter: string) {
-      const { ids, nextAt } = select(filter);
-      return { ready: ids.length, nextAt };
+      const { ids, nextAt, pending } = select(filter);
+      return { ready: ids.length, nextAt, ...(pending && { running: true }) };
     },
   });
 }

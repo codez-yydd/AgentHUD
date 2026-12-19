@@ -11,6 +11,7 @@ export const common = {
   "common.retryFailedUsage": "重试失败来源",
   "common.retryUsageSource": "重试 {name}",
   "common.retry": "重试",
+  "common.retryInProgress": "重试中…",
   "common.retryReadyUsage": "重试可用来源（{n}）",
   "common.usageSeconds": "还需等待 {s} 秒",
   "common.usageMinutes": "还需等待 {m} 分 {s} 秒",

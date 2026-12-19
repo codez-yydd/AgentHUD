@@ -463,7 +463,7 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
           {t("common.loadingUsage", { name: waiting.map(agentLabel).join(" · ") })}
         </div>
       )}
-      {effectiveScope === "all" && remotePending && !!retries.length && !hardError && (
+      {effectiveScope === "all" && remotePending && !retryFailed && !!retries.length && !hardError && (
         <div className="db-hintbar" role="status">
           {t("common.retryingUsage", { name: retries.map(agentLabel).join(" · ") })}
         </div>
@@ -479,13 +479,13 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
         </AlertBanner>
       )}
       {/* 「全部设备」下远端取数失败：未清数据、只是降级为本机口径（弱提示条） */}
-      {effectiveScope === "all" && remoteDegraded && !remotePending && !error && !hardError &&
+      {effectiveScope === "all" && remoteDegraded && (!remotePending || retryFailed) && !error && !hardError &&
         (agentFilter === "all" || !!view?.failed.length || view?.evidence.some(row => row.incomplete) ||
           (!data?.remotePerAgent.length && remoteSourceOf(agentFilter))) && (
         <div className="db-hintbar" role="status">
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2">
             {view?.failed.length
-              ? usageFailureText(t, (data?.failedRemoteAgents ?? []).filter(selectedRemote).map(id => ({
+              ? usageFailureText(t, (data?.failedRemoteAgents ?? []).filter(id => selectedRemote(id) && !retries.includes(id)).map(id => ({
                   name: agentLabel(id), reason: data?.remoteFailureReasons?.[id] ?? "common.failedUsage",
                 })))
               : t("dashboard.overview.remoteDegraded")}

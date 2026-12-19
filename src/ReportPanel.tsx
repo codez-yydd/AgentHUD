@@ -1688,6 +1688,7 @@ export function ReportContent({
           }))));
           return;
         }
+        setError(null);
         setRemoteDegraded(remoteResults.some((result) => !result || result.degraded));
         const built = assemble(rows);
         const evidenceRow = (result: typeof rz): EvidenceRow | null => result && ({
@@ -1706,7 +1707,6 @@ export function ReportContent({
       };
       if (ids.some(id => rows.get(id)?.error)) {
         const run = failedUsageRetry(rows, row => !!row.error, id => read(id, true), current, pending => {
-          if (pending.length) setError(null);
           setSyncing(pending.length > 0);
           setRetryFrame(pending.length ? { reqId, ids: pending } : null);
         }, publish, row => row.retryAt);
@@ -1931,14 +1931,14 @@ export function ReportContent({
   }, [dailyMap]);
 
   const evidenceRows: EvidenceRow[] = [];
-  const failedSources: { name: string; reason: UsageFailure }[] = [];
+  const failedSources: { id: ReportAgentSourceId; name: string; reason: UsageFailure }[] = [];
   const selectedMeta = agentScope === "all" ? null : REPORT_SOURCE_REGISTRY[agentScope];
   const selectedSource = selectedMeta && "remoteSource" in selectedMeta ? selectedMeta.remoteSource : undefined;
   for (const id of REPORT_AGENT_IDS) {
     if (agentScope !== "all" && id !== agentScope) continue;
     const row = report?.evidence?.rows[id];
     if (row === null) failedSources.push({
-      name: REPORT_SOURCE_REGISTRY[id].label, reason: report?.evidence?.failures[id] ?? "common.failedUsage",
+      id, name: REPORT_SOURCE_REGISTRY[id].label, reason: report?.evidence?.failures[id] ?? "common.failedUsage",
     });
     else if (row) {
       const visible = displayed.get(id);
@@ -2586,7 +2586,7 @@ export function ReportContent({
       {(error || (report?.warnings.length ?? 0) > 0) && (
         <div className="px-3 pt-2 space-y-1">
           {error && <AlertBanner>{error}
-            {!report && retryFailed && !syncing && (
+            {!report && retryFailed && (
               <UsageRetryButton retry={retryFailed} filter="all" ids={REPORT_AGENT_IDS} label={reportAgentLabel} className="ml-2" />
             )}
           </AlertBanner>}
@@ -2597,20 +2597,20 @@ export function ReportContent({
           ) : null}
         </div>
       )}
-      {syncing && !!retries.length && (
+      {syncing && !retryFailed && !!retries.length && (
         <div className="px-3 pt-2">
           <div className="db-hintbar" role="status">
             {t("common.retryingUsage", { name: retries.map(id => REPORT_SOURCE_REGISTRY[id].label).join(" · ") })}
           </div>
         </div>
       )}
-      {remoteDegraded && !syncing && !error && (agentScope === "all" || failedCloud.length > 0 ||
+      {remoteDegraded && (!syncing || retryFailed) && !error && (agentScope === "all" || failedCloud.length > 0 ||
         evidenceRows.some(row => row.incomplete) || (!report?.evidence && selectedSource)) && (
         <div className="px-3 pt-2">
           <div className="db-hintbar" role="status">
             <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2">
               {failedCloud.length
-                ? usageFailureText(t, failedSources)
+                ? usageFailureText(t, failedSources.filter(source => !retries.includes(source.id)))
                 : t("dashboard.overview.remoteDegraded")}
               {!!failedCloud.length && retryFailed && (
                 <UsageRetryButton retry={retryFailed} filter={agentScope} ids={REPORT_AGENT_IDS} label={reportAgentLabel} />

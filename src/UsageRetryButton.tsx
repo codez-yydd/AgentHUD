@@ -33,9 +33,9 @@ export function UsageRetryButton<K extends string>({ retry, filter, ids, label, 
   // Use the same per-source gate as the click handler, in registry order.
   const rows = ids.filter(id => filter === "all" || filter === id)
     .map(id => ({ id, ...retry.status(id) }))
-    .filter(row => row.ready || row.nextAt !== null);
+    .filter(row => row.ready || row.running || row.nextAt !== null);
   const ready = rows.filter(row => row.ready).length;
-  const cooling = ready < rows.length;
+  const cooling = rows.some(row => row.nextAt !== null);
   const [, tick] = useReducer((n: number) => n + 1, 0);
   useEffect(() => {
     if (!cooling) return;
@@ -45,10 +45,10 @@ export function UsageRetryButton<K extends string>({ retry, filter, ids, label, 
   }, [cooling]);
 
   if (!rows.length) return null;
-  if (rows.length > 1) {
+  if (rows.length > 1 || rows[0].running) {
     return (
       <span className="flex w-full min-w-0 flex-col gap-1 pt-1">
-        {rows.map(({ id, nextAt }) => {
+        {rows.map(({ id, nextAt, running }) => {
           const name = label(id);
           const countdown = nextAt === null ? null : usageCooldownText(t, nextAt);
           return (
@@ -61,17 +61,17 @@ export function UsageRetryButton<K extends string>({ retry, filter, ids, label, 
                   <span>{countdown.estimate}</span>
                 </span>
               )}
-              <button type="button" disabled={!!countdown} onClick={() => void retry(id)}
+              <button type="button" disabled={!!countdown || running} aria-busy={!!running} onClick={() => void retry(id)}
                 aria-label={t("common.retryUsageSource", { name })}
                 className="ml-auto underline disabled:opacity-60 disabled:no-underline">
-                {t("common.retry")}
+                {t(running ? "common.retryInProgress" : "common.retry")}
               </button>
             </span>
           );
         })}
         {ready > 1 && (
           <button type="button" className="self-end underline" onClick={() => void retry(filter)}>
-            {cooling ? t("common.retryReadyUsage", { n: ready }) : t("common.retryFailedUsage")}
+            {ready < rows.length ? t("common.retryReadyUsage", { n: ready }) : t("common.retryFailedUsage")}
           </button>
         )}
       </span>

@@ -542,6 +542,35 @@ try {
       const controls = (filter, locale = "en") => render(locale, UsageRetryButton, {
         retry, filter, ids: ["a", "b", "c"], label: id => id.toUpperCase(),
       });
+      {
+        const pending = new Map(), calls = [], snapshots = [], active = [];
+        const deadline = Date.now() + 60000;
+        const concurrent = failedUsageRetry(new Map([["a", 0], ["b", 0], ["c", deadline]]),
+          value => value !== null, id => new Promise(resolve => {
+            calls.push(id);
+            pending.set(id, resolve);
+          }), () => true, ids => active.push(ids), rows => snapshots.push(rows), value => value);
+        const first = concurrent("a");
+        await concurrent("a");
+        const second = concurrent("all");
+        assert.deepEqual(calls, ["a", "b"]);
+        assert.equal(concurrent.status("a").running, true);
+        assert.equal(concurrent.status("all").ready, 0);
+        const html = render("en", UsageRetryButton, {
+          retry: concurrent, filter: "all", ids: ["a", "b", "c"], label: id => id,
+        });
+        assert.equal(html.match(/Retrying…/g)?.length, 2);
+        assert.equal(html.match(/role="timer"/g)?.length, 1);
+        pending.get("b")(null);
+        await second;
+        assert.deepEqual(active.at(-1), ["a"]);
+        assert.equal(snapshots[0].get("a"), 0);
+        pending.get("a")(null);
+        await first;
+        assert.deepEqual(active.at(-1), []);
+        assert.deepEqual([...snapshots.at(-1).values()], [null, null, deadline]);
+        assert.equal(snapshots[0].get("a"), 0);
+      }
       const realNow = Date.now;
       try {
         Date.now = () => end - 1;

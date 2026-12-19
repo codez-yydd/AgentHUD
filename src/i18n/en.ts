@@ -41,6 +41,7 @@ export const en: typeof zh = {
     "common.retryFailedUsage": "Retry failed sources",
     "common.retryUsageSource": "Retry {name}",
     "common.retry": "Retry",
+    "common.retryInProgress": "Retrying…",
     "common.retryReadyUsage": "Retry available sources ({n})",
     "common.usageSeconds": "{s}s remaining",
     "common.usageMinutes": "{m}m {s}s remaining",
