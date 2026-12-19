@@ -58,7 +58,7 @@ import {
   modelCost,
   remoteToStats,
 } from "./merge";
-import { collectRemoteSources, failedUsageRetry, loadSynchronizedUsageBuckets, settleUsage, trackUsageRetries, usageFailureText, type UsageFailure, type UsageRetry } from "./remoteUsageRange";
+import { collectRemoteSources, failedUsageRetry, loadSynchronizedUsageBuckets, settleUsage, trackUsageRetries, usageFailureText, type RetryResults, type UsageFailure, type UsageRetry } from "./remoteUsageRange";
 import { overviewRemoteStart } from "./dashboard/overview/model";
 import { BrandIcon, type BrandIconName } from "./BrandIcon";
 import {
@@ -82,7 +82,7 @@ import {
 } from "./layout";
 import { ShareCardModal } from "./ShareCard";
 import { useI18n, type TFn } from "./i18n";
-import { UsageRetryButton } from "./UsageRetryButton";
+import { UsageRetryButton, UsageRetryFeedback } from "./UsageRetryButton";
 import { dateLocale, type Locale } from "./i18n/locale";
 import { loadCache, saveCache, removeCache } from "./cache";
 import { DropdownMenu } from "./DropdownMenu";
@@ -1230,6 +1230,7 @@ export function ReportContent({
   const loadReqId = useRef(0);
   const [retryAction, setRetryAction] = useState<{ reqId: number; run: UsageRetry } | null>(null);
   const retryFailed = retryAction?.reqId === loadReqId.current ? retryAction.run : undefined;
+  const [retryResults, setRetryResults] = useState<{ reqId: number; results: RetryResults<ReportAgentSourceId> }>();
   const [retryFrame, setRetryFrame] = useState<{ reqId: number; ids: ReportAgentSourceId[] } | null>(null);
   const retries = retryFrame?.reqId === loadReqId.current
     ? retryFrame.ids.filter(id => agentScope === "all" || id === agentScope) : [];
@@ -1311,6 +1312,7 @@ export function ReportContent({
 
   const load = useCallback(async () => {
     const reqId = ++loadReqId.current;
+    setRetryResults(undefined);
     setRetryAction(null);
     const track = trackUsageRetries<ReportAgentSourceId>(
       () => reqId === loadReqId.current,
@@ -1675,6 +1677,8 @@ export function ReportContent({
       });
       if (!current()) return;
       const publish = (rows: Rows) => {
+        const results = track.results(rows);
+        if (results) setRetryResults({ reqId, results });
         const failures: Partial<Record<ReportAgentSourceId, UsageFailure>> = {};
         for (const [id, row] of rows) if (row.error) failures[id] = row.error;
         const [rz, rc, rcl, rk, rd, ro, rm] = ids.map(id => rows.get(id)?.value ?? null);
@@ -1707,6 +1711,7 @@ export function ReportContent({
       };
       if (ids.some(id => rows.get(id)?.error)) {
         const run = failedUsageRetry(rows, row => !!row.error, id => read(id, true), current, pending => {
+          track.manual(pending);
           setSyncing(pending.length > 0);
           setRetryFrame(pending.length ? { reqId, ids: pending } : null);
         }, publish, row => row.retryAt);
@@ -2583,6 +2588,9 @@ export function ReportContent({
         </div>
       </div>
 
+      <UsageRetryFeedback className="px-3 pt-2" filter={agentScope} label={reportAgentLabel}
+        results={retryResults?.reqId === loadReqId.current ? retryResults.results : undefined}
+        pending={retryFrame?.reqId === loadReqId.current ? retryFrame.ids : []} />
       {(error || (report?.warnings.length ?? 0) > 0) && (
         <div className="px-3 pt-2 space-y-1">
           {error && <AlertBanner>{error}

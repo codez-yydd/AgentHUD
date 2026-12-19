@@ -22,18 +22,44 @@ type SynchronizedUsageScope = ({ allDeviceId: string } | { deviceId: string }) &
   onRetry?: (active: boolean) => void;
 };
 
+export type RetryResults<K extends string> = {
+  recovered: K[];
+  incomplete: K[];
+  failed: K[];
+};
+
 // Keep concurrent retries scoped to this load, outside snapshots and exports.
 export function trackUsageRetries<K extends string>(
   isCurrent: () => boolean,
   publish: (ids: K[]) => void,
 ) {
   const active = new Set<K>();
-  return (id: K) => (retrying: boolean) => {
+  const attempted = new Set<K>();
+  const track = (id: K) => (retrying: boolean) => {
     if (!isCurrent()) return;
-    if (retrying) active.add(id);
-    else active.delete(id);
+    if (retrying) {
+      attempted.add(id);
+      active.add(id);
+    } else active.delete(id);
     publish([...active]);
   };
+  return Object.assign(track, {
+    manual(ids: K[]) {
+      if (isCurrent()) for (const id of ids) attempted.add(id);
+    },
+    results(rows: ReadonlyMap<K, { value: { degraded: boolean } | null }>): RetryResults<K> | undefined {
+      if (!isCurrent() || !attempted.size) return;
+      const result: RetryResults<K> = { recovered: [], incomplete: [], failed: [] };
+      for (const id of attempted) {
+        const row = rows.get(id);
+        if (!row) continue;
+        if (!row.value) result.failed.push(id);
+        else if (row.value.degraded) result.incomplete.push(id);
+        else result.recovered.push(id);
+      }
+      return result;
+    },
+  });
 }
 
 // Only the native 429 formatter uses a semicolon. Older responses contain

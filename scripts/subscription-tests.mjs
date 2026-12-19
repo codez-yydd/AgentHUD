@@ -1612,6 +1612,8 @@ try {
       assert.equal(final[0].data.pendingRemote, undefined);
       assert.equal(final[0].data.remoteDegraded, mode === "fail");
       assert.deepEqual(final[0].data.failedRemoteAgents, mode === "fail" ? ["claude"] : []);
+      const recovered = { recovered: ["claude"], incomplete: [], failed: [] };
+      assert.deepEqual(final[0].retryResults, mode === "recover" ? recovered : undefined);
       if (mode === "fail") {
         const retry = final[0].retryFailed;
         assert.deepEqual(final[0].data.remoteFailureReasons, { claude: "common.usageLimited" });
@@ -1634,6 +1636,8 @@ try {
         assert.equal(remoteCalls.length, 14);
         assert.deepEqual(remoteCalls.at(-1), remoteCalls.find(row => row.source === "claude"));
         assert.equal(frames.at(-1).manualRetry, true);
+        assert.deepEqual(frames.at(-1).retryResults, recovered);
+        assert.equal("retryResults" in overviewLedger(frames.at(-1).data), false);
         assert.deepEqual(frames.at(-1).data.remoteFailureReasons, {});
         assert.equal(frames.at(-1).retryFailed, undefined);
         assert.equal(frames.at(-1).data.remoteDegraded, false);

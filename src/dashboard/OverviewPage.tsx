@@ -18,7 +18,7 @@ import { useMemo, useState } from "react";
 import type { AgentVisibility } from "../agentVisibility";
 import { useI18n, type MessageKey } from "../i18n";
 import { usageFailureText } from "../remoteUsageRange";
-import { UsageRetryButton } from "../UsageRetryButton";
+import { UsageRetryButton, UsageRetryFeedback } from "../UsageRetryButton";
 import { AlertBanner, EmptyState } from "../layout";
 import {
   LayoutEditorBar,
@@ -156,6 +156,7 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
     syncReady,
     remotePending,
     retryingRemote,
+    retryResults,
     retryFailed,
   } = useOverviewData(
     agentVisibility, !editor.layout.cards["overview.quota"]?.hidden, customRange?.fromMs
@@ -467,6 +468,9 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
         <div className="db-hintbar" role="status">
           {t("common.retryingUsage", { name: retries.map(agentLabel).join(" · ") })}
         </div>
+      )}
+      {effectiveScope === "all" && !hardError && (
+        <UsageRetryFeedback results={retryResults} filter={agentFilter} label={agentLabel} pending={retryingRemote} />
       )}
       {data?.cursorIncomplete && !hardError && (
         <AlertBanner type="warning">{t("cursor.eventsIncomplete")}</AlertBanner>

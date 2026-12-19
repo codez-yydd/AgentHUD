@@ -1,6 +1,48 @@
-import { useEffect, useReducer } from "react";
+import { useEffect, useReducer, useState } from "react";
 import { useI18n, type TFn } from "./i18n";
-import type { UsageRetry } from "./remoteUsageRange";
+import type { RetryResults, UsageRetry } from "./remoteUsageRange";
+
+export function UsageRetryFeedback<K extends string>({ results, filter, label, pending, className }: {
+  results?: RetryResults<K>;
+  filter: string;
+  label: (id: K) => string;
+  pending: readonly K[];
+  className?: string;
+}) {
+  const { t } = useI18n();
+  const [dismissed, dismiss] = useState<RetryResults<K>>();
+  const finished = pending.length === 0;
+  useEffect(() => {
+    if (!results || !finished || results.failed.length || results.incomplete.length) return;
+    const timer = window.setTimeout(() => dismiss(results), 6000);
+    return () => window.clearTimeout(timer);
+  }, [results, finished]);
+  if (!results || dismissed === results) return null;
+  const selected = (id: K) => filter === "all" || id === filter;
+  const names = (ids: K[]) => ids.filter(id => selected(id) && !pending.includes(id)).map(label);
+  const recovered = names(results.recovered);
+  const incomplete = names(results.incomplete);
+  const failed = names(results.failed);
+  const done = recovered.length + incomplete.length + failed.length;
+  if (!done) return null;
+  const total = done + pending.filter(selected).length;
+  return (
+    <div className={className}>
+      <div className="db-hintbar">
+        <div role="status" aria-atomic="true" className="flex min-w-0 flex-wrap gap-x-3">
+          <strong>{done === total
+            ? t("common.retryFinished", { total })
+            : t("common.retryProgress", { done, total })}</strong>
+          {!!recovered.length && <span>{t("common.retryRecovered", { names: recovered.join(" · ") })}</span>}
+          {!!incomplete.length && <span>{t("common.retryIncomplete", { names: incomplete.join(" · ") })}</span>}
+          {!!failed.length && <span>{t("common.retryStillFailed", { names: failed.join(" · ") })}</span>}
+        </div>
+        <button type="button" className="ml-auto shrink-0 px-1" aria-label={t("common.dismissRetry")}
+          onClick={() => dismiss(results)}>×</button>
+      </div>
+    </div>
+  );
+}
 
 export function usageCooldownText(t: TFn, nextAt: number, now = Date.now()) {
   const seconds = Math.max(1, Math.ceil((nextAt - now) / 1000));

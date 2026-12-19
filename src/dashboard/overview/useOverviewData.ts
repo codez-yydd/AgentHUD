@@ -110,7 +110,7 @@ import {
   type OverviewScope,
   type UsageAgentId,
 } from "./model";
-import { collectRemoteSources, failedUsageRetry, loadSynchronizedUsage, settleUsage, trackUsageRetries, type UsageFailure, type UsageRetry } from "../../remoteUsageRange";
+import { collectRemoteSources, failedUsageRetry, loadSynchronizedUsage, settleUsage, trackUsageRetries, type RetryResults, type UsageFailure, type UsageRetry } from "../../remoteUsageRange";
 
 /** 日桶粒度（趋势/热力图/指标卡共用；不随范围切换，避免重复取数） */
 const TREND_BUCKET: TrendBucket = "day";
@@ -324,6 +324,7 @@ export interface OverviewRaw {
 
 /** 一次完整发布的载荷：本机 + 远端全部就绪后才发布 */
 interface OverviewPublish {
+  retryResults?: RetryResults<UsageAgentId>;
   retryFailed?: UsageRetry;
   manualRetry?: boolean;
   data: OverviewRaw;
@@ -353,6 +354,7 @@ export interface OverviewDataState {
   /** 全设备用量仍在加载（页头标记用）。 */
   remotePending: boolean;
   retryingRemote: UsageAgentId[];
+  retryResults?: RetryResults<UsageAgentId>;
   retryFailed?: UsageRetry;
 }
 
@@ -773,6 +775,7 @@ export async function loadOverview(
   }
 
   let retryFailed: UsageRetry | undefined;
+  let retryResults: RetryResults<UsageAgentId> | undefined;
   let remoteDone = false;
   const remoteTask = (async () => {
     const config = await syncPromise;
@@ -829,11 +832,16 @@ export async function loadOverview(
     if (!isCurrent()) return;
     state.pendingRemote = undefined;
     apply(results);
+    retryResults = track.results(results);
     if (state.failedRemoteAgents?.length) {
       retryFailed = failedUsageRetry(results, row => !!row.error, id => read(id, true), isCurrent,
-        onManualBusy, rows => {
+        pending => {
+          track.manual(pending);
+          onManualBusy(pending);
+        }, rows => {
           apply(rows);
           publish({ data: { ...state }, fatalError: null, partial: false, manualRetry: true,
+            retryResults: track.results(rows),
             retryFailed: state.failedRemoteAgents?.length ? retryFailed : undefined });
         }, row => row.retryAt);
     }
@@ -861,7 +869,7 @@ export async function loadOverview(
   }
   await remoteComplete;
   if (!isCurrent()) return;
-  publish({ data: { ...state }, fatalError: null, partial: false, retryFailed });
+  publish({ data: { ...state }, fatalError: null, partial: false, retryFailed, retryResults });
 }
 
 const CLI_QUOTA_SOURCES: readonly AgentQuotaSource[] = ["codex", "claude", "kimi", "cursor", "gemini"];
@@ -904,6 +912,7 @@ export function useOverviewData(
   const [remotePending, setRemotePending] = useState(false);
   const [retryingRemote, setRetryingRemote] = useState<UsageAgentId[]>([]);
   const [retryFailed, setRetryFailed] = useState<UsageRetry>();
+  const [retryResults, setRetryResults] = useState<RetryResults<UsageAgentId>>();
   // data 的 ref 镜像：取数 effect 只依赖 nonce，判断「当前是否已有内容可显示」
   // 必须读最新值（手动刷新时 data 仍在，不能误判为首载而切回骨架）
   const dataRef = useRef(data);
@@ -948,6 +957,7 @@ export function useOverviewData(
   useEffect(() => subscribeSyncConfigInvalidated(() => {
     reqIdRef.current++;
     setSyncConfig(null);
+    setRetryResults(undefined);
     setRetryFailed(undefined);
     setSyncReady(false);
     setData((previous) => (previous ? overviewLedger(previous) : previous));
@@ -994,6 +1004,7 @@ export function useOverviewData(
     // 无任何可显示数据时才有骨架；手动刷新要转圈，但已有内容不遮挡
     if (!hasVisible || manual) setLoading(true);
     setRetryingRemote([]);
+    setRetryResults(undefined);
     setRetryFailed(undefined);
     setRemotePending(true);
 
@@ -1007,6 +1018,7 @@ export function useOverviewData(
           if (!isCurrent()) return;
           setError(payload.fatalError);
           setRetryFailed(() => payload.retryFailed);
+          setRetryResults(payload.retryResults);
           if (payload.manualRetry) {
             // Keep the original local snapshot and its timestamp.
             setData(payload.data);
@@ -1128,6 +1140,7 @@ export function useOverviewData(
     syncReady,
     remotePending,
     retryingRemote,
+    retryResults,
     retryFailed,
   };
 }

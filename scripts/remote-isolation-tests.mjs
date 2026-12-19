@@ -629,6 +629,34 @@ try {
     track("codex")(false);
     track("claude")(false);
     assert.deepEqual(frames, [["codex"], ["codex", "claude"], ["claude"], []]);
+    {
+      const { UsageRetryFeedback } = await server.ssrLoadModule("/src/UsageRetryButton.tsx");
+      const { I18nProvider } = await server.ssrLoadModule("/src/i18n/index.tsx");
+      const render = createRenderer(I18nProvider);
+      const rows = new Map([
+        ["codex", { value: { degraded: false } }],
+        ["claude", { value: null }], ["kimi", { value: { degraded: true } }],
+        ["dsh", { value: null }],
+      ]);
+      track.manual(["claude", "kimi"]);
+      const results = track.results(rows);
+      assert.deepEqual(results, { recovered: ["codex"], incomplete: ["kimi"], failed: ["claude"] });
+      const props = { results, filter: "all", label: id => id, pending: [] };
+      const summary = render("en", UsageRetryFeedback, props);
+      assert.match(summary, /Retries complete \(3\)/);
+      assert.match(summary, /Recovered · codex/);
+      assert.match(summary, /Incomplete data · kimi/);
+      assert.match(summary, /Still failing · claude/);
+      assert.doesNotMatch(summary, /dsh/);
+      const pending = render("zh", UsageRetryFeedback, { ...props, pending: ["claude"] });
+      assert.match(pending, /重试进度 2\/3/);
+      assert.doesNotMatch(pending, /仍失败/);
+      assert.equal(render("zh", UsageRetryFeedback, { ...props, filter: "dsh" }), "");
+      rows.set("claude", { value: { degraded: false } });
+      assert.deepEqual(track.results(rows).recovered, ["codex", "claude"]);
+      assert.deepEqual(results.failed, ["claude"]);
+      assert.equal(trackUsageRetries(() => false, () => {}).results(rows), undefined);
+    }
     for (const scope of [{ allDeviceId: "self" }, { deviceId: "other" }]) {
       let current = false;
       let calls = 0;
