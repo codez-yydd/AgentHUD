@@ -110,7 +110,7 @@ import {
   type OverviewScope,
   type UsageAgentId,
 } from "./model";
-import { collectRemoteSources, loadSynchronizedUsage } from "../../remoteUsageRange";
+import { collectRemoteSources, loadSynchronizedUsage, trackUsageRetries } from "../../remoteUsageRange";
 
 /** 日桶粒度（趋势/热力图/指标卡共用；不随范围切换，避免重复取数） */
 const TREND_BUCKET: TrendBucket = "day";
@@ -348,6 +348,7 @@ export interface OverviewDataState {
   syncReady: boolean;
   /** 全设备用量仍在加载（页头标记用）。 */
   remotePending: boolean;
+  retryingRemote: UsageAgentId[];
 }
 
 /** 错误信息截断（后端错误可能是长串中文提示，提示条只展示摘要） */
@@ -500,6 +501,7 @@ async function loadRemoteAgentDays(
   fxRate: number,
   windowKeys: Set<string>,
   isCurrent: () => boolean,
+  onRetry: (active: boolean) => void,
 ): Promise<{ days: Map<string, DayAgg>; pendingDays: Map<string, DayAgg> | null; lastSyncAt?: number; degraded: boolean } | null> {
   const source = remoteSourceOf(id);
   if (!source) return null;
@@ -511,7 +513,7 @@ async function loadRemoteAgentDays(
   }
   let codexModesUnavailable = false;
   const result = await loadSynchronizedUsage(source, fromMs, toMs, {
-    allDeviceId: deviceId, retryTransient: true,
+    allDeviceId: deviceId, retryTransient: true, onRetry,
   }, isCurrent);
   for (const remote of result.chunks) {
     addRemoteTrendDays(remote, pricing, fxRate, windowKeys, days);
@@ -643,6 +645,7 @@ export async function loadOverview(
     (fromMs, toMs) => getAgentQuotaHistory(fromMs, toMs, "latestPerSource"),
   requestedFromMs?: number,
   isCurrent: () => boolean = () => true,
+  onRetries: (ids: UsageAgentId[]) => void = () => {},
 ): Promise<void> {
   const now = Date.now();
   const toMs = now;
@@ -777,8 +780,9 @@ export async function loadOverview(
     if (!config) return;
     const deviceId = config.device_id;
     const ids = USAGE_AGENT_IDS.filter(id => remoteSourceOf(id));
+    const track = trackUsageRetries(isCurrent, onRetries);
     const read = (id: UsageAgentId) => settle(() => loadRemoteAgentDays(
-      id, remoteStartMs, toMs, deviceId, pricing, fxRate, usageKeySet, isCurrent,
+      id, remoteStartMs, toMs, deviceId, pricing, fxRate, usageKeySet, isCurrent, track(id),
     ));
     const apply = (results: ReadonlyMap<UsageAgentId, Awaited<ReturnType<typeof read>>>) => {
       // 远端结果：只有真正带来数据的 Agent 才登记（远端无该来源数据时不算失败，
@@ -881,6 +885,7 @@ export function useOverviewData(
     persisted?.at ?? null
   );
   const [remotePending, setRemotePending] = useState(false);
+  const [retryingRemote, setRetryingRemote] = useState<UsageAgentId[]>([]);
   // data 的 ref 镜像：取数 effect 只依赖 nonce，判断「当前是否已有内容可显示」
   // 必须读最新值（手动刷新时 data 仍在，不能误判为首载而切回骨架）
   const dataRef = useRef(data);
@@ -969,6 +974,7 @@ export function useOverviewData(
 
     // 无任何可显示数据时才有骨架；手动刷新要转圈，但已有内容不遮挡
     if (!hasVisible || manual) setLoading(true);
+    setRetryingRemote([]);
     setRemotePending(true);
 
     (async () => {
@@ -1003,7 +1009,7 @@ export function useOverviewData(
           }
           setRemotePending(false);
           setLoading(false);
-        }, !hasVisible, requested.current, reusable?.data, subscriptions.readHistory, remoteFromMs, isCurrent);
+        }, !hasVisible, requested.current, reusable?.data, subscriptions.readHistory, remoteFromMs, isCurrent, setRetryingRemote);
       } catch (e) {
         if (isCurrent()) {
           setError(shortError(e));
@@ -1091,5 +1097,6 @@ export function useOverviewData(
     lastSyncAt: syncConfig?.last_sync_at,
     syncReady,
     remotePending,
+    retryingRemote,
   };
 }

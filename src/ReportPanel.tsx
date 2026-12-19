@@ -58,7 +58,7 @@ import {
   modelCost,
   remoteToStats,
 } from "./merge";
-import { collectRemoteSources, loadSynchronizedUsageBuckets } from "./remoteUsageRange";
+import { collectRemoteSources, loadSynchronizedUsageBuckets, trackUsageRetries } from "./remoteUsageRange";
 import { overviewRemoteStart } from "./dashboard/overview/model";
 import { BrandIcon, type BrandIconName } from "./BrandIcon";
 import {
@@ -1224,6 +1224,9 @@ export function ReportContent({
   const syncEnabled = isRemoteSyncUsable(syncConfig);
   const [remoteDegraded, setRemoteDegraded] = useState(false);
   const loadReqId = useRef(0);
+  const [retryFrame, setRetryFrame] = useState<{ reqId: number; ids: ReportAgentSourceId[] } | null>(null);
+  const retries = retryFrame?.reqId === loadReqId.current
+    ? retryFrame.ids.filter(id => agentScope === "all" || id === agentScope) : [];
   const hasReport = useRef(false);
   hasReport.current = completeReport !== null;
   const preview = previewFrame?.reqId === loadReqId.current &&
@@ -1302,6 +1305,10 @@ export function ReportContent({
 
   const load = useCallback(async () => {
     const reqId = ++loadReqId.current;
+    const track = trackUsageRetries<ReportAgentSourceId>(
+      () => reqId === loadReqId.current,
+      ids => setRetryFrame(ids.length ? { reqId, ids } : null),
+    );
     setPreviewFrame(null);
     const requestedFilter = deviceFilter;
     const filterChanged = displayedFilterRef.current !== requestedFilter;
@@ -1596,7 +1603,7 @@ export function ReportContent({
       ) =>
         safe(() => loadSynchronizedUsageBuckets(
           REPORT_SOURCE_REGISTRY[id].remoteSource, fromMs, specific ? toMs : usageToMs, bucket,
-          { ...scope, retryTransient: true },
+          { ...scope, retryTransient: true, onRetry: track(id) },
           () => reqId === loadReqId.current,
         ));
       // Imports performed by the local usage commands must finish before the
@@ -2557,9 +2564,21 @@ export function ReportContent({
           ) : null}
         </div>
       )}
-      {remoteDegraded && !error && (
+      {syncing && !!retries.length && (
         <div className="px-3 pt-2">
-          <div className="db-hintbar">{t("dashboard.overview.remoteDegraded")}</div>
+          <div className="db-hintbar" role="status">
+            {t("common.retryingUsage", { name: retries.map(id => REPORT_SOURCE_REGISTRY[id].label).join(" · ") })}
+          </div>
+        </div>
+      )}
+      {remoteDegraded && !syncing && !error && (agentScope === "all" || failedCloud.length > 0 ||
+        evidenceRows.some(row => row.incomplete) || (!report?.evidence && selectedSource)) && (
+        <div className="px-3 pt-2">
+          <div className="db-hintbar" role="status">
+            {failedCloud.length
+              ? t("common.failedUsage", { name: failedCloud.join(" · ") })
+              : t("dashboard.overview.remoteDegraded")}
+          </div>
         </div>
       )}
 
@@ -2597,7 +2616,9 @@ export function ReportContent({
                 <span className="flex items-center gap-1">
                   <span className="inline-block w-1 h-1 rounded-full bg-sky-500 animate-pulse" />
                   {t("report.loadingRemote")}
-                  {preview?.remote && <span role="status">{preview.pending.map(id => REPORT_SOURCE_REGISTRY[id].label).join(" · ")}</span>}
+                  {preview?.remote && <span role="status">{preview.pending
+                    .filter(id => !retries.includes(id) && (agentScope === "all" || agentScope === id))
+                    .map(id => REPORT_SOURCE_REGISTRY[id].label).join(" · ")}</span>}
                 </span>
               )}
             </div>

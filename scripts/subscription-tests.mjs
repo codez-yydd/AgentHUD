@@ -1572,11 +1572,12 @@ try {
     for (const mode of ["slow", "fail", "cancel", "refresh", "recover"]) {
       let finish, fail;
       delayedCloud = new Promise((resolve, reject) => { finish = resolve; fail = reject; });
+      const retries = [];
       const frames = [];
       let current = true;
       remoteCalls.length = 0;
       const done = loadOverview(Promise.resolve(syncConfig), frame => frames.push(frame),
-        mode !== "refresh", new Set(), undefined, undefined, undefined, () => current);
+        mode !== "refresh", new Set(), undefined, undefined, undefined, () => current, ids => retries.push(ids));
       await new Promise(resolve => setImmediate(resolve));
       if (mode === "cancel") current = false;
       await new Promise(resolve => setTimeout(resolve, 190));
@@ -1598,6 +1599,7 @@ try {
       } else if (mode === "fail") fail(Error("unavailable"));
       else finish();
       await done;
+      assert.deepEqual(retries, mode === "recover" ? [["claude"], []] : []);
       if (mode === "recover") {
         assert.equal(remoteCalls.length, 8);
         assert.equal(remoteCalls.at(-1).source, "claude");

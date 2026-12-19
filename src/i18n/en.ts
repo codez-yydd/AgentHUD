@@ -36,6 +36,8 @@ export const en: typeof zh = {
     // 基础状态
     "common.loading": "Loading…",
     "common.loadingUsage": "Loading {name} usage…",
+    "common.retryingUsage": "Retrying remote usage for {name}…",
+    "common.failedUsage": "Could not load remote usage for {name}. Totals may be low. Refresh before reconciling.",
     "common.switchLanguage": "Switch language",
     "common.refresh": "Refresh",
     "common.cancel": "Cancel",

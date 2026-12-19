@@ -425,7 +425,14 @@ try {
     assert.equal(secondCalls, 2);
 
     // A range/account change while waiting must stop subsequent history batches.
-    const { loadSynchronizedUsage } = await server.ssrLoadModule("/src/remoteUsageRange.ts");
+    const { loadSynchronizedUsage, trackUsageRetries } = await server.ssrLoadModule("/src/remoteUsageRange.ts");
+    const frames = [];
+    const track = trackUsageRetries(() => true, ids => frames.push(ids));
+    track("codex")(true);
+    track("claude")(true);
+    track("codex")(false);
+    track("claude")(false);
+    assert.deepEqual(frames, [["codex"], ["codex", "claude"], ["claude"], []]);
     for (const scope of [{ allDeviceId: "self" }, { deviceId: "other" }]) {
       let current = false;
       let calls = 0;
@@ -452,8 +459,10 @@ try {
 
       const invoke = fakeWindow.__TAURI_INTERNALS__.invoke;
       const seen = [];
+      const retries = [];
+      const onRetry = trackUsageRetries(() => current, ids => retries.push(ids))("codex");
       const retryQuery = () => loadSynchronizedUsage("codex", Date.UTC(2025, 0, 1),
-        Date.UTC(2026, 0, 1), { ...scope, retryTransient: true }, () => current);
+        Date.UTC(2026, 0, 1), { ...scope, retryTransient: true, onRetry }, () => current);
       const transient = "查询远端数据失败: HTTP 503: busy";
       fakeWindow.__TAURI_INTERNALS__.invoke = async (command, args) => {
         seen.push(args);
@@ -461,6 +470,7 @@ try {
         return invoke(command, args);
       };
       await retryQuery();
+      assert.deepEqual(retries.splice(0), [["codex"], []]);
       assert.equal(seen.length, "allDeviceId" in scope ? 3 : 6);
       assert.notDeepEqual(seen[0], seen[1]);
       assert.deepEqual(seen[1], seen[2]);
@@ -472,6 +482,7 @@ try {
         calls = 0;
         fakeWindow.__TAURI_INTERNALS__.invoke = async () => { calls++; throw Error(message); };
         await assert.rejects(retryQuery(), { message });
+        assert.deepEqual(retries.splice(0), expected === 2 ? [["codex"], []] : []);
         assert.equal(calls, expected);
       }
       calls = 0;
@@ -482,6 +493,7 @@ try {
       await new Promise(resolve => setImmediate(resolve));
       current = false;
       await assert.rejects(obsolete, { name: "AbortError" });
+      assert.deepEqual(retries, [["codex"]], "obsolete cleanup cannot overwrite a new request");
       assert.equal(calls, 2);
     }
   } finally {

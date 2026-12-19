@@ -153,6 +153,7 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
     lastSyncAt,
     syncReady,
     remotePending,
+    retryingRemote,
   } = useOverviewData(
     agentVisibility, !editor.layout.cards["overview.quota"]?.hidden, customRange?.fromMs
   );
@@ -184,6 +185,9 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
   // 同步未启用时只能看本机口径（远端无从取数）：偏好仍保留，控件禁用并脚注说明
   const effectiveScope: OverviewScope = syncEnabled ? scope : "local";
   const remoteDegraded = data?.remoteDegraded ?? false;
+  const selectedRemote = (id: string) => agentFilter === "all" || id === agentFilter;
+  const retries = retryingRemote.filter(selectedRemote);
+  const waiting = data?.pendingRemote?.filter(id => selectedRemote(id) && !retries.includes(id));
 
   // 币种：读设置（默认跟随语言 = 升级前 currencyOf(locale) 同一口径；
   // 设置页手动指定后全页跟随）
@@ -451,9 +455,14 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
           {t("common.loadingUsage", { name: data.pendingLocal.map(agentLabel).join(" · ") })}
         </div>
       )}
-      {effectiveScope === "all" && !!data?.pendingRemote?.length && !hardError && (
+      {effectiveScope === "all" && !!waiting?.length && !hardError && (
         <div className="db-hintbar" role="status">
-          {t("common.loadingUsage", { name: data.pendingRemote.map(agentLabel).join(" · ") })}
+          {t("common.loadingUsage", { name: waiting.map(agentLabel).join(" · ") })}
+        </div>
+      )}
+      {effectiveScope === "all" && remotePending && !!retries.length && !hardError && (
+        <div className="db-hintbar" role="status">
+          {t("common.retryingUsage", { name: retries.map(agentLabel).join(" · ") })}
         </div>
       )}
       {data?.cursorIncomplete && !hardError && (
@@ -467,9 +476,13 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
         </AlertBanner>
       )}
       {/* 「全部设备」下远端取数失败：未清数据、只是降级为本机口径（弱提示条） */}
-      {effectiveScope === "all" && remoteDegraded && !error && !hardError && (
-        <div className="db-hintbar">
-          {t("dashboard.overview.remoteDegraded")}
+      {effectiveScope === "all" && remoteDegraded && !remotePending && !error && !hardError &&
+        (agentFilter === "all" || !!view?.failed.length || view?.evidence.some(row => row.incomplete) ||
+          (!data?.remotePerAgent.length && remoteSourceOf(agentFilter))) && (
+        <div className="db-hintbar" role="status">
+          {view?.failed.length
+            ? t("common.failedUsage", { name: view.failed.join(" · ") })
+            : t("dashboard.overview.remoteDegraded")}
         </div>
       )}
 

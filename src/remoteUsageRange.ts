@@ -17,7 +17,22 @@ export function remoteHourlyWindows(fromMs: number, toMs: number): [number, numb
 }
 type SynchronizedUsageScope = ({ allDeviceId: string } | { deviceId: string }) & {
   retryTransient?: boolean;
+  onRetry?: (active: boolean) => void;
 };
+
+// Keep concurrent retries scoped to this load, outside snapshots and exports.
+export function trackUsageRetries<K extends string>(
+  isCurrent: () => boolean,
+  publish: (ids: K[]) => void,
+) {
+  const active = new Set<K>();
+  return (id: K) => (retrying: boolean) => {
+    if (!isCurrent()) return;
+    if (retrying) active.add(id);
+    else active.delete(id);
+    publish([...active]);
+  };
+}
 
 // sync::map_http_err puts the status before the untrusted response body.
 function transientUsageError(error: unknown): boolean {
@@ -50,9 +65,14 @@ export async function loadSynchronizedUsage(
       checkCurrent();
       if (!retryAvailable || !transientUsageError(error)) throw error;
       retryAvailable = false;
-      await new Promise(resolve => setTimeout(resolve, 350));
-      checkCurrent();
-      return read();
+      scope.onRetry?.(true);
+      try {
+        await new Promise(resolve => setTimeout(resolve, 350));
+        checkCurrent();
+        return await read();
+      } finally {
+        scope.onRetry?.(false);
+      }
     }
   };
   const windows = remoteHourlyWindows(fromMs, toMs);
