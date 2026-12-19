@@ -41,3 +41,11 @@
   font-variant-numeric: tabular-nums;
 }
 .db-audit-summary [aria-pressed=true] { font-weight: 600; text-decoration: underline; }
+.db-audit-history { margin-top: 8px; padding: 6px 0; border-top: 1px solid var(--db-border); }
+.db-audit-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin: 6px 0; }
+.db-audit-tools select { color: var(--db-text); background: var(--db-card-solid); border: 1px solid var(--db-border); border-radius: 5px; padding: 3px 6px; }
+.db-audit-tools button { margin: 0; }
+.db-audit-log { max-height: min(340px, 42vh); overflow: auto; }
+.db-audit-log section { border-top: 1px solid var(--db-border); padding: 4px 8px; }
+.db-audit-log strong { color: var(--db-text); }
+.db-audit-log dl { max-height: none; }

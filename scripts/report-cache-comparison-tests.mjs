@@ -51,6 +51,54 @@ try {
     summarizeAudits, auditMarkdown } =
     await server.ssrLoadModule("/src/usageEvidence.ts");
   {
+    const { appendAudit, compareAudits, readAuditHistory, saveAuditHistory } =
+      await server.ssrLoadModule("/src/dashboard/auditHistory.ts");
+    const expected = { tokens: 100, requests: 10 };
+    const record = (tokens, requests, checkedAt) => ({
+      checkedAt, result: { actual: { tokens, requests }, devices: [{ name: "PRIVATE_DEVICE" }] },
+    });
+    let history = appendAudit([], "codex", 10, 20, expected, record(107, 9, 30));
+    const cached = record(107, 9, 31);
+    cached.result.cachedAt = 30;
+    assert.equal(appendAudit(history, "codex", 10, 20, expected, cached), history);
+    history = appendAudit(history, "codex", 10, 21, expected, record(100, 10, 32));
+    history = appendAudit(history, "", 10, 20, expected, record(100, 10, 33));
+    history = appendAudit(history, "codex", 10, 20, expected, record(98, 12, 34));
+    const [change, aggregate, differentRange] = compareAudits(history);
+    assert.equal(change.tokens, "narrower");
+    assert.equal(change.requests, "wider");
+    assert.equal(change.previous.at, 30);
+    assert.equal(aggregate.previous, undefined);
+    assert.equal(differentRange.previous, undefined);
+    history = appendAudit(history, "codex", 10, 20, expected, record(100, 10, 35));
+    assert.equal(compareAudits(history)[0].recovered, true);
+    history = appendAudit(history, "codex", 10, 20, expected, { result: "error", checkedAt: 36, reason: "PRIVATE_ERROR" });
+    assert.equal(compareAudits(history)[0].tokens, null);
+    history = appendAudit(history, "codex", 10, 20, expected, record(100, 10, 37));
+    assert.equal(compareAudits(history)[0].recovered, true);
+    const original = globalThis.window;
+    const store = new Map();
+    try {
+      globalThis.window = { sessionStorage: {
+        getItem: k => store.get(k), setItem: (k, v) => store.set(k, v), removeItem: k => store.delete(k),
+      } };
+      saveAuditHistory("PRIVATE_ACCOUNT", history);
+      assert.deepEqual(readAuditHistory("PRIVATE_ACCOUNT"), history);
+      assert.deepEqual(readAuditHistory("other"), []);
+      assert.doesNotMatch(JSON.stringify([...store]), /PRIVATE_/);
+      store.set([...store.keys()][0], "invalid");
+      assert.deepEqual(readAuditHistory("PRIVATE_ACCOUNT"), []);
+      saveAuditHistory("PRIVATE_ACCOUNT", []);
+      assert.equal(store.size, 0);
+      for (let i = 0; i < 105; i++) history = appendAudit(history, "codex", 10, 20, expected, record(100, 10, i));
+      assert.equal(history.length, 100);
+      assert.equal(history.at(-1).at, 5);
+    } finally {
+      if (original === undefined) delete globalThis.window;
+      else globalThis.window = original;
+    }
+  }
+  {
     const count = (tokens, requests) => ({ tokens, requests });
     const partial = { combined: count(108, 5), pending: count(8, 1), incomplete: true };
     assert.deepEqual(splitUsage(count(130, 7), [partial]), {

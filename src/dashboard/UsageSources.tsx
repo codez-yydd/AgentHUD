@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { openMainWindow, saveReport } from "../api";
 import { useI18n } from "../i18n";
 import { usageCooldownText } from "../UsageRetryButton";
+import { AuditHistoryPanel } from "./AuditHistoryPanel";
+import { appendAudit, readAuditHistory, saveAuditHistory, type AuditSample } from "./auditHistory";
 import {
   auditMarkdown, auditSummaryText, deviceAuditBatch, evidenceCount, evidenceDelta, evidenceText, summarizeAudits, splitUsage,
   AuditFailure, type AuditParts, type AuditCache, type AuditRecord, type EvidenceRow, type UsageCount,
@@ -35,6 +37,14 @@ export function UsageSources(props: Props) {
   const state = busy ? text.syncing : stale ? text.cached : !split ? text.unavailable :
     degraded ? text.partial : scope === "local" ? text.local : scope === "device" ? text.selected : text.ready;
   const [audits, setAudits] = useState<Map<string, AuditRecord>>(() => new Map());
+  const [history, setHistory] = useState(() => props.identity && scope === "all" ? readAuditHistory(props.identity) : []);
+  const latestHistory = useRef(history);
+  const updateHistory = (next: AuditSample[]) => {
+    if (!props.identity || scope !== "all" || latestHistory.current === next) return;
+    latestHistory.current = next;
+    setHistory(next);
+    saveAuditHistory(props.identity, next);
+  };
   const [onlyIssues, setOnlyIssues] = useState(false);
   const [saveState, setSaveState] = useState<"saving" | "saved" | "saveError">();
   const [checking, setChecking] = useState<string>();
@@ -111,12 +121,16 @@ export function UsageSources(props: Props) {
         const result = await audit({ from, to, source: target, expected, identity: props.identity }, current);
         if (!current()) return;
         const checkedAt = result.cachedAt ?? Date.now();
-        setAudits(previous => new Map(previous).set(key, { result, checkedAt }));
+        const record = { result, checkedAt };
+        setAudits(previous => new Map(previous).set(key, record));
+        updateHistory(appendAudit(latestHistory.current, key, from, to, expected, record));
       } catch (error) {
         if (!current()) return;
         const checkedAt = Date.now();
         const failure = error instanceof AuditFailure ? error : undefined;
-        setAudits(previous => new Map(previous).set(key, { result: "error", checkedAt, reason: failure?.reason }));
+        const record: AuditRecord = { result: "error", checkedAt, reason: failure?.reason };
+        setAudits(previous => new Map(previous).set(key, record));
+        if (failure) updateHistory(appendAudit(latestHistory.current, key, from, to, expected, record));
         unfinished.push(queries[index]);
         if (failure?.retryAt) {
           setNow(checkedAt);
@@ -169,6 +183,7 @@ export function UsageSources(props: Props) {
     </>;
   };
   return <details className="db-usage-sources" onToggle={e => {
+    if (e.target !== e.currentTarget) return;
     if (!e.currentTarget.open) { cancel(); setAudits(new Map()); setOnlyIssues(false); setSaveState(undefined); }
   }}>
     <summary>{text.title} · <span>{state}</span></summary>
@@ -192,6 +207,10 @@ export function UsageSources(props: Props) {
       {!failed.length && rows.length > 0 && controls(source, split.cloud)}
     </>}
     {!busy && !stale && scope !== "local" && <>
+      {scope === "all" && props.identity && !!history.length && (
+        <AuditHistoryPanel history={history} source={source} busy={checking !== undefined}
+          names={new Map(sources.map(item => [item.source, item.label]))} clear={() => updateHistory([])} />
+      )}
       {!!failed.length && <p role="status">{text.failed} · {failed.join(", ")}</p>}
       {scope === "all" && (audits.size > 0 || issues.length > 0 || failed.length > 0) && (
         <div className="db-audit-summary">
