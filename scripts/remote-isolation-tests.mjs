@@ -502,18 +502,46 @@ try {
           calls.push(id);
           return id === "a" ? limited() : { value: 0, error: null };
         }, () => true, () => {}, () => {}, row => row.retryAt);
-        assert.deepEqual(retry.status("all"), { ready: 1, seconds: 30 });
-        assert.deepEqual(retry.status("b"), { ready: 1, seconds: 0 });
+        assert.deepEqual(retry.status("all"), { ready: 1, nextAt: now + 30000 });
+        assert.deepEqual(retry.status("b"), { ready: 1, nextAt: null });
         await retry("all");
         now += 29999;
-        assert.deepEqual(retry.status("a"), { ready: 0, seconds: 1 });
+        assert.deepEqual(retry.status("a"), { ready: 0, nextAt: now + 1 });
         await retry("a");
         assert.deepEqual(calls, ["b"]);
         now++;
-        assert.deepEqual(retry.status("all"), { ready: 1, seconds: 0 });
+        assert.deepEqual(retry.status("all"), { ready: 1, nextAt: null });
         await retry("all");
         assert.deepEqual(calls, ["b", "a"]);
-        assert.deepEqual(retry.status("all"), { ready: 0, seconds: 30 });
+        assert.deepEqual(retry.status("all"), { ready: 0, nextAt: now + 30000 });
+      } finally {
+        Date.now = realNow;
+      }
+    }
+    {
+      const { usageCooldownText } = await server.ssrLoadModule("/src/UsageRetryButton.tsx");
+      const t = (key, vars) => [key, ...Object.values(vars)];
+      const end = new Date(2027, 0, 2, 9, 5, 7, 250).getTime();
+      const text = ms => usageCooldownText(t, end, end - ms);
+      assert.deepEqual(text(1).duration, ["common.usageSeconds", 1]);
+      assert.deepEqual(text(59000).duration, ["common.usageSeconds", 59]);
+      assert.deepEqual(text(60000).duration, ["common.usageMinutes", 1, 0]);
+      assert.deepEqual(text(3599000).duration, ["common.usageMinutes", 59, 59]);
+      assert.deepEqual(text(3600000).duration, ["common.usageHours", 1, 0]);
+      assert.deepEqual(text(5400000).duration, ["common.usageHours", 1, 30]);
+      assert.deepEqual(text(5400000).estimate, ["common.usageRetryAt", "09:05:07"]);
+      assert.deepEqual(text(1).estimate, text(5400000).estimate);
+      assert.deepEqual(text(86400000).estimate, ["common.usageRetryAt", "01-02 09:05:07"]);
+      assert.deepEqual(text(172800000).estimate, ["common.usageRetryAt", "2027-01-02 09:05:07"]);
+      const retry = failedUsageRetry(new Map([["a", end], ["b", end + 5000]]),
+        () => true, async () => 0, () => true, () => {}, () => {}, value => value);
+      const realNow = Date.now;
+      try {
+        Date.now = () => end - 1;
+        assert.equal(retry.status("all").nextAt, end);
+        assert.equal(retry.status("b").nextAt, end + 5000);
+        Date.now = () => end;
+        assert.deepEqual(retry.status("all"), { ready: 1, nextAt: end + 5000 });
       } finally {
         Date.now = realNow;
       }

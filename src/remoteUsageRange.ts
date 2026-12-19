@@ -243,7 +243,7 @@ export async function loadSynchronizedUsageBuckets(
 
 export interface UsageRetry {
   (filter: string): Promise<void>;
-  status(filter: string): { ready: number; seconds: number };
+  status(filter: string): { ready: number; nextAt: number | null };
 }
 
 /** A retry belongs to the original range and identity. Both readers settle
@@ -269,7 +269,7 @@ export function failedUsageRetry<K extends string, V>(
       if (until > now) next = Math.min(next, until);
       else ids.push(id);
     }
-    return { ids, seconds: next === Infinity ? 0 : Math.ceil((next - now) / 1000) };
+    return { ids, nextAt: next === Infinity ? null : next };
   };
   const run = async (filter: string) => {
     if (running || !current()) return;
@@ -289,8 +289,8 @@ export function failedUsageRetry<K extends string, V>(
   };
   return Object.assign(run, {
     status(filter: string) {
-      const { ids, seconds } = select(filter);
-      return { ready: ids.length, seconds };
+      const { ids, nextAt } = select(filter);
+      return { ready: ids.length, nextAt };
     },
   });
 }
