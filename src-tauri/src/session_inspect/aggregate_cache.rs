@@ -1,5 +1,6 @@
-//! Only reuse the pure aggregation. Imports, SQL, replay filtering, external
-//! metadata and task lineage still run against the current window.
+//! Reuse complete SQLite scans only while the watched file and window allow it.
+//! Refresh external metadata, activity and task lineage independently.
+use super::watch::Watch;
 use super::{activity_state, LiveSession, ModelPrice, RequestLogRow};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
@@ -20,6 +21,7 @@ struct Scope {
 }
 
 struct Entry {
+    text: usize,
     rows: Vec<RequestLogRow>,
     background: Vec<bool>,
     value: LiveSession,
@@ -32,11 +34,13 @@ struct Snapshot {
     scope: Scope,
     prices: BTreeMap<String, ModelPrice>,
     entries: Entries,
+    watches: HashMap<String, Watch>,
 }
 
 pub(super) struct Round {
     scope: Scope,
     previous: Entries,
+    pub(super) watches: HashMap<String, Watch>,
     next: Entries,
     rows: usize,
     text: usize,
@@ -88,17 +92,54 @@ impl Round {
         prior: Option<Snapshot>,
         today: bool,
     ) -> Self {
-        let previous = prior
+        let (previous, watches) = prior
             .filter(|p| !today && p.at.elapsed() < IDLE && p.scope == scope && &p.prices == prices)
-            .map(|p| p.entries)
+            .map(|p| (p.entries, p.watches))
             .unwrap_or_default();
         Self {
             scope,
             previous,
+            watches,
             next: Entries::new(),
             rows: if today { MAX_ROWS } else { 0 },
             text: 0,
         }
+    }
+
+    pub(super) fn restore(
+        &mut self,
+        source: &str,
+        now: i64,
+    ) -> Option<HashMap<String, LiveSession>> {
+        let mut count = 0;
+        let mut rows = 0;
+        let mut text = 0;
+        for ((src, _), entry) in &self.previous {
+            if src == source {
+                count += 1;
+                rows += entry.rows.len();
+                text += entry.text;
+            }
+        }
+        if self.rows + rows > MAX_ROWS
+            || self.text + text > MAX_TEXT
+            || self.next.len() + count > MAX_SESSIONS
+        {
+            return None;
+        }
+        self.rows += rows;
+        self.text += text;
+        let mut sessions = HashMap::with_capacity(count);
+        for (key, mut entry) in self.previous.extract_if(|(src, _), _| src == source) {
+            entry.value.state = activity_state(now, entry.value.last_at).into();
+            sessions.insert(key.1.clone(), entry.value.clone());
+            self.next.insert(key, entry);
+        }
+        Some(sessions)
+    }
+
+    pub(super) fn complete(&self, source: &str, count: usize) -> bool {
+        self.next.keys().filter(|(src, _)| src == source).count() == count
     }
 
     pub(super) fn get_or_compute(
@@ -110,8 +151,11 @@ impl Round {
         now: i64,
         compute: impl FnOnce(&[RequestLogRow]) -> LiveSession,
     ) -> LiveSession {
-        // Tiny groups are cheaper to recompute. Daily reports do not poll.
-        if rows.len() < 8 || self.rows + rows.len() > MAX_ROWS || self.next.len() >= MAX_SESSIONS {
+        // Keep small Codex/Claude groups too so a single short session does not block reuse.
+        if (rows.len() < 8 && !matches!(source, "codex" | "claude"))
+            || self.rows + rows.len() > MAX_ROWS
+            || self.next.len() >= MAX_SESSIONS
+        {
             return compute(&rows);
         }
         let text = id.len() + rows.iter().map(text_size).sum::<usize>();
@@ -142,6 +186,7 @@ impl Round {
         self.next.insert(
             key,
             Entry {
+                text,
                 rows,
                 background: flags,
                 value: value.clone(),
@@ -151,7 +196,7 @@ impl Round {
     }
 
     pub(super) fn finish(self, prices: BTreeMap<String, ModelPrice>) {
-        if self.next.is_empty() {
+        if self.next.is_empty() && self.watches.is_empty() {
             return;
         }
         let at = Instant::now();
@@ -160,13 +205,14 @@ impl Round {
             scope: self.scope,
             prices,
             entries: self.next,
+            watches: self.watches,
         };
         let old = LAST
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .replace(snapshot);
         drop(old);
-        // No persistent SQLite connection or polling thread while the page is closed.
+        // Drop idle connections and results together without holding the mutex during close.
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(IDLE).await;
             let mut slot = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -201,6 +247,7 @@ mod tests {
             prices: BTreeMap::new(),
             scope: round.scope,
             entries: round.next,
+            watches: round.watches,
         }
     }
 
@@ -279,6 +326,21 @@ mod tests {
     }
 
     #[test]
+    fn restore_requires_complete_source_and_preserves_entries_for_next_poll() {
+        let rows = (1..=10)
+            .map(|n| make_session_row("codex", n, 1, 0, 0, 1))
+            .collect();
+        let prior = step(None, rows, 11, &HashSet::new(), false).0;
+        let mut round = Round::new(scope(), &BTreeMap::new(), Some(prior), false);
+        let hit = round.restore("codex", 11 + ACTIVE_WINDOW_MS).unwrap();
+        assert_eq!(hit["test"].state, "idle");
+        assert!(!round.complete("codex", 2));
+        assert!(round.complete("codex", 1));
+        let mut next = Round::new(scope(), &BTreeMap::new(), Some(snapshot(round)), false);
+        assert_eq!(next.restore("codex", 12).unwrap()["test"].requests, 10);
+    }
+
+    #[test]
     fn cache_is_bounded_and_invalidated_by_settings_and_expiry() {
         let rows = || {
             (1..=10)
@@ -333,9 +395,9 @@ mod tests {
             .is_empty());
         let mut tiny = rows();
         tiny.truncate(2);
-        assert!(step(None, tiny, 11, &HashSet::new(), false)
-            .0
-            .entries
-            .is_empty());
+        assert_eq!(
+            step(None, tiny, 11, &HashSet::new(), false).0.entries.len(),
+            1
+        );
     }
 }

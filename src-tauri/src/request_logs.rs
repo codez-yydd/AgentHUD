@@ -413,7 +413,7 @@ pub(crate) fn open_source(source: &str) -> Result<Option<Connection>, String> {
 }
 
 /// 来源名 → 导入库路径（各模块的路径函数已 pub(crate) 化，不复制路径逻辑）。
-fn source_db_path(source: &str) -> Result<PathBuf, String> {
+pub(crate) fn source_db_path(source: &str) -> Result<PathBuf, String> {
     match source {
         "codex" => crate::codex::codex_db_path(),
         "claude" => crate::claude::claude_db_path(),

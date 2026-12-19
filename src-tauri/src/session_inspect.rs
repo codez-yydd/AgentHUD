@@ -22,6 +22,8 @@
 #[cfg(test)]
 mod fixture;
 mod aggregate_cache;
+mod watch;
+mod refresh;
 mod lineage;
 mod insights;
 pub(crate) use lineage::read_meta as read_codex_meta;
@@ -695,6 +697,11 @@ fn session_groups(
     Ok(groups)
 }
 
+enum Group {
+    Rows(Vec<RequestLogRow>),
+    Cached(Box<LiveSession>),
+}
+
 /// 实时会话账本的同步实现：近 window 小时内出现过的会话，按最近活动倒序。
 ///
 /// 单个会话的累计值覆盖**整个查询窗口**（不是只算活跃那几分钟），否则一个
@@ -725,21 +732,39 @@ pub fn collect_live_sessions(
             }
         }
         let mut kimi = HashMap::new();
-        let result = open_source(source).and_then(|conn| {
-            let Some(conn) = conn else { return Ok(None) };
+        let watched = !today && matches!(source, "codex" | "claude");
+        let path = watched.then(|| crate::request_logs::source_db_path(source).ok()).flatten();
+        let previous = cache.watches.remove(source);
+        let result = (|| -> Result<_, String> {
+            if let (Some(old), Some(path)) = (previous, path.as_deref()) {
+                if old.reusable(path, from, now) {
+                    if let Some(values) = cache.restore(source, now) {
+                        let groups = values.into_iter().map(|(id, v)| (id, Group::Cached(Box::new(v)))).collect();
+                        return Ok(Some((old.db, groups, Some(old.probe), old.earliest)));
+                    }
+                }
+            }
+            let file = path.as_deref().and_then(watch::identity);
+            let Some(conn) = open_source(source)? else { return Ok(None) };
+            let probe = file.and_then(|f| watch::Probe::start(&conn, f, from, now));
             let groups = session_groups(&conn, source, from, now, &mut kimi)?;
-            Ok(Some((conn, groups)))
-        });
-        let (conn, groups) = match result {
-            Ok(Some(pair)) if !pair.1.is_empty() => pair,
-            Ok(_) => continue,
+            // Rows arrive in descending timestamp order, before replay filtering.
+            let earliest = groups.values().filter_map(|g| g.last()).map(|r| r.started_at).min().unwrap_or(i64::MAX);
+            let groups = groups.into_iter().map(|(id, rows)| (id, Group::Rows(rows))).collect();
+            Ok(Some((conn, groups, probe, earliest)))
+        })();
+        let (conn, groups, probe, earliest): (_, HashMap<String, Group>, _, _) = match result {
+            Ok(Some(pair)) => pair,
+            Ok(None) => continue,
             Err(error) => {
                 eprintln!("[agenthud-session-inspect] 来源 {source} 会话查询失败，已跳过: {error}");
                 failed_sources.push(source.to_string());
                 continue;
             }
         };
-        let (mut titles, mut index) = if source == "codex" {
+        let count = groups.len();
+        if count == 0 && probe.is_none() { continue; }
+        let (mut titles, mut index) = if source == "codex" && count > 0 {
             let active = groups.keys().map(String::as_str).collect();
             let index = codex_metadata(&conn, &active, include_tasks).unwrap_or_else(|_| {
                 failed_sources.push(source.to_string());
@@ -752,35 +777,44 @@ pub fn collect_live_sessions(
         let start = sessions.len();
         let mut meta = metadata::Metadata::load(&conn, source, from, now);
         meta.kimi = kimi;
-        for (session_id, mut rows) in groups {
-            rows.sort_by_key(|row| row.started_at);
-            let mut limit = None;
-            let mut title = None;
-            if source == "codex" {
-                title = titles.remove(&session_id);
-                if let Some(meta) = index.contexts.remove(&session_id) {
-                    limit = meta.context_window;
-                    exclude_codex_replays(&mut rows, meta);
+        for (session_id, group) in groups {
+            let title = titles.remove(&session_id);
+            let context = index.contexts.remove(&session_id);
+            let limit = context.as_ref().and_then(|m| m.context_window);
+            let mut session = match group {
+                Group::Cached(value) => *value,
+                Group::Rows(mut rows) => {
+                    rows.sort_by_key(|row| row.started_at);
+                    if let Some(meta) = context {
+                        exclude_codex_replays(&mut rows, meta);
+                    }
+                    if rows.is_empty() {
+                        continue;
+                    }
+                    cache.get_or_compute(
+                        source, &session_id, rows, &meta.background, now,
+                        |rows| aggregate(
+                            source, &session_id, rows, &mut prices, fx, now, &meta.background,
+                            include_tasks, include_points,
+                        ),
+                    )
                 }
-            }
-            if rows.is_empty() {
-                continue;
-            }
-            let mut session = cache.get_or_compute(
-                source, &session_id, rows, &meta.background, now,
-                |rows| aggregate(
-                    source, &session_id, rows, &mut prices, fx, now, &meta.background,
-                    include_tasks, include_points,
-                ),
-            );
+            };
             let info = meta.info(source, &session_id, &session.model_id);
             session.title = title.or(info.title);
             session.project = session.project.or(info.project);
             session.context_limit = limit.or(info.limit);
             sessions.push(session);
         }
-        if include_tasks {
+        if include_tasks && sessions.len() > start {
             lineage::attach(&mut sessions[start..], &conn, source, index.paths);
+        }
+        if let (Some(probe), Some(path)) = (probe, path) {
+            if !failed_sources.iter().any(|s| s == source) && cache.complete(source, count)
+                && probe.valid(&conn, &path)
+            {
+                cache.watches.insert(source.to_owned(), watch::Watch { db: conn, probe, earliest });
+            }
         }
     }
     cache.finish(pricing.usd);
@@ -856,13 +890,15 @@ pub async fn get_live_sessions(
     include_points: Option<bool>,
     known_versions: Option<Vec<String>>,
 ) -> Result<SessionFeed, String> {
+    let scope = refresh::Scope {
+        hours: clamp_window(window_hours),
+        tasks: include_tasks.unwrap_or(false),
+        today: today.unwrap_or(false),
+        points: include_points.unwrap_or(true),
+    };
+    let feed = refresh::load(scope).await?;
     tauri::async_runtime::spawn_blocking(move || {
-        let feed = collect_live_sessions(
-            window_hours,
-            include_tasks.unwrap_or(false),
-            today.unwrap_or(false),
-            include_points.unwrap_or(true),
-        )?;
+        let feed = Arc::unwrap_or_clone(feed);
         match known_versions {
             Some(known) => feed.delta(known),
             None => Ok(feed),
