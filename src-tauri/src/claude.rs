@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use crate::db;
+use crate::log_import::{pending, run_import_files};
 use crate::pricing::config_dir;
 
 // ===== 路径定位 =====
@@ -1251,63 +1252,7 @@ pub fn import_incremental() -> Result<(), String> {
 /// 层级为 <项目目录>/<uuid>.jsonl 与 <项目目录>/<uuid>/subagents/<uuid>.jsonl，
 /// 防御性下钻 5 层。结果排序保证导入顺序稳定。
 fn collect_session_files(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            if depth > 0 {
-                collect_session_files(&path, depth - 1, out);
-            }
-        } else {
-            let name = entry.file_name();
-            if name.to_string_lossy().ends_with(".jsonl") {
-                out.push(path);
-            }
-        }
-    }
-}
-
-/// 导入驱动：每个文件一个事务（保持旧原子性边界——文件中途失败
-/// （读取/写入/磁盘异常）时该文件已写行整体回滚，下次从旧偏移重导，
-/// 续读的序号恢复始终基于干净数据，绝不产生序号漂移的孤儿行）。
-/// - import 闭包返回 Err 时本函数记日志并丢弃事务（drop 即回滚），
-/// 不阻断其他文件（对齐原有「单文件失败跳过」语义）；
-/// - commit 失败同样记日志继续（该文件随事务回滚，下次重试）；
-/// - prepared statement 复用不受影响：语句在 import_one_file 内按文件
-/// prepare，提交由本函数在语句析构后进行。
-/// 注：WAL + synchronous=NORMAL 下 commit 不再逐次 fsync，单文件事务的
-/// 提交开销已足够低，无需为此上移事务边界引入孤儿行风险。
-fn run_import_files<F>(
-    conn: &mut Connection,
-    files: &[PathBuf],
-    fail_log_prefix: &str,
-    import: F,
-) -> Result<(), String>
-where
-    F: Fn(&mut Transaction<'_>, &Path) -> Result<(), String>,
-{
-    for path in files {
-        let mut tx = conn
-            .transaction()
-            .map_err(|e| format!("开启导入事务失败: {e}"))?;
-        if let Err(e) = import(&mut tx, path) {
-            // 丢弃事务（循环体末尾 drop）→ 本文件已写行整体回滚
-            eprintln!(
-                "[agenthud-claude] {fail_log_prefix} {} 失败（已回滚，下次重试）: {e}",
-                path.display()
-            );
-            continue;
-        }
-        if let Err(e) = tx.commit() {
-            eprintln!(
-                "[agenthud-claude] 提交导入事务失败（{}，下次重试）: {e}",
-                path.display()
-            );
-        }
-    }
-    Ok(())
+    crate::log_import::collect(dir, depth, "", out);
 }
 
 /// 增量导入（不节流）：遍历 projects 目录，把每个会话文件新增部分解析入库。
@@ -1337,10 +1282,9 @@ pub fn import_incremental_force() -> Result<(), String> {
                     row.get::<_, i64>(2)?,
                 ))
             })
-            .map_err(|e| format!("读取导入进度失败: {e}"))?
-            .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("读取导入进度失败: {e}"))?;
-        for (p, off, sz) in rows {
+        for row in rows {
+            let (p, off, sz) = row.map_err(|e| format!("读取导入进度失败: {e}"))?;
             progress.insert(p, (off.max(0) as u64, sz.max(0) as u64));
         }
     }
@@ -1357,22 +1301,19 @@ pub fn import_incremental_force() -> Result<(), String> {
     let backfill_needed = timing_backfill_pending(&conn);
     let backfill_cutoff = now_ms_epoch() - TIMING_BACKFILL_WINDOW_MS;
 
-    run_import_files(&mut conn, &files, "导入", |tx, path| {
-        let key = path.to_string_lossy().to_string();
-        let known = if backfill_needed && file_modified_after(path, backfill_cutoff) {
-            None
-        } else {
-            progress.get(&key).copied()
-        };
-        import_one_file(tx, path, known)
-    })?;
+    let jobs = files.iter().filter_map(|path| {
+        let known = progress.get(path.to_string_lossy().as_ref()).copied();
+        pending(path, known, backfill_needed.then_some(backfill_cutoff))
+    });
+    run_import_files(&mut conn, jobs, rusqlite::TransactionBehavior::Deferred,
+        "[agenthud-claude] 导入", import_one_file)?;
 
     if backfill_needed {
         mark_timing_backfill_done(&mut conn);
     }
 
     // 存量行项目维度回填（节流 + 每批限量，幂等说明见函数注释）
-    if let Err(e) = backfill_project_keys_locked(&mut conn) {
+    if let Err(e) = backfill_project_keys_locked(&mut conn, Some(&files)) {
         eprintln!("[agenthud-claude] 项目维度回填失败（下次重试）: {e}");
     }
     Ok(())
@@ -1400,16 +1341,6 @@ fn mark_timing_backfill_done(conn: &mut Connection) {
     if let Err(e) = result {
         eprintln!("[agenthud-claude] 写入回填标记失败（下次导入会重放一遍）: {e}");
     }
-}
-
-/// 文件修改时间是否在 cutoff 之后（读不到元信息按否处理，保持原偏移续读）
-fn file_modified_after(path: &Path, cutoff_ms: i64) -> bool {
-    std::fs::metadata(path)
-        .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|mtime| mtime.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|age| age.as_millis() as i64 >= cutoff_ms)
-        .unwrap_or(false)
 }
 
 /// 上次项目维度回填时间（节流用）。
@@ -1443,7 +1374,7 @@ fn read_first_cwd(path: &Path, max_lines: usize) -> Option<String> {
 ///   NULL 行直接置为 UNKNOWN 哨兵，下一轮候选查询即排除，不会重复 IO；
 /// - UPDATE 带 `AND project_key IS NULL` 条件，与增量导入写入的值不冲突；
 /// - 30 秒节流 + 每批最多 500 个会话，量大时靠多轮调用分批消化。
-fn backfill_project_keys_locked(conn: &mut Connection) -> Result<usize, String> {
+fn backfill_project_keys_locked(conn: &mut Connection, scanned: Option<&[PathBuf]>) -> Result<usize, String> {
     {
         let mut last = LAST_PROJECT_BACKFILL_AT
             .get_or_init(|| Mutex::new(None))
@@ -1472,13 +1403,13 @@ fn backfill_project_keys_locked(conn: &mut Connection) -> Result<usize, String> 
 
     // session_id → 源文件映射（文件名主干即会话 uuid；目录已消失/文件被删
     // 的会话直接落 UNKNOWN 哨兵）
-    let dir = projects_dir_path();
-    let mut files = Vec::new();
-    if dir.is_dir() {
-        collect_session_files(&dir, 5, &mut files);
-    }
+    let mut fallback = Vec::new();
+    let files = scanned.unwrap_or_else(|| {
+        collect_session_files(&projects_dir_path(), 5, &mut fallback);
+        &fallback
+    });
     let mut by_session: HashMap<String, &Path> = HashMap::new();
-    for path in &files {
+    for path in files {
         by_session
             .entry(session_id_from_filename(path))
             .or_insert(path);
@@ -1526,7 +1457,7 @@ pub fn backfill_project_keys() -> Result<usize, String> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut conn = open_claude_db()?;
-    backfill_project_keys_locked(&mut conn)
+    backfill_project_keys_locked(&mut conn, None)
 }
 
 /// 解析单个会话文件的增量部分。known = 上次记录的 (offset, size)。

@@ -32,6 +32,7 @@ pub(crate) use login::{
 use crate::agent_quota_history;
 use crate::codex_quota_analysis::{account_scope, QuotaContext};
 use crate::db;
+use crate::log_import::{pending, run_import_files};
 use crate::pricing::config_dir;
 
 // ===== 路径定位 =====
@@ -1086,72 +1087,14 @@ pub fn import_incremental() -> Result<(), String> {
         }
         *last = Some(std::time::Instant::now());
     }
-    import_incremental_force()
+    import_sessions(false)
 }
 
 /// 递归收集 sessions 目录下所有 rollout-*.jsonl。
 /// 目录层级为 年/月/日 三层，逐层手动遍历（不引入额外依赖）；
 /// 每层同时收集匹配文件，兼容布局微调。结果排序保证导入顺序稳定。
 fn collect_session_files(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            // 最多下钻 3 层（年/月/日），防御异常深层嵌套
-            if depth > 0 {
-                collect_session_files(&path, depth - 1, out);
-            }
-        } else {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with("rollout-") && name.ends_with(".jsonl") {
-                out.push(path);
-            }
-        }
-    }
-}
-
-/// 导入驱动：每个文件一个事务（保持旧原子性边界——文件中途失败
-/// （读取/写入/磁盘异常）时该文件已写行整体回滚，下次从旧偏移重导，
-/// 续读的序号恢复始终基于干净数据，绝不产生序号漂移的孤儿行）。
-/// - import 闭包返回 Err 时本函数记日志并丢弃事务（drop 即回滚），
-/// 不阻断其他文件（对齐原有「单文件失败跳过」语义）；
-/// - commit 失败同样记日志继续（该文件随事务回滚，下次重试）；
-/// - prepared statement 复用不受影响：语句在 import_one_file 内按文件
-/// prepare，提交由本函数在语句析构后进行。
-/// 注：WAL + synchronous=NORMAL 下 commit 不再逐次 fsync，单文件事务的
-/// 提交开销已足够低，无需为此上移事务边界引入孤儿行风险。
-fn run_import_files<F>(
-    conn: &mut Connection,
-    files: &[PathBuf],
-    fail_log_prefix: &str,
-    import: F,
-) -> Result<(), String>
-where
-    F: Fn(&mut Transaction<'_>, &Path) -> Result<(), String>,
-{
-    for path in files {
-        let mut tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| format!("开启导入事务失败: {e}"))?;
-        if let Err(e) = import(&mut tx, path) {
-            // 丢弃事务（循环体末尾 drop）→ 本文件已写行整体回滚
-            eprintln!(
-                "[agenthud-codex] {fail_log_prefix} {} 失败（已回滚，下次重试）: {e}",
-                path.display()
-            );
-            continue;
-        }
-        if let Err(e) = tx.commit() {
-            eprintln!(
-                "[agenthud-codex] 提交导入事务失败（{}，下次重试）: {e}",
-                path.display()
-            );
-        }
-    }
-    Ok(())
+    crate::log_import::collect(dir, depth, "rollout-", out);
 }
 
 /// 增量导入（不节流）：遍历 sessions 目录，把每个 rollout 文件新增部分解析入库。
@@ -1164,6 +1107,44 @@ where
 ///   （run_import_files）。
 /// - 单文件失败（被占用/磁盘异常）只记日志跳过，不阻断其他文件。
 pub fn import_incremental_force() -> Result<(), String> {
+    import_sessions(true)
+}
+
+// 仅复用已成功扫描且无模型的结果。只缓存路径及元数据，文件变化或强制诊断时重查。
+#[derive(Default)]
+struct MissingModels {
+    files: HashMap<PathBuf, (u64, std::time::SystemTime, std::time::Instant)>,
+}
+
+impl MissingModels {
+    fn can_repair(&mut self, path: &Path, force: bool) -> bool {
+        let stamp = || {
+            let meta = path.metadata().ok()?;
+            Some((meta.len(), meta.modified().ok()?))
+        };
+        let before = stamp();
+        if !force && self.files.get(path).is_some_and(|&(size, modified, at)| {
+            before == Some((size, modified)) && at.elapsed() < std::time::Duration::from_secs(60)
+        }) {
+            return false;
+        }
+        self.files.remove(path);
+        let Ok(model) = latest_model_before_offset(path, u64::MAX) else {
+            return false;
+        };
+        if !model.is_empty() {
+            return true;
+        }
+        if let Some((size, modified)) = before {
+            if self.files.len() < 1024 && before == stamp() {
+                self.files.insert(path.to_owned(), (size, modified, std::time::Instant::now()));
+            }
+        }
+        false
+    }
+}
+
+fn import_sessions(force: bool) -> Result<(), String> {
     let _guard = import_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1192,10 +1173,9 @@ pub fn import_incremental_force() -> Result<(), String> {
                     row.get::<_, bool>(3)?,
                 ))
             })
-            .map_err(|e| format!("读取导入进度失败: {e}"))?
-            .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("读取导入进度失败: {e}"))?;
-        for (p, off, sz, quota_ready) in rows {
+        for row in rows {
+            let (p, off, sz, quota_ready) = row.map_err(|e| format!("读取导入进度失败: {e}"))?;
             progress.insert(p, (off.max(0) as u64, sz.max(0) as u64, quota_ready));
         }
     }
@@ -1215,19 +1195,19 @@ pub fn import_incremental_force() -> Result<(), String> {
     let backfill_cutoff = now_ms_epoch() - TIMING_BACKFILL_WINDOW_MS;
     let quota_cutoff = crate::codex_quota_analysis::training_cutoff(now_ms_epoch());
 
-    run_import_files(&mut conn, &files, "导入", |tx, path| {
-        let key = path.to_string_lossy().to_string();
-        let previous = progress.get(&key);
+    let jobs = files.iter().filter_map(|path| {
+        let previous = progress.get(path.to_string_lossy().as_ref()).copied();
         let quota_backfill = previous.is_some_and(|(_, _, ready)| !ready);
-        let known = if (backfill_needed && file_modified_after(path, backfill_cutoff))
-            || (quota_backfill && file_modified_after(path, quota_cutoff))
-        {
-            None
-        } else {
-            previous.map(|&(off, size, _)| (off, size))
+        let cutoff = match (backfill_needed, quota_backfill) {
+            (true, true) => Some(backfill_cutoff.min(quota_cutoff)),
+            (true, false) => Some(backfill_cutoff),
+            (false, true) => Some(quota_cutoff),
+            _ => None,
         };
-        import_one_file(tx, path, known)
-    })?;
+        pending(path, previous.map(|(off, size, _)| (off, size)), cutoff)
+    });
+    run_import_files(&mut conn, jobs, TransactionBehavior::Immediate,
+        "[agenthud-codex] 导入", import_one_file)?;
 
     if backfill_needed {
         mark_timing_backfill_done(&mut conn);
@@ -1247,22 +1227,23 @@ pub fn import_incremental_force() -> Result<(), String> {
             .map_err(|e| format!("查询待修复 Codex 会话失败: {e}"))?;
         sessions
     };
-    run_import_files(&mut conn, &files, "回填模型名", |tx, path| {
-        let session_id = session_id_from_filename(path);
-        if !blank_sessions.contains(&session_id) {
-            return Ok(());
-        }
-        let has_model = latest_model_before_offset(path, u64::MAX)
-            .map(|model| !model.is_empty())
-            .unwrap_or(false);
-        if !has_model {
-            return Ok(());
-        }
-        import_one_file(tx, path, None)
-    })?;
+    static MISSING: OnceLock<Mutex<MissingModels>> = OnceLock::new();
+    if !blank_sessions.is_empty() {
+        let mut missing = MISSING.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        missing.files.retain(|_, (_, _, at)| at.elapsed() < std::time::Duration::from_secs(60));
+        let jobs = files.iter().filter_map(|path| {
+            if blank_sessions.contains(&session_id_from_filename(path)) && missing.can_repair(path, force) {
+                Some((path.as_path(), None))
+            } else {
+                None
+            }
+        });
+        run_import_files(&mut conn, jobs, TransactionBehavior::Immediate,
+            "[agenthud-codex] 回填模型名", import_one_file)?;
+    }
 
     // 存量会话的项目维度回填（节流 + 每批限量，幂等说明见函数注释）
-    if let Err(e) = backfill_session_meta_locked(&mut conn) {
+    if let Err(e) = backfill_session_meta_locked(&mut conn, Some(&files)) {
         eprintln!("[agenthud-codex] 会话项目维度回填失败（下次重试）: {e}");
     }
     Ok(())
@@ -1298,16 +1279,6 @@ fn mark_timing_backfill_done(conn: &mut Connection) {
     }
 }
 
-/// 文件修改时间是否在 cutoff 之后（读不到元信息按否处理，保持原偏移续读）
-fn file_modified_after(path: &Path, cutoff_ms: i64) -> bool {
-    std::fs::metadata(path)
-        .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|mtime| mtime.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|age| age.as_millis() as i64 >= cutoff_ms)
-        .unwrap_or(false)
-}
-
 /// 上次会话项目维度回填时间（节流用）。
 static LAST_SESSION_META_BACKFILL_AT: OnceLock<Mutex<Option<std::time::Instant>>> = OnceLock::new();
 
@@ -1322,7 +1293,7 @@ static LAST_SESSION_META_BACKFILL_AT: OnceLock<Mutex<Option<std::time::Instant>>
 ///   重复执行不会覆盖已回填的值；
 /// - 30 秒节流 + 每批最多 500 个会话：前端 30s 轮询不会放大成持续文件 IO，
 ///   量大时靠多轮调用分批消化，避免卡 UI。
-fn backfill_session_meta_locked(conn: &mut Connection) -> Result<usize, String> {
+fn backfill_session_meta_locked(conn: &mut Connection, scanned: Option<&[PathBuf]>) -> Result<usize, String> {
     {
         let mut last = LAST_SESSION_META_BACKFILL_AT
             .get_or_init(|| Mutex::new(None))
@@ -1356,13 +1327,13 @@ fn backfill_session_meta_locked(conn: &mut Connection) -> Result<usize, String> 
     }
 
     // session_id → 源文件映射（目录已消失/文件被删的会话落 NULL 哨兵）
-    let dir = sessions_dir_path();
-    let mut files = Vec::new();
-    if dir.is_dir() {
-        collect_session_files(&dir, 3, &mut files);
-    }
+    let mut fallback = Vec::new();
+    let files = scanned.unwrap_or_else(|| {
+        collect_session_files(&sessions_dir_path(), 3, &mut fallback);
+        &fallback
+    });
     let mut by_session: HashMap<String, &Path> = HashMap::new();
-    for path in &files {
+    for path in files {
         by_session.entry(session_id_from_filename(path)).or_insert(path);
     }
 
@@ -1387,7 +1358,7 @@ pub fn backfill_session_meta() -> Result<usize, String> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut conn = open_codex_db()?;
-    backfill_session_meta_locked(&mut conn)
+    backfill_session_meta_locked(&mut conn, None)
 }
 
 /// 解析单个 rollout 文件的增量部分。known = 上次记录的 (offset, size)。
@@ -3467,6 +3438,23 @@ mod tests {
         assert_eq!(found.sessions[0].session_id, "s-x");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn missing_model_cache_invalidates_on_append_and_failed_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("rollout-test.jsonl");
+        let mut missing = MissingModels::default();
+        assert!(!missing.can_repair(&file, false));
+        assert!(missing.files.is_empty());
+        std::fs::write(&file, "{}\n").unwrap();
+        assert!(!missing.can_repair(&file, false));
+        let at = missing.files[&file].2;
+        assert!(!missing.can_repair(&file, false));
+        assert_eq!(missing.files[&file].2, at);
+        std::fs::write(&file, r#"{"timestamp":"2026-08-16T05:55:58.500Z","type":"turn_context","payload":{"model":"gpt-5.1-codex"}}"#).unwrap();
+        assert!(missing.can_repair(&file, false));
+        assert!(missing.files.is_empty());
     }
 
     /// 导入把 token_count 行落库并按 turn_context 归因模型；

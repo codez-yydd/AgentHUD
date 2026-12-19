@@ -30,6 +30,7 @@ mod island;
 // 与 main_window 同源（懒创建、关闭=隐藏），见模块 doc
 mod island_settings_window;
 mod kimi;
+mod log_import;
 mod login_cache;
 mod kimi_oauth;
 mod local_agents;
