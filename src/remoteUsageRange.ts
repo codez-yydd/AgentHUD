@@ -91,3 +91,30 @@ export async function loadSynchronizedUsageBuckets(
     },
   };
 }
+
+/** Share only complete source results. Pending sources are distinct from failures.
+ * Readers handle per-source errors, so a failed source never blocks its peers. */
+export async function collectRemoteSources<K extends string, V>(
+  ids: readonly K[],
+  read: (id: K) => Promise<V>,
+  isCurrent: () => boolean,
+  preview?: (completed: ReadonlyMap<K, V>, pending: K[]) => void,
+): Promise<ReadonlyMap<K, V>> {
+  const results = new Map<K, V>();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.all(ids.map(async id => {
+      const value = await read(id);
+      results.set(id, value);
+      if (!preview || !isCurrent() || timer !== undefined || results.size === ids.length) return;
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (!isCurrent() || results.size === ids.length) return;
+        preview(new Map(results), ids.filter(key => !results.has(key)));
+      }, 120);
+    }));
+    return results;
+  } finally {
+    clearTimeout(timer);
+  }
+}

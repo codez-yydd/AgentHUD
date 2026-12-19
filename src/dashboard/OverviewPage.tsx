@@ -451,6 +451,11 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
           {t("common.loadingUsage", { name: data.pendingLocal.map(agentLabel).join(" · ") })}
         </div>
       )}
+      {effectiveScope === "all" && !!data?.pendingRemote?.length && !hardError && (
+        <div className="db-hintbar" role="status">
+          {t("common.loadingUsage", { name: data.pendingRemote.map(agentLabel).join(" · ") })}
+        </div>
+      )}
       {data?.cursorIncomplete && !hardError && (
         <AlertBanner type="warning">{t("cursor.eventsIncomplete")}</AlertBanner>
       )}
@@ -512,7 +517,7 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
             }
           />
         )
-      ) : isEmpty && loading ? (
+      ) : isEmpty && (loading || (effectiveScope === "all" && !!data?.pendingRemote?.length)) ? (
         <OverviewSkeleton />
       ) : isEmpty ? (
         <EmptyState

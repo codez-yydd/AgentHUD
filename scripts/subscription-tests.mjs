@@ -1398,6 +1398,7 @@ try {
   const api = await server.ssrLoadModule("/src/api.ts");
   const requests = new Map();
   const remoteCalls = [];
+  let delayedCloud;
   let delayedClaude;
   let auditDevice;
   const cli = ["codex", "claude", "kimi"];
@@ -1456,6 +1457,7 @@ try {
       if (command === "get_cursor_usage" || command === "get_cursor_usage_events") return partial;
       if (command === "get_combined_usage") {
         remoteCalls.push(args);
+        if (args.source === "claude" && delayedCloud) await delayedCloud;
         return {
           pending_incomplete: false,
           chunks: args.windows.map(([from_ms, to_ms]) => ({
@@ -1565,6 +1567,43 @@ try {
       if (scenario === "ok") assert.equal(final.merged.get("12-14").total, initial + 73);
       if (scenario === "failed") assert.ok(final.failures.includes("Claude"));
       if (scenario === "refresh") assert.equal(frames.length, 1);
+    }
+    // Pending cloud sources remain distinct from failures and complete empty days.
+    for (const mode of ["slow", "fail", "cancel", "refresh"]) {
+      let finish, fail;
+      delayedCloud = new Promise((resolve, reject) => { finish = resolve; fail = reject; });
+      const frames = [];
+      let current = true;
+      remoteCalls.length = 0;
+      const done = loadOverview(Promise.resolve(syncConfig), frame => frames.push(frame),
+        mode !== "refresh", new Set(), undefined, undefined, undefined, () => current);
+      await new Promise(resolve => setImmediate(resolve));
+      if (mode === "cancel") current = false;
+      await new Promise(resolve => setTimeout(resolve, 190));
+      assert.equal(remoteCalls.length, 7);
+      const partial = frames.find(frame => frame.data.pendingRemote);
+      if (mode === "cancel" || mode === "refresh") {
+        assert.equal(partial, undefined);
+      } else {
+        assert.ok(partial.partial);
+        assert.deepEqual(partial.data.pendingRemote, ["claude"]);
+        assert.equal(partial.data.remoteDegraded, false);
+        assert.ok(partial.data.remotePerAgent.some(row => row.id === "codex"));
+        assert.ok(!partial.data.remotePerAgent.some(row => row.id === "claude"));
+        assert.equal(overviewLedger(partial.data).pendingRemote, undefined);
+      }
+      if (mode === "fail") fail(Error("unavailable"));
+      else finish();
+      await done;
+      delayedCloud = undefined;
+      const final = frames.filter(frame => !frame.partial);
+      assert.equal(final.length, current ? 1 : 0);
+      if (!current) continue;
+      assert.equal(final[0].data.pendingRemote, undefined);
+      assert.equal(final[0].data.remoteDegraded, mode === "fail");
+      assert.deepEqual(final[0].data.failedRemoteAgents, mode === "fail" ? ["claude"] : []);
+      if (partial) assert.deepEqual(partial.data.pendingRemote, ["claude"]);
+      if (mode === "refresh") assert.equal(frames.length, 1);
     }
     // A slow quota scan must not gate the first local numbers or cloud requests.
     for (const cancel of [false, true]) {

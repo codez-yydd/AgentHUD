@@ -58,7 +58,7 @@ import {
   modelCost,
   remoteToStats,
 } from "./merge";
-import { loadSynchronizedUsageBuckets } from "./remoteUsageRange";
+import { collectRemoteSources, loadSynchronizedUsageBuckets } from "./remoteUsageRange";
 import { overviewRemoteStart } from "./dashboard/overview/model";
 import { BrandIcon, type BrandIconName } from "./BrandIcon";
 import {
@@ -1186,7 +1186,7 @@ export function ReportContent({
   const includeModelTable = showModelTable ?? showRangePicker;
   const [completeReport, setReport] = useState<ReportData | null>(null);
   const [previewFrame, setPreviewFrame] = useState<{
-    reqId: number; data: ReportData; pending: ReportAgentSourceId[];
+    reqId: number; data: ReportData; pending: ReportAgentSourceId[]; remote?: boolean;
   } | null>(null);
   // 分项加载状态：本地命令 / 远端同步分别提示（慢在哪个环节可见）
   const [localLoading, setLocalLoading] = useState(true);
@@ -1226,11 +1226,13 @@ export function ReportContent({
   const loadReqId = useRef(0);
   const hasReport = useRef(false);
   hasReport.current = completeReport !== null;
-  const preview = !completeReport && localLoading && previewFrame?.reqId === loadReqId.current
-    ? previewFrame : null;
+  const preview = previewFrame?.reqId === loadReqId.current &&
+    (previewFrame.remote ? syncing : !completeReport && localLoading) ? previewFrame : null;
   // Keep an existing source filter while its import is still outstanding.
-  const report = completeReport ?? (agentScope !== "all" && preview?.pending.includes(agentScope)
-    ? null : preview?.data ?? null);
+  const report = preview
+    ? (agentScope !== "all" && preview.pending.includes(agentScope)) || !preview.data.agents.length
+      ? null : preview.data
+    : completeReport;
   const displayedFilterRef = useRef(deviceFilter);
   const syncIdentityRef = useRef<string | null | undefined>(undefined);
   const deviceListIdentityRef = useRef<string | null | undefined>(undefined);
@@ -1600,19 +1602,8 @@ export function ReportContent({
       // all-device query scans for records that still need to be uploaded.
       if (plan.useRemote && requestedFilter === "all" && !(await localTask)) return null;
       if (reqId !== loadReqId.current) return null;
-      const remotePromise = plan.useRemote && !deviceUnavailable
-        ? Promise.all([
-            remoteUsageFor("zai"),
-            remoteUsageFor("codex"),
-            remoteUsageFor("claude"),
-            remoteUsageFor("kimi"),
-            remoteUsageFor("dsh"),
-            remoteUsageFor("opencodego"),
-            remoteUsageFor("minimax"),
-          ] as const)
-        : null;
       const degraded = plan.degraded || (!config && requestedFilter === "all");
-      return { plan, remotePromise, deviceUnavailable, degraded };
+      return { plan, remoteUsageFor, deviceUnavailable, degraded };
     })();
 
     try {
@@ -1641,9 +1632,33 @@ export function ReportContent({
         return;
       }
       setSyncing(true);
-      const [rz, rc, rcl, rk, rd, ro, rm] = await (configOutcome.remotePromise ??
-        Promise.resolve([null, null, null, null, null, null, null] as const));
-      if (reqId !== loadReqId.current) return;
+      const ids = ["zai", "codex", "claude", "kimi", "dsh", "opencodego", "minimax"] as const;
+      const read = configOutcome.remoteUsageFor;
+      type Rows = ReadonlyMap<typeof ids[number], Awaited<ReturnType<typeof read>>>;
+      const assemble = (rows: Rows) => assembleReport({
+        fromMs, toMs, bucket, pricing, t,
+        local: localOutcome.localResults,
+        remoteIncludesLocal: requestedFilter === "all",
+        remote: {
+          zai: rows.get("zai")?.usage ?? null,
+          codex: rows.get("codex")?.usage ?? null,
+          claude: rows.get("claude")?.usage ?? null,
+          kimi: rows.get("kimi")?.usage ?? null,
+          dsh: rows.get("dsh")?.usage ?? null,
+          opencodego: rows.get("opencodego")?.usage ?? null,
+          minimax: rows.get("minimax")?.usage ?? null,
+        },
+      });
+      const current = () => reqId === loadReqId.current;
+      const rows = await collectRemoteSources(ids, read, current, (completed, pending) => {
+        // Never replace a previous device report with a partial refresh.
+        if (!localPublished && hasReport.current) return;
+        if (![...completed.values()].some(Boolean)) return;
+        const { data } = assemble(completed);
+        setPreviewFrame({ reqId, data, pending, remote: true });
+      });
+      if (!current()) return;
+      const [rz, rc, rcl, rk, rd, ro, rm] = ids.map(id => rows.get(id) ?? null);
       const remoteResults = [rz, rc, rcl, rk, rd, ro, rm];
       if (!wantLocal && remoteResults.every((result) => result == null)) {
         setReport(null);
@@ -1652,24 +1667,7 @@ export function ReportContent({
         return;
       }
       setRemoteDegraded(remoteResults.some((result) => !result || result.degraded));
-      const built = assembleReport({
-        fromMs,
-        toMs,
-        bucket,
-        pricing,
-        t,
-        local: localOutcome.localResults,
-        remoteIncludesLocal: requestedFilter === "all",
-        remote: {
-          zai: rz?.usage ?? null,
-          codex: rc?.usage ?? null,
-          claude: rcl?.usage ?? null,
-          kimi: rk?.usage ?? null,
-          dsh: rd?.usage ?? null,
-          opencodego: ro?.usage ?? null,
-          minimax: rm?.usage ?? null,
-        },
-      });
+      const built = assemble(rows);
       const evidenceRow = (result: typeof rz): EvidenceRow | null => result && ({
         ...result.evidence,
         combined: { tokens: result.usage.overall.total_tokens, requests: result.usage.overall.requests },
@@ -1693,6 +1691,7 @@ export function ReportContent({
       }
     } finally {
       if (reqId === loadReqId.current) {
+        setPreviewFrame(null);
         setSyncing(false);
         setLocalLoading(false);
       }
@@ -2337,8 +2336,8 @@ export function ReportContent({
 
   // 导出 Markdown（useMemo：不随无关渲染重复生成全文；当前已加载范围）
   const markdown = useMemo(
-    () => preview ? "" : buildMarkdown(scopedReport, currency, pricing, t, locale),
-    [preview, scopedReport, currency, pricing, t, locale]
+    () => localLoading || syncing ? "" : buildMarkdown(scopedReport, currency, pricing, t, locale),
+    [localLoading, syncing, scopedReport, currency, pricing, t, locale]
   );
   // 文件名拼入实际数据范围（以已加载 report 为准；加载中退当前所选范围）
   const rangeFromMs = report?.from_ms ?? resolvedReportRange.fromMs;
@@ -2502,7 +2501,7 @@ export function ReportContent({
             )}
             <button
               onClick={() => setShareOpen(true)}
-              disabled={!report || localLoading}
+              disabled={!report || localLoading || syncing}
               className="toolbar-btn"
               title={t("share.button")}
               aria-label={t("share.button")}
@@ -2593,10 +2592,11 @@ export function ReportContent({
               {localLoading && <span role="status">{preview
                 ? t("common.loadingUsage", { name: preview.pending.map(id => REPORT_SOURCE_REGISTRY[id].label).join(" · ") })
                 : t("report.loadingLocal")}</span>}
-              {syncing && !preview && (
+              {syncing && !localLoading && (
                 <span className="flex items-center gap-1">
                   <span className="inline-block w-1 h-1 rounded-full bg-sky-500 animate-pulse" />
                   {t("report.loadingRemote")}
+                  {preview?.remote && <span role="status">{preview.pending.map(id => REPORT_SOURCE_REGISTRY[id].label).join(" · ")}</span>}
                 </span>
               )}
             </div>
@@ -3004,8 +3004,8 @@ export function ReportContent({
         <div className="mt-2 pt-2 border-t border-slate-900/8 flex items-center justify-between gap-2 text-[10px]">
           <span className="report-footer-text truncate">{doneFlash || filename}</span>
           <div className="flex gap-1.5 shrink-0">
-            <BtnSecondary onClick={handleCopy} disabled={!report || localLoading}>{t("report.copy")}</BtnSecondary>
-            <BtnPrimary onClick={handleSave} disabled={!report || localLoading}>{t("common.save")}</BtnPrimary>
+            <BtnSecondary onClick={handleCopy} disabled={!report || localLoading || syncing}>{t("report.copy")}</BtnSecondary>
+            <BtnPrimary onClick={handleSave} disabled={!report || localLoading || syncing}>{t("common.save")}</BtnPrimary>
           </div>
         </div>
       </PageBody>

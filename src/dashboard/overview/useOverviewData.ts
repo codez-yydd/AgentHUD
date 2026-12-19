@@ -110,7 +110,7 @@ import {
   type OverviewScope,
   type UsageAgentId,
 } from "./model";
-import { loadSynchronizedUsage } from "../../remoteUsageRange";
+import { collectRemoteSources, loadSynchronizedUsage } from "../../remoteUsageRange";
 
 /** 日桶粒度（趋势/热力图/指标卡共用；不随范围切换，避免重复取数） */
 const TREND_BUCKET: TrendBucket = "day";
@@ -196,6 +196,7 @@ export function overviewLedger(data: OverviewRaw): OverviewRaw {
     ...data,
     perAgent,
     remotePerAgent: [],
+    pendingRemote: undefined,
     failedRemoteAgents: [],
     merged: mergeDayMaps(perAgent.map(row => row.days)),
     cursorByModelByDay: new Map(),
@@ -304,6 +305,7 @@ export interface OverviewRaw {
   remotePerAgent: AgentDays[];
   usageToMs?: number;
   pendingLocal?: UsageAgentId[];
+  pendingRemote?: UsageAgentId[];
   failedRemoteAgents?: UsageAgentId[];
   /** 各 Agent 的当前额度剩余（取不到则无键；额度不合并远端） */
   quotas: Map<UsageAgentId, QuotaInfo>;
@@ -772,47 +774,46 @@ export async function loadOverview(
     }
     if (!config) return;
     const deviceId = config.device_id;
-    const remoteResults = await Promise.all(
-      USAGE_AGENT_IDS.map(async (id) => ({
-        id,
-        ...(await settle(() =>
-          loadRemoteAgentDays(
-            id,
-            remoteStartMs,
-            toMs,
-            deviceId,
-            pricing,
-            fxRate,
-            usageKeySet,
-            isCurrent,
-          )
-        )),
-      }))
-    );
+    const ids = USAGE_AGENT_IDS.filter(id => remoteSourceOf(id));
+    const read = (id: UsageAgentId) => settle(() => loadRemoteAgentDays(
+      id, remoteStartMs, toMs, deviceId, pricing, fxRate, usageKeySet, isCurrent,
+    ));
+    const apply = (results: ReadonlyMap<UsageAgentId, Awaited<ReturnType<typeof read>>>) => {
+      // 远端结果：只有真正带来数据的 Agent 才登记（远端无该来源数据时不算失败，
+      // Cursor 未登记远端来源直接跳过）；任一源请求失败即置 remoteDegraded
+      const remotePerAgent: AgentDays[] = [];
+      const failed: UsageAgentId[] = [];
+      let remoteDegraded = false;
+      for (const id of ids) {
+        const row = results.get(id);
+        if (!row) continue;
+        const { value, error } = row;
+        if (value == null) {
+          // 请求失败（error 有值）→ 降级弱提示；未登记远端来源的 Agent（Cursor）
+          // 返回 null 且无错误，不是失败
+          if (error) { remoteDegraded = true; failed.push(id); }
+          continue;
+        }
+        remoteDegraded ||= value.degraded;
+        if (value.days.size > 0) remotePerAgent.push({
+          id, days: value.days, pendingDays: value.pendingDays, pendingIncomplete: value.degraded,
+          lastSyncAt: value.lastSyncAt,
+        });
+      }
+      remotePerAgent.sort((a, b) => orderOf(a.id) - orderOf(b.id));
+      state.failedRemoteAgents = failed;
+      state.remotePerAgent = remotePerAgent;
+      state.remoteDegraded = remoteDegraded;
+    };
+    const results = await collectRemoteSources(ids, read, isCurrent, eager ? (rows, pending) => {
+      apply(rows);
+      state.pendingRemote = pending;
+      publish({ data: { ...state }, fatalError: null, partial: true });
+    } : undefined);
     remoteDone = true;
     if (!isCurrent()) return;
-    // 远端结果：只有真正带来数据的 Agent 才登记（远端无该来源数据时不算失败，
-    // Cursor 未登记远端来源直接跳过）；任一源请求失败即置 remoteDegraded
-    const remotePerAgent: AgentDays[] = [];
-    const failed: UsageAgentId[] = [];
-    let remoteDegraded = false;
-    for (const { id, value, error } of remoteResults) {
-      if (value == null) {
-        // 请求失败（error 有值）→ 降级弱提示；未登记远端来源的 Agent（Cursor）
-        // 返回 null 且无错误，不是失败
-        if (error) { remoteDegraded = true; failed.push(id); }
-        continue;
-      }
-      remoteDegraded ||= value.degraded;
-      if (value.days.size > 0) remotePerAgent.push({
-        id, days: value.days, pendingDays: value.pendingDays, pendingIncomplete: value.degraded,
-        lastSyncAt: value.lastSyncAt,
-      });
-    }
-    remotePerAgent.sort((a, b) => orderOf(a.id) - orderOf(b.id));
-    state.failedRemoteAgents = failed;
-    state.remotePerAgent = remotePerAgent;
-    state.remoteDegraded = remoteDegraded;
+    state.pendingRemote = undefined;
+    apply(results);
   })();
 
   const remoteComplete = remoteTask.catch(() => { state.remoteDegraded = true; });
