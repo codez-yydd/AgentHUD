@@ -1341,7 +1341,7 @@ pub(crate) fn collect_usage_overview(
     if !sources.is_empty() {
         refresh_log_sources(sources);
     }
-    let pricing = crate::load_pricing().unwrap_or_default();
+    let pricing = crate::pricing::shared_pricing().unwrap_or_default();
     let fx = crate::load_fx_rate();
     let mut totals: Vec<(&'static str, SourceTotals)> = Vec::new();
     let mut trend: BTreeMap<String, UsageTrendBucket> = BTreeMap::new();
@@ -2925,7 +2925,7 @@ pub fn collect_model_usage(
     const MAX_GROUP_ROWS: usize = 200;
 
     let device = device.map(str::trim).filter(|id| !id.is_empty());
-    let pricing = crate::load_pricing().unwrap_or_default();
+    let pricing = crate::pricing::shared_pricing().unwrap_or_default();
     let fx = crate::load_fx_rate();
     let Some(bucket_expr) = trend_bucket_expr(bucket) else {
         return ModelUsageOverview {
@@ -4780,7 +4780,7 @@ pub fn collect_request_logs(
     // 花费：当前页逐行、汇总按模型分组，都走 cost_for 口径（无价格模型按 0）；
     // 人民币 = 美元 × 当前汇率。远端行用同一份本机价格表折算（远端汇总的
     // by_model 已在 merge_summaries 里逐组折算）
-    let pricing = crate::load_pricing().unwrap_or_default();
+    let pricing = crate::pricing::shared_pricing().unwrap_or_default();
     let fx = crate::load_fx_rate();
     for row in &mut rows {
         row.cost_usd = crate::cost_for_source(row, &pricing.usd, &row.source);
@@ -4908,7 +4908,7 @@ pub async fn get_task_request_log(
         let detail = query_task_request_log(&conn, &source, row_id, started_at, &session_id)
             .map_err(|e| format!("读取任务请求日志失败: {e}"))?;
         Ok(detail.map(|mut row| {
-            let pricing = crate::load_pricing().unwrap_or_default();
+            let pricing = crate::pricing::shared_pricing().unwrap_or_default();
             row.cost_usd = crate::cost_for_source(&row, &pricing.usd, &row.source);
             row.cost_cny = row.cost_usd * crate::load_fx_rate();
             row

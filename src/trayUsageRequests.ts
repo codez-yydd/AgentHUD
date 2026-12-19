@@ -16,3 +16,31 @@ export function trayUsageRequests<T>() {
     },
   };
 }
+
+// Keep a small number of range/device combinations while switching tabs.
+// A quick reopen can reuse only today's fresh selection until the forced read returns.
+export function trayUsageCache<T>(limit = 8) {
+  const entries = new Map<string, { data: T; at: number }>();
+  return {
+    get(key: string) {
+      const entry = entries.get(key);
+      if (entry) {
+        entries.delete(key);
+        entries.set(key, entry);
+      }
+      return entry;
+    },
+    set(key: string, entry: { data: T; at: number }) {
+      entries.delete(key);
+      entries.set(key, entry);
+      if (entries.size > limit) entries.delete(entries.keys().next().value!);
+    },
+    delete: (key: string) => entries.delete(key),
+    clear: () => entries.clear(),
+    pause(key: string, now: number, ttl: number) {
+      const entry = entries.get(key);
+      entries.clear();
+      if (entry && now >= entry.at && now - entry.at < ttl) entries.set(key, entry);
+    },
+  };
+}

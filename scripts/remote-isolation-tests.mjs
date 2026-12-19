@@ -333,7 +333,22 @@ try {
 
   {
     // Coalesce only while pending, within one tray opening and identity.
-    const { trayUsageRequests } = await server.ssrLoadModule("/src/trayUsageRequests.ts");
+    const { trayUsageRequests, trayUsageCache } = await server.ssrLoadModule("/src/trayUsageRequests.ts");
+    const cache = trayUsageCache(2);
+    const entry = { data: "value", at: 100 };
+    cache.set("today:all", entry);
+    cache.set("week:all", entry);
+    assert.equal(cache.get("today:all"), entry);
+    cache.set("month:all", entry);
+    assert.equal(cache.get("week:all"), undefined);
+    cache.pause("today:all", 105, 10);
+    assert.equal(cache.get("month:all"), undefined);
+    assert.equal(cache.get("today:all"), entry);
+    cache.pause("today:all", 110, 10);
+    assert.equal(cache.get("today:all"), undefined);
+    cache.set("today:all", entry);
+    cache.pause("today:local", 105, 10);
+    assert.equal(cache.get("today:all"), undefined);
     const pending = trayUsageRequests();
     const finishes = [];
     const begin = key => pending.run(key, () => new Promise(resolve => finishes.push(resolve)));

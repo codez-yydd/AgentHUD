@@ -298,8 +298,8 @@ fn merge_model_lists(lists: Vec<Vec<db::ModelInfo>>) -> Vec<db::ModelInfo> {
 
 /// get_pricing：读取价格配置
 #[tauri::command]
-fn get_pricing() -> Result<PricingConfig, String> {
-    load_pricing()
+fn get_pricing() -> Result<std::sync::Arc<PricingConfig>, String> {
+    pricing::shared_pricing()
 }
 
 /// set_pricing：保存价格配置
@@ -1470,7 +1470,7 @@ async fn get_codex_usage(req: CliUsageRequest) -> Result<CodexSnapshot, String> 
         } else {
             codex::query_trend_and_modes(req.from_ms, req.to_ms, &req.bucket, req.with_modes)?
         };
-        let pricing = load_pricing().unwrap_or_default();
+        let pricing = pricing::shared_pricing().unwrap_or_default();
         let (login, rate_limits) = live
             .map(|(login, handle)| (login, handle.join().unwrap_or_default()))
             .unwrap_or_default();
@@ -1594,7 +1594,7 @@ async fn get_claude_usage(req: CliUsageRequest) -> Result<ClaudeSnapshot, String
         } else {
             claude::query_trend(req.from_ms, req.to_ms, &req.bucket)?
         };
-        let pricing = load_pricing().unwrap_or_default();
+        let pricing = pricing::shared_pricing().unwrap_or_default();
         let (rate_limits, rate_limits_error) = match finish_live() {
             Ok((live, _)) => (live, None),
             Err(f) => (None, f.user_message()),
@@ -1709,7 +1709,7 @@ async fn get_kimi_usage(req: CliUsageRequest) -> Result<KimiSnapshot, String> {
         } else {
             kimi::query_trend(req.from_ms, req.to_ms, &req.bucket)?
         };
-        let pricing = load_pricing().unwrap_or_default();
+        let pricing = pricing::shared_pricing().unwrap_or_default();
         let live_rate_limits = match live_handle {
             Some(handle) => handle.join().unwrap_or_else(|_| Err("实时额度线程异常退出".into())),
             None => Ok((None, false)),
@@ -1777,7 +1777,7 @@ async fn get_dsh_usage(req: DshUsageRequest) -> Result<DshSnapshot, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let stats = dsh::query_stats(req.from_ms, req.to_ms)?;
         let buckets = dsh::query_trend(req.from_ms, req.to_ms, &req.bucket)?;
-        let pricing = load_pricing().unwrap_or_default();
+        let pricing = pricing::shared_pricing().unwrap_or_default();
 
         // 花费计算与 get_claude_usage 同款：桶内按模型聚合后用 cost_for 求和。
         // 只存美元价：人民币花费 = 美元花费 × 当前汇率（实时折算）。
@@ -1875,7 +1875,7 @@ async fn get_gemini_usage(req: LocalUsageRequest) -> Result<LocalUsageSnapshot, 
 }
 
 fn local_usage_snapshot(stats: db::Stats, buckets: Vec<db::TrendBucketRaw>) -> LocalUsageSnapshot {
-    let pricing = load_pricing().unwrap_or_default();
+    let pricing = pricing::shared_pricing().unwrap_or_default();
 
     let fx = load_fx_rate();
     let trend = buckets
@@ -1941,7 +1941,7 @@ async fn get_minimaxcode_usage(req: MinimaxcodeUsageRequest) -> Result<Minimaxco
     tauri::async_runtime::spawn_blocking(move || {
         let stats = minimaxcode::query_stats(req.from_ms, req.to_ms)?;
         let buckets = minimaxcode::query_trend(req.from_ms, req.to_ms, &req.bucket)?;
-        let pricing = load_pricing().unwrap_or_default();
+        let pricing = pricing::shared_pricing().unwrap_or_default();
 
         let fx = load_fx_rate();
         let trend = buckets
@@ -2172,7 +2172,7 @@ struct ModelCost {
 async fn compute_cost(req: StatsRequest) -> Result<CostResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let stats = db::query_stats(req.from_ms, req.to_ms)?;
-        let pricing = load_pricing().unwrap_or_default();
+        let pricing = pricing::shared_pricing().unwrap_or_default();
         // 只存美元价：人民币花费 = 美元花费 × 当前汇率（实时折算）
         let fx = load_fx_rate();
 
@@ -2772,7 +2772,7 @@ fn bucket_models(
 async fn get_trend(req: TrendRequest) -> Result<Vec<TrendBucket>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let buckets = db::query_trend(req.from_ms, req.to_ms, &req.bucket)?;
-        let pricing = load_pricing().unwrap_or_default();
+        let pricing = pricing::shared_pricing().unwrap_or_default();
         // 只存美元价：人民币花费 = 美元花费 × 当前汇率（实时折算）
         let fx = load_fx_rate();
 
@@ -2819,7 +2819,7 @@ async fn get_report_cache_comparison(
     req: ReportCacheComparisonRequest,
 ) -> Result<crate::request_logs::CacheHitComparison, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let pricing = load_pricing().unwrap_or_default().usd;
+        let pricing = pricing::shared_pricing().unwrap_or_default();
         let fx_rate = load_fx_rate();
         crate::request_logs::collect_cache_hit_comparison(
             req.from_ms,
@@ -2827,7 +2827,7 @@ async fn get_report_cache_comparison(
             req.prev_from_ms,
             req.prev_to_ms,
             &req.sources,
-            &pricing,
+            &pricing.usd,
             fx_rate,
         )
     })
@@ -3017,7 +3017,7 @@ fn collect_today_usage() -> (crate::today_usage::TodayUsageCollected, i64, f64) 
     let synced = combined_usage::tray_usage(&[(today_start, now_ms)], None)
         .ok()
         .flatten();
-    let pricing = load_pricing().unwrap_or_default();
+    let pricing = pricing::shared_pricing().unwrap_or_default();
     // 货币偏好决定面板 / 灵动岛显示 ¥ 还是 $；人民币花费 = 美元花费 × 当前汇率
     let is_usd = pricing::load_currency() == "usd";
     let fx = load_fx_rate();

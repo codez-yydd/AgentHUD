@@ -33,7 +33,7 @@ import { checkDeviceUsage, evidenceCount, evidenceText, splitUsage, type UsageCo
  * 取舍说明：菜单窗口每次显示都要最新数据（用量与 HUD 开关态随时在变），
  * 后端 show 前没有专门的"即将显示"事件，改用 window focus——set_focus
  * 是 show_tray_menu 的固定收尾动作，比 visibilitychange 更可靠（Tauri
- * hide/show 不一定派发 visibilitychange）。每次 focus 清空用量缓存并
+ * hide/show 不一定派发 visibilitychange）。每次 focus 仅复用当天的短时缓存并
  * 强制重取当前档位；打开菜单期间每 60s 静默刷新一次。
  *
  * 尺寸栅格：Rust 侧窗口 340×600（逻辑 px），页面内容栅格见
@@ -58,7 +58,7 @@ import {
   persistTrayMenuAlpha,
 } from "./appearance";
 import { LOCALE_KEY } from "./i18n/locale";
-import { trayUsageRequests } from "./trayUsageRequests";
+import { trayUsageCache, trayUsageRequests } from "./trayUsageRequests";
 import { subscribeSyncConfigChanged } from "./syncConfigEvents";
 
 // 禁用 WebView2 默认右键菜单（返回/刷新/打印等原生菜单）；
@@ -341,7 +341,7 @@ let usageBusy = false;
 /** 请求序号守卫：切档位/重新显示时只认最新一次请求 */
 let usageReqId = 0;
 /** 时间档位与设备范围 → 最近一次成功数据。 */
-const usageCache = new Map<string, { data: TrayMenuUsage; at: number }>();
+const usageCache = trayUsageCache<TrayMenuUsage>();
 const usageReads = trayUsageRequests<TrayMenuUsage>();
 const deviceReads = trayUsageRequests<TrayUsageDevice[]>();
 let usageDay: number | undefined;
@@ -667,9 +667,13 @@ async function refreshState(): Promise<void> {
   }
 }
 
+let autostartRequestId = 0;
 async function refreshAutostart(): Promise<void> {
+  const id = ++autostartRequestId;
   try {
-    autostartEnabled = await isAutostartEnabled();
+    const enabled = await isAutostartEnabled();
+    if (id !== autostartRequestId) return;
+    autostartEnabled = enabled;
     renderState();
   } catch {
     /* 插件不可用/无权限：保持关闭显示，不阻断菜单 */
@@ -677,6 +681,7 @@ async function refreshAutostart(): Promise<void> {
 }
 
 async function toggleAutostart(): Promise<void> {
+  autostartRequestId++;
   const next = !autostartEnabled;
   autostartEnabled = next;
   renderState();
@@ -863,6 +868,11 @@ function renderUsage(): void {
     renderChart();
   } else {
     clearChart();
+    chartTooltipEl.replaceChildren();
+    byId<HTMLButtonElement>("usage-check").onclick = null;
+    byId("usage-evidence-rows").replaceChildren();
+    setText("usage-devices-result", "");
+    renderCodexModes(undefined);
   }
   renderWarning();
 }
@@ -1385,8 +1395,13 @@ function bindEvents(): void {
 
   window.addEventListener("focus", onShown);
   const pause = () => {
+    if (!menuActive) return;
     menuActive = false;
     stopRefreshTimer();
+    stateRequestId++;
+    autostartRequestId++;
+    releaseUsage();
+    usageCache.pause(`today:${deviceFilter}`, Date.now(), CACHE_TTL_MS);
   };
   window.addEventListener("blur", pause);
   document.addEventListener("visibilitychange", () => {
@@ -1408,6 +1423,20 @@ function hideWindow(): void {
 
 // ===== 显示生命周期 =====
 
+function releaseUsage(): void {
+  usageReqId++;
+  deviceListReqId++;
+  usageReads.clear();
+  deviceReads.clear();
+  usageBusy = false;
+  usage = null;
+  usageError = null;
+  devices = [];
+  deviceListFailed = false;
+  renderDeviceOptions();
+  renderUsage();
+}
+
 function stopRefreshTimer(): void {
   if (refreshTimer != null) {
     window.clearInterval(refreshTimer);
@@ -1425,9 +1454,6 @@ function startRefreshTimer(): void {
 function onShown(): void {
   if (menuActive || document.hidden) return;
   menuActive = true;
-  usageReads.clear();
-  deviceReads.clear();
-  deviceListReqId++;
   // 事件可能因窗口隐藏/页面重载错过：每次显示再校一次主题与语言偏好
   applyHudTheme();
   // 主题可能换了（亮/暗缺省透明度不同），同时兜住其他窗口写入的新值
@@ -1466,18 +1492,8 @@ function main(): void {
   applyStaticText();
   bindEvents();
   subscribeSyncConfigChanged(() => {
-    usageReqId++;
-    deviceListReqId++;
-    usageReads.clear();
-    deviceReads.clear();
-    usageBusy = false;
     usageCache.clear();
-    usage = null;
-    usageError = null;
-    devices = [];
-    deviceListFailed = false;
-    renderDeviceOptions();
-    renderUsage();
+    releaseUsage();
     if (activeTab === "usage" && menuActive && !document.hidden && document.hasFocus()) {
       void refreshUsageDevices();
       refreshSelectedUsage(true);
@@ -1513,13 +1529,11 @@ function main(): void {
     /* 静默：开关仍可通过菜单操作，事件只是被动同步 */
   });
 
-  void listen("zbar://tray-update-ready", () => void refreshState())
-    .then(() => refreshState())
-    .catch(() => {});
+  void listen("zbar://tray-update-ready", () => {
+    if (menuActive) void refreshState();
+  }).catch(() => {});
 
-  // 首次渲染（窗口可能是预热隐藏的，也可能是首次右键才建出来的）
-  void refreshState();
-  void refreshAutostart();
+  // 预热窗口等第一次显示后再读状态，避免启动与 focus 重复查询。
   renderUsage();
 
   // 页面在窗口已显示后才加载时 focus 事件可能已错过：补一次

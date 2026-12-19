@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { visibleInterval } from "../visibleInterval";
 import { LogTable } from "../dashboard/logs/LogTable";
 import {
   LOG_PAGE_SIZE,
@@ -64,14 +65,12 @@ function RequestLogs({ active, currency, device, deviceLabel }: Props) {
 
   useEffect(() => {
     if (!active || refreshMs === 0) return;
-    const timer = window.setInterval(() => {
-      if (!document.hidden) reload({ silent: true, rowsOnly: true });
-    }, refreshMs);
-    return () => window.clearInterval(timer);
+    const tick = () => reload({ silent: true, rowsOnly: true });
+    return visibleInterval(tick, refreshMs, tick);
   }, [active, refreshMs, reload]);
 
   const scopeMatches = rowsDevice === device;
-  const visibleRows = scopeMatches ? rows : [];
+  const visibleRows = active && scopeMatches ? rows : [];
   const waitingForScope = !scopeMatches && !error;
   const totalPages = scopeMatches ? Math.max(1, Math.ceil(total / LOG_PAGE_SIZE)) : 1;
   useEffect(() => {
@@ -171,7 +170,7 @@ function RequestLogs({ active, currency, device, deviceLabel }: Props) {
           deviceLabel={deviceLabel}
           selectedDevice={selectedDevice}
         />
-      ) : loading || waitingForScope ? (
+      ) : !active || loading || waitingForScope ? (
         <div className="usage-request-message" role="status">{t("common.loading")}</div>
       ) : error ? (
         <EmptyState

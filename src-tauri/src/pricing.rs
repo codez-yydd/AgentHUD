@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 // 计费纯计算（含 ModelPrice 序列化契约）由独立 agenthud-core 提供，桌面
 // 继续从这里取同一份 API；请勿在本文件另写公式。
@@ -230,6 +230,52 @@ pub fn load_pricing() -> Result<PricingConfig, String> {
         .map_err(|e| format!("解析价格配置失败: {e}"))
 }
 
+// Main window, tray and island read the same file. Compare bytes, not just
+// length/mtime: a same-size external edit must be visible on the next read.
+#[derive(Default)]
+struct PriceReader {
+    last: Mutex<Option<(PathBuf, Vec<u8>, Arc<PricingConfig>)>>,
+}
+
+impl PriceReader {
+    fn read(&self, path: &Path) -> Result<Arc<PricingConfig>, String> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.clear();
+                return Ok(Arc::default());
+            }
+            Err(err) => return Err(format!("读取价格配置失败: {err}")),
+        };
+        // Keep at most one ordinary price table. Never cache parse failures.
+        let parse = |data: &[u8]| serde_json::from_slice::<PricingConfig>(data)
+            .map(Arc::new).map_err(|e| format!("解析价格配置失败: {e}"));
+        if bytes.len() > 2 * 1024 * 1024 {
+            self.clear();
+            return parse(&bytes);
+        }
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((file, data, value)) = last.as_ref() {
+            if file == path && data == &bytes {
+                return Ok(Arc::clone(value));
+            }
+        }
+        let value = parse(&bytes)?;
+        *last = Some((path.to_owned(), bytes, Arc::clone(&value)));
+        Ok(value)
+    }
+
+    fn clear(&self) {
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+static SHARED: OnceLock<PriceReader> = OnceLock::new();
+
+pub(crate) fn shared_pricing() -> Result<Arc<PricingConfig>, String> {
+    SHARED.get_or_init(PriceReader::default).read(&config_path()?)
+}
+
 /// 写入价格配置。
 pub fn save_pricing(cfg: &PricingConfig) -> Result<(), String> {
     let dir = config_dir()?;
@@ -237,7 +283,9 @@ pub fn save_pricing(cfg: &PricingConfig) -> Result<(), String> {
     let path = config_path()?;
     let data = serde_json::to_string_pretty(cfg)
         .map_err(|e| format!("序列化价格配置失败: {e}"))?;
-    fs::write(&path, data).map_err(|e| format!("写入价格配置失败: {e}"))
+    fs::write(&path, data).map_err(|e| format!("写入价格配置失败: {e}"))?;
+    if let Some(reader) = SHARED.get() { reader.clear(); }
+    Ok(())
 }
 
 // ===== 内置参考价格表 + 差异检查（用于"检查更新"提示，绝不自动覆盖）=====
@@ -256,11 +304,12 @@ struct PricingDefaults {
 }
 
 /// 读取内置默认表（解析失败时返回空表，保证不阻塞主流程）。
-fn load_defaults() -> PricingDefaults {
-    serde_json::from_str::<PricingDefaults>(DEFAULTS_JSON).unwrap_or_else(|_| PricingDefaults {
+fn load_defaults() -> &'static PricingDefaults {
+    static DEFAULTS: OnceLock<PricingDefaults> = OnceLock::new();
+    DEFAULTS.get_or_init(|| serde_json::from_str::<PricingDefaults>(DEFAULTS_JSON).unwrap_or_else(|_| PricingDefaults {
         version: String::new(),
         usd: BTreeMap::new(),
-    })
+    }))
 }
 
 /// 等价花费：同一组 token 在**调用方指定**的参考模型上的折算价。
@@ -303,7 +352,7 @@ const REFERENCE_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000;
 ///   不需要发新版，这就是「内置表会过时」的解法；
 /// - 用户自己在价格页配过的价最贴近实际账单（可能是折扣价），优先采信。
 fn reference_usd() -> (BTreeMap<String, ModelPrice>, Option<i64>) {
-    let mut map = load_defaults().usd;
+    let mut map = load_defaults().usd.clone();
     let mut fetched_at = None;
     if let Ok(cache) = load_modelsdev_cache() {
         if !cache.usd.is_empty() {
@@ -695,6 +744,52 @@ fn diff_with_reference(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_reader_detects_same_size_edits_errors_and_removal() {
+        let reader = PriceReader::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("pricing.json");
+        let mut cfg = PricingConfig::default();
+        cfg.usd.insert("demo".into(), price(1., 2., 0.));
+        fs::write(&path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let first = reader.read(&path).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| assert!(Arc::ptr_eq(&first, &reader.read(&path).unwrap())));
+            }
+        });
+        cfg.usd.get_mut("demo").unwrap().input = 9.;
+        fs::write(&path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+        assert_eq!(reader.read(&path).unwrap().usd["demo"].input, 9.);
+        assert_eq!(first.usd["demo"].input, 1.);
+        fs::write(&path, "{").unwrap();
+        assert!(reader.read(&path).is_err());
+        fs::remove_file(&path).unwrap();
+        assert!(reader.read(&path).unwrap().usd.is_empty());
+        fs::write(&path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+        assert_eq!(reader.read(&path).unwrap().usd, cfg.usd);
+    }
+
+    #[test]
+    fn compare_shared_price_reads() {
+        let reader = PriceReader::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("pricing.json");
+        fs::write(&path, DEFAULTS_JSON).unwrap();
+        let first = reader.read(&path).unwrap();
+        let start = std::time::Instant::now();
+        for _ in 0..30 {
+            let data = fs::read_to_string(&path).unwrap();
+            assert_eq!(serde_json::from_str::<PricingConfig>(&data).unwrap().usd.len(), first.usd.len());
+        }
+        let full = start.elapsed();
+        let start = std::time::Instant::now();
+        for _ in 0..30 {
+            assert!(Arc::ptr_eq(&first, &reader.read(&path).unwrap()));
+        }
+        eprintln!("30 reads: full {full:?}, shared {:?}", start.elapsed());
+    }
 
     fn price(input: f64, output: f64, cache_read: f64) -> ModelPrice {
         ModelPrice {
