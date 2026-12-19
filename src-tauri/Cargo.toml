@@ -51,6 +51,8 @@ async-imap = { version = "0.12", default-features = false, features = ["runtime-
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio = { version = "1", features = ["net", "rt", "time", "process", "io-util", "sync"] }
 tempfile = "3"
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", features = ["sink"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1"
 base64 = "0.22"

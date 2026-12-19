@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AgentHUD Speed</title>
+    <!--
+      桌面速度悬浮窗（label speed-hud，入口 speed-hud.html）：
+      - 透明置顶小窗，Windows 透明背景；浏览器预览模式（非 Tauri）自动加
+        渐变桌面背景，便于查看浅色玻璃卡片效果。
+      - 模式：dashboard 速度仪表盘 / character 角色模式（本地 Agent Speed
+        角色包 rig.json + atlas.png 播放，按需安装角色包）。
+      - 数据：经 get_speed_hud_snapshot 读取本地日志和导入库近 3 秒并发聚合，
+        不联网、不扫历史全量；空闲归零，估算带 ≈。
+    -->
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/speed-hud-main.tsx"></script>
+  </body>
+</html>

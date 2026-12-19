@@ -52,7 +52,7 @@ fn config_root() -> Option<PathBuf> {
         .or_else(|| dirs::home_dir().map(|p| p.join(".copilot")))
 }
 
-fn session_root() -> Option<PathBuf> {
+pub(crate) fn session_root() -> Option<PathBuf> {
     config_root().map(|p| p.join("session-state"))
 }
 

@@ -69,6 +69,7 @@ mod session_hud;
 // 主窗口「会话」页取数：实时会话账本 + 单会话上下文水位（复用 request_logs
 // 的来源查询，只按会话重新分组，见模块注释）
 mod session_inspect;
+mod speed_hud;
 mod shortcut;
 mod snippets;
 mod stepfun;
@@ -3780,6 +3781,8 @@ pub fn run() {
                         session_hud::handle_session_hud_window_moved(window, *pos);
                     } else if window.label() == hud_bar::HUD_BAR_WINDOW_LABEL {
                         hud_bar::handle_hud_bar_window_moved(window, *pos);
+                    } else if window.label() == speed_hud::SPEED_HUD_WINDOW_LABEL {
+                        speed_hud::handle_speed_hud_window_moved(window, *pos);
                     }
                 }
                 WindowEvent::Resized(size) => {
@@ -3798,6 +3801,8 @@ pub fn run() {
                     }
                     if window.label() == pet::PET_WINDOW_LABEL {
                         pet::handle_pet_window_destroyed(window.app_handle());
+                    } else if window.label() == speed_hud::SPEED_HUD_WINDOW_LABEL {
+                        speed_hud::handle_speed_hud_window_destroyed(window.app_handle());
                     } else if window.label() == session_hud::SESSION_HUD_WINDOW_LABEL {
                         session_hud::handle_session_hud_window_destroyed(window.app_handle());
                     } else if window.label() == hud_bar::HUD_BAR_WINDOW_LABEL {
@@ -4070,6 +4075,9 @@ pub fn run() {
             // 独立桌面宠物（第二阶段）：配置开启时恢复透明悬浮窗并启动
             // 独立状态轮询（未开启零开销，与皮肤安装状态互不依赖）
             pet::start_if_enabled(app.handle());
+            // 桌面速度悬浮窗（Speed HUD）：总开关开启才恢复透明窗，关闭零开销；
+            // 独立于宠物 / 会话 / 停靠条等老窗口，不改动其行为。
+            speed_hud::start_if_enabled(app.handle());
             // 会话 Token 悬浮窗（Session HUD）：配置开启时恢复悬浮窗并
             // 启动会话快照轮询（未开启零开销，与宠物窗互不依赖）
             session_hud::start_if_enabled(app.handle());
@@ -4228,6 +4236,15 @@ pub fn run() {
             agent_theme::restart_zcode,
             pet::get_pet_config,
             pet::set_pet_config,
+            speed_hud::get_speed_hud_config,
+            speed_hud::set_speed_hud_config,
+            speed_hud::preview_speed_hud_zoom,
+            speed_hud::list_speed_characters,
+            speed_hud::library::install_speed_character,
+            speed_hud::speed_character_rig,
+            speed_hud::speed_character_atlas,
+            speed_hud::speed_local_image_data,
+            speed_hud::get_speed_hud_snapshot,
             session_hud::get_session_hud_config,
             session_hud::set_session_hud_config,
             // 悬浮窗设置面板滑块专用轻量命令（只改一个字段 + 落盘 + 热推）

@@ -22,6 +22,7 @@ import { fontEn } from "./dicts/font";
 import { exportImageEn } from "./dicts/exportImage";
 import { agentAssetsEn } from "./dicts/agentAssets";
 import { sessionsEn } from "./dicts/sessions";
+import { speedHudEn } from "./dicts/speedHud";
 import { zh } from "./zh";
 
 export const en: typeof zh = {
@@ -30,6 +31,7 @@ export const en: typeof zh = {
   ...exportImageEn,
   ...agentAssetsEn,
   ...sessionsEn,
+  ...speedHudEn,
   ...({
     // 基础状态
     "common.loading": "Loading…",

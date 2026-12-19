@@ -6,6 +6,7 @@ Python + Flask 实现。启动自动建库、生成 master token 并打印到日
 所有 API 路径、字段名、鉴权逻辑与 Rust 版完全一致，客户端无需改动。
 """
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -15,6 +16,10 @@ import re
 import sqlite3
 import threading
 import time
+
+if __name__ == "__main__":
+    from bootstrap import prepare_dependencies
+    prepare_dependencies()
 
 from flask import Flask, Response, g, jsonify, request
 
@@ -926,6 +931,27 @@ def period_detail():
         # 载荷（如 [1] 无法解包成 [start, end)）抛 TypeError，同样转 400
         return jsonify({"error": str(e)}), 400
     return jsonify({"buckets": buckets})
+
+
+@app.post("/live/speed")
+def live_speed_exchange():
+    # Isolate the optional module from old installations during a rolling update.
+    try:
+        from live_speed import MAX_BYTES, rates
+    except ImportError:
+        return jsonify(error="live speed not installed"), 404
+    err, device = require_device_token()
+    if err:
+        return err
+    if request.content_length is None or request.content_length > MAX_BYTES:
+        return jsonify(error="invalid live payload size"), 413
+    try:
+        rates.update(device, request.get_json())
+    except (ValueError, TypeError, RecursionError):
+        return jsonify(error="invalid live frame"), 400
+    payload = rates.snapshot(device)
+    payload["websocket"] = request.environ.get("agenthud.websocket", False)
+    return jsonify(payload)
 
 
 @app.get("/devices")
@@ -1937,19 +1963,8 @@ def get_agent_asset_bundle(asset_id, rev):
 
 # ===== 启动入口 =====
 
-def _setup_waitress_logging():
-    """配置 waitress 日志，并返回包了访问日志中间件的 WSGI app。
-
-    waitress 3.x 实测（3.0.2 源码 utilities.py）只有两个内置 logger：
-    - "waitress"：错误日志（socket 异常、任务异常等）
-    - "waitress.queue"：线程池队列告警（propagate 到父 logger，配好
-      "waitress" 即可一并输出）
-    它没有内置访问日志（不存在 waitress.access logger，serve() 也无
-    logger=/ident= 参数），官方推荐用 WSGI 中间件补。这里给 "waitress"
-    挂 WARNING 级 StreamHandler 输出错误与队列告警，另用一个轻量中间件
-    在每请求完成后向 "waitress.access" logger 记一条访问行，格式复刻
-    Werkzeug dev server：`IP - - [21/Oct/2026 10:00:00] "GET /x HTTP/1.1" 200 123`。
-    """
+def _http_with_logging():
+    """Share the existing access log format across both HTTP backends."""
     error_log = logging.getLogger("waitress")
     error_handler = logging.StreamHandler()
     error_handler.setFormatter(
@@ -1997,7 +2012,8 @@ def _setup_waitress_logging():
             query = environ.get("QUERY_STRING", "")
             if query:
                 path = f"{path}?{query}"
-            access_log.info(
+            log_request = access_log.debug if path == "/live/speed" and status_code == "200" else access_log.info
+            log_request(
                 '%s - - [%s] "%s %s %s" %s %s',
                 environ.get("REMOTE_ADDR", "-"),
                 time.strftime("%d/%b/%Y %H:%M:%S"),
@@ -2025,15 +2041,24 @@ def main():
     print(f"[zbar-sync] MASTER_TOKEN: {MASTER_TOKEN}")
     print("[zbar-sync]   ↑ 复制此 token 到客户端「同步设置」注册设备")
 
-    print(f"[zbar-sync] 监听端口: {PORT}")
+    print(f"[zbar-sync] 监听地址: {HOST}:{PORT}", flush=True)
 
     # 4. 启动自动清理后台线程
     _spawn_auto_cleanup()
 
-    # 5. 启动 HTTP 服务：优先 waitress（生产级 WSGI 服务器：固定线程池 +
-    #    channel_timeout 掐慢连接；Werkzeug dev server 无超时、无并发上限，
-    #    慢请求线程会无限堆积，大窗口查询并发时曾把服务器内存打爆）。
-    #    未安装 waitress 时回退 app.run，仅限本地调试。
+    # One listener on the original HOST:PORT. An older deployment without the
+    # new dependencies can still serve historical sync and HTTP live frames.
+    http = _http_with_logging()
+    try:
+        from live_speed import shared_server
+        server = shared_server(http, HOST, PORT)
+    except ImportError as exc:
+        logging.warning("WebSocket unavailable (%s); using HTTP only", exc)
+    else:
+        print("[zbar-sync] HTTP + WebSocket 共用端口", flush=True)
+        asyncio.run(server)
+        return
+
     try:
         from waitress import serve
     except ImportError:
@@ -2043,10 +2068,8 @@ def main():
         )
         app.run(host=HOST, port=PORT, threaded=True)
         return
-    # waitress 无内置访问日志（详见 _setup_waitress_logging），
-    # 这里包一层访问日志中间件后启动
     serve(
-        _setup_waitress_logging(),
+        http,
         host=HOST,
         port=PORT,
         threads=16,

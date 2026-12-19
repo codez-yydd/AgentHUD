@@ -1,0 +1,105 @@
+/* Character HUD. The desktop is the backdrop. No full-window compositing layer. */
+html.stage-preview body { background:#191919 }
+.mode-character .char-stage { top:57px; height:484px; width:484px }
+.mode-character .char-stage__rig { width:100% }
+.mode-character .char-stage__canvas { width:100%; height:100% }
+.wings {
+  position:absolute; inset:0; z-index:4; pointer-events:none;
+  font:500 14px/1.23 "Segoe UI Variable Text","Microsoft YaHei UI",sans-serif;
+  font-variant-numeric:tabular-nums;
+  --mint:#18be96;
+  color:#36373b;
+}
+.wing, .wing-title {
+  position:absolute;
+  background:rgba(252,252,252,.81);
+  border-radius:10px;
+  padding:6px 12px;
+  white-space:nowrap;
+  box-shadow:inset 0 1px 1px #ffffffa6,0 3px 9px #0002;
+  transition:left .48s cubic-bezier(.2,.8,.3,1),right .48s cubic-bezier(.2,.8,.3,1),top .45s;
+}
+.wing b { font-weight:700; font-size:15px; color:#202126 }
+.wing small { font-size:12px }
+.wing i,.wing-title i { display:inline-block; width:9px; height:9px; background:#0baa85; border-radius:50%; margin-right:6px }
+.wing-title {
+  top:9px; left:50%; transform:translateX(-50%); max-width:440px;
+  overflow:hidden; text-overflow:ellipsis; font-weight:650; border-radius:24px;
+  padding:5px 13px; animation:wing-float 8s ease-in-out infinite;
+}
+.wing { animation:wing-float 6.1s ease-in-out infinite; max-width:222px; overflow:hidden }
+.wing::after { content:""; position:absolute; left:4px; top:17%; bottom:17%; width:2px; border-radius:2px; background:var(--mint) }
+.wing-perf::after, .wing-cost::after { left:auto; right:4px }
+.wing-perf { right:calc(50% + var(--perf-gap,118px)); top:170px; animation-delay:-1.8s }
+.wing-perf .wing-first { color:#197b47 }
+.wing-cost { right:calc(50% + var(--cost-gap,130px)); top:244px; animation-delay:-3.2s }
+.wing-speed {
+  position:absolute; top:133px; left:calc(50% + var(--speed-gap,106px)); width:110px;
+  transition:left .45s; text-align:center; color:#202224; line-height:1.08;
+  text-shadow:0 0 3px white,0 0 6px #fffd,0 0 10px #fffb;
+  animation:wing-float 5s ease-in-out infinite;
+}
+.wing-speed .speed-digits {
+  display:inline-flex; position:relative; justify-content:center; font-weight:750;
+  line-height:1.14; letter-spacing:0; white-space:nowrap; text-shadow:none;
+  filter:drop-shadow(0 0 1.8px white) drop-shadow(0 0 4px #fffd);
+}
+.speed-digits small { font-size:16px; position:absolute; right:100%; top:32%; margin-right:2px }
+.speed-place { overflow:hidden; display:block }
+.speed-place > span { display:block; position:relative; animation-timing-function:cubic-bezier(.2,.7,.3,1) }
+.speed-out { position:absolute; left:0; top:-100% }
+.roll-up { animation-name:digit-up }
+.roll-down { animation-name:digit-down }
+.roll-down .speed-out { top:100% }
+@keyframes digit-up { from { transform:translateY(100%) } to { transform:translateY(0) } }
+@keyframes digit-down { from { transform:translateY(-100%) } to { transform:translateY(0) } }
+.wing-speed > span { display:block; font-size:14px; font-weight:700 }
+.wing-speed b { display:inline-block; color:#076979; background:#d4fcffdd; border-radius:20px; margin-top:5px; padding:5px 10px; font-size:13px; text-shadow:none }
+.wing-models { left:calc(50% + var(--models-gap,112px)); top:224px; animation-delay:-.7s; max-width:min(220px, 320px - var(--models-gap,112px)) }
+.wing-models div { display:flex; align-items:center; font-size:13px; font-weight:650 }
+.wing-models i { flex:none }
+.wing-models span { flex:auto; overflow:hidden; text-overflow:ellipsis }
+.wing-models b { margin:0 0 0 7px; font-size:14px }
+.wing-models small { font-weight:500 }
+.wing-today { left:calc(50% + var(--today-gap,130px)); top:298px; animation-delay:-2.1s }
+.wing-quota {
+  left:calc(50% + var(--quota-gap,124px)); top:353px; width:184px; padding:5px 10px 5px 13px;
+  font-size:13px; animation-delay:-4s; pointer-events:auto; font-variant-numeric:tabular-nums;
+  background:#f5f6f8ed; overflow:visible;
+}
+.wing-quota:hover {animation-play-state:paused}
+.wing-quota .quota-entry {display:block; width:100%; padding:3px 0; font:inherit; color:inherit; text-align:left}
+.wing-quota .quota-entry+.quota-entry {border-top:1px solid #17243b22}
+.quota-name,.quota-reading {display:flex; align-items:center; gap:6px; height:16px}
+.quota-name span,.quota-name small,.quota-reading small {overflow:hidden; text-overflow:ellipsis}
+.quota-name span {font-weight:700}
+.quota-name small {color:#526171; max-width:45%; margin-left:auto}
+.quota-reading i {flex:1; min-width:12px; height:5px; border-radius:3px; margin:0; overflow:hidden}
+.quota-reading em {display:block; height:100%; border-radius:inherit; transition:width .3s}
+.quota-reading b {font-size:13px; margin-left:auto}
+.wing-quota .quota-page {position:absolute; top:7px; right:9px; z-index:1; color:#126653}
+.wing-quota .quota-page+.quota-entry .quota-name {padding-right:41px}
+.wing-orbit { position:absolute; left:190px; width:280px; top:542px; color:#5bde8c }
+.speed-sparkles { position:absolute; inset:0; pointer-events:none; overflow:hidden }
+.speed-sparkles i { position:absolute; border-radius:50%; background:radial-gradient(closest-side,currentColor 0%,transparent 52%); }
+.speed-sparkles i::before,.speed-sparkles i::after {
+  content:""; position:absolute; inset:0;
+  background:currentColor;
+  clip-path:polygon(50% 0,54% 42%,58% 47%,100% 50%,58% 53%,54% 58%,50% 100%,46% 58%,42% 53%,0 50%,42% 47%,46% 42%);
+}
+.speed-sparkles i::after { transform:scale(.38); background:white }
+@keyframes wing-float {
+  0%,100% { translate:0 -2px; rotate:-2deg }
+  50% { translate:1px 2px; rotate:1.4deg }
+}
+.is-reduced .wings * { animation:none; transition:none }
+
+.char-stage__rig { isolation:isolate }
+.char-stage__outgoing { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; pointer-events:none; mix-blend-mode:plus-lighter }
+
+.wing-devices { top:310px; right:calc(50% + var(--devices-gap,128px)); max-width:185px; animation-delay:-3s }
+.wing-device { display:flex; justify-content:space-between; align-items:center; gap:10px; line-height:19px }
+.wing-device span,.wing-devices strong {overflow:hidden;text-overflow:ellipsis}
+.wing-devices strong {display:inline-block;max-width:125px;vertical-align:bottom}
+.wing-devices {font-size:13px}
+.wing-device b {font-size:14px}

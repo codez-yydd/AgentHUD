@@ -62,6 +62,7 @@ import { ToggleSwitch } from "./settings/controls";
 import { GeneralSettings } from "./settings/GeneralSettings";
 import { PanelSettings } from "./settings/PanelSettings";
 import { SourcesSettings } from "./settings/SourcesSettings";
+import { SpeedHudSettings } from "./settings/SpeedHudSettings";
 import type { AgentId, AgentVisibility } from "../agentVisibility";
 import type { CurrencyMode } from "../types";
 import type { Locale } from "../i18n/locale";
@@ -406,6 +407,10 @@ export function SettingsPage({
         </section>
 
         {/* ===== 以下为自悬浮窗设置面板迁入的三分区（本页是唯一入口）===== */}
+
+        {/* 桌面速度悬浮窗：可选透明置顶小窗（仪表盘 / 角色模式，本地 Agent Speed 角色包只读兼容） */}
+        <h3 className="db-set-group">{t("speedHud.title")}</h3>
+        <SpeedHudSettings />
 
         {/* 通用：开机自启 / 网络代理 / 全局快捷键 / 重置时间展示 / 汇率 */}
         <h3 className="db-set-group">{t("dashboard.settings.groupGeneral")}</h3>

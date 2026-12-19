@@ -199,9 +199,10 @@ Sync is off by default. Start the matching [server](server/README.en.md) from th
 
 ```sh
 cd server
-python3 -m pip install -r requirements.txt
 python3 app.py
 ```
+
+The server checks and installs missing dependencies on startup. To upgrade, keep your data directory, replace the server files and restart as usual. HTTP and WebSocket share the existing port.
 
 Enter its URL, master token and a device name under **Sync & devices**. Register the device and sync manually or on a schedule. Device settings live in `~/.agenthud/sync.json`.
 

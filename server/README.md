@@ -12,10 +12,12 @@ AgentHUD 客户端把本地 ZCode 的用量数据增量上传到此服务，实�
 
 ### 1. 上传文件到服务器
 
-把 `server/` 文件夹里**这几个文件**传到服务器（不要传 `.venv/` 和 `zbar-data/`）：
+把 `server/` 文件夹里**这几个文件**传到服务器（不要传 `.venv/`、`.agenthud-deps/` 和 `zbar-data/`）：
 
 ```
 app.py          # 主程序（所有接口）
+bootstrap.py    # 启动时检查和安装依赖
+live_speed.py   # 多设备实时速度（内存快照）
 db.py           # 数据库操作（自动建库建表）
 auth.py         # 鉴权（master token / device token）
 config.py       # 配置（端口、数据目录）
@@ -23,17 +25,13 @@ start.sh        # 启动脚本
 requirements.txt
 ```
 
-### 2. 安装依赖
+### 2. 启动前检查
 
-**用终端执行**（不要用宝塔面板的「Python 项目管理器」，它可能报 pip 错误）：
+使用 Python 3.8+。宝塔进程守护直接运行 `python3 app.py` 和使用 `./start.sh` 都会自动检查 `requirements.txt`。已有依赖满足要求时无需联网。缺包时，启动程序用当前 Python 的 pip 将依赖安装到服务目录的 `.agenthud-deps/`，不会修改系统 Python。请确保运行用户可写入服务目录并能访问软件源。
 
-```bash
-cd /你的上传路径/zbar-sync
-pip3 install flask waitress
-```
+**旧版升级**时覆盖上面的程序文件，保留原运行目录、`zbar-data/`（或自定义 `DATA_DIR`）、虚拟环境和本机的 `.agenthud-deps/`，然后按原方式重启。如果曾手改 `config.py` 或 `start.sh`，可保留原文件，或先把自定义值移到环境变量。
 
-> 只需要 Flask + waitress 两个依赖。Python 3.8+ 即可，sqlite3 是标准库自带的。
-> 如果 `pip3` 报错，先修复：`python3 -m ensurepip --upgrade`，或用 `python3 -m pip install flask waitress`。
+自动安装最多等待 60 秒。安装失败时，已有 Flask 和 Waitress 的旧服务仍可处理 HTTP 同步，恢复网络或写权限后重启会重试。全新环境缺少 Flask 时须先解决安装失败的问题。
 
 ### 3. 启动
 
@@ -47,7 +45,7 @@ pip3 install flask waitress
 python3 app.py
 ```
 
-> `start.sh` 通过 waitress（生产级 WSGI 服务器，固定线程池 + 60s 连接超时）对外服务，替代无超时、无并发上限的 Flask 内置 dev server；`python3 app.py` 直跑且已安装 waitress 时同样自动使用 waitress，未安装则回退 dev server（仅限调试）。
+> 两种启动方式都在原端口提供 HTTP 和 WebSocket。Hypercorn 负责连接，原有 Flask 接口使用 16 个工作线程。缺少新依赖时自动回退到 Waitress 的 HTTP 模式。
 
 首次启动会自动：
 - 创建 `zbar-data/` 目录
@@ -60,7 +58,8 @@ python3 app.py
 [zbar-sync] 初始化完成
 [zbar-sync] MASTER_TOKEN: <首次启动生成的令牌>
 [zbar-sync]   ↑ 复制此 token 到客户端「同步设置」注册设备
-[zbar-sync] 监听端口: 3838
+[zbar-sync] 监听地址: 0.0.0.0:3838
+[zbar-sync] HTTP + WebSocket 共用端口
 ```
 
 **复制这个 Master Token**（之后也可随时 `cat zbar-data/master.token` 查看）。
@@ -106,7 +105,7 @@ AgentHUD 面板 → 点 **⇅** → 填写：
 PORT=8080 python3 app.py
 ```
 
-或者在 `start.sh` 里改 `export PORT=8080`。
+HTTP 和 WebSocket 都读取 `config.py` 中的 `PORT`，默认 3838。宝塔可直接在进程环境变量中设置 `PORT`。
 
 ---
 
@@ -114,7 +113,8 @@ PORT=8080 python3 app.py
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| `PORT` | `3838` | 监听端口 |
+| `PORT` | `3838` | HTTP 和 WebSocket 共用端口 |
+| `AGENTHUD_AUTO_INSTALL` | `1` | 设为 `0` 可关闭自动安装，已有缓存仍可用 |
 | `DATA_DIR` | `./zbar-data` | 数据目录（库 + master.token） |
 | `HOST` | `0.0.0.0` | 监听地址（0.0.0.0 = 对外可访问） |
 
@@ -134,6 +134,8 @@ PORT=8080 python3 app.py
 | `GET /snapshots` | Device Token | Z.ai 额度快照查询 |
 | `GET /agent-quota-snapshots` | Device Token | CLI 和凭证型服务的额度快照查询，按设备、服务、时间和显示备注区分账号读数 |
 | `POST /period_detail` | Device Token | 按周期返回逐条用量明细 |
+| `POST /live/speed` | Device Token | 实时速度交换与连接能力探测 |
+| `WebSocket /live/speed/ws` | Device Token | 同端口实时推送 |
 | `GET /devices` | Device Token | 设备列表 |
 | `POST /device/revoke` | Master Token | 撤销设备 |
 | `POST /cleanup` | Master Token | 数据清理（按设备/按时间/全清/无归属快照/reset） |
@@ -296,3 +298,18 @@ zbar-data/
 同时更新 `app.py` 和 `db.py` 并重启服务。新客户端将 Codex 固定 30 天额度记为 `codex_30d`，将 Cursor 仅有的套餐总额度记为 `cursor_total`。两者使用已有的额度快照表。旧服务仍可接收原有窗口。升级后，客户端会在下一次成功同步时补传本机仍保留的新增窗口。已存的周额度不会按重置日期猜测为 30 天额度。
 
 在 server 目录安装依赖后，运行 `python -m unittest discover -s tests -v` 可使用临时数据库验证升级和重复同步。
+
+## 跨设备实时速度
+
+按快速开始中的升级说明覆盖服务端程序并重启即可。无需新增端口、修改客户端地址、迁移数据库或重新注册。多个进程间不共享实时状态，请将实时端点路由到同一进程。
+
+在参与的每台电脑安装新版客户端并开启多设备同步，再到「设置 → 桌面速度悬浮窗」打开「多设备实时速度」。每台电脑应独立注册，不能复制另一台设备的凭证。关闭悬浮窗仍可向其他设备共享速度。关闭实时开关或暂停多设备同步即可停止共享。手动历史同步模式下，单独打开的实时同步仍然工作。
+
+- 统计范围可选仅本机、全部设备、指定设备。该范围只控制当前设备的实时显示。指定设备均离线时显示 0，若无法联系服务端则提示并回退本机。
+- 实时数据按设备令牌鉴权，单用户服务内的其他授权设备可以看到设备名、模型名、来源、速率、首字延迟、并发和输出费用。不会在实时请求中发送会话内容、提示词、账号备注或请求明细。跨公网请使用 HTTPS。
+- `POST /live/speed` 每次只交换本机聚合快照和其他设备的最新状态。重复快照按设备覆盖。活动时约每 500 毫秒上报，转为空闲立即报零。活动快照 4 秒失效，空闲心跳 15 秒失效。服务端在内存中额外保留最近的进程序号信息，连续 60 秒没有更新后清除，用于拦截过期快照和最近 8 个旧进程的迟到消息。速率含估算时显示 ≈。不同设备的采样时刻可能略有偏差。
+- 活跃会话包括仍在执行工具或等待输出的任务，并发按可识别的生成请求另计。只有用量事件的来源按最近 8 秒估算活跃，不据此增加并发。连续 5 分钟没有任务信号的会话会过期。部分 Agent 只在完成后写入记录，无法还原全部实时状态。
+- 新客户端发送按来源区分的会话和请求标识摘要（SHA-256 截取 128 位，每类最多 512 个）。服务端仅在内存中转发，客户端在选定范围内按摘要去重。旧版本和超出摘要上限的部分只能按数量相加。全部设备及服务端升级后生效。
+- 新版客户端按请求摘要同步当前窗口内的输出速度和瞬时费用。在选中设备中，同一请求优先采用实测、价格已知的记录，同等条件按设备 ID 选一份。不同会话或请求即使使用同一模型也独立相加。缺少响应 ID 的生成中记录可通过同一来源、会话、模型和原始开始事件摘要匹配。Codex 日志与导入库编号不同时，只在会话、模型、采样起止时间和输出量的摘要能一一对应时合并。无法可靠匹配、版本过旧或消息超出 64 KiB 而省略明细时，保留模型汇总，可能重复。共享日志时建议所有设备和服务端一起升级。实时快照不写历史，不参与账单、配额或今日累计。
+
+客户端通过原同步地址自动升级到 WebSocket，使用现有的 `HOST` 和 `PORT`（默认 3838）。如果已有反向代理不支持 WebSocket 升级，客户端会自动继续使用 HTTP 实时同步。要使用长连接，请确保原代理转发 Upgrade、Connection 和 Authorization 请求头。

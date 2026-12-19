@@ -57,6 +57,7 @@ target/
 .venv/
 zbar-data/
 server/__pycache__/
+server/.agenthud-deps/
 __pycache__/
 *.pyc
 

@@ -599,7 +599,7 @@ pub(crate) fn split_zstd_frames(buf: &[u8]) -> Vec<(usize, usize)> {
 /// 末尾帧若解压失败（DSH 正在写入 → 帧不完整），该帧被丢弃且**不计入已消费
 /// 字节**（由调用方据返回的 `consumed` 决定进度），下次追加后重读，
 /// 避免永久丢数据。
-fn decode_frames(buf: &[u8]) -> (Vec<String>, usize) {
+pub(crate) fn decode_frames(buf: &[u8]) -> (Vec<String>, usize) {
     let frames = split_zstd_frames(buf);
     let mut out = Vec::new();
     let mut consumed = 0usize;

@@ -483,7 +483,7 @@ struct EventTokenUsage {
 // ============================================================
 
 /// 定位 Cursor 的 state.vscdb 路径（跨平台）
-fn cursor_db_path() -> Option<PathBuf> {
+pub(crate) fn cursor_db_path() -> Option<PathBuf> {
     // dirs::config_dir():
     //   Windows → %APPDATA% (Roaming)
     //   macOS   → ~/Library/Application Support

@@ -1,0 +1,104 @@
+[
+  {
+    "id": "claude",
+    "version": 3,
+    "size": 19992143,
+    "sha256": "4f5f97b61aee004450f312e7ada22455e760f45c7123f98bece250bdca11004d"
+  },
+  {
+    "id": "deepseek",
+    "version": 3,
+    "size": 19126029,
+    "sha256": "86be06e4a6c7bf75bf9c677af54938666208994e287a980c4184698594d5288f"
+  },
+  {
+    "id": "gemini",
+    "version": 3,
+    "size": 22585076,
+    "sha256": "bc843c0120f8a667693bc164e661a5a366a837841b42aa4106526e39ff59357d"
+  },
+  {
+    "id": "glm",
+    "version": 3,
+    "size": 19373351,
+    "sha256": "4bf08d0d9e3a3cbdb332956b403bf8416fe7c9d71af17fa03411f9b2b706f7e3"
+  },
+  {
+    "id": "gpt",
+    "version": 4,
+    "size": 23387345,
+    "sha256": "3437b23cb79f3d75d1f9556c579d2a164b05030206a961b419c4508a4dc31fb7"
+  },
+  {
+    "id": "grok",
+    "version": 3,
+    "size": 21400244,
+    "sha256": "ca49e5ef8c1c8979f11f9c536c5501f5e4d86e68b326af8e6e11f16ce9f85ba6"
+  },
+  {
+    "id": "hunyuan",
+    "version": 3,
+    "size": 23371149,
+    "sha256": "2fd8db459dda9fb59d5566df35bcdc61c8b1f3b026a26ca0a0fd05c1f457326b"
+  },
+  {
+    "id": "jev",
+    "version": 3,
+    "size": 18325077,
+    "sha256": "0e84e633d67fc4e52977b474ab4afd7a1609b3219449a5b94288e4e6bea30cfd"
+  },
+  {
+    "id": "kimi",
+    "version": 3,
+    "size": 20595078,
+    "sha256": "8e2b232705a7f7735ba2305c43c04fd5d11990f5d797186074f7a9975610ba92"
+  },
+  {
+    "id": "llama",
+    "version": 3,
+    "size": 18188717,
+    "sha256": "854a9f5192a777523145df2691e6be5f004dcbee53685cbbca43538ce4360217"
+  },
+  {
+    "id": "minimax",
+    "version": 3,
+    "size": 18498409,
+    "sha256": "06d2db1ef9815944ad3ec1edabd63198bc16a087734352653a1047e1087ee40e"
+  },
+  {
+    "id": "mistral",
+    "version": 3,
+    "size": 22388145,
+    "sha256": "089e33f35f1ce7ba30821da2f1065357a599307b66408a26d9b43ba32386ef99"
+  },
+  {
+    "id": "perplexity",
+    "version": 3,
+    "size": 16776961,
+    "sha256": "b7bdb21dc38789e91f4b4a7a350d0697bba16d189965063773d084723ba3d994"
+  },
+  {
+    "id": "qwen",
+    "version": 3,
+    "size": 18652477,
+    "sha256": "795c5d123f51971d55016211cfefda40065d3dfc3b52523deaae9b7e50d3c8ee"
+  },
+  {
+    "id": "rwkv",
+    "version": 3,
+    "size": 17847047,
+    "sha256": "e12da57585d8f7b08219d424e0257bcc561fdbb725b3ebb99f878ae469186bc2"
+  },
+  {
+    "id": "seed",
+    "version": 3,
+    "size": 14693222,
+    "sha256": "3890e97e0c80e67ee1382f1db25409c7144002e248c6fdb2a8dccb388d8fc679"
+  },
+  {
+    "id": "wenxin",
+    "version": 3,
+    "size": 27929326,
+    "sha256": "8470599936abd9cabec2e0adbf10ba45bd36aae9e6c772d0cb62d347cc381f5c"
+  }
+]

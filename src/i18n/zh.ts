@@ -20,6 +20,7 @@ import { font } from "./dicts/font";
 import { exportImage } from "./dicts/exportImage";
 import { agentAssets } from "./dicts/agentAssets";
 import { sessions } from "./dicts/sessions";
+import { speedHud } from "./dicts/speedHud";
 
 export const zh = {
   ...common,
@@ -42,4 +43,5 @@ export const zh = {
   ...exportImage,
   ...agentAssets,
   ...sessions,
+  ...speedHud,
 };

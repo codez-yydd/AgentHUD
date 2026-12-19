@@ -9,8 +9,8 @@
 import os
 from pathlib import Path
 
-# 监听端口
-PORT = int(os.environ.get("PORT", "3838"))
+# HTTP 和 WebSocket 共用唯一监听端口，启动脚本不再重复设置默认值。
+PORT = int(os.environ.get("PORT") or "3838")
 
 # 监听地址：0.0.0.0 = 对所有网络接口开放（局域网/公网都能访问）
 HOST = os.environ.get("HOST", "0.0.0.0")

@@ -72,6 +72,10 @@ export default defineConfig(async () => ({
         "tray-menu": fileURLToPath(
           new URL("./tray-menu.html", import.meta.url)
         ),
+        // 桌面速度悬浮窗（label speed-hud）：透明置顶独立窗口，Rust 侧
+        // speed_hud.rs 以 WebviewUrl::App("speed-hud.html") 加载；含速度仪表盘
+        // 与角色模式（角色包动画与自定义图片）。
+        "speed-hud": fileURLToPath(new URL("./speed-hud.html", import.meta.url)),
       },
     },
   },

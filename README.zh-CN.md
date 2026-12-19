@@ -199,9 +199,10 @@ Cursor 用量仍需联网读取。用量报告和隐藏 Cursor 额度后的总�
 
 ```sh
 cd server
-python3 -m pip install -r requirements.txt
 python3 app.py
 ```
+
+服务启动时自动检测并补齐依赖。升级时保留数据目录，覆盖服务端程序文件后按原方式重启。HTTP 和 WebSocket 共用原端口。
 
 在主窗口「同步与设备」填写服务地址、Master Token 和设备名并注册，随后可手动或定时同步。设备配置保存在 `~/.agenthud/sync.json`。
 

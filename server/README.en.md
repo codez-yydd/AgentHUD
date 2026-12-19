@@ -12,10 +12,12 @@ Tech stack: **Python 3 + Flask + stdlib sqlite3** — zero compilation, runs imm
 
 ### 1. Upload files to your server
 
-Upload **these files** from the `server/` folder (do NOT upload `.venv/` or `zbar-data/`):
+Upload **these files** from the `server/` folder (do NOT upload `.venv/`, `.agenthud-deps/` or `zbar-data/`):
 
 ```
 app.py          # Main app (all endpoints)
+bootstrap.py    # Startup dependency checks and installation
+live_speed.py   # Live speed in memory
 db.py           # Database ops (auto-creates DB & tables)
 auth.py         # Auth (master token / device token)
 config.py       # Config (port, data dir)
@@ -23,17 +25,13 @@ start.sh        # Launch script
 requirements.txt
 ```
 
-### 2. Install dependencies
+### 2. Startup checks
 
-**Run in the terminal** (avoid the BT Panel "Python Project Manager" — it may throw pip errors):
+Use Python 3.8+. Both `python3 app.py` (including BT Panel) and `./start.sh` check `requirements.txt` at startup. Satisfied dependencies require no network access. The running interpreter uses pip to install missing packages into the local `.agenthud-deps/` directory. This requires a writable service directory and access to a package index. System packages stay unchanged.
 
-```bash
-cd /your/upload/path/zbar-sync
-pip3 install flask
-```
+**Upgrading** requires replacing the program files above and restarting as usual. Keep the working directory, `zbar-data/` (or your custom `DATA_DIR`), virtual environment and local `.agenthud-deps/`. If you edited `config.py` or `start.sh`, keep those files or move your custom values to environment variables before replacing them.
 
-> Only Flask is needed. Python 3.8+ required; sqlite3 is part of the standard library.
-> If `pip3` errors out, fix it first: `python3 -m ensurepip --upgrade`, or use `python3 -m pip install flask`.
+Installation times out after 60 seconds. Existing Flask and Waitress installations can still serve HTTP sync on failure. Restart to retry once connectivity or permissions are restored. A fresh installation needs Flask to start.
 
 ### 3. Start
 
@@ -58,7 +56,7 @@ Output looks like:
 [zbar-sync] Initialized
 [zbar-sync] MASTER_TOKEN: <token generated at first startup>
 [zbar-sync]   ↑ Copy this token to the client "Sync Settings" to register a device
-[zbar-sync] Listening on port: 3838
+[zbar-sync] Listening on 0.0.0.0:3838 (HTTP + WebSocket)
 ```
 
 **Copy this Master Token** (you can always view it later with `cat zbar-data/master.token`).
@@ -127,7 +125,8 @@ PORT=8080 python3 app.py
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `PORT` | `3838` | Listen port |
+| `PORT` | `3838` | Shared HTTP and WebSocket port in `config.py` |
+| `AGENTHUD_AUTO_INSTALL` | `1` | Set to `0` to skip installation while keeping cached packages available |
 | `DATA_DIR` | `./zbar-data` | Data directory (DB + master.token) |
 | `HOST` | `0.0.0.0` | Listen address (0.0.0.0 = accessible externally) |
 
@@ -144,6 +143,8 @@ PORT=8080 python3 app.py
 | `GET /models` | Device Token | Distinct model list across all devices × sources (for pricing setup) |
 | `POST /pricing` | Device Token | Desktop publishes per-model price changes (merged by revision) |
 | `GET /pricing` | Device Token | Desktops/mobile read the global price table (with revision) |
+| `POST /live/speed` | Device Token | Exchange rates and negotiate transport |
+| `WebSocket /live/speed/ws` | Device Token | Live push on the same port |
 | `GET /devices` | Device Token | Device list |
 | `GET /agent-quota-snapshots` | Device Token | CLI and provider quota snapshots grouped by device, source, timestamp and display label |
 | `POST /device/revoke` | Master Token | Revoke a device |
@@ -293,3 +294,13 @@ Update both `app.py` and `db.py` and restart the server. The existing table stor
 Update both `app.py` and `db.py` and restart the server. The existing snapshot table accepts `codex_30d` for fixed 30-day Codex quotas and `cursor_total` for total-only Cursor plans. Older servers continue to receive existing windows. After an upgrade the next successful sync uploads retained samples for the new windows. Historical weekly records keep their original labels.
 
 From the server directory, install the dependencies and run `python -m unittest discover -s tests -v` to test upgrades and retries with a temporary database.
+
+## Live speed across devices
+
+Replace the server files and restart as described in Quick Start. Hypercorn handles HTTP and WebSockets on the same HOST and PORT. The Flask routes share a pool of 16 workers. No database migration or new port is needed. Use HTTPS outside a trusted network. Each device needs its own registration. Enable sync and then Live speed across devices on every participating client. Publishing continues with the HUD closed, even if historical uploads are manual. Turn off live speed or pause sync to stop publishing.
+
+The scope controls the local display only. Clients publish local model rates, concurrency, latency and output cost. Each device replaces its previous frame. Busy frames expire after four seconds and idle heartbeats after fifteen. No live samples enter historical usage or billing. New clients deduplicate current output rates and costs using hashed request identities within the selected devices. Measured samples take precedence, then known prices and a stable device ID. Concurrent requests on the same model remain separate. Pending samples can match by source, session, model and original start event. For Codex, a one-to-one digest match of session, model, sample bounds and output count can link a log response with its imported row. Sequence guards expire after 60 seconds of inactivity and reject late updates from the eight most recent superseded runs. Older peers, missing identifiers and model breakdowns omitted to stay under 64 KiB retain additive totals, which can double-count shared logs. Old servers and connection failures fall back to local rates.
+
+Active tasks can include tool execution with zero output streams. Usage-only sources use an eight-second activity estimate and do not imply concurrency. Task signals expire after five minutes. Clients union scoped session and stream digests (128-bit truncated SHA-256, up to 512 each) across selected devices. These stay in memory. Older peers and counts beyond the cap use additive totals. Upgrade all clients and the server for cross-device deduplication.
+
+Clients upgrade automatically. If the new dependencies are missing, Waitress can still serve HTTP. If a reverse proxy blocks WebSocket upgrades, live sync continues over HTTP. For WebSockets the existing proxy must forward Upgrade, Connection and Authorization. Keep the live endpoints on the same process.
