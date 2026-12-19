@@ -255,10 +255,18 @@ fn snapshot_from(
 fn snapshot() -> MediaState {
     use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager;
     let config = super::load_config();
-    let mut system = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+    let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
         .and_then(|op| op.get())
-        .ok()
-        .and_then(|manager| pick_session(&manager, &config.media_priority))
+        .ok();
+    // 只有明确枚举到 0 个 SMTC 会话时才允许网易云日志走媒体键兜底；查询失败按“未知”处理。
+    let smtc_sessions = manager
+        .as_ref()
+        .and_then(|manager| manager.GetSessions().ok())
+        .and_then(|sessions| sessions.Size().ok())
+        .map(|size| size as usize);
+    let mut system = manager
+        .as_ref()
+        .and_then(|manager| pick_session(manager, &config.media_priority))
         .map(snapshot_from)
         .unwrap_or_default();
 
@@ -302,7 +310,7 @@ fn snapshot() -> MediaState {
             .iter()
             .filter_map(|path| playback_log::snapshot(std::path::Path::new(path), now)),
     );
-    select_state(system, logs, &config.media_priority)
+    select_state(system, logs, &config.media_priority, smtc_sessions)
 }
 
 #[cfg(target_os = "windows")]
@@ -310,10 +318,11 @@ fn select_state(
     system: MediaState,
     logs: impl Iterator<Item = MediaState>,
     priority: &[String],
+    smtc_sessions: Option<usize>,
 ) -> MediaState {
     let rank = |state: &MediaState| priority_rank(priority, &state.app_id, &state.app_name);
     let best = logs.min_by_key(|state| (!state.playing, rank(state)));
-    match best {
+    let mut selected = match best {
         Some(log)
             if system.title.trim().is_empty()
                 || (log.playing && (!system.playing || rank(&log) < rank(&system))) =>
@@ -321,7 +330,15 @@ fn select_state(
             log
         }
         _ => system,
+    };
+    // 网易云本地日志本身不含控制能力；确认没有任何 SMTC 会话时用标准媒体键兜底。
+    // 存在其他系统会话或无法确认时保持只读，避免把媒体键广播给别的播放器。
+    if selected.source == "netease-log" && smtc_sessions == Some(0) {
+        selected.can_toggle = true;
+        selected.can_prev = true;
+        selected.can_next = true;
     }
+    selected
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -405,6 +422,73 @@ pub async fn island_media() -> Result<MediaState, String> {
 }
 
 #[cfg(target_os = "windows")]
+const NETEASE_LOG_APP_ID: &str = "cloudmusic.exe";
+
+/// 媒体键兜底资格：仅网易云本地日志来源（`appId` 为 `cloudmusic.exe`，忽略大小写），
+/// 且明确枚举到 0 个 SMTC 会话。
+#[cfg(target_os = "windows")]
+fn can_use_netease_media_key(app_id: &str, smtc_sessions: Option<usize>) -> bool {
+    app_id.eq_ignore_ascii_case(NETEASE_LOG_APP_ID) && smtc_sessions == Some(0)
+}
+
+/// 动作对应的 Windows 标准媒体键（虚拟键码）；未知动作返回 `None`。
+#[cfg(target_os = "windows")]
+fn netease_media_key(action: &str) -> Option<u8> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
+    };
+    match action {
+        "toggle" => Some(VK_MEDIA_PLAY_PAUSE.0 as u8),
+        "next" => Some(VK_MEDIA_NEXT_TRACK.0 as u8),
+        "prev" => Some(VK_MEDIA_PREV_TRACK.0 as u8),
+        _ => None,
+    }
+}
+
+/// 没有任何 SMTC 会话时，网易云日志来源用标准媒体键兜底；其他情况一律不广播媒体键。
+#[cfg(target_os = "windows")]
+fn fallback_media_key(
+    manager: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager,
+    action: &str,
+    app_id: &str,
+) -> Result<(), String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        keybd_event, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
+    };
+    if !app_id.eq_ignore_ascii_case(NETEASE_LOG_APP_ID) {
+        return Err("播放器的系统媒体会话已不可用".into());
+    }
+    let count = manager
+        .GetSessions()
+        .ok()
+        .and_then(|sessions| sessions.Size().ok())
+        .map(|size| size as usize);
+    if !can_use_netease_media_key(app_id, count) {
+        return Err(match count {
+            Some(count) => format!("系统仍存在其他媒体会话（{count} 个），未发送全局媒体键"),
+            None => "无法确认系统媒体会话状态，未发送全局媒体键".into(),
+        });
+    }
+    let Some(key) = netease_media_key(action) else {
+        return Err("未知媒体动作".into());
+    };
+    // 没有任何 SMTC 会话可定向控制，只能向系统发送标准媒体键，由当前播放器消费。
+    unsafe {
+        keybd_event(key, 0, KEYBD_EVENT_FLAGS(0), 0);
+    }
+    thread::sleep(Duration::from_millis(20));
+    unsafe {
+        keybd_event(key, 0, KEYEVENTF_KEYUP, 0);
+    }
+    // 等网易云把新状态写进本地日志后再立即刷新一次，前端不用等下一拍
+    thread::sleep(Duration::from_millis(230));
+    if let Some(app) = app_slot().lock().ok().and_then(|g| g.clone()) {
+        publish(&app, snapshot());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
 fn apply_action(action: &str, app_id: &str) -> Result<(), String> {
     use windows::Media::Control::{
         GlobalSystemMediaTransportControlsSessionManager,
@@ -429,8 +513,10 @@ fn apply_action(action: &str, app_id: &str) -> Result<(), String> {
             (0..sessions.Size().ok()?)
                 .filter_map(|index| sessions.GetAt(index).ok())
                 .find(matches_app)
-        })
-        .ok_or_else(|| "播放器的系统媒体会话已不可用".to_string())?;
+        });
+    let Some(session) = session else {
+        return fallback_media_key(&manager, action, app_id);
+    };
     let accepted = match action {
         "toggle" => {
             let info = session.GetPlaybackInfo().map_err(|e| e.to_string())?;
@@ -522,12 +608,96 @@ mod tests {
             source: "netease-log".into(),
             ..MediaState::default()
         };
-        let chosen = select_state(smtc.clone(), [log.clone()].into_iter(), &[]);
+        // 系统里还有一个 Spotify 会话时，优先级仍可切到网易云日志，但控制权不跟着日志走。
+        let chosen = select_state(smtc.clone(), [log.clone()].into_iter(), &[], Some(1));
         assert_eq!(chosen.source, "smtc");
         assert!(chosen.can_toggle);
         let priority = ["cloudmusic".into(), "spotify".into()];
-        let chosen = select_state(smtc, [log].into_iter(), &priority);
+        let chosen = select_state(smtc, [log].into_iter(), &priority, Some(1));
         assert_eq!(chosen.source, "netease-log");
         assert!(!chosen.can_toggle);
+        assert!(!chosen.can_prev);
+        assert!(!chosen.can_next);
+    }
+
+    fn netease_log_state() -> MediaState {
+        MediaState {
+            has_session: true,
+            app_id: "cloudmusic.exe".into(),
+            app_name: "网易云音乐".into(),
+            title: "歌曲".into(),
+            playing: true,
+            source: "netease-log".into(),
+            ..MediaState::default()
+        }
+    }
+
+    #[test]
+    fn netease_log_enables_all_controls_only_when_smtc_has_zero_sessions() {
+        let chosen = select_state(
+            MediaState::default(),
+            [netease_log_state()].into_iter(),
+            &[],
+            Some(0),
+        );
+        assert_eq!(chosen.source, "netease-log");
+        assert!(chosen.can_toggle);
+        assert!(chosen.can_prev);
+        assert!(chosen.can_next);
+        // 优先级让网易云日志胜出时，只要系统明确没有 SMTC 会话，也同样启用。
+        let priority = ["cloudmusic".into()];
+        let chosen = select_state(
+            MediaState::default(),
+            [netease_log_state()].into_iter(),
+            &priority,
+            Some(0),
+        );
+        assert_eq!(chosen.source, "netease-log");
+        assert!(chosen.can_toggle && chosen.can_prev && chosen.can_next);
+
+        for sessions in [Some(1), Some(3), None] {
+            let chosen = select_state(
+                MediaState::default(),
+                [netease_log_state()].into_iter(),
+                &[],
+                sessions,
+            );
+            assert_eq!(chosen.source, "netease-log");
+            assert!(!chosen.can_toggle, "smtc_sessions={sessions:?}");
+            assert!(!chosen.can_prev, "smtc_sessions={sessions:?}");
+            assert!(!chosen.can_next, "smtc_sessions={sessions:?}");
+        }
+    }
+
+    #[test]
+    fn custom_playback_log_stays_read_only_even_without_smtc_sessions() {
+        let log = MediaState {
+            has_session: true,
+            app_id: "QQMusic.exe".into(),
+            app_name: "QQ音乐".into(),
+            title: "歌曲".into(),
+            playing: true,
+            source: "playback-log".into(),
+            ..MediaState::default()
+        };
+        let chosen = select_state(MediaState::default(), [log].into_iter(), &[], Some(0));
+        assert_eq!(chosen.source, "playback-log");
+        assert!(!chosen.can_toggle);
+        assert!(!chosen.can_prev);
+        assert!(!chosen.can_next);
+    }
+
+    #[test]
+    fn media_key_fallback_only_qualifies_for_netease_with_zero_sessions() {
+        assert!(can_use_netease_media_key("cloudmusic.exe", Some(0)));
+        assert!(can_use_netease_media_key("CloudMusic.EXE", Some(0)));
+        assert!(!can_use_netease_media_key("cloudmusic.exe", Some(1)));
+        assert!(!can_use_netease_media_key("cloudmusic.exe", None));
+        assert!(!can_use_netease_media_key("Spotify.exe", Some(0)));
+        assert!(!can_use_netease_media_key("", Some(0)));
+        assert_eq!(netease_media_key("toggle"), Some(0xB3));
+        assert_eq!(netease_media_key("next"), Some(0xB0));
+        assert_eq!(netease_media_key("prev"), Some(0xB1));
+        assert_eq!(netease_media_key("stop"), None);
     }
 }
