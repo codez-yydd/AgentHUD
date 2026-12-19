@@ -1,6 +1,7 @@
 import { useEffect, useReducer, useState } from "react";
 import { useI18n, type TFn } from "./i18n";
 import type { RetryResults, UsageRetry } from "./remoteUsageRange";
+import { visibleInterval } from "./visibleInterval";
 
 export function UsageRetryFeedback<K extends string>({ results, filter, label, pending, className }: {
   results?: RetryResults<K>;
@@ -83,8 +84,7 @@ export function UsageRetryButton<K extends string>({ retry, filter, ids, label, 
   useEffect(() => {
     if (!cooling) return;
     // Re-read the deadline on each tick so a suspended window catches up.
-    const timer = window.setInterval(tick, 1000);
-    return () => window.clearInterval(timer);
+    return visibleInterval(tick, 1000, tick);
   }, [cooling]);
 
   if (!rows.length) return null;

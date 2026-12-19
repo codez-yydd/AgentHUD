@@ -15,6 +15,7 @@ const cursorQueries = [];
 const cliQueries = [];
 const cliPeriods = {};
 let updateChecks = 0;
+let sourceProbes = 0;
 let forecastReads = 0;
 let suspended = false;
 let cursorPeriod = null;
@@ -102,6 +103,10 @@ function assert(ok, message) {
 }
 mockWindows(dashboard ? "main-window" : "panel");
 mockIPC(async (cmd, args) => {
+  if (cmd === "remote_source_presence") {
+    sourceProbes++;
+    return [];
+  }
   if (cmd === "check_update") {
     updateChecks++;
     return null;
@@ -3457,12 +3462,14 @@ async function run() {
   await pause(2600);
   const shell = document.querySelector(dashboard ? ".db-main" : ".panel-shell");
   assert(shell && !shell.textContent.trim() && !ranges.length, "Hidden window loaded content");
+  if (dashboard) assert(sourceProbes === 0, "Hidden dashboard probed remote sources");
   show(true);
   if (dashboard) {
     // The bundled fixture has no chunk transport delay. A completed import
     // should render without the extra suspense reveal delay.
     await pause(150);
     assert(shell.querySelector(".db-set-page") && !ranges.length, "Cold navigation delayed or loaded overview");
+    assert(sourceProbes === 1, "First show should probe remote sources once");
     await emit("zbar://dashboard-navigate", "about");
     await pause(150);
     assert(shell.querySelector(".db-about-page"), "First page switch delayed");
@@ -3472,6 +3479,14 @@ async function run() {
     await emit("zbar://dashboard-navigate", "overview");
     await pause(2000);
     assert(ranges.length === 1, "Expected one overview request");
+    const sources = shell.querySelector(".db-usage-sources");
+    assert(sources && sources.childElementCount === 1, "Folded source details retained their content");
+    sources.open = true;
+    await pause(100);
+    assert(sources.querySelector("dl"), "Source details missing on demand");
+    sources.open = false;
+    await pause(100);
+    assert(sources.childElementCount === 1, "Closing source details did not release content");
     assert(historyModes.length === 1 && historyModes[0], "Overview requested full quota history");
     await checkCursorRefresh(shell);
     await checkCliRefresh(shell);

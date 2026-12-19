@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { visibleInterval } from "../visibleInterval";
 import { openMainWindow, saveReport } from "../api";
 import { useI18n } from "../i18n";
 import { usageCooldownText } from "../UsageRetryButton";
@@ -37,14 +38,16 @@ export function UsageSources(props: Props) {
   const state = busy ? text.syncing : stale ? text.cached : !split ? text.unavailable :
     degraded ? text.partial : scope === "local" ? text.local : scope === "device" ? text.selected : text.ready;
   const [audits, setAudits] = useState<Map<string, AuditRecord>>(() => new Map());
-  const [history, setHistory] = useState(() => props.identity && scope === "all" ? readAuditHistory(props.identity) : []);
+  const [open, setOpen] = useState(false);
+  const [history, setHistory] = useState<AuditSample[]>([]);
   const latestHistory = useRef(history);
-  const updateHistory = (next: AuditSample[]) => {
+  const updateHistory = useCallback((next: AuditSample[]) => {
     if (!props.identity || scope !== "all" || latestHistory.current === next) return;
     latestHistory.current = next;
     setHistory(next);
     saveAuditHistory(props.identity, next);
-  };
+  }, [props.identity, scope]);
+  const clearHistory = useCallback(() => updateHistory([]), [updateHistory]);
   const [onlyIssues, setOnlyIssues] = useState(false);
   const [saveState, setSaveState] = useState<"saving" | "saved" | "saveError">();
   const [checking, setChecking] = useState<string>();
@@ -57,11 +60,44 @@ export function UsageSources(props: Props) {
   const [now, setNow] = useState(Date.now);
   const cooling = retryAt > now;
   useEffect(() => {
-    if (!cooling) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [cooling]);
-  const summary = summarizeAudits(rows, audits);
+    if (!open || !cooling) return;
+    const update = () => setNow(Date.now());
+    return visibleInterval(update, 1000, update);
+  }, [open, cooling]);
+  const summary = useMemo(() => open ? summarizeAudits(rows, audits) : null, [open, rows, audits]);
+  const names = useMemo(() => new Map(open ? rows.flatMap(row =>
+    row.source && row.label ? [[row.source, row.label] as const] : []) : []), [open, rows]);
+  const generation = useRef(0);
+  const cache = useRef<AuditCache>(new Map());
+  useEffect(() => () => { generation.current++; }, []);
+  const cancel = () => {
+    generation.current++;
+    setResume(remaining.current);
+    setProgress("");
+    setChecking(undefined);
+    setBatch("");
+  };
+  const shell = (body?: ReactNode) => <details className="db-usage-sources" onToggle={e => {
+    if (e.target !== e.currentTarget) return;
+    const expanded = e.currentTarget.open;
+    setOpen(expanded);
+    if (expanded) {
+      setNow(Date.now());
+      if (props.identity && scope === "all" && !latestHistory.current.length) {
+        latestHistory.current = readAuditHistory(props.identity);
+        setHistory(latestHistory.current);
+      }
+    } else {
+      cancel();
+      setAudits(new Map());
+      setOnlyIssues(false);
+      setSaveState(undefined);
+    }
+  }}>
+    <summary>{text.title} · <span>{state}</span></summary>
+    {body}
+  </details>;
+  if (!summary) return shell();
   const { sources, issues } = summary;
   const allQueries = sources.flatMap(item =>
     item.split ? [{ target: item.source, expected: item.split.cloud }] : []);
@@ -71,9 +107,6 @@ export function UsageSources(props: Props) {
   if (aggregate && split && (aggregate.result === "error" || !aggregate.result.devices)) {
     rechecks.push({ expected: split.cloud });
   }
-  const generation = useRef(0);
-  const cache = useRef<AuditCache>(new Map());
-  useEffect(() => () => { generation.current++; }, []);
   const save = async () => {
     if (saveState === "saving" || checking !== undefined) return;
     const id = generation.current;
@@ -88,13 +121,6 @@ export function UsageSources(props: Props) {
   };
   const line = (label: string, count: UsageCount) =>
     <div><dt>{label}</dt><dd>{evidenceCount(count, locale)}</dd></div>;
-  const cancel = () => {
-    generation.current++;
-    setResume(remaining.current);
-    setProgress("");
-    setChecking(undefined);
-    setBatch("");
-  };
   const check = async (queries: Check[], fresh = true, continuing = false) => {
     if (!props.identity || checking !== undefined || !queries.length || retryAt > Date.now()) return;
     const id = ++generation.current;
@@ -182,11 +208,7 @@ export function UsageSources(props: Props) {
       )}
     </>;
   };
-  return <details className="db-usage-sources" onToggle={e => {
-    if (e.target !== e.currentTarget) return;
-    if (!e.currentTarget.open) { cancel(); setAudits(new Map()); setOnlyIssues(false); setSaveState(undefined); }
-  }}>
-    <summary>{text.title} · <span>{state}</span></summary>
+  return shell(<>
     {checking !== undefined && <p role="status">{text.checking} {batch} · {
       sources.find(item => item.source === checking)?.label ?? text.aggregate
     } {progress && " · " + text.segments + " " + progress}</p>}
@@ -209,7 +231,7 @@ export function UsageSources(props: Props) {
     {!busy && !stale && scope !== "local" && <>
       {scope === "all" && props.identity && !!history.length && (
         <AuditHistoryPanel history={history} source={source} busy={checking !== undefined}
-          names={new Map(sources.map(item => [item.source, item.label]))} clear={() => updateHistory([])} />
+          names={names} clear={clearHistory} />
       )}
       {!!failed.length && <p role="status">{text.failed} · {failed.join(", ")}</p>}
       {scope === "all" && (audits.size > 0 || issues.length > 0 || failed.length > 0) && (
@@ -261,5 +283,5 @@ export function UsageSources(props: Props) {
     </>}
     <button type="button" disabled={busy} onClick={props.reload}>{text.retry}</button>
     <button type="button" onClick={() => void openMainWindow("sync").catch(() => {})}>{text.sync}</button>
-  </details>;
+  </>);
 }

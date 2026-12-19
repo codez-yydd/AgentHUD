@@ -244,7 +244,20 @@ export function useAgentVisibilitySync(): {
   //    （enableAgentByCredential 内部检查手动关闭标记）。每 5 分钟复查一次。
   useEffect(() => {
     let alive = true;
-    const probe = () => {
+    let timer: number | undefined;
+    let pending = false;
+    let next = 0;
+    const interval = 5 * 60_000;
+    const schedule = () => {
+      window.clearTimeout(timer);
+      if (!alive || pending || document.hidden) return;
+      const delay = next - Date.now();
+      if (delay > 0 && delay <= interval) {
+        timer = window.setTimeout(schedule, delay);
+        return;
+      }
+      pending = true;
+      next = Date.now() + interval;
       remoteSourcePresence()
         .then((sources) => {
           if (!alive) return;
@@ -255,13 +268,18 @@ export function useAgentVisibilitySync(): {
         })
         .catch(() => {
           // 探测失败视为无远端数据（不显示新 tab），不阻断启动
+        })
+        .finally(() => {
+          pending = false;
+          schedule();
         });
     };
-    probe();
-    const timer = window.setInterval(probe, 5 * 60_000);
+    document.addEventListener("visibilitychange", schedule);
+    schedule();
     return () => {
       alive = false;
-      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", schedule);
+      window.clearTimeout(timer);
     };
   }, []);
 
