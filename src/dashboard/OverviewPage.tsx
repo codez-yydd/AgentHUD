@@ -411,7 +411,7 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
           {/* 远端合并中：本机数据已可见，其他设备贡献仍在后台合并（弱标记，
               不阻塞界面；仅「全部设备」范围可能出现）。排在「⋯」前面——
               规则是「⋯ 是页头最右的控件」（同周额度对比页顺序） */}
-          {effectiveScope === "all" && remotePending && (
+          {effectiveScope === "all" && remotePending && !data?.pendingLocal?.length && (
             <span className="db-page__merging">
               {t("dashboard.overview.remoteMerging")}
             </span>
@@ -445,6 +445,11 @@ export function OverviewPage({ agentVisibility }: { agentVisibility: AgentVisibi
         <AlertBanner type="error">
           {t("dashboard.overview.errorBanner", { error })}
         </AlertBanner>
+      )}
+      {!!data?.pendingLocal?.length && !hardError && (
+        <div className="db-hintbar" role="status">
+          {t("common.loadingUsage", { name: data.pendingLocal.map(agentLabel).join(" · ") })}
+        </div>
       )}
       {data?.cursorIncomplete && !hardError && (
         <AlertBanner type="warning">{t("cursor.eventsIncomplete")}</AlertBanner>

@@ -31,7 +31,7 @@
  *  - 发布节奏分两种：已有可显示数据（快照命中 / 手动刷新）时一次性发布——
  *    本机数据、远端合并**全部就绪后才发布**，不再先出「仅
  *    本机」的较小数值、等远端到了再翻倍（用户可感知的数字从少到多跳变）；
- *    当天首载无任何可显示数据时，本机阶段先发布一次仅本机中间态（partial，
+ *    首载无快照时本机慢来源允许分批显示，明确标出仍在等待的来源（partial，
  *    只上屏、不缓存、不记更新时间，remotePending 保持 true）缩短骨架时间，
  *    完整结果到了整份替换。有上一次完整快照时先上屏旧值、后台静默刷新，
  *    完成后整份替换；请求序号守卫保证旧请求的结果不覆盖新数据；
@@ -303,6 +303,7 @@ export interface OverviewRaw {
   /** 同步覆盖范围内各 Agent 去重后的按日用量。 */
   remotePerAgent: AgentDays[];
   usageToMs?: number;
+  pendingLocal?: UsageAgentId[];
   failedRemoteAgents?: UsageAgentId[];
   /** 各 Agent 的当前额度剩余（取不到则无键；额度不合并远端） */
   quotas: Map<UsageAgentId, QuotaInfo>;
@@ -657,78 +658,95 @@ export async function loadOverview(
 
   // CLI 额度快照在用量查询之后读取。
   const quotaFromMs = quotaStart(now);
-  // 各 Agent 独立容错：先并发取回结果，再按 USAGE_AGENT_IDS 的固定顺序消费——
-  // 直接在并发回调里 push（失败时才 push）会让 failures 顺序随完成先后漂移，
-  // 提示条里的 Agent 名单每次刷新都不一样。
-  // 「未安装 / 未登录」类错误静默跳过（按 0 处理，不占行、不进失败清单）：
-  // 该 Agent 仍可在「全部设备」中显示已同步的历史用量。
-  const results = await Promise.all(
-    USAGE_AGENT_IDS.map(async (id) => ({
-      id,
-      ...(await settle(async (): Promise<AgentLocalLoad> => {
-        // These sources also validate the active login during their usage query.
-        const cached = !["codex", "claude", "kimi", "cursor"].includes(id)
-          ? reusable?.perAgent.find(row => row.id === id) : undefined;
-        return cached ? { days: cached.days, cursorModelsByDay: new Map() }
-          : loadAgentDays(id, now, fxPromise, !quotaSources.has(id));
-      })),
-    }))
-  );
-  const perAgent: AgentDays[] = [];
-  const failures: string[] = [];
-  let firstError: string | null = null;
-  // Cursor 的按日模型旁路：只有 Cursor 会填充
-  const cursorByModelByDay = new Map<
-    string,
-    Map<string, CursorModelAgg>
-  >();
-  for (const { id, value, error } of results) {
-    if (value) {
-      perAgent.push({ id, days: value.days });
-      for (const [dayKey, byModel] of value.cursorModelsByDay) {
-        cursorByModelByDay.set(dayKey, byModel);
+  type LocalResult = { id: UsageAgentId; value: AgentLocalLoad | null; error: string | null };
+  const costs = Promise.all([fxPromise, pricingPromise]);
+  const completed = new Map<UsageAgentId, LocalResult>();
+  let preview: ReturnType<typeof setTimeout> | undefined;
+
+  // 构建独立快照，保证迟到的结果不修改已经显示的合计，顺序始终跟随来源列表。
+  function snapshot(results: LocalResult[], [fxRate, pricing]: Awaited<typeof costs>) {
+    const perAgent: AgentDays[] = [];
+    const failures: string[] = [];
+    let firstError: string | null = null;
+    // Cursor 的按日模型旁路：只有 Cursor 会填充
+    const cursorByModelByDay = new Map<
+      string,
+      Map<string, CursorModelAgg>
+    >();
+    for (const { id, value, error } of results) {
+      if (value) {
+        perAgent.push({ id, days: value.days });
+        for (const [dayKey, byModel] of value.cursorModelsByDay) {
+          cursorByModelByDay.set(dayKey, byModel);
+        }
+      } else if (!isMissingInstall(error)) {
+        failures.push(agentLabel(id));
+        firstError ??= error;
       }
-    } else if (!isMissingInstall(error)) {
-      failures.push(agentLabel(id));
-      firstError ??= error;
     }
+    const state: OverviewRaw = {
+      usageToMs: toMs,
+      dayKeys,
+      windowStartMs,
+      merged: mergeDayMaps(perAgent.map((entry) => entry.days)),
+      perAgent,
+      cursorByModelByDay,
+      cursorIncomplete: results.some(row => row.value?.cursorIncomplete),
+      remotePerAgent: [],
+      quotas: new Map(),
+      fxRate,
+      pricing,
+      failures,
+      remoteDegraded: false,
+    };
+    return { state, firstError };
   }
 
-  // 额度快照：失败静默，单元格回落 "--"
+  // 仅无快照首载合并短时间内的返回，正常快速查询不额外渲染。
+  function schedulePreview() {
+    if (preview !== undefined || !isCurrent()) return;
+    preview = setTimeout(async () => {
+      const prices = await costs;
+      preview = undefined;
+      if (!isCurrent() || completed.size === USAGE_AGENT_IDS.length) return;
+      const rows = USAGE_AGENT_IDS.flatMap(id => completed.get(id) ?? []);
+      const { state } = snapshot(rows, prices);
+      if (!state.merged.size) return;
+      state.pendingLocal = USAGE_AGENT_IDS.filter(id => !completed.has(id));
+      publish({ data: state, fatalError: null, partial: true });
+    }, 120);
+  }
+
+  const results = await Promise.all(USAGE_AGENT_IDS.map(async id => {
+    const result = await settle(async (): Promise<AgentLocalLoad> => {
+      // These sources also validate the active login during their usage query.
+      const cached = !["codex", "claude", "kimi", "cursor"].includes(id)
+        ? reusable?.perAgent.find(row => row.id === id) : undefined;
+      return cached ? { days: cached.days, cursorModelsByDay: new Map() }
+        : loadAgentDays(id, now, fxPromise, !quotaSources.has(id));
+    });
+    const row = { id, ...result };
+    if (eager) {
+      completed.set(id, row);
+      schedulePreview();
+    }
+    return row;
+  }));
+  clearTimeout(preview);
   if (!isCurrent()) return;
-  // Read after the usage calls so new login periods and first samples are visible.
+
+  // 额度历史及跨设备核对仍等所有本机导入完成。
   const historyPromise = quotaSources.size
     ? readHistory(quotaFromMs, Date.now() + 1).catch(() => [])
     : Promise.resolve([]);
-
-  // 排序稳定：按 USAGE_AGENT_IDS 的既定顺序输出（表格自身再按用量降序）
   const orderOf = (id: UsageAgentId) => USAGE_AGENT_IDS.indexOf(id);
-  perAgent.sort((a, b) => orderOf(a.id) - orderOf(b.id));
-
-  const fxRate = await fxPromise;
-  const pricing = await pricingPromise;
+  const prices = await costs;
   if (!isCurrent()) return;
-  const fatalError =
-    USAGE_AGENT_IDS.length > 0 && perAgent.length === 0 && failures.length > 0
-      ? firstError ?? "数据加载失败"
-      : null;
-
-  // 远端完成后替换远端用量字段，不改动本机中间态。
-  const state: OverviewRaw = {
-    usageToMs: toMs,
-    dayKeys,
-    windowStartMs,
-    merged: mergeDayMaps(perAgent.map((entry) => entry.days)),
-    perAgent,
-    cursorByModelByDay,
-    cursorIncomplete: results.some(row => row.value?.cursorIncomplete),
-    remotePerAgent: [],
-    quotas: new Map(),
-    fxRate,
-    pricing,
-    failures,
-    remoteDegraded: false,
-  };
+  const [fxRate, pricing] = prices;
+  const { state, firstError } = snapshot(results, prices);
+  const fatalError = !state.perAgent.length && state.failures.length
+    ? firstError ?? "数据加载失败"
+    : null;
 
   // 所有来源加载失败时直接发布错误。
   if (fatalError) {
@@ -967,7 +985,7 @@ export function useOverviewData(
             // 持久化快照、不记 lastUpdatedAt（三者只属于完整结果），
             // remotePending 保持 true——页头「远端合并中…」一直亮到完整发布
             setData(payload.data);
-            setLoading(false);
+            setLoading(!!payload.data.pendingLocal?.length);
             return;
           } else {
             setData(payload.data);

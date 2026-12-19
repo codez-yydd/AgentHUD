@@ -1398,11 +1398,13 @@ try {
   const api = await server.ssrLoadModule("/src/api.ts");
   const requests = new Map();
   const remoteCalls = [];
+  let delayedClaude;
   let auditDevice;
   const cli = ["codex", "claude", "kimi"];
   try {
     globalThis.window = { __TAURI_INTERNALS__: { invoke: async (command, args) => {
       requests.set(command, args?.req);
+      if (command === "get_claude_usage" && delayedClaude) return delayedClaude;
       if (command === "get_compare_tokens_for_agent") {
         assert.equal(args.source, "cursor");
         assert.deepEqual(args.periods, [[100, 120], [90, 120], [90, 110]]);
@@ -1523,6 +1525,47 @@ try {
       server_url: "",
       device_name: "This Mac",
     };
+    // A slow import may delay reconciliation, but not a fresh local preview.
+    for (const scenario of ["ok", "failed", "cancel", "refresh"]) {
+      remoteCalls.length = 0;
+      let finish, fail;
+      delayedClaude = new Promise((resolve, reject) => { finish = resolve; fail = reject; });
+      let current = true, histories = 0;
+      const frames = [];
+      const loaded = loadOverview(Promise.resolve(syncConfig), frame => frames.push(frame),
+        scenario !== "refresh", new Set(["codex"]), undefined,
+        async () => { histories++; return []; }, undefined, () => current);
+      await new Promise(resolve => setTimeout(resolve, 200));
+      assert.equal(remoteCalls.length, 0);
+      assert.equal(histories, 0);
+      assert.equal(frames.length, scenario === "refresh" ? 0 : 1);
+      const preview = frames[0]?.data;
+      const initial = preview?.merged.get("12-14")?.total;
+      if (preview) {
+        assert.ok(frames[0].partial && initial > 0);
+        assert.deepEqual(preview.pendingLocal, ["claude"]);
+        assert.ok(!preview.failures.length);
+      }
+      current = scenario !== "cancel";
+      if (scenario === "failed") fail(Error("query failed"));
+      else finish({ trend: [{ label: "12-14", total_tokens: 73, requests: 1, cost_usd: 1, cost_cny: 7 }] });
+      await loaded;
+      delayedClaude = undefined;
+      if (preview) assert.equal(preview.merged.get("12-14").total, initial);
+      if (!current) {
+        assert.equal(frames.length, 1);
+        assert.equal(histories + remoteCalls.length, 0);
+        continue;
+      }
+      assert.equal(histories, 1);
+      assert.equal(remoteCalls.length, 7);
+      assert.equal(frames.filter(f => !f.partial).length, 1);
+      const final = frames.at(-1).data;
+      assert.equal(final.pendingLocal, undefined);
+      if (scenario === "ok") assert.equal(final.merged.get("12-14").total, initial + 73);
+      if (scenario === "failed") assert.ok(final.failures.includes("Claude"));
+      if (scenario === "refresh") assert.equal(frames.length, 1);
+    }
     // A slow quota scan must not gate the first local numbers or cloud requests.
     for (const cancel of [false, true]) {
       remoteCalls.length = 0;
